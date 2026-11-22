@@ -263,7 +263,7 @@ public class SmartBIServiceImpl implements SmartBIService {
         final RequestAttributes capturedAttrs = RequestContextHolder.getRequestAttributes();
 
         final DateRange finalRange = range;
-        Executor dashboardExecutor = task -> DASHBOARD_EXECUTOR.execute(RequestLocaleContext.capture(task));
+        Executor localizedDashboardExecutor = task -> dashboardExecutor.execute(RequestLocaleContext.capture(task));
         CompletableFuture<DashboardResponse> salesFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -273,7 +273,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                dashboardExecutor);
+                localizedDashboardExecutor);
         CompletableFuture<List<RankingItem>> deptRankingFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -283,7 +283,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                dashboardExecutor);
+                localizedDashboardExecutor);
         CompletableFuture<List<RankingItem>> regionRankingFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -293,7 +293,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                dashboardExecutor);
+                localizedDashboardExecutor);
         CompletableFuture<ChartConfig> deptTrendFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -303,7 +303,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                dashboardExecutor);
+                localizedDashboardExecutor);
 
         // 等待所有查询完成 (join+get wrapped in try-catch for serial fallback)
         DashboardResponse salesDashboard;
