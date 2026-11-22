@@ -63,6 +63,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -225,12 +226,17 @@ class SmartBiAnalysisVersionContractTest {
                             .param("endDate", "2026-11-02"), FACTORY, 27, "viewer")
                             .header(PRICE_VIEW, Boolean.toString(!priceVisible)))
                     .andExpect(request().asyncStarted()).andReturn();
-            mvc.perform(asyncDispatch(stream)).andExpect(status().isOk())
-                    .andExpect(content().string(org.hamcrest.Matchers.containsString(answer)));
+            var sseResponse = mvc.perform(asyncDispatch(stream)).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+            var frame = sseResponse.lines().filter(line -> line.startsWith("data:")).findFirst().orElseThrow();
+            var event = mapper.readTree(frame.substring("data:".length()).strip());
+            assertThat(event.path("type").asText()).isEqualTo("delta");
+            assertThat(event.path("text").asText()).isEqualTo(answer);
             var streamRequest = outgoing();
             assertIdentity(streamRequest, FACTORY, "viewer", "27");
             assertThat(streamRequest.getHeader(PRICE_VIEW)).isEqualTo(expected);
         }
+        System.out.println("PASS configuredPricePermissionChangesForTheSameSignedActorOnBothRoutes");
     }
 
     @Test
@@ -240,6 +246,7 @@ class SmartBiAnalysisVersionContractTest {
                         .param("endDate", "2026-11-02"), FACTORY, 27, "viewer"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data").isEmpty());
         assertThat(outgoing().getHeader(PRICE_VIEW)).isEqualTo("false");
+        System.out.println("PASS olderUpstreamCannotRelayUnmaskedRestrictedInsight");
     }
 
     @Test

@@ -294,7 +294,9 @@ public class SmartBIDashboardController {
                     if (!line.startsWith("data:")) continue;
                     String data = line.substring(5).trim();
                     try {
-                        emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event().data(data));
+                        emitter.send(org.springframework.web.servlet.mvc.method.annotation.SseEmitter.event()
+                                .data(data.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                                        org.springframework.http.MediaType.APPLICATION_JSON));
                     } catch (java.io.IOException ioe) {
                         // Client disconnected — break loop so OkHttp Response gets closed in finally
                         log.debug("SSE client disconnected for factory={}: {}", factoryId, ioe.getMessage());
