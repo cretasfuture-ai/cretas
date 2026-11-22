@@ -12,14 +12,13 @@ from smartbi.services.factory_charts.finance_auth import java_base_url
 
 logger = logging.getLogger(__name__)
 _CURRENCY = r"元|人民币|美元|港元|日元|欧元|CNY|RMB|USD|EUR|HKD|JPY|GBP|dollars?"
-_NUMBER = r"[0-9][0-9,.]*|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+"
+_NUMBER = r"[0-9]+(?:[,.][0-9]+)*|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+"
 _PRICE_LABEL = r"售价|单价|价格|成本|金额|营业额|销售额|营收|总额|利润|毛利|实付|应收|应付|price|cost|amount|revenue|profit"
-_AMOUNT_VALUE = r"[0-9]+(?:[,.][0-9]+)*|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+"
 _MONEY = re.compile(
     rf"(?:[¥$€£]|{_CURRENCY})\s*[-+]?\s*(?:{_NUMBER})"
     rf"|(?:{_NUMBER})\s*(?:万亿|万|亿|千)?\s*(?:{_CURRENCY})"
-    rf"|(?:{_PRICE_LABEL})\s*(?:[:=]|为|是|达|约)?\s*[-+]?\s*(?:{_AMOUNT_VALUE})"
-    r"(?![0-9]|[,.][0-9])(?!\s*(?:%|个百分点))",
+    rf"|(?:{_PRICE_LABEL})[^0-9\n。！？;；]{{0,14}}?[-+]?\s*(?:{_NUMBER})"
+    r"(?![0-9]|[,.][0-9])(?!\s*(?:%|个百分点|年|月|日))",
     re.IGNORECASE,
 )
 _UNQUALIFIED = re.compile(r"[0-9]+(?:[,.][0-9]+)*(?![0-9]|[,.][0-9])(?!\s*(?:%|笔|单|家|件|次|个|项|倍|条))")
