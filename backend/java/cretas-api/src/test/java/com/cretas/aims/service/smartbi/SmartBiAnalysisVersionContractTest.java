@@ -98,6 +98,7 @@ class SmartBiAnalysisVersionContractTest {
     private SmartBIServiceImpl dashboardService;
     private MockMvc mvc;
     private JwtUtil jwt;
+    private final java.util.concurrent.atomic.AtomicBoolean dashboardPriceGrant = new java.util.concurrent.atomic.AtomicBoolean();
 
     @BeforeEach
     void setUp() throws Exception {
@@ -117,7 +118,11 @@ class SmartBiAnalysisVersionContractTest {
 
         var sales = mock(SalesAnalysisService.class);
         when(sales.getSalesOverview(anyString(), any(), any())).thenAnswer(call -> DashboardResponse.builder()
-                .kpiCards(List.of(KPICard.of("ORDER_COUNT", "订单数", BigDecimal.valueOf(orders.get()), "单")))
+                .kpiCards(List.of(KPICard.of("ORDER_COUNT", "订单数", BigDecimal.valueOf(orders.get()), "单"),
+                        KPICard.of("SALES_AMOUNT", "销售额", new BigDecimal("78123"), "元")))
+                .rankings(Map.of("department", List.of(com.cretas.aims.dto.smartbi.RankingItem.builder()
+                        .name("测试部门").value(new BigDecimal("14321")).build())))
+                .aiInsights(List.of(com.cretas.aims.dto.smartbi.AIInsight.builder().message("本期销售额 78123 元").build()))
                 .build());
         var department = mock(DepartmentAnalysisService.class);
         var region = mock(RegionAnalysisService.class);
@@ -134,6 +139,20 @@ class SmartBiAnalysisVersionContractTest {
                 mock(InventoryHealthAnalysisService.class), mock(ProcurementAnalysisService.class),
                 recommendations, dashboardService, null, null);
         ReflectionTestUtils.setField(controller, "agentInsightsClient", agent);
+        var configured = new com.cretas.aims.service.impl.PermissionServiceImpl();
+        var configs = mock(com.cretas.aims.repository.config.FactoryModuleConfigRepository.class);
+        var factoryConfig = new com.cretas.aims.entity.config.FactoryModuleConfig();
+        when(configs.findByFactoryIdAndConfigVersion(anyString(), eq(1))).thenAnswer(call -> {
+            factoryConfig.setRoleModuleOverride(Map.of("viewer",
+                    Map.of("sales", dashboardPriceGrant.get() ? "r" : "-", "finance", "-")));
+            return List.of(factoryConfig);
+        });
+        ReflectionTestUtils.setField(configured, "factoryConfigRepo", configs);
+        ReflectionTestUtils.setField(configured, "platformRepo", mock(com.cretas.aims.repository.permission.PlatformRolePermissionRepository.class));
+        var insightPrices = new com.cretas.aims.security.InsightPriceAccess(users,
+                new com.cretas.aims.security.PriceVisibility(configured));
+        ReflectionTestUtils.setField(controller, "insightPrices", insightPrices);
+        ReflectionTestUtils.setField(dashboardService, "insightPrices", insightPrices);
 
         jwt = new JwtUtil();
         ReflectionTestUtils.setField(jwt, "secret", "synthetic-cbi-jwt-signing-material");
@@ -261,7 +280,7 @@ class SmartBiAnalysisVersionContractTest {
         dashboard(FACTORY, "viewer", "核对订单");
         assertThat(python.getRequestCount()).as("changed data invokes the model").isEqualTo(2);
         var changed = mapper.readTree(outgoing().getBody().readUtf8());
-        assertThat(changed.path("messages").get(1).path("content").asText()).contains("\"rawValue\":4");
+        assertThat(changed.path("messages").get(1).path("content").asText()).contains("\"订单数\":4");
     }
 
     @Test
@@ -292,13 +311,56 @@ class SmartBiAnalysisVersionContractTest {
         enqueueModel(INSIGHTS, "end_turn");
         for (int call = 1; call <= 3; call++) {
             mvc.perform(signed(get(ROOT), FACTORY, 24, "viewer")).andExpect(status().isOk())
-                    .andExpect(jsonPath("$.data").isEmpty());
+                    .andExpect(jsonPath("$.data[0].message").value("本期订单数为 3 单。"));
             assertThat(store).isEmpty();
             assertThat(python.getRequestCount()).isEqualTo(call);
         }
         dashboard(FACTORY, "viewer", "核对订单");
         dashboard(FACTORY, "viewer", "核对订单");
         assertThat(python.getRequestCount()).isEqualTo(4);
+    }
+
+    @Test
+    void defaultDashboardUsesLiveFactoryPriceGrantAndIsolatesBothCacheTiers() throws Exception {
+        enqueueModel(INSIGHTS, "stop");
+        dashboard(FACTORY, "viewer", "核对订单");
+        String restrictedPrompt = mapper.readTree(outgoing().getBody().readUtf8())
+                .path("messages").get(1).path("content").asText();
+        assertThat(restrictedPrompt).contains("订单数").doesNotContain("78123", "14321", "SALES_AMOUNT");
+
+        dashboardPriceGrant.set(true);
+        String amount = "本期销售额为 78123 元";
+        enqueueModel("[{\"message\":\"" + amount + "\"}]", "stop");
+        dashboard(FACTORY, "viewer", amount);
+        String full = mapper.readTree(outgoing().getBody().readUtf8())
+                .path("messages").get(1).path("content").asText();
+        assertThat(full).contains("78123", "14321", "SALES_AMOUNT");
+        dashboard(FACTORY, "viewer", amount);
+
+        dashboardPriceGrant.set(false);
+        dashboard(FACTORY, "viewer", "核对订单");
+        assertThat(python.getRequestCount()).isEqualTo(2);
+        assertThat(store).hasSize(2);
+        System.out.println("PASS defaultDashboardUsesLiveFactoryPriceGrantAndIsolatesBothCacheTiers");
+    }
+
+    @Test
+    void restrictedDashboardRejectsModelAmountsAndRemovesFirstScreenLegacyText() throws Exception {
+        for (String output : List.of("本期销售额为 78123.", "营业额为九万八千元。")) {
+            enqueueModel("[{\"message\":\"" + output + "\"}]", "stop");
+            dashboard(FACTORY, "viewer", "本期订单数为 3 单。");
+            assertThat(store).isEmpty();
+        }
+        for (String suffix : List.of("", "/custom")) {
+            var request = get(ROOT.replace("/insights", "") + suffix);
+            if (!suffix.isEmpty()) request.param("startDate", "2026-11-01").param("endDate", "2026-11-02");
+            mvc.perform(signed(request, FACTORY, 24, "viewer")).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.aiInsights[0].message").value("本期订单数为 3 单。"));
+        }
+        dashboardPriceGrant.set(true);
+        mvc.perform(signed(get(ROOT.replace("/insights", "")), FACTORY, 24, "viewer")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.aiInsights[0].message").value("本期销售额 78123 元"));
+        System.out.println("PASS restrictedDashboardRejectsModelAmountsAndRemovesFirstScreenLegacyText");
     }
 
     @Test
@@ -399,6 +461,8 @@ class SmartBiAnalysisVersionContractTest {
         user.setFactoryId(factory);
         user.setIsActive(true);
         when(users.findById(id)).thenReturn(Optional.of(user));
+        user.setRoleCode(role);
+        when(users.findByIdAndFactoryId(id, factory)).thenReturn(Optional.of(user));
         return request.header("Authorization", "Bearer " + jwt.generateToken(id, factory, "fixture", role))
                 .header("X-Factory-Id", "FRONTEND-FACTORY").header("X-User-Role", "factory_super_admin")
                 .header("X-User-Id", "999");

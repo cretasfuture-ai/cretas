@@ -17,6 +17,8 @@ import hashlib
 from contextlib import AsyncExitStack
 import json as _json
 import logging
+import math
+import re
 from datetime import date
 import time
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple
@@ -44,6 +46,9 @@ from services.insight_dimensions import (
 )
 from services.insight_generator import InsightGenerator
 from smartbi.services.insights.llm_client import StreamCompletion
+from smartbi.services.insight_price_visibility import (
+    can_view_insight_prices, contains_amount, redact_amounts, restricted_chat_scope,
+)
 from common.smartbi_analysis_cache import analysis_result, cached_response, fingerprint, request_scope, result_key
 from common.llm_router import is_complete_finish_reason, text_with_finish_reason
 
@@ -397,7 +402,7 @@ def _chat_cache_set(key: Optional[str], payload: Any) -> None:
     logger.info(f"[ChatCache] SET key={key[:12]}...")
 
 
-def _trusted_chat_identity(http_request: Request) -> tuple[Optional[str], str, Optional[int], bool]:
+def _trusted_chat_identity(http_request: Request) -> tuple[Optional[str], str, Optional[int]]:
     """Return middleware-authenticated role/user dimensions for chat isolation.
 
     The JSON body and raw headers are deliberately ignored. Missing/blank roles
@@ -418,10 +423,7 @@ def _trusted_chat_identity(http_request: Request) -> tuple[Optional[str], str, O
         else "__NO_TRUSTED_USER__"
     )
 
-    from smartbi_compat._rbac_strip import PRICE_VIEW_ROLES
-
-    price_view = bool(trusted_role and trusted_role in PRICE_VIEW_ROLES)
-    return trusted_role, trusted_user_key, session_user_id, price_view
+    return trusted_role, trusted_user_key, session_user_id
 
 
 def _validated_analysis_context(
@@ -1190,6 +1192,124 @@ async def root_cause(
         )
 
 
+async def _general_analysis_rows(request: GeneralAnalysisRequest, factory_id: str, upload_id: Optional[int]):
+    if request.data or not request.allow_tenant_data_fallback:
+        return request.data
+    if request.sheet_id:
+        cached_rows = get_sheet_data(factory_id, request.sheet_id)
+        if cached_rows:
+            return cached_rows
+    try:
+        from smartbi.config import get_pg_pool
+
+        pool = await get_pg_pool()
+        if not pool:
+            return None
+        async with pool.acquire() as conn:
+            if upload_id is None:
+                row = await conn.fetchrow(
+                    """SELECT id FROM smart_bi_pg_excel_uploads
+                       WHERE factory_id = $1 AND upload_status = 'COMPLETED' AND row_count > 0
+                       ORDER BY row_count DESC, created_at DESC LIMIT 1""",
+                    factory_id,
+                )
+                if not row:
+                    return None
+                upload_id = row["id"]
+            rows = await conn.fetch(
+                """SELECT d.row_data FROM smart_bi_dynamic_data d
+                   JOIN smart_bi_pg_excel_uploads u ON u.id = d.upload_id
+                   WHERE d.upload_id = $1 AND u.factory_id = $2 LIMIT 200""",
+                upload_id, factory_id,
+            )
+            return [_json.loads(row["row_data"]) if isinstance(row["row_data"], str) else row["row_data"]
+                    for row in rows]
+    except Exception:
+        logger.warning("Unable to load tenant upload for general analysis", exc_info=True)
+        return None
+
+
+# Uploaded columns may have arbitrary names. Only explicit operational measures
+# are eligible when the configured price check denies access.
+_OPERATING_MEASURE = re.compile(
+    r"^(?:quantity|qty|count|order_count|bill_count|store_count|production_quantity|sales_quantity"
+    r"|数量|产量|销量|销售数量|生产数量|完成数量|合格数量|订单数|账单数|门店数|件数|重量)$",
+    re.IGNORECASE,
+)
+_OPERATING_DIMENSIONS = {
+    "date", "month", "product", "product_name", "category", "store", "region", "channel",
+    "日期", "月份", "产品", "产品名称", "分类", "门店", "地区", "渠道",
+}
+
+
+def _restricted_operating_rows(rows) -> list[dict]:
+    from smartbi.api.gold_reads import _apply_rbac_strip
+
+    restricted = []
+    for row in (rows or [])[:200]:
+        if not isinstance(row, dict):
+            continue
+        projected = {}
+        for key, value in row.items():
+            field = key.strip()
+            if _OPERATING_MEASURE.fullmatch(field) and isinstance(value, (int, float)):
+                if not isinstance(value, bool) and math.isfinite(value):
+                    projected[field] = value
+            elif field.lower() in _OPERATING_DIMENSIONS and isinstance(value, str) and not contains_amount(value):
+                projected[field] = value
+        # Reuse Gold financial projection without mutating the shared upload cache.
+        safe = {key: value for key, value in _apply_rbac_strip(projected, None).items() if value is not None}
+        if safe:
+            restricted.append(safe)
+    return restricted
+
+
+async def _restricted_general_analysis(
+    request: GeneralAnalysisRequest, http_request: Request, factory_id: str, upload_id: Optional[int],
+) -> GeneralAnalysisResponse:
+    start = time.monotonic()
+    rows = _restricted_operating_rows(await _general_analysis_rows(request, factory_id, upload_id))
+    internal = getattr(http_request.state, "auth_method", None) == "internal"
+    query = redact_amounts(request.effective_query, include_unqualified=internal)
+    # Java message may itself be a formatted cost report. For restricted
+    # callers only explicit query text and projected rows reach the model.
+    if internal and request.message and not request.query:
+        query = ""
+    scope = None if _no_capture_requested(http_request) else restricted_chat_scope(http_request)
+    key = result_key(scope, "chat-general-restricted", (upload_id, rows),
+                     prompt_version="v1", model_version="insights-routing-v1", question=query)
+    rule_answer = (
+        f"本次按价格权限仅分析非金额经营数据。可用样本共 {len(rows)} 条。"
+        if rows else "当前价格权限下暂无可分析的非金额经营数据。"
+    )
+    answer = rule_answer
+    response_fields = {}
+    if query.strip() and rows:
+        prompt = (
+            "请按以下问题分析已授权的非金额经营数据。只引用给出的数量，不推测价格、收入、利润或成本。\n"
+            f"问题：{query}\n经营数据：{_json.dumps(rows, ensure_ascii=False)}"
+        )
+        async with analysis_result(key) as cached:
+            if cached.entry.hit:
+                answer = cached.entry.value["answer"]
+            else:
+                from common.llm_client import EgressRedactionError
+
+                try:
+                    generated, reason = await text_with_finish_reason(InsightGenerator().generate_text_analysis(prompt))
+                except EgressRedactionError:
+                    generated, reason = None, None
+                if (is_complete_finish_reason(reason) and generated and generated.strip()
+                        and not contains_amount(generated, include_unqualified=True)):
+                    answer = generated
+                    await cached.store({"answer": answer})
+            response_fields = cached.response_fields
+    return GeneralAnalysisResponse(
+        success=True, answer=answer, aiAnalysis=answer, sessionId=request.session_id,
+        processing_time_ms=int((time.monotonic() - start) * 1000), **response_fields,
+    )
+
+
 @router.post("/general-analysis", response_model=GeneralAnalysisResponse)
 async def general_analysis(request: GeneralAnalysisRequest, http_request: Request) -> GeneralAnalysisResponse:
     """
@@ -1212,13 +1332,14 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
     (
         trusted_role,
         trusted_user_key,
-        trusted_session_user_id,
-        trusted_price_view,
+        _,
     ) = _trusted_chat_identity(http_request)
     validated_upload_id = await _require_owned_upload_id(
         request.sheet_id,
         trusted_factory_id,
     )
+    if not await can_view_insight_prices(http_request):
+        return await _restricted_general_analysis(request, http_request, trusted_factory_id, validated_upload_id)
 
     # Cache lookup (include query text in key for general-analysis).
     # factory_id MUST be part of the key: when request.data is empty this
@@ -1235,7 +1356,7 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
         factory_id=trusted_factory_id,
         trusted_user_id=trusted_user_key,
         trusted_role=trusted_role or "__LEAST_PRIVILEGE__",
-        price_view=trusted_price_view,
+        price_view=True,
         allow_tenant_data_fallback=request.allow_tenant_data_fallback,
         sheet_id=request.sheet_id,
         session_id=request.session_id,
@@ -1251,56 +1372,7 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
         return GeneralAnalysisResponse(**cached)
 
     try:
-        # Upload-backed data is an explicit policy choice. Java callers that
-        # provide their own context set allow_tenant_data_fallback=false.
-        data = request.data
-        if request.allow_tenant_data_fallback and not data and request.sheet_id:
-            data = get_sheet_data(trusted_factory_id, request.sheet_id)
-
-        if not data and request.allow_tenant_data_fallback:
-            # Bug G fix (Apr 26 2026): fallback factory-scoped + largest non-empty upload.
-            # Old tenant-null selection leaked across factories and let a 16-row file
-            # beats 32K-row file. New: filter by factory_id from JWT, prefer largest upload
-            # (most informative for general queries) and skip failed/empty uploads.
-            try:
-                from smartbi.config import get_pg_pool
-
-                pool = await get_pg_pool()
-                if pool:
-                    async with pool.acquire() as conn:
-                        upload_id = validated_upload_id
-                        if not upload_id:
-                            row = await conn.fetchrow(
-                                """
-                                SELECT id FROM smart_bi_pg_excel_uploads
-                                WHERE factory_id = $1
-                                  AND upload_status = 'COMPLETED'
-                                  AND row_count > 0
-                                ORDER BY row_count DESC, created_at DESC
-                                LIMIT 1
-                                """,
-                                trusted_factory_id,
-                            )
-                            if row:
-                                upload_id = row['id']
-                        if upload_id:
-                            rows = await conn.fetch(
-                                """
-                                SELECT d.row_data
-                                FROM smart_bi_dynamic_data d
-                                JOIN smart_bi_pg_excel_uploads u ON u.id = d.upload_id
-                                WHERE d.upload_id = $1 AND u.factory_id = $2
-                                LIMIT 200
-                                """,
-                                upload_id,
-                                trusted_factory_id,
-                            )
-                            if rows:
-                                import json
-                                data = [json.loads(r['row_data']) if isinstance(r['row_data'], str) else r['row_data'] for r in rows]  # noqa: E501
-                                logger.info(f"[general_analysis] Loaded {len(data)} rows from upload {upload_id}")
-            except Exception as e:
-                logger.warning(f"Failed to load upload data: {e}")
+        data = await _general_analysis_rows(request, trusted_factory_id, validated_upload_id)
 
         if not data:
             # No SmartBI data — but if there's a message/query, use LLM to analyze it directly
@@ -1687,7 +1759,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
     # Run security checks before constructing StreamingResponse so failures are
     # real HTTP 403/404 responses, never HTTP 200 followed by an SSE error.
     trusted_factory_id = _require_trusted_factory_id(http_request)
-    trusted_role, _, trusted_session_user_id, _ = _trusted_chat_identity(http_request)
+    trusted_role, _, trusted_session_user_id = _trusted_chat_identity(http_request)
     no_capture = _no_capture_requested(http_request)
     cache_scope = None if no_capture else request_scope(http_request)
     use_legacy_cache = not no_capture and not getattr(http_request.state, "auth_method", None)
@@ -1696,10 +1768,23 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
         trusted_factory_id,
     )
 
-    def _sse_event(event: str, data) -> str:
-        """Format a single SSE event. Always JSON-encodes data for consistent frontend parsing."""
-        payload = _json.dumps(data, ensure_ascii=False, default=str)
-        return f"event: {event}\ndata: {payload}\n\n"
+    if not await can_view_insight_prices(http_request):
+        async def restricted_events():
+            yield _sse_event("status", "正在分析可用的非金额经营数据…")
+            try:
+                result = await _restricted_general_analysis(request, http_request, trusted_factory_id, validated_upload_id)
+                yield _sse_event("chunk", result.answer)
+                yield _sse_event("done", {
+                    "success": result.success, "answer": result.answer, "charts": result.charts,
+                    "processingTimeMs": result.processing_time_ms, "cacheHit": result.cacheHit,
+                    "cacheToken": result.cacheToken,
+                })
+            except Exception:
+                logger.exception("Restricted general analysis failed")
+                yield _sse_event("error", "分析暂时不可用，请稍后重试。")
+
+        return StreamingResponse(restricted_events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     async def event_stream() -> AsyncGenerator[str, None]:
         async with AsyncExitStack() as leases:

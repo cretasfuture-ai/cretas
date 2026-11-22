@@ -9,9 +9,9 @@ Architecture (v4):
     2. Insufficient comparison data or missing budget tracker → explicit reason
     3. budget.check_budget blocked → BUDGET_EXHAUSTED (outside the opt-in deterministic path)
     4. _call_llm(ctx) → structured dict {claims, finding, implication, suggestion} or None
-    5. _validate_claims(llm_obj, ctx) — recompute values and check numeric attribution.
+    5. finance_hidden currency gate: reject amount-bearing text before validation and caching.
+    6. _validate_claims(llm_obj, ctx) — recompute values and check numeric attribution.
        Missing or rejected model output can use a rule-generated comparison for supported charts.
-    6. finance_hidden ¥ serve-gate: refuse validated output with absolute currency amounts.
     7. Return InsightResult(source="llm", tier=2)
 
   In-database template table (ai_insight_templates) is preserved for offline M4 curation;
@@ -20,7 +20,7 @@ Architecture (v4):
 🔒 RBAC (red-line):
   - factoryId ALWAYS from JWT (jwt_factory_id param), NOT from context.factory_id
   - Cross-tenant (jwt_factory_id != ctx.factory_id) → blocked immediately
-  - permission_tier ALWAYS server-derived (from caller_role via API endpoint) — body ignored
+  - permission_tier is resolved from configured price access by the API endpoint
   - finance_hidden callers: prompt excludes changeAmt + raw series; ¥ serve-gate hard-blocks
   - budget_tracker=None → fail-closed (no LLM, return SERVICE_UNAVAILABLE + WARN)
   - _validate_claims rejects hallucinated entity swaps and invented numbers (no-fake-data)
@@ -41,6 +41,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from common.smartbi_analysis_cache import AnalysisScope, analysis_result, result_key
+from smartbi.services.insight_price_visibility import contains_amount
 from .claim_recompute import recompute_claim, infer_sign_from_prose
 from ..distillation_capture import persist_distillation_sample, compute_input_hash
 
@@ -55,37 +56,21 @@ FINANCE_METRICS: frozenset[str] = frozenset({
     "revenue", "margin", "profit", "cost",
 })
 
-# Roles allowed to see absolute ¥ values in insights (mirrors Java PRICE_VIEW_ROLES)
-FINANCE_ROLES: frozenset[str] = frozenset({
-    "factory_super_admin",
-    "platform_admin",
-    "procurement_manager",
-    "finance_manager",
-    "sales_manager",
-    "dispatcher",
-    "production_manager",
-    "permission_admin",
-    "department_admin",
-})
-
 # Observation verbs are allowed; causal-prescriptive verbs are BANNED (spec §2.3)
 _POISON_VERB_RE = re.compile(r"复制|引流|加大|扩张|推广")
 
-# Regex to detect literal absolute ¥ amounts (e.g. "¥12345", "500万元")
-_ABSOLUTE_AMOUNT_RE = re.compile(
-    r"¥\s*\d|"           # ¥ followed by digit
-    r"\d+\s*[万亿]?\s*元(?!\d)",  # numeric + 元 (not slot suffix)
-    re.UNICODE,
-)
-
 # Default promote threshold (retained for test import compatibility)
 DEFAULT_PROMOTE_THRESHOLD = 3
-CHART_PROMPT_VERSION = "chart-insight-v3"
+CHART_PROMPT_VERSION = "chart-insight-v4"
 CHART_MODEL_VERSION = "chart-insight-routing-v1"
 
 
 class _IncompleteChartAnswer(Exception):
     """The provider did not finish a chart analysis."""
+
+
+class _RestrictedChartAnswer(Exception):
+    """The provider returned an amount that this actor cannot see."""
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +235,7 @@ def _comparison_insight(ctx: ChartInsightContext) -> Optional[InsightResult]:
 
         suggestion = _comparison_suggestion(ctx, high_label, low_label, high, low)
 
-    if ctx.permission_tier == "finance_hidden" and _ABSOLUTE_AMOUNT_RE.search(f"{finding} {suggestion}"):
+    if ctx.permission_tier == "finance_hidden" and contains_amount(f"{finding} {suggestion}"):
         return None
     return InsightResult(finding=finding, suggestion=suggestion, source="rules")
 
@@ -698,7 +683,8 @@ def _truth_candidates(
     # complement(B) == share(A), so "B占{share(A)}%" (an entity-swap) would falsely anchor to
     # B's complement and bypass swap detection. The LLM states each entity's own share directly,
     # so excluding complement costs nothing while keeping the swap gate sound.
-    for stat in ("value", "share", "ratio", "diff"):
+    stats = ("share", "ratio") if ctx.permission_tier == "finance_hidden" else ("value", "share", "ratio", "diff")
+    for stat in stats:
         tol = tol_ratio if stat in _RATIO_STAT_TYPES else tol_pct
         for ent in labels:
             tv = recompute_claim(ent, stat, ctx.series_values, labels)
@@ -859,8 +845,12 @@ def _json_key(value: dict) -> str:
 
 def _corpus_input_text(ctx: ChartInsightContext) -> str:
     """Canonical, tenant-scoped corpus input shared by capture and read-back."""
+    data = _chart_data(ctx)
+    if ctx.permission_tier == "finance_hidden":
+        data["series_digest"] = hashlib.sha256(_json_key(data.pop("series_values")).encode()).hexdigest()
+        data["relative_stats"] = _stats_for_tier(_compute_slot_values(ctx), ctx.permission_tier)
     return f"chart_insight:{CHART_PROMPT_VERSION}:{CHART_MODEL_VERSION}:" + _json_key(
-        {**_chart_data(ctx), "factory_id": ctx.factory_id, "permission_tier": ctx.permission_tier},
+        {**data, "factory_id": ctx.factory_id, "permission_tier": ctx.permission_tier},
     )
 
 
@@ -986,6 +976,10 @@ class ChartInsightService:
                 result = await self._generate_insight(ctx, serve_corpus=serve_corpus)
             except _IncompleteChartAnswer:
                 return _comparison_insight(ctx) or InsightUnavailable.RESULT_UNAVAILABLE
+            except _RestrictedChartAnswer:
+                return _comparison_insight(ctx) or InsightResult(
+                    finding="当前价格权限下仅显示非金额图表洞察。", source="rules",
+                )
             if isinstance(result, InsightResult) and result.source in {"llm", "cache", "template", "rules"}:
                 stored_result = result
                 if result.source == "rules" and cached.entry.leased:
@@ -1018,7 +1012,8 @@ class ChartInsightService:
                 return cached
 
         if deterministic_first:
-            deterministic = _deterministic_insight(resolved_ctx)
+            deterministic = (_comparison_insight(resolved_ctx) if resolved_ctx.permission_tier == "finance_hidden"
+                             else _deterministic_insight(resolved_ctx))
             if deterministic is not None:
                 await persist_distillation_sample(
                     self._pool,
@@ -1068,6 +1063,11 @@ class ChartInsightService:
             await self._budget_tracker.consume(effective_factory_id, 800)
 
         # C1.2: claims-pinning validation (recompute + numeric-adjacency gate)
+        if llm_obj is not None and resolved_ctx.permission_tier == "finance_hidden":
+            combined_text = " ".join(str(llm_obj.get(key) or "") for key in ("finding", "implication", "suggestion"))
+            if contains_amount(combined_text):
+                logger.info("[chart-insight] rejected amount in restricted answer")
+                raise _RestrictedChartAnswer
         validated = _validate_claims(llm_obj, resolved_ctx) if llm_obj is not None else None
         if validated is None:
             logger.info(
@@ -1079,20 +1079,6 @@ class ChartInsightService:
 
         # A6: direction-word check — annotate growth claims where prose direction ≠ recomputed sign
         validated = _annotate_direction_mismatch(validated, llm_obj, resolved_ctx)
-
-        # C1.3 / MF5: finance_hidden ¥ serve-gate — hard-block any ¥ literal in output
-        permission_tier = resolved_ctx.permission_tier
-        if permission_tier == "finance_hidden":
-            combined_text = " ".join(filter(None, [
-                validated.get("finding"),
-                validated.get("implication"),
-                validated.get("suggestion"),
-            ]))
-            if _ABSOLUTE_AMOUNT_RE.search(combined_text):
-                logger.info(
-                    "[chart-insight] finance_hidden ¥ serve-gate: rejected absolute ¥ in output"
-                )
-                return InsightUnavailable.RESULT_UNAVAILABLE
 
         # C2 MF2: gate-passed → persist accepted output into corpus (fire-and-forget).
         # Only accepted outputs are stored. Rejected paths (validate None / ¥-gate None)
@@ -1141,7 +1127,7 @@ class ChartInsightService:
         fields = (finding, implication, suggestion)
         if any(value is not None and not isinstance(value, str) for value in fields):
             return None
-        if permission_tier == "finance_hidden" and _ABSOLUTE_AMOUNT_RE.search(" ".join(filter(None, fields))):
+        if permission_tier == "finance_hidden" and contains_amount(" ".join(filter(None, fields))):
             return None
         return InsightResult(
             finding=finding, implication=implication, suggestion=suggestion,
