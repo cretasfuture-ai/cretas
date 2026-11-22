@@ -158,6 +158,42 @@ SYSTEM_PROMPT = """你是一位服务于食品工厂的资深数据分析师。
 
 回答长度控制在 300 字以内。"""
 
+OPERATIONS_SYSTEM_PROMPT = (
+    "你是食品工厂的数据分析师。只根据给出的订单和门店运营数据，用中文给出简短、可执行的建议。"
+    "正文用文字描述，不写任何数字，不猜测未提供的金额、价格、营收、利润或折扣。"
+    "数据不足时，说明还需要哪些运营记录。"
+)
+
+
+def is_unverified_numeric_text(text: str) -> bool:
+    # Free-form numbers have no provenance. This also catches full-width,
+    # Chinese and other Unicode numerals, including amounts with no currency unit.
+    return any(character.isnumeric() or character in "两兩" for character in text)
+
+
+def _operations_rule_insight(data: Dict[str, Any]) -> str:
+    finance = data["finance"]
+    counts = [
+        f"{label}{finance[key]:,}{unit}"
+        for key, label, unit in (
+            ("bill_count", "订单", "单"),
+            ("store_count", "营业门店", "家"),
+            ("day_count", "营业", "天"),
+        )
+        if finance.get(key) is not None
+    ]
+    prefix = "本期" + "，".join(counts) + "。" if counts else ""
+    return prefix + "建议按门店和时段核对订单变化，再安排营业高峰的人手。"
+
+
+def compact_data_summary(data: Dict[str, Any]) -> Dict[str, Any]:
+    finance = data["finance"]
+    return {"finance": {
+        label: finance[key]
+        for label, key in (("revenue", "total_revenue"), ("bills", "bill_count"), ("stores", "store_count"))
+        if finance.get(key) is not None
+    }}
+
 
 @dataclass
 class InsightResponse:
@@ -197,6 +233,7 @@ class AgentOrchestrator:
         budget_tracker: Optional[AgentBudgetTracker] = None,
         cache: Optional[NarrativeCacheService] = None,
         http_client: Optional[httpx.AsyncClient] = None,
+        price_visible: bool = True,
     ):
         self._pool = pool
         # NOTE (Apr 25 2026, E2a): _llm_base_url / _llm_api_key / _llm_model /
@@ -210,6 +247,8 @@ class AgentOrchestrator:
         self._budget = budget_tracker or AgentBudgetTracker(pool)
         self._cache = cache or NarrativeCacheService(pool)
         self._http = http_client
+        self._price_visible = price_visible
+        self._system_prompt = SYSTEM_PROMPT if price_visible else OPERATIONS_SYSTEM_PROMPT
 
     async def answer_insight(
         self,
@@ -221,6 +260,8 @@ class AgentOrchestrator:
         current_data: Optional[Dict[str, Any]] = None,
     ) -> InsightResponse:
         """Main entry point. See module docstring for flow."""
+        if not self._price_visible and current_data is None:
+            raise ValueError("Restricted insight requires scoped data")
         t0 = time.monotonic()
         start, end = date_range
         start_iso, end_iso = start.isoformat(), end.isoformat()
@@ -315,6 +356,16 @@ class AgentOrchestrator:
 
         # 5. Post-call bookkeeping
         post_budget = await self._budget.consume(factory_id, tokens)
+        if not self._price_visible and is_unverified_numeric_text(answer):
+            return InsightResponse(
+                answer=_operations_rule_insight(data),
+                source=RESULT_SOURCE_DEGRADED,
+                tokens=tokens,
+                tokens_used_today=post_budget.tokens_used,
+                tokens_cap=post_budget.tokens_cap,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                data_summary=data,
+            )
         completed = is_complete_finish_reason(finish_reason)
         if completed and current_data is None:
             await self._cache.put(
@@ -327,7 +378,7 @@ class AgentOrchestrator:
         # _read_corpus_cache hashes (step 2b) so this row serves the next identical-data
         # request (flywheel grows).  Because the key is data-bearing, the next hit can
         # only occur while the data is unchanged → never stale (principle #1).
-        if completed:
+        if completed and self._price_visible:
             await _capture_insight_distillation(
                 user_prompt, answer, factory_id, tokens,
                 teacher_model=resolved_model,
@@ -386,7 +437,7 @@ class AgentOrchestrator:
         top_prods = data["top_products"] or []
         discounts = data["discount_breakdown"] or []
 
-        revenue = fin.get("total_revenue") or 0
+        revenue = fin.get("total_revenue")
         bills = fin.get("bill_count") or 0
         avg_bill = fin.get("avg_bill_value")
         store_count = fin.get("store_count") or 0
@@ -398,10 +449,12 @@ class AgentOrchestrator:
             f"数据范围：{start_iso} 至 {end_iso}（{day_count} 个营业日，{store_count} 家门店）",
             "",
             "## 核心 KPI",
-            f"- 总营业额：¥{_fmt_money(revenue)}",
-            f"- 订单数：{bills:,}",
-            f"- 客单价：¥{_fmt_money(avg_bill) if avg_bill else '—'}",
         ]
+        if revenue is not None:
+            lines.append(f"- 总营业额：¥{_fmt_money(revenue)}")
+        lines.append(f"- 订单数：{bills:,}")
+        if avg_bill is not None:
+            lines.append(f"- 客单价：¥{_fmt_money(avg_bill)}")
 
         if stores:
             lines.append("")
@@ -452,7 +505,7 @@ class AgentOrchestrator:
         payload = {
             # `model` is overwritten per-provider by call_chain
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": self._system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.3,
@@ -492,6 +545,8 @@ class AgentOrchestrator:
         Cache hit + degraded paths emit meta + a single delta with the
         full text, then done — caller can treat uniformly.
         """
+        if not self._price_visible and current_data is None:
+            raise ValueError("Restricted insight requires scoped data")
         t0 = time.monotonic()
         start, end = date_range
         start_iso, end_iso = start.isoformat(), end.isoformat()
@@ -550,13 +605,7 @@ class AgentOrchestrator:
 
         yield {"type": "meta", "source": RESULT_SOURCE_LLM,
                "tokens_used_today": budget.tokens_used, "tokens_cap": budget.tokens_cap,
-               "data_summary_compact": {
-                   "finance": {
-                       "revenue": data.get("finance", {}).get("total_revenue"),
-                       "bills": data.get("finance", {}).get("bill_count"),
-                       "stores": data.get("finance", {}).get("store_count"),
-                   }
-               }}
+               "data_summary_compact": compact_data_summary(data)}
 
         # 4. Stream LLM. Accumulate RAW (placeholder) chunks for the cache restore;
         # emit RESTORED (real-name) deltas live via the StreamRestorer.
@@ -567,9 +616,10 @@ class AgentOrchestrator:
             async for chunk in self._call_llm_stream(user_prompt, factory_id):
                 if chunk.get("text"):
                     full_text_parts.append(chunk["text"])
-                    emitted = _restorer.push(chunk["text"])
-                    if emitted:
-                        yield {"type": "delta", "text": emitted}
+                    if self._price_visible:
+                        emitted = _restorer.push(chunk["text"])
+                        if emitted:
+                            yield {"type": "delta", "text": emitted}
                 if chunk.get("tokens"):
                     total_tokens = chunk["tokens"]
                 if chunk.get("completed"):
@@ -589,7 +639,16 @@ class AgentOrchestrator:
         # hits show real 门店/菜品 names, not 门店A).
         answer = restore_text("".join(full_text_parts), _scope.placeholder_map).strip()
         if answer:
-            post_budget = await self._budget.consume(factory_id, total_tokens)  # noqa: F841
+            await self._budget.consume(factory_id, total_tokens)
+            if not self._price_visible:
+                # Text can split across provider chunks. Check the restored
+                # answer before the first restricted delta goes to the client.
+                if is_unverified_numeric_text(answer):
+                    yield {"type": "delta", "text": _operations_rule_insight(data)}
+                    yield {"type": "done", "tokens": total_tokens, "degraded": True,
+                           "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+                    return
+                yield {"type": "delta", "text": answer}
             if completed and current_data is None:
                 await self._cache.put(
                     factory_id, q_hash, answer,
@@ -602,7 +661,7 @@ class AgentOrchestrator:
             # _read_corpus_cache hashes, so write and read-back agree (flywheel
             # grows); data-bearing key → a future hit can only occur while data
             # is unchanged (never serve stale — principle #1).
-            if completed:
+            if completed and self._price_visible:
                 await _capture_insight_distillation(
                     user_prompt, answer, factory_id, total_tokens,
                     teacher_model="router:INSIGHTS",
@@ -628,7 +687,7 @@ class AgentOrchestrator:
         payload = {
             # `model` is overwritten per-provider by call_chain_stream
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": self._system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.3,

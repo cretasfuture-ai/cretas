@@ -10,7 +10,7 @@ import pytest
 
 from common import smartbi_analysis_cache as storage
 from tests.analysis_cache_fixtures import MemoryCache, analysis_cache  # noqa: F401
-from tests.analysis_cache_worker import serve
+from tests.analysis_cache_worker import DASHBOARD_INTERNAL_SECRET, serve
 from tests.test_chart_insight_answer_cache import FACTORY, OTHER_FACTORY, PATH, SECRET, headers, payload
 
 
@@ -118,6 +118,10 @@ CASES = {
 
 def request(worker_handle, method, path, body=None, *, data=100, generation="初次结论", auth=None):
     channel, pid = worker_handle
+    if auth is None and path.startswith("/api/smartbi/insights/custom"):
+        # Exercise the dashboard's Java-relayed, streaming price-visible path.
+        auth = {"X-Internal-Secret": DASHBOARD_INTERNAL_SECRET, "X-Factory-Id": FACTORY,
+                "X-User-Role": "finance_manager", "X-User-Id": "42", "X-SmartBI-Price-View": "true"}
     channel.send((method, path, auth if auth is not None else headers(), body, data, generation))
     assert channel.poll(45), f"{pid} timed out on {path}"
     status, raw, calls, saved = channel.recv()

@@ -13,11 +13,14 @@ import com.cretas.aims.dto.smartbi.KPICard;
 import com.cretas.aims.entity.AIAnalysisResult;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.User;
+import com.cretas.aims.entity.config.FactoryModuleConfig;
 import com.cretas.aims.entity.enums.FactoryType;
 import com.cretas.aims.repository.AIAnalysisResultRepository;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.repository.config.FactoryModuleConfigRepository;
 import com.cretas.aims.repository.config.AIReportPromptConfigRepository;
+import com.cretas.aims.repository.permission.PlatformRolePermissionRepository;
 import com.cretas.aims.repository.smartbi.SmartBiAnalysisCacheRepository;
 import com.cretas.aims.repository.smartbi.SmartBiBillingConfigRepository;
 import com.cretas.aims.repository.smartbi.SmartBiQueryHistoryRepository;
@@ -29,6 +32,8 @@ import com.cretas.aims.service.AIReportScheduler;
 import com.cretas.aims.service.PermissionService;
 import com.cretas.aims.service.ProcessingService;
 import com.cretas.aims.service.TokenBlacklistService;
+import com.cretas.aims.security.PriceVisibility;
+import com.cretas.aims.service.impl.PermissionServiceImpl;
 import com.cretas.aims.service.reports.OperatingReportAssembler;
 import com.cretas.aims.service.reports.OperatingReportCodec;
 import com.cretas.aims.service.reports.OperatingReportCollector;
@@ -81,6 +86,7 @@ class SmartBiAnalysisVersionContractTest {
     private static final String FACTORY = "CBI-TEST";
     private static final String OTHER_FACTORY = "CBI-OTHER";
     private static final String INTERNAL = "synthetic-cbi-test-key";
+    private static final String PRICE_VIEW = "X-SmartBI-Price-View";
     private static final String ROOT = "/api/mobile/" + FACTORY + "/smart-bi/dashboard/executive/insights";
     private static final String INSIGHTS = "[{\"level\":\"INFO\",\"message\":\"核对订单\",\"category\":\"经营\"}]";
     private static final String REPORT = "{\"conclusions\":[{\"text\":\"核对销售订单\",\"refs\":[\"sales.orders\"]}]}";
@@ -88,6 +94,7 @@ class SmartBiAnalysisVersionContractTest {
     private final AtomicInteger orders = new AtomicInteger(3);
     private final FactoryRepository factories = mock(FactoryRepository.class);
     private final UserRepository users = mock(UserRepository.class);
+    private final FactoryModuleConfig roleConfig = new FactoryModuleConfig();
     private final Map<String, CacheEntry> store = new HashMap<>();
     private Instant cacheTime = Instant.parse("2026-11-10T12:00:00Z");
     private VersionedAiResultCache cache;
@@ -108,7 +115,15 @@ class SmartBiAnalysisVersionContractTest {
         config.setConnectTimeout(1000);
         config.setTimeout(2000);
         var http = new OkHttpClient.Builder().callTimeout(Duration.ofSeconds(3)).build();
-        var agent = new AgentInsightsClient(config, INTERNAL);
+        var permissions = new PermissionServiceImpl();
+        var factoryConfigs = mock(FactoryModuleConfigRepository.class);
+        when(factoryConfigs.findByFactoryIdAndConfigVersion(FACTORY, 1)).thenReturn(List.of(roleConfig));
+        roleConfig.setRoleModuleOverride(Map.of(
+                "viewer", Map.of("sales", "-", "finance", "-"),
+                "finance_manager", Map.of("sales", "-", "finance", "r")));
+        ReflectionTestUtils.setField(permissions, "factoryConfigRepo", factoryConfigs);
+        ReflectionTestUtils.setField(permissions, "platformRepo", mock(PlatformRolePermissionRepository.class));
+        var agent = new AgentInsightsClient(config, INTERNAL, users, new PriceVisibility(permissions));
         smartBiClient = new PythonSmartBIClient(config, http, mapper, new PythonServiceCircuitBreaker(), INTERNAL);
         model = new PythonLLMClient(config.getUrl(), http, mapper);
         ReflectionTestUtils.setField(model, "warehouseVisionInternalSecret", INTERNAL);
@@ -165,13 +180,14 @@ class SmartBiAnalysisVersionContractTest {
 
     @Test
     void signedJwtIdentityReachesAgentJsonAndSse() throws Exception {
-        python.enqueue(json("{\"source\":\"llm\",\"answer\":\"已分析\"}"));
+        python.enqueue(json("{\"source\":\"llm\",\"answer\":\"已分析\"}").setHeader(PRICE_VIEW, "false"));
         mvc.perform(signed(get(ROOT + "/custom").param("startDate", "2026-11-01")
                         .param("endDate", "2026-11-02"), FACTORY, 20, "viewer"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].message").value("已分析"));
         var request = outgoing();
         assertThat(request.getRequestUrl().encodedPath()).isEqualTo("/api/smartbi/insights/custom");
         assertIdentity(request, FACTORY, "viewer", "20");
+        assertThat(request.getHeader(PRICE_VIEW)).isEqualTo("false");
 
         python.enqueue(new MockResponse().setHeader("Content-Type", "text/event-stream")
                 .setBody("data: {\"type\":\"done\"}\n\n"));
@@ -183,6 +199,47 @@ class SmartBiAnalysisVersionContractTest {
         var streamRequest = outgoing();
         assertThat(streamRequest.getRequestUrl().encodedPath()).isEqualTo("/api/smartbi/insights/custom/stream");
         assertIdentity(streamRequest, FACTORY, "finance_manager", "21");
+        assertThat(streamRequest.getHeader(PRICE_VIEW)).isEqualTo("true");
+    }
+
+    @Test
+    void configuredPricePermissionChangesForTheSameSignedActorOnBothRoutes() throws Exception {
+        for (var priceVisible : List.of(false, true, false)) {
+            roleConfig.setRoleModuleOverride(Map.of(
+                    "viewer", Map.of("sales", priceVisible ? "r" : "-", "finance", "-")));
+            String expected = Boolean.toString(priceVisible);
+            String answer = priceVisible ? "营业额 4321 元" : "建议复核订单";
+            python.enqueue(json(mapper.writeValueAsString(Map.of("answer", answer))).setHeader(PRICE_VIEW, expected));
+            mvc.perform(signed(get(ROOT + "/custom").param("startDate", "2026-11-01")
+                            .param("endDate", "2026-11-02"), FACTORY, 27, "viewer")
+                            .header(PRICE_VIEW, Boolean.toString(!priceVisible)))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].message").value(answer));
+            var jsonRequest = outgoing();
+            assertIdentity(jsonRequest, FACTORY, "viewer", "27");
+            assertThat(jsonRequest.getHeader(PRICE_VIEW)).isEqualTo(expected);
+
+            python.enqueue(new MockResponse().setHeader("Content-Type", "text/event-stream")
+                    .setHeader(PRICE_VIEW, expected).setBody("data: "
+                            + mapper.writeValueAsString(Map.of("type", "delta", "text", answer)) + "\n\n"));
+            var stream = mvc.perform(signed(get(ROOT + "/custom/stream").param("startDate", "2026-11-01")
+                            .param("endDate", "2026-11-02"), FACTORY, 27, "viewer")
+                            .header(PRICE_VIEW, Boolean.toString(!priceVisible)))
+                    .andExpect(request().asyncStarted()).andReturn();
+            mvc.perform(asyncDispatch(stream)).andExpect(status().isOk())
+                    .andExpect(content().string(org.hamcrest.Matchers.containsString(answer)));
+            var streamRequest = outgoing();
+            assertIdentity(streamRequest, FACTORY, "viewer", "27");
+            assertThat(streamRequest.getHeader(PRICE_VIEW)).isEqualTo(expected);
+        }
+    }
+
+    @Test
+    void olderUpstreamCannotRelayUnmaskedRestrictedInsight() throws Exception {
+        python.enqueue(json("{\"source\":\"llm\",\"answer\":\"营业额 4321 元\"}"));
+        mvc.perform(signed(get(ROOT + "/custom").param("startDate", "2026-11-01")
+                        .param("endDate", "2026-11-02"), FACTORY, 27, "viewer"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data").isEmpty());
+        assertThat(outgoing().getHeader(PRICE_VIEW)).isEqualTo("false");
     }
 
     @Test
@@ -391,6 +448,7 @@ class SmartBiAnalysisVersionContractTest {
         var user = new User();
         user.setId(id);
         user.setFactoryId(factory);
+        user.setRoleCode(role);
         user.setIsActive(true);
         when(users.findById(id)).thenReturn(Optional.of(user));
         return request.header("Authorization", "Bearer " + jwt.generateToken(id, factory, "fixture", role))
