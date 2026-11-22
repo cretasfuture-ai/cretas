@@ -430,8 +430,9 @@ class ToolRegistryTest {
         toolRegistry.init();
 
         assertAll(
-                () -> assertSame(mockTool2, toolRegistry.getExecutor(TOOL_2_NAME).orElseThrow()),
-                () -> assertTrue(toolRegistry.hasExecutor(TOOL_2_NAME)),
+                () -> assertSame(mockTool2, toolRegistry.getGatewayOnlyExecutor(TOOL_2_NAME).orElseThrow()),
+                () -> assertFalse(toolRegistry.hasExecutor(TOOL_2_NAME)),
+                () -> assertTrue(toolRegistry.getExecutor(TOOL_2_NAME).isEmpty()),
                 () -> assertEquals(List.of(TOOL_1_NAME), toolRegistry.getAllToolNames()),
                 () -> assertEquals(List.of(mockTool1), List.copyOf(toolRegistry.getAllExecutors())),
                 () -> assertEquals(List.of(mockTool1), toolRegistry.getExecutorsByWorkdeskRole(WorkdeskRole.PURCHASER)),
@@ -449,7 +450,7 @@ class ToolRegistryTest {
                 () -> assertVisibleNormalTool(toolRegistry.getToolsForFactory("TEST-A")));
         assertFalse(toolRegistry.registerExternal(TOOL_2_NAME, mockTool1));
         toolRegistry.clear();
-        assertTrue(toolRegistry.getExecutor(TOOL_2_NAME).isEmpty());
+        assertTrue(toolRegistry.getGatewayOnlyExecutor(TOOL_2_NAME).isEmpty());
     }
 
     private static void assertVisibleNormalTool(List<Tool> tools) {

@@ -13,6 +13,7 @@ import jakarta.annotation.PostConstruct;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Tool 注册中心
@@ -87,7 +88,7 @@ public class ToolRegistry {
                 continue;
             }
 
-            ToolExecutor existing = getExecutor(toolName).orElse(null);
+            ToolExecutor existing = toolMap.getOrDefault(toolName, gatewayOnlyTools.get(toolName));
             if (existing != null) {
                 log.error("❌ 工具名称冲突: {} (已存在: {}, 当前: {})",
                         toolName,
@@ -120,7 +121,12 @@ public class ToolRegistry {
      * @return Optional 包装的执行器
      */
     public Optional<ToolExecutor> getExecutor(String toolName) {
-        return Optional.ofNullable(toolMap.getOrDefault(toolName, gatewayOnlyTools.get(toolName)));
+        return Optional.ofNullable(toolMap.get(toolName));
+    }
+
+    /** Dedicated storage for callers that already matched an approved runtime policy. */
+    public Optional<ToolExecutor> getGatewayOnlyExecutor(String toolName) {
+        return Optional.ofNullable(gatewayOnlyTools.get(toolName));
     }
 
     /**
@@ -130,7 +136,7 @@ public class ToolRegistry {
      * @return true 表示存在且启用
      */
     public boolean hasExecutor(String toolName) {
-        return toolMap.containsKey(toolName) || gatewayOnlyTools.containsKey(toolName);
+        return toolMap.containsKey(toolName);
     }
 
     /**
@@ -331,6 +337,11 @@ public class ToolRegistry {
         return Collections.unmodifiableCollection(toolMap.values());
     }
 
+    /** Snapshot of enabled tools for internal governance and health checks. */
+    public List<ToolExecutor> getExecutorsForGovernance() {
+        return Stream.concat(toolMap.values().stream(), gatewayOnlyTools.values().stream()).toList();
+    }
+
     /**
      * 获取工具数量统计
      *
@@ -356,7 +367,7 @@ public class ToolRegistry {
             return false;
         }
 
-        if (hasExecutor(name)) {
+        if (hasExecutor(name) || gatewayOnlyTools.containsKey(name)) {
             log.warn("⚠️  registerExternal: 工具名称已存在 — {}", name);
             return false;
         }
@@ -535,39 +546,37 @@ public class ToolRegistry {
      */
     public Map<String, Object> getGovernanceReport() {
         Map<String, Object> report = new LinkedHashMap<>();
-        report.put("totalTools", toolMap.size());
+        var registered = getExecutorsForGovernance();
+        report.put("totalTools", registered.size());
 
         // ActionType distribution
         Map<String, Integer> actionDist = new LinkedHashMap<>();
         for (ToolExecutor.ActionType at : ToolExecutor.ActionType.values()) {
-            actionDist.put(at.name(), actionTypeIndex.getOrDefault(at, Collections.emptySet()).size());
+            actionDist.put(at.name(), (int) registered.stream().filter(executor -> executor.getActionType() == at).count());
         }
         report.put("actionTypeDistribution", actionDist);
 
         // RiskLevel distribution
         Map<String, Integer> riskDist = new LinkedHashMap<>();
         for (ToolExecutor.RiskLevel rl : ToolExecutor.RiskLevel.values()) {
-            riskDist.put(rl.name(), riskLevelIndex.getOrDefault(rl, Collections.emptySet()).size());
+            riskDist.put(rl.name(), (int) registered.stream().filter(executor -> executor.getRiskLevel() == rl).count());
         }
         report.put("riskLevelDistribution", riskDist);
 
         // Deprecated count
-        long deprecatedCount = toolMap.values().stream()
+        List<String> deprecatedTools = registered.stream()
                 .filter(e -> e.getDeprecationNotice() != null)
-                .count();
-        report.put("deprecatedCount", deprecatedCount);
+                .map(ToolExecutor::getToolName)
+                .toList();
+        report.put("deprecatedCount", (long) deprecatedTools.size());
 
         // Untagged count (no domain tags)
-        long untaggedCount = toolMap.values().stream()
+        long untaggedCount = registered.stream()
                 .filter(e -> e.getDomainTags().isEmpty())
                 .count();
         report.put("untaggedCount", untaggedCount);
 
         // Deprecated tool names
-        List<String> deprecatedTools = toolMap.entrySet().stream()
-                .filter(e -> e.getValue().getDeprecationNotice() != null)
-                .map(Map.Entry::getKey)
-                .collect(Collectors.toList());
         report.put("deprecatedTools", deprecatedTools);
 
         return report;

@@ -70,7 +70,8 @@ public class FactoryTradeCaliberRecognizer {
             if (evidence == null || evidence.isBlank() || !redacted.contains(evidence)) {
                 return Optional.empty();
             }
-            return Optional.of(TradeCaliberChoice.from(answer.path("key").textValue(), answer.path("value").textValue()));
+            var choice = TradeCaliberChoice.from(answer.path("key").textValue(), answer.path("value").textValue());
+            return TradeCaliberGrounding.supports(choice, redacted, evidence) ? Optional.of(choice) : Optional.empty();
         } catch (JsonProcessingException | BusinessException invalidOutput) {
             return Optional.empty();
         }

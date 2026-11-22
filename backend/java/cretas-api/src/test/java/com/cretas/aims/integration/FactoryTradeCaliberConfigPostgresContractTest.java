@@ -468,6 +468,33 @@ class FactoryTradeCaliberConfigPostgresContractTest {
     }
 
     @Test
+    void aSingleStructurallyValidModelSelectionCannotOverrideUtteranceAmbiguity() throws Exception {
+        Fixture f = fixture(OTHERS);
+        String path = route(f.factory()) + "/recognize";
+        Map<String, String> utterances = Map.of(
+                "不要把客户成交均价改为简单平均", "简单平均",
+                "比较一下客户成交均价的简单平均和数量加权", "简单平均",
+                "改口径，简单平均或数量加权", "简单平均",
+                "把客户成交均价改为简单平均，并隐藏受限账号往来台账汇总", "简单平均",
+                "把客户成交均价改为按成交数量加权", "按成交数量加权",
+                "把另一家工厂的客户成交均价改为简单平均", "简单平均",
+                "把客户成交均价改为最近一笔", "最近一笔");
+        for (var sample : utterances.entrySet()) {
+            String response = mapper.writeValueAsString(Map.of("status", "SELECTED", "key", CUSTOMER_AVERAGE_KEY,
+                    "value", "SIMPLE", "evidence", sample.getValue()));
+            when(model.chatWithThinking(anyString(), eq(sample.getKey()), eq(50))).thenReturn(modelOutput(response));
+            var result = call(f.admin(), post(path), Map.of("utterance", sample.getKey()), 200);
+            verify(model).chatWithThinking(anyString(), eq(sample.getKey()), eq(50));
+            assertThat(result.path("status").asText()).as(sample.getKey()).isEqualTo("CLARIFY");
+            assertThat(result.path("preview").isObject()).isFalse();
+        }
+        assertThat(jdbc.queryForObject("select count(*) from intent_preview_tokens where factory_id=?",
+                Integer.class, f.factory())).isZero();
+        assertThat(auditCount(f.factory())).isZero();
+        assertThat(row(f.factory()).getVersion()).isZero();
+    }
+
+    @Test
     void cancellationAndStaleVersionCannotWriteAndAuditFailureRollsBackTheSetting() throws Exception {
         Fixture f = fixture(OTHERS);
         String path = route(f.factory());

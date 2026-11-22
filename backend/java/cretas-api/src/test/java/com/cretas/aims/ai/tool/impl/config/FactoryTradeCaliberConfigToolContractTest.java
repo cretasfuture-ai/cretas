@@ -108,7 +108,9 @@ class FactoryTradeCaliberConfigToolContractTest {
         ReflectionTestUtils.setField(registry, "toolSimilarityService", mock(ToolSimilarityService.class));
         registry.init();
 
-        assertThat(registry.getExecutor(NAME)).contains(tool);
+        assertThat(registry.getGatewayOnlyExecutor(NAME)).contains(tool);
+        assertThat(registry.getExecutor(NAME)).isEmpty();
+        assertThat(registry.getExecutor(ordinaryName)).contains(ordinary);
         org.junit.jupiter.api.Assertions.assertAll(
                 () -> assertThat(registry.getAllToolNames()).containsExactly(ordinaryName),
                 () -> assertThat(registry.getAllExecutors()).containsExactly(ordinary),
