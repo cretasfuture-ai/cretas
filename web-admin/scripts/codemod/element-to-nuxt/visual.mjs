@@ -128,7 +128,7 @@ async function capture(page, origin, row, lane, index, state) {
   const navigation = await page.goto(new URL(row.route, origin).href, { waitUntil: 'domcontentloaded', timeout: 45000 });
   const main = page.locator('main.app-content');
   state.stage = 'page-content';
-  await main.waitFor({ timeout: 30000 });
+  await main.waitFor({ timeout: 90000 });
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   await page.waitForLoadState('networkidle', { timeout: 9000 }).catch(() => {});
   const path = new URL(page.url()).pathname;
@@ -170,12 +170,14 @@ try {
     for (const [index, page] of pages.entries()) {
       const lane = index ? 'after' : 'before';
       const state = {};
+      const firstRequest = seen[index].length;
       try {
         const captureResult = await capture(page, origins[index], row, lane, index, state);
         result[lane] = captureResult.details;
         captures.push(captureResult.image);
       } catch (error) {
-        result[lane] = { error: error.name, stage: state.stage, path: new URL(page.url()).pathname };
+        result[lane] = { error: error.name, stage: state.stage, path: new URL(page.url()).pathname,
+          requests: seen[index].slice(firstRequest) };
       }
     }
     if (captures.length === 2 && result.before.expectedRoute && result.after.expectedRoute && !result.before.accessDenied && !result.after.accessDenied) {
