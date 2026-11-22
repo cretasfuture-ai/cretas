@@ -11,6 +11,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.stereotype.Component;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
@@ -42,11 +43,20 @@ public class FactoryLanguageRecognizer {
     private final ObjectMapper mapper;
 
     Optional<FactoryLanguageChoice> recognize(String factoryId, String utterance) {
+        // Only allow-listed whole commands may reach the egress guard or model request logging.
+        var original = explicitCommand(utterance);
+        if (original == null) {
+            return Optional.empty();
+        }
         var redacted = egress.texts("factory-language-recognition", factoryId, utterance);
         if (redacted.refused()) {
             throw EGRESS_REFUSED.error(422, "CONFIG_MODEL_EGRESS_REFUSED");
         }
         String safeText = redacted.text(0);
+        var outbound = explicitCommand(safeText);
+        if (outbound == null || outbound.choice() != original.choice()) {
+            throw EGRESS_REFUSED.error(422, "CONFIG_MODEL_EGRESS_REFUSED");
+        }
         ChatCompletionResponse response;
         try {
             response = model.chatWithThinking(PROMPT, safeText, 50);
@@ -56,10 +66,11 @@ public class FactoryLanguageRecognizer {
         if (response == null || !response.isCompleteText()) {
             throw MODEL_UNAVAILABLE.error(503, "CONFIG_MODEL_UNAVAILABLE");
         }
-        return response.getChoices().size() == 1 ? select(response.getContent(), safeText) : Optional.empty();
+        return response.getChoices().size() == 1
+                ? select(response.getContent(), safeText, outbound) : Optional.empty();
     }
 
-    private Optional<FactoryLanguageChoice> select(String content, String safeText) {
+    private Optional<FactoryLanguageChoice> select(String content, String safeText, ExplicitCommand outbound) {
         try {
             JsonNode answer = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(content);
@@ -69,31 +80,41 @@ public class FactoryLanguageRecognizer {
             }
             String evidence = answer.path("evidence").textValue();
             return FactoryLanguageChoice.fromCode(answer.path("targetLanguage").textValue())
-                    .filter(choice -> evidence != null && !evidence.isBlank()
-                            && grounded(choice, safeText, evidence));
+                    .filter(choice -> choice == outbound.choice() && evidence != null && !evidence.isBlank()
+                            && outbound.isCoveredBy(safeText, evidence));
         } catch (JsonProcessingException invalidOutput) {
             return Optional.empty();
         }
     }
 
-    /** Match the whole command so a valid-looking substring cannot override a negation or second target. */
-    private static boolean grounded(FactoryLanguageChoice choice, String text, String evidence) {
-        int evidenceStart = text.indexOf(evidence);
-        if (evidenceStart < 0) {
-            return false;
+    /** Match the whole command, including a supported target, before crossing the egress boundary. */
+    private static ExplicitCommand explicitCommand(String text) {
+        if (text == null) {
+            return null;
         }
         for (Pattern pattern : EXPLICIT) {
             var command = pattern.matcher(text);
-            if (command.matches() && choice.matchesTarget(command.group("target"))
-                    && evidenceStart <= command.start("target")
-                    && evidenceStart + evidence.length() >= command.end("target")) {
-                return true;
+            if (command.matches()) {
+                String target = command.group("target");
+                return Arrays.stream(FactoryLanguageChoice.values())
+                        .filter(choice -> choice.matchesTarget(target))
+                        .findFirst()
+                        .map(choice -> new ExplicitCommand(choice, command.start("target"), command.end("target")))
+                        .orElse(null);
             }
         }
-        return false;
+        return null;
     }
 
     private static Pattern command(String body) {
         return Pattern.compile("\\s*" + body + "\\s*[。.!！]?\\s*", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    }
+
+    private record ExplicitCommand(FactoryLanguageChoice choice, int targetStart, int targetEnd) {
+        boolean isCoveredBy(String text, String evidence) {
+            int evidenceStart = text.indexOf(evidence);
+            return evidenceStart >= 0 && evidenceStart <= targetStart
+                    && evidenceStart + evidence.length() >= targetEnd;
+        }
     }
 }

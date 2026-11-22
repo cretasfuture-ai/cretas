@@ -60,6 +60,9 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.actuate.autoconfigure.security.servlet.ManagementWebSecurityAutoConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -109,7 +112,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -315,10 +320,10 @@ class FactoryLanguageConfigPostgresContractTest {
         assertThat(recognized.data().at("/preview/plan/targetLanguage").asText()).isEqualTo("zh-CN");
         assertThat(recognized.data().at("/preview/confirmationToken").isTextual()).isTrue();
 
+        verify(model).chatWithThinking(anyString(), eq(explicit), eq(50));
         for (String text : List.of("把本厂默认语言改成繁体中文", "把本厂默认语言改成zh-TW",
                 "把本厂默认语言改成es-ES", "把我的默认语言改成中文", "把本厂默认语言改成中文和英文",
                 "不要把本厂默认语言改成中文", "本厂默认语言选中文还是英文")) {
-            modelSelection(text, "zh-CN", "中文");
             Reply ambiguous = request(post(route(f.factory()) + "/recognize"), f.admin(), "zh-CN",
                     Map.of("utterance", text), 200);
             assertThat(ambiguous.data().path("status").asText()).isEqualTo("CLARIFY");
@@ -336,6 +341,41 @@ class FactoryLanguageConfigPostgresContractTest {
         assertThat(cancelled.message()).isEqualTo("The language change was cancelled.");
         confirm(f, typed, "en-US", 409);
         assertState(f, "it-IT", 0, 0);
+        verifyNoMoreInteractions(model);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "把本厂默认语言改成中文|zh-CN|中文|token=synthetic-language-token",
+            "Set our factory's default language to English.|en-US|English|password=synthetic-language-password",
+            "Imposta la lingua predefinita di questo stabilimento in italiano.|it-IT|italiano|API key=synthetic-language-key"
+    })
+    void recognizeBlocksCredentialsBeforeModelEgressButSendsTheCleanCommand(
+            String command, String code, String evidence, String syntheticCredential) throws Exception {
+        String existingLanguage = code.equals("it-IT") ? "en-US" : "it-IT";
+        Fixture f = fixture(existingLanguage);
+        String path = route(f.factory()) + "/recognize";
+        String contaminated = command + "\n" + syntheticCredential;
+        modelSelection(contaminated, code, evidence);
+
+        Reply rejected = request(post(path), f.admin(), null, Map.of("utterance", contaminated), 200);
+        assertThat(rejected.data().path("status").asText()).isEqualTo("CLARIFY");
+        assertThat(rejected.data().path("preview").isNull()).isTrue();
+        verifyNoInteractions(model);
+        assertThat(tokenCount(f.factory())).isZero();
+        assertState(f, existingLanguage, 0, 0);
+
+        modelSelection(command, code, evidence);
+        Reply recognized = request(post(path), f.admin(), null, Map.of("utterance", command), 200);
+        assertThat(recognized.data().path("status").asText()).isEqualTo("RECOGNIZED");
+        assertThat(recognized.data().at("/preview/plan/targetLanguage").asText()).isEqualTo(code);
+        assertThat(recognized.data().at("/preview/confirmationToken").isTextual()).isTrue();
+        var modelInput = ArgumentCaptor.forClass(String.class);
+        verify(model).chatWithThinking(anyString(), modelInput.capture(), eq(50));
+        assertThat(modelInput.getValue()).isEqualTo(command);
+        verifyNoMoreInteractions(model);
+        assertThat(tokenCount(f.factory())).isEqualTo(1);
+        assertState(f, existingLanguage, 0, 0);
     }
 
     @Test
