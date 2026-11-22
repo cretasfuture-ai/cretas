@@ -31,6 +31,10 @@ async def test_generator_scope_active_and_restores_realnames(monkeypatch):
     monkeypatch.setattr(
         "smartbi.services.insights.llm_client.call_llm", fake_call_llm,
     )
+    async def completed(generate):
+        return await generate, "stop"
+
+    monkeypatch.setattr("smartbi.services.insights.generator.text_with_finish_reason", completed)
 
     data = [
         {"门店名称": "青花椒大融城店", "营业额": 12000},

@@ -50,8 +50,12 @@ def spy(monkeypatch):
     async def _no_pool():
         return None
 
+    async def _completed(generate):
+        return await generate, "stop"
+
     monkeypatch.setenv("INTERNAL_API_SECRET", SECRET)
     monkeypatch.setattr(chat_mod, "InsightGenerator", _Generator)
+    monkeypatch.setattr(chat_mod, "text_with_finish_reason", _completed)
     monkeypatch.setattr("smartbi.services.distillation_capture.persist_distillation_sample", _persist)
     monkeypatch.setattr("smartbi.config.get_pg_pool", _no_pool)
     monkeypatch.setattr(analysis_result_cache, "get_cache", lambda: cache)
