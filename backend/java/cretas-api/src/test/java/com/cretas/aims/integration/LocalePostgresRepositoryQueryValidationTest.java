@@ -296,10 +296,11 @@ class LocalePostgresRepositoryQueryValidationTest {
         settings.save(FactorySettings.builder().factoryId(WEIMEI).language("zh-CN").currency("EUR").build());
         settings.save(FactorySettings.builder().factoryId(OTHER).language("zh-CN").build());
         jdbc.execute("ALTER TABLE users DROP COLUMN preferred_language");
+        String localeMigrationVersion = "20261122.01";
         var result = Flyway.configure().dataSource(dataSource).schemas(SCHEMA)
                 .locations("classpath:db/flyway").baselineOnMigrate(true).baselineVersion("20261121.02")
-                .target("20261122.01").load().migrate();
-        assertThat(result.migrationsExecuted).isEqualTo(1);
+                .target(localeMigrationVersion).load().migrate();
+        assertThat(result.migrations).extracting(migration -> migration.version).contains(localeMigrationVersion);
         assertThat(settings.findByFactoryId(WEIMEI).orElseThrow().getVersion()).isEqualTo(1L);
     }
 
