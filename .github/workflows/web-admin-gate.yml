@@ -231,6 +231,14 @@ jobs:
           cache-dependency-path: web-admin/package-lock.json
       - if: ${{ needs.changes.outputs.run != 'false' }}
         run: npm ci --legacy-peer-deps
+      - name: Check new hardcoded Chinese UI copy
+        if: ${{ needs.changes.outputs.run != 'false' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+        working-directory: .
+        env:
+          I18N_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$I18N_BASE_SHA"
+          node web-admin/scripts/check-hardcoded-chinese.mjs "$I18N_BASE_SHA" HEAD
       # 只跑单测。build / vue-tsc 仍留在 ci.yml 的 full_audit 里 ——
       # 本 workflow 的目的是让「套件绿」重新成为可信信号, 不是把整轮审计搬到每次 push。
       - name: Vitest unit tests
