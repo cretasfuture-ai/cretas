@@ -46,11 +46,18 @@ class BridgeTest(unittest.TestCase):
     def test_reinserts_all_protected_values_in_order(self):
         text = "Don't change batch AB-0001 or last week's order."
         result = fields(text, 'en-US', self.day, {})
-        translated = constrained(text, result, lambda pieces: [f'[{p}]' for p in pieces])
+        translated, untranslated = constrained(text, result, lambda pieces: [f'[{p}]' for p in pieces])
         self.assertEqual(translated, "不要 [change batch] AB-0001 [or] 上周 ['s order.]")
+        self.assertEqual(untranslated, [])
         self.assertEqual(text, "Don't change batch AB-0001 or last week's order.")
         with self.assertRaises(ValueError):
             constrained(text, result, lambda _: [])
+
+    def test_empty_bridge_piece_preserves_source_without_inventing_a_translation(self):
+        result = fields('Ieri controlla AB-0001.', 'it-IT', self.day, {})
+        translated, unresolved = constrained('Ieri controlla AB-0001.', result, lambda _: [''])
+        self.assertEqual(translated, '昨天 controlla AB-0001 .')
+        self.assertEqual(unresolved, ['controlla'])
 
     def test_protects_longer_entity_first_without_filling_deictic_reference(self):
         value = fields('Northshore Warehouse or that client?', 'en-US', self.day,

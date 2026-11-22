@@ -119,12 +119,15 @@ def constrained(text, spans, translate):
         raise ValueError('机翻片段数量不匹配')
     translated = iter(translations)
     assembled = []
+    untranslated = []
     for index, segment in enumerate(segments):
         if segment:
             value = next(translated) if any(c.isalnum() for c in segment) else segment
             if not value.strip():
-                raise ValueError('机翻片段为空')
+                # 防止片段被丢弃。保留原语供识别，并在原始读数中明确标记。
+                untranslated.append(segment)
+                value = segment
             assembled.append(value)
         if index < len(slots):
             assembled.append(slots[index])
-    return ' '.join(assembled)
+    return ' '.join(assembled), untranslated

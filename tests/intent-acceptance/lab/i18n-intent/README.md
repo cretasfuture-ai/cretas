@@ -38,6 +38,8 @@ bash tests/intent-acceptance/lab/i18n-intent/offline.sh "$python" "$dependencies
 
 原始输出 `results-<组>-<语种>.jsonl` 中的 `http` 是现有计分协议使用的本地结果状态。每组应再单独运行现有计分器，并补充显式先问、参数保真、召回、读写方向与时延读数。
 
+机翻仅产出语言标记时，使用同一权重提高最短解码长度重译一次，token 计数包含两次推理。C 的片段仍为空时，在桥接中保留原语，并记录在 `untranslated_bridge_segments`。补跑可加 `--group C --locale it-IT --only-id '<冻结题号>'`。使用新的工作目录，保留首轮和每次补跑结果。
+
 ```bash
 python -I -B -X utf8 tests/intent-acceptance/score_recognize.py \
   --items "$work/items.jsonl" --results "$work/results-A-en-US.jsonl" \

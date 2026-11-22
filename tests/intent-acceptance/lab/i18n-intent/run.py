@@ -28,7 +28,7 @@ FACTORY = 'LAB_SYNTHETIC'
 BUSINESS = 'FACTORY'
 REFERENCE_DATE = date(2026, 11, 21)
 PATHS = {'ZH': ('zh-CN',), **{group: LOCALES[1:] for group in ('A', 'B', 'C')}}
-USAGE_KEYS = ('mt_input', 'mt_output', 'embedding_input', 'rerank_input',
+USAGE_KEYS = ('mt_input', 'mt_output', 'mt_retries', 'embedding_input', 'rerank_input',
               'choice_input', 'choice_logits_positions', 'choice_generated')
 
 
@@ -219,12 +219,13 @@ class Experiment:
             raise ValueError('原句长度超限或为空')
         start = time.perf_counter()
         spans = []
+        untranslated = []
         query = text
         if group == 'A':
             query, = self.translation.translate([text], locale, self.usage)
         elif group == 'C':
             spans = fields(text, locale, REFERENCE_DATE, self.entities)
-            query = constrained(text, spans, lambda chunks: self.translation.translate(chunks, locale, self.usage))
+            query, untranslated = constrained(text, spans, lambda chunks: self.translation.translate(chunks, locale, self.usage))
         if not 0 < len(query) <= 512:
             raise ValueError('送识别的句子长度超限或为空')
         elapsed_adapter = 1000 * (time.perf_counter() - start)
@@ -250,6 +251,7 @@ class Experiment:
                     choice=self.choice.last_choice, method=result.matchMethod, stages=timing,
                     top_candidates=[c.model_dump(mode='json') for c in result.topCandidates],
                     source_fields=[asdict(f) for f in spans],
+                    untranslated_bridge_segments=untranslated,
                     recognized_fields=[asdict(f) for f in fields(query, 'zh-CN' if group != 'B' else locale,
                                                                 REFERENCE_DATE, self.entities)],
                     required_entities=result.bestMatch.requiredEntities if result.bestMatch is not None else None,
@@ -285,9 +287,13 @@ async def run(args):
     if len(rows) != 40 or len(set(row['id'] for row in rows)) != 40 or any(
             set(row) != {'id', 'role', 'text'} or set(row['text']) != set(LOCALES) for row in rows):
         raise ValueError('输入须为 40 条三语无标签样本')
+    if args.only_id:
+        rows = [row for row in rows if row['id'] == args.only_id]
+        if len(rows) != 1:
+            raise ValueError('补跑题号不在冻结输入中')
     groups = tuple(PATHS) if args.group == 'ALL' else (args.group,)
     paths = {(group, locale): args.work / f'results-{group}-{locale}.jsonl'
-             for group in groups for locale in PATHS[group]}
+             for group in groups for locale in PATHS[group] if args.locale in (None, locale)}
     if any(path.exists() for path in paths.values()):
         raise ValueError('结果文件已存在，请保留现有证据并另选输出目录')
     manifest = dict(factory=args.factory_id, time='2026-11-21T12:00:00+01:00', timezone='Europe/Rome',
@@ -296,7 +302,8 @@ async def run(args):
                     packages={name: importlib.metadata.version(name) for name in (
                         'torch', 'transformers', 'onnxruntime', 'fastapi', 'pydantic', 'numpy', 'grpcio',
                         'ctranslate2', 'sentencepiece') if name not in ('ctranslate2', 'sentencepiece') or experiment.translation},
-                    group=args.group, device=args.device, python=sys.version, initial_network_denials=len(denied))
+                    group=args.group, locale=args.locale, only_id=args.only_id, device=args.device,
+                    python=sys.version, initial_network_denials=len(denied))
     for name in ('embedding', 'reranker', 'choice', 'translation', 'translation_tokenizer'):
         directory = getattr(args, name)
         if directory is not None:
@@ -320,7 +327,7 @@ async def run(args):
             with paths[(group, locale)].open('a', encoding='utf-8', newline='\n') as stream:
                 stream.write(json.dumps(measured, ensure_ascii=False) + '\n')
             counts[(group, locale, measured['http'])] += 1
-        print(f'已运行 {index + 1}/40 {row["id"]}', flush=True)
+        print(f'已运行 {index + 1}/{len(rows)} {row["id"]}', flush=True)
     failures = sum(n for (_, _, status), n in counts.items() if status != 200)
     manifest.update(total=sum(counts.values()), failures=failures, post_control_network_denials=len(denied) - 1,
                     results={path.name: sha256(path) for path in paths.values()})
@@ -339,8 +346,13 @@ if __name__ == '__main__':
     parser.add_argument('--factory-id', default=FACTORY, help='合成上下文标识')
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
     parser.add_argument('--group', choices=('ALL', *PATHS), default='ALL')
+    parser.add_argument('--locale', choices=LOCALES)
+    parser.add_argument('--only-id', help='在独立输出目录中补跑单条冻结题')
     parser.add_argument('--smoke', action='store_true')
     settings = parser.parse_args()
     if settings.group in {'A', 'C', 'ALL'} and not (settings.translation and settings.translation_tokenizer):
         parser.error('A 与 C 需要隔离目录下的实际翻译模型和 tokenizer')
+    if (settings.locale and (settings.group == 'ALL' or settings.locale not in PATHS[settings.group])
+            or settings.only_id and not settings.locale):
+        parser.error('补跑须选定确切分组和该组支持的语种')
     sys.exit(asyncio.run(run(settings)))

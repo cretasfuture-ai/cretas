@@ -24,15 +24,26 @@ class Translation:
         if any(len(row) > 256 for row in tokens):
             raise ValueError('翻译输入超过固定 token 上限')
         target = '__zh__'
-        output = self.engine.translate_batch(tokens, target_prefix=[[target] for _ in tokens], beam_size=4,
-                                             max_input_length=256, max_decoding_length=160)
-        hypotheses = [row.hypotheses[0] for row in output]
-        if any(not row or row[0] != target or len(row) >= 160 for row in hypotheses):
-            raise ValueError('翻译输出缺少目标语言标记或达到上限')
-        usage['mt_input'] += sum(len(row) for row in tokens)
-        usage['mt_output'] += sum(len(row) for row in hypotheses)
-        return [self.tokenizer.decode(self.tokenizer.convert_tokens_to_ids(row), skip_special_tokens=True)
-                for row in hypotheses]
+
+        def decode(batch, minimum):
+            output = self.engine.translate_batch(batch, target_prefix=[[target] for _ in batch], beam_size=4,
+                                                 max_input_length=256, max_decoding_length=160,
+                                                 min_decoding_length=minimum)
+            hypotheses = [row.hypotheses[0] for row in output]
+            if any(not row or row[0] != target or len(row) >= 160 for row in hypotheses):
+                raise ValueError('翻译输出缺少目标语言标记或达到上限')
+            usage['mt_input'] += sum(len(row) for row in batch)
+            usage['mt_output'] += sum(len(row) for row in hypotheses)
+            return [self.tokenizer.decode(self.tokenizer.convert_tokens_to_ids(row), skip_special_tokens=True)
+                    for row in hypotheses]
+
+        translated = decode(tokens, 1)
+        empty = [i for i, result in enumerate(translated) if not result.strip()]
+        if empty:
+            usage['mt_retries'] += len(empty)
+            for index, retried in zip(empty, decode([tokens[i] for i in empty], 3)):
+                translated[index] = retried
+        return translated
 
 
 class Embedding:
