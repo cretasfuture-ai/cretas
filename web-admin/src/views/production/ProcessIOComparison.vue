@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue';
 import { useAuthStore } from '@/store/modules/auth';
 import { get } from '@/api/request';
+import { useT } from '@/i18n-pilot/useT';
 import { Search, Refresh } from '@element-plus/icons-vue';
 import { balanceProcessLabel } from './balanceProcessLabel';
 import { displayProcessUnit } from '@/utils/processSheetUnits';
@@ -16,6 +17,7 @@ import {
 
 // ---------- auth ----------
 const authStore = useAuthStore();
+const { t } = useT();
 const factoryId = computed(() => authStore.factoryId);
 
 // ---------- state ----------
@@ -352,6 +354,13 @@ function handleReset() {
         </span>
         <span class="legend-item">
           平均转化率和损耗率仅统计可计算的工序
+        </span>
+        <span class="legend-item">
+          {{ t('quality.processChecks.redirectLead') }}
+          <RouterLink :to="{ name: 'QualityProcessChecks' }" class="text-primary underline">
+            {{ t('quality.processChecks.redirectLink') }}
+          </RouterLink>
+          {{ t('quality.processChecks.redirectEnd') }}
         </span>
       </div>
       </el-tab-pane>

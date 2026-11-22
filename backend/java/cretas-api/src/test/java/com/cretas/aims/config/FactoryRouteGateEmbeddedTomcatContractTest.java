@@ -5,12 +5,16 @@ import com.cretas.aims.audit.PlatformDataAccessLogInterceptor;
 import com.cretas.aims.audit.PlatformDataAccessLogWriter;
 import com.cretas.aims.controller.AiValueSummaryController;
 import com.cretas.aims.controller.MobileController;
+import com.cretas.aims.controller.ProcessCheckController;
 import com.cretas.aims.controller.ShipmentController;
 import com.cretas.aims.controller.share.PublicShareController;
 import com.cretas.aims.dto.MobileDTO;
+import com.cretas.aims.dto.common.PageResponse;
+import com.cretas.aims.dto.quality.ProcessCheckResponse;
 import com.cretas.aims.entity.ShipmentRecord;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.DataScope;
+import com.cretas.aims.entity.enums.ProcessingStageType;
 import com.cretas.aims.exception.GlobalExceptionHandler;
 import com.cretas.aims.repository.EquipmentAlertRepository;
 import com.cretas.aims.repository.FactoryRepository;
@@ -35,12 +39,15 @@ import com.cretas.aims.service.aivalue.AiValueSummaryService;
 import com.cretas.aims.service.config.FactoryConfigService;
 import com.cretas.aims.service.mobile.WebLoginSessionService;
 import com.cretas.aims.service.processsecret.ProcessSecretAccessService;
+import com.cretas.aims.service.quality.ProcessCheckService;
 import com.cretas.aims.service.share.ShareLinkService;
 import com.cretas.aims.utils.CookieAuthHelper;
 import com.cretas.aims.utils.JwtUtil;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
@@ -72,6 +79,7 @@ import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -121,6 +129,7 @@ class FactoryRouteGateEmbeddedTomcatContractTest {
             CookieAuthHelper.class,
             AiValueSummaryController.class,
             MobileController.class,
+            ProcessCheckController.class,
             PublicShareController.class,
             ShipmentController.class
     })
@@ -150,12 +159,14 @@ class FactoryRouteGateEmbeddedTomcatContractTest {
     @MockBean private ShipmentRecordService shipmentRecordService;
     @MockBean private AiValueSummaryService aiValueSummaryService;
     @MockBean private ShareLinkService shareLinkService;
+    @MockBean private ProcessCheckService processCheckService;
 
     @Autowired private JwtUtil jwtUtil;
     @Autowired private ServletWebServerApplicationContext serverContext;
     @LocalServerPort private int port;
 
     private static final long FACTORY_USER_ID = 7001L;
+    private static final String PROCESS_CHECKS = "/api/mobile/F001/quality/process-checks";
     private static final String MARKER = "ship-F002";
     private static final List<String> FIRST_SEGMENT_WORDS = List.of("public", "edge", "auth", "activation", "health",
             "upload", "voice", "ai", "scale-protocols", "dashboard", "workflow", "admin", "smartbi-config",
@@ -212,6 +223,60 @@ class FactoryRouteGateEmbeddedTomcatContractTest {
         return (int) Mockito.mockingDetails(mock).getInvocations().stream()
                 .filter(invocation -> invocation.getMethod().getName().equals(method))
                 .count();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"quality_inspector", "quality_manager", "factory_super_admin"})
+    void processChecksAllowsLocalQualityRolesWithModuleReadPermission(String role) throws IOException {
+        var day = LocalDate.of(2026, 11, 22);
+        when(processCheckService.list("F001", day, day, ProcessingStageType.WEIGHT_CHECK, "P1", "LOT-1", 2, 10))
+                .thenReturn(new ProcessCheckResponse(PageResponse.of(List.of(), 2, 10, 1L),
+                        List.of(new ProcessCheckResponse.TypeCount(ProcessingStageType.WEIGHT_CHECK, "称重检测", 1))));
+        String token = processCheckToken(role, true);
+
+        Reply response = get(PROCESS_CHECKS
+                + "?dateFrom=2026-11-22&dateTo=2026-11-22&type=WEIGHT_CHECK&productTypeId=P1&batchNumber=LOT-1&page=2&size=10",
+                token);
+        assertThat(response.status()).isEqualTo(200);
+        assertThat(response.body()).contains("\"success\":true", "\"currentPage\":2",
+                "\"type\":\"WEIGHT_CHECK\"", "\"typeName\":\"称重检测\"", "\"count\":1");
+        Mockito.verify(processCheckService).list("F001", day, day, ProcessingStageType.WEIGHT_CHECK, "P1", "LOT-1", 2, 10);
+    }
+
+    @Test
+    void processChecksRejectsUnrelatedRoleEvenWithQualityPermission() throws IOException {
+        Reply response = get(PROCESS_CHECKS, processCheckToken("operator", true));
+        assertThat(response.status()).isEqualTo(403);
+        assertThat(response.body()).contains("当前角色无权访问");
+        Mockito.verifyNoInteractions(processCheckService);
+    }
+
+    @Test
+    void processChecksRequiresQualityPermission() throws IOException {
+        assertThat(get(PROCESS_CHECKS, processCheckToken("quality_inspector", false)).status()).isEqualTo(403);
+        Mockito.verifyNoInteractions(processCheckService);
+    }
+
+    @Test
+    void processChecksRejectsCrossFactoryAndNonFactoryIdentity() throws IOException {
+        String token = processCheckToken("quality_manager", true);
+        assertThat(get("/api/mobile/F002/quality/process-checks", token).status()).isEqualTo(403);
+        assertThat(get(PROCESS_CHECKS, platformToken).status()).isEqualTo(403);
+        Mockito.verifyNoInteractions(processCheckService);
+    }
+
+    private String processCheckToken(String role, boolean hasQualityPermission) {
+        User user = new User();
+        user.setId(FACTORY_USER_ID);
+        user.setFactoryId("F001");
+        user.setIsActive(true);
+        user.setRoleCode(role);
+        when(userRepository.findById(FACTORY_USER_ID)).thenReturn(Optional.of(user));
+        when(permissionService.hasAnyPermission(user, "quality:read_write", "quality:read"))
+                .thenReturn(hasQualityPermission);
+        when(factoryConfigService.isModuleEnabled("F001", "quality_inspection")).thenReturn(true);
+        when(userModuleAccessService.canAccessModule(user, "quality_inspection")).thenReturn(true);
+        return jwtUtil.generateToken(FACTORY_USER_ID, "F001", "factory_probe", role);
     }
 
     @Test
