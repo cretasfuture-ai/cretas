@@ -36,6 +36,7 @@ COLLECTED = datetime(2026, 11, 18, 15, 9, tzinfo=timezone.utc)
 SECRET = uuid4().hex + uuid4().hex
 ROUTE = "/api/smartbi/factory/external-production"
 COST_ROUTE = "/api/smartbi/factory/external-cost"
+ASK_ROUTE = "/api/smartbi/financial-dashboard/factory-analysis"
 
 
 def _line(unit, good, defect, *, day=DAY, process="成品入库", code=CODE):
@@ -751,6 +752,143 @@ async def test_page_endpoint_uses_tenant_period_freshness_and_native_precedence(
         await sync_external_production(source, target, FACTORY)
         current = await client.get(ROUTE, params=filters, headers=_headers())
         assert current.json()["data"]["stale"] is False
+
+
+@pytest.mark.asyncio
+async def test_configured_overview_returns_latest_day_and_week_without_native_precedence(stores, monkeypatch):
+    from smartbi.services import external_production
+
+    bronze, source, target = stores
+    tenant = "FACTORY-EXTERNAL-FIXTURE"
+    monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 11, 24))
+    await bronze.execute("INSERT INTO factory_external_integrations VALUES ($1, 'blacklake', 'ACTIVE')", tenant)
+    await _snapshot(bronze, tenant, COLLECTED, [
+        _line("KG", "20", "0", day="2026-11-22"),
+        _line("KG", "9.5", "0", day="2026-11-23"),
+        _line("KG", "1.5", "0", day="2026-11-24"),
+        _line("盒", "2", "0", day="2026-11-24"),
+        _line("KG", "500", "0", day="2026-11-24", process="出料"),
+    ])
+    assert await sync_external_production(source, target) == 1
+    async with _tenant(target, tenant) as conn:
+        await conn.execute("""INSERT INTO fact_production_report (factory_id, source_pk, report_date)
+                             VALUES ($1, 'overlapping-native', '2026-11-24')""", tenant)
+
+    async with _client() as client:
+        response = await client.get(f"{ROUTE}/overview", headers=_headers(tenant))
+        assert response.status_code == 200, response.text
+        overview = response.json()["data"]
+        assert overview["sourceLabel"] == "黑湖"
+        assert overview["snapshotCollectedAt"] == COLLECTED.isoformat()
+        assert overview["latestReportDate"] == "2026-11-24"
+        assert overview["latestOutput"] == [{"unit": "KG", "quantity": 1.5}, {"unit": "盒", "quantity": 2}]
+        assert overview["weekOutput"] == [{"unit": "KG", "quantity": 11.0}, {"unit": "盒", "quantity": 2}]
+        assert (overview["weekStart"], overview["weekEnd"]) == ("2026-11-23", "2026-11-24")
+        assert (await client.get(f"{ROUTE}/overview", headers=_headers("F006"))).json()["data"] is None
+        assert (await client.get(f"{ROUTE}/overview", headers=_headers("F006"),
+                                 params={"factory_id": tenant})).status_code == 403
+        await bronze.execute("UPDATE factory_external_integrations SET status = 'SUSPENDED' WHERE factory_id = $1", tenant)
+        assert (await client.get(f"{ROUTE}/overview", headers=_headers(tenant))).json()["data"] is None
+
+
+@pytest.mark.asyncio
+async def test_configured_ask_uses_exact_natural_week_and_keeps_missing_week_empty(stores, monkeypatch, full_cost_access):
+    from unittest.mock import AsyncMock
+    from smartbi.services import external_production
+
+    bronze, source, target = stores
+    tenant = "FACTORY-EXTERNAL-FIXTURE"
+    monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 11, 23))
+    monkeypatch.setattr(conversation_store, "_STORE", conversation_store.MemoryConversationStore())
+    native = AsyncMock(return_value={"data": {"sourceLabel": "本厂业务系统", "recommendations": []}})
+    monkeypatch.setattr(financial_dashboard, "factory_recommendations", native)
+    await bronze.execute("INSERT INTO factory_external_integrations VALUES ($1, 'blacklake', 'ACTIVE')", tenant)
+    await _snapshot(bronze, tenant, COLLECTED, [
+        _line("KG", "800", "0", day="2026-11-15"),
+        _line("KG", "3", "0", day="2026-11-16"),
+        _line("KG", "4", "1", day="2026-11-22"),
+        _line("盒", "2", "0", day="2026-11-22"),
+        _line("KG", "900", "0", day="2026-11-23"),
+        _line("KG", "500", "0", day="2026-11-22", process="出料"),
+    ])
+    await _snapshot(bronze, tenant, COLLECTED, [
+        _work_order("LAST-WEEK", day="2026-11-22", total="180"),
+        _work_order("LAST-WEEK-CREDIT", day="2026-11-22", total="-30", material="-30"),
+        _work_order("THIS-WEEK", day="2026-11-23", total="900"),
+    ], dataset="project_cost")
+    assert await sync_external_production(source, target) == 1
+    assert (await sync_external_cost(source, target, tenant))["snapshots"] == 1
+    async with _tenant(target, tenant) as conn:
+        await conn.execute("""INSERT INTO fact_production_report (factory_id, source_pk, report_date)
+                             VALUES ($1, 'overlapping-native', '2026-11-22')""", tenant)
+
+    async with _client() as client:
+        question = {"source": "business", "periodType": "all", "question": "上周各产品产量多少"}
+        response = await client.post(ASK_ROUTE, headers=_headers(tenant), json=question)
+        assert response.status_code == 200, response.text
+        result = response.json()["data"]
+        assert result["status"] == "answered" and result["sourceLabel"] == "黑湖"
+        assert (result["period"]["startDate"], result["period"]["endDate"]) == ("2026-11-16", "2026-11-22")
+        assert "7 KG" in result["answer"] and "2 盒" in result["answer"]
+        assert "采集于 2026-11-18 23:09 北京时间" in result["answer"]
+        assert not any(str(value) in result["answer"] for value in (500, 800, 900))
+
+        cost_auth = _headers(tenant, role="factory_super_admin")
+        for query, expected in [
+            ("上周工单数多少", "共 2 单"),
+            ("上周生产总成本", "150.00 元"),
+            ("上周成品入库单位成本", "13.2257 元/KG"),
+        ]:
+            response = await client.post(ASK_ROUTE, headers=cost_auth, json={**question, "question": query})
+            result = response.json()["data"]
+            assert result["sourceLabel"] == "黑湖" and expected in result["answer"]
+            assert "900" not in result["answer"]
+        denied = await client.post(ASK_ROUTE, headers=_headers(tenant), json={**question, "question": "上周生产总成本"})
+        assert "权限" in denied.json()["data"]["answer"] and "150" not in denied.text
+        clarify = (await client.post(ASK_ROUTE, headers=_headers(tenant),
+                                     json={**question, "question": "上周产品不存在的产量"})).json()["data"]
+        product, = clarify["subjects"]
+        assert clarify["status"] == "clarification"
+        scoped = (await client.post(ASK_ROUTE, headers=_headers(tenant), json={
+            "contextId": clarify["contextId"], "analysisSubject": product["id"], "question": "选这个产品",
+        })).json()["data"]
+        assert scoped["status"] == "answered" and scoped["sourceLabel"] == "黑湖"
+        assert (scoped["period"]["startDate"], scoped["period"]["endDate"]) == ("2026-11-16", "2026-11-22")
+        assert scoped["analysisSubject"] == product["id"] and "7 KG" in scoped["answer"]
+        other_domain = (await client.post(ASK_ROUTE, headers=_headers(tenant), json={
+            "contextId": scoped["contextId"], "question": "再看销售额",
+        })).json()["data"]
+        assert other_domain["status"] == "clarification" and "新开分析" in other_domain["answer"]
+
+        monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 12, 7))
+        empty = (await client.post(ASK_ROUTE, headers=_headers(tenant), json=question)).json()["data"]
+        assert empty["status"] == "unavailable" and empty["sourceLabel"] == "黑湖"
+        assert (empty["period"]["startDate"], empty["period"]["endDate"]) == ("2026-11-30", "2026-12-06")
+        assert "没有可用于回答本问题的黑湖记录" in empty["answer"] and "采集于" in empty["answer"]
+        invalid = (await client.post(ASK_ROUTE, headers=_headers(tenant),
+                                     json={**question, "question": "最近一周各产品产量多少"})).json()["data"]
+        assert invalid["status"] == "clarification"
+        assert invalid["period"]["label"] == "日期待确认" and invalid["period"]["periodType"] == "all"
+        followup = (await client.post(ASK_ROUTE, headers=_headers(tenant),
+                                      json={"contextId": invalid["contextId"], "question": "各产品产量多少"})).json()["data"]
+        assert followup["status"] == "clarification"
+        with monkeypatch.context() as outage:
+            outage.setattr(external_production, "has_configured_blacklake",
+                           AsyncMock(side_effect=RuntimeError("source probe failed")))
+            unavailable = (await client.post(ASK_ROUTE, headers=_headers(tenant), json=question)).json()["data"]
+            retry = (await client.post(ASK_ROUTE, headers=_headers(tenant),
+                                       json={"contextId": unavailable["contextId"], "question": "重试"})).json()["data"]
+            assert unavailable["sourceLabel"] == retry["sourceLabel"] == "生产来源待核实"
+            assert unavailable["status"] == retry["status"] == "unavailable"
+        recovered = (await client.post(ASK_ROUTE, headers=_headers(tenant),
+                                       json={"contextId": retry["contextId"], "question": "重试"})).json()["data"]
+        assert recovered["sourceLabel"] == "黑湖" and recovered["status"] == "unavailable"
+        assert (recovered["period"]["startDate"], recovered["period"]["endDate"]) == ("2026-11-30", "2026-12-06")
+        native.assert_not_awaited()
+
+        fallback = (await client.post(ASK_ROUTE, headers=_headers("F006"), json=question)).json()["data"]
+        assert fallback["sourceLabel"] == "本厂业务系统" and "黑湖" not in fallback["answer"]
+        native.assert_awaited_once()
 
 
 @pytest.mark.asyncio
