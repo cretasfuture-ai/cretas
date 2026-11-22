@@ -61,6 +61,9 @@ async def _serve(channel, redis_keys, signing_key):
             "provider-length": "length",
             "provider-filter": "content_filter",
             "provider-missing": None,
+            "review-r2-synthesis-length": "length",
+            "review-r2-synthesis-filter": "content_filter",
+            "review-r2-synthesis-missing": None,
         }.get(state.generation, "stop")
         return {"finish_reason": reason} if reason is not None else {}
     settings = config.get_settings().model_copy(update={
@@ -83,7 +86,8 @@ async def _serve(channel, redis_keys, signing_key):
                 return f"Il fatturato è di {state.data} CNY."
             if "English (en-US)" in prompt:
                 return f"The revenue is {state.data} CNY."
-        return f"营业收入为{state.data}元。"
+        suffix = "后续说明" if state.generation == "review-r2-synthesis-length" else ""
+        return f"营业收入为{state.data}元。{suffix}"
 
     async def chart_model(ctx):
         reply = model_result(ctx)
@@ -321,6 +325,23 @@ async def _serve(channel, redis_keys, signing_key):
         return 1
 
     async def recommendations(body, request):
+        from smartbi.services.external_production import FINISHED_PROCESS, SOURCE_KEY
+
+        data = {"factoryId": request.state.factory_id, "source": body.source,
+                "period": {"label": "2025年", "year": body.year, "periodType": body.period_type,
+                           "startMonth": body.start_month, "endMonth": body.end_month}, "subjects": []}
+        if state.generation == "review-r2-blacklake":
+            data.update(
+                blacklakeReport={"stages": [FINISHED_PROCESS]},
+                recommendations=[{
+                    "id": "blacklake-good", "analysis": {"familyId": f"{SOURCE_KEY}.finished.good"},
+                    "title": "成品入库每日良品量", "domain": "生产", "metric": "良品量", "unit": "kg",
+                    "priority": "required", "source": SOURCE_KEY,
+                    "tableData": [{"label": "2025-01-01", "value": state.data}],
+                    "kpis": [{"label": "合计", "value": state.data, "unit": "kg"}],
+                }],
+            )
+            return {"success": True, "data": data}
         candidates = []
         for name, family, metric, count in (
             ("trend", "production.output", "生产趋势", state.data),
@@ -333,9 +354,12 @@ async def _serve(channel, redis_keys, signing_key):
                 "kpis": [{"label": "合计", "value": count, "unit": "件"}],
                 "detailSnapshotKey": f"fixture-version-{state.data}",
             })
-        return {"success": True, "data": {"factoryId": request.state.factory_id,
-                "source": body.source, "period": {"label": "2025年", "year": body.year},
-                "recommendations": candidates, "subjects": []}}
+        if state.generation == "review-r2-daily":
+            trend = candidates[0]
+            trend["tableData"] = [{"label": "2025-01-01", "value": state.data},
+                                  {"label": "2025-01-02", "value": state.data - 10}]
+            trend["kpis"][0]["value"] = sum(row["value"] for row in trend["tableData"])
+        return {"success": True, "data": {**data, "recommendations": candidates}}
 
     llm_router.call_chain = route_model
     llm_router.get_llm_http_client = lambda: provider

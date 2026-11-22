@@ -2007,7 +2007,9 @@ class ComprehensiveSynthesisEngine:
         if not resp:
             return None, 0
         choices = resp.get("choices") or []
-        content = (choices[0].get("message", {}).get("content", "") if choices else "") or ""
+        if not choices or not is_complete_finish_reason(choices[0].get("finish_reason")):
+            return None, 0
+        content = choices[0].get("message", {}).get("content") or ""
         tokens = int((resp.get("usage") or {}).get("total_tokens") or 0)
         return content.strip(), tokens
 
@@ -3247,7 +3249,7 @@ class ComprehensiveSynthesisEngine:
         with llm_caller_context("synthesis_engine", factory_id):
             body = await call_chain(SLOT.INSIGHTS, payload, timeout=60.0)
         choice = (body.get("choices") or [{}])[0]
-        if self.locale != DEFAULT_AI_LOCALE and not is_complete_finish_reason(choice.get("finish_reason")):
+        if not is_complete_finish_reason(choice.get("finish_reason")):
             raise ValueError("Synthesis narrative did not complete")
         text = ((choice.get("message") or {}).get("content") or "").strip()
         usage = body.get("usage") or {}

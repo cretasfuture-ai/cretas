@@ -322,6 +322,114 @@ async def test_review_2055_factory_and_synthesis_use_locale_and_reuse_results(an
             assert result["source"] == "deterministic_fallback" and "Non è disponibile" in result["answer"]
 
 
+async def test_review_2055_r2_blacklake_localizes_rule_answers(analysis_cache):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("requires private Redis for process evidence")
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    method, path, build, _ = CASES["factory-analysis"]
+    with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
+        for locale, daily, reading, limit, unavailable in (
+            ("zh-CN", "成品入库每日良品量", "100.00 kg", "黑湖数据不含投入量，无法计算出成率",
+             "黑湖没有可用于回答本问题的报工数据"),
+            ("en-US", "daily good quantity at finished goods receipt", "100.00 kg",
+             "does not include input quantities", "has no production records that can answer this question"),
+            ("it-IT", "prospetto giornaliero (quantità conforme)", "100,00 kg",
+             "non includono le quantità in ingresso", "non dispone di registrazioni di produzione"),
+        ):
+            auth = headers() if locale == "zh-CN" else {**headers(), "Accept-Language": locale}
+            for question, expected_answer, expected_status in (
+                ("成品入库每日良品量趋势", daily, "answered"),
+                ("出成率是多少？", limit, "answered"),
+                ("成品入库每日不良数量趋势", unavailable, "unavailable"),
+            ):
+                body = {**build(100), "question": question}
+                status, raw, calls, _ = request(handle, method, path, body, auth=auth, generation="review-r2-blacklake")
+                assert status == 200 and calls == 0, (locale, question, status, calls, raw)
+                result = json.loads(raw)["data"]
+                assert result["plannerMode"]["mode"] == "rule" and result["status"] == expected_status
+                answer = result["answer"]
+                assert expected_answer in answer and valid_output(answer, locale), (locale, question, answer)
+                if expected_answer == daily:
+                    assert "2025" in answer and f"2025-01-01 {reading}" in answer
+                    assert (result["facts"][0]["value"], result["facts"][0]["unit"]) == (100, "kg")
+                else:
+                    assert result["facts"] == []
+
+
+async def test_review_2055_r2_factory_preserves_daily_series(analysis_cache):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("requires private Redis for process evidence")
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    method, path, build, _ = CASES["factory-analysis"]
+    body = {**build(100), "question": "查看每日生产趋势"}
+    with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
+        for locale, day_one, day_two in (
+            ("zh-CN", "2025-01-01为100件", "2025-01-02为90件"),
+            ("en-US", "2025-01-01: 100 pieces", "2025-01-02: 90 pieces"),
+            ("it-IT", "2025-01-01: 100 pezzi", "2025-01-02: 90 pezzi"),
+        ):
+            auth = {**headers(), "Accept-Language": locale}
+            first_answer = None
+            for cached, expected_calls in ((False, 1), (True, 0)):
+                status, raw, calls, _ = request(handle, method, path, body, auth=auth, generation="review-r2-daily")
+                assert status == 200 and calls == expected_calls, (locale, status, calls, raw)
+                result = json.loads(raw)["data"]
+                assert result["cacheHit"] is cached and result["facts"][0]["value"] == 190
+                answer = result["answer"]
+                assert day_one in answer and day_two in answer and "190" in answer, (locale, answer)
+                assert valid_output(answer, locale)
+                if cached:
+                    assert answer == first_answer
+                first_answer = answer
+
+
+@pytest.mark.parametrize("case", ["synthesis-json", "synthesis-sse"])
+async def test_review_2055_r2_synthesis_caches_only_completed_text(analysis_cache, case):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("requires private Redis for process evidence")
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    method, path, build, _ = CASES[case]
+    with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
+        for locale, expected_answer in (
+            ("zh-CN", "营业收入为100元。"),
+            ("en-US", "The revenue is 100 CNY."),
+            ("it-IT", "Il fatturato è di 100 CNY."),
+        ):
+            auth = headers() if locale == "zh-CN" else {**headers(), "Accept-Language": locale}
+            body = {**build(100), "question": f"核对生产情况（{case}）"}
+            token = None
+            for generation, expected_calls, cached in (
+                ("review-r2-synthesis-length", 1, False),
+                ("review-r2-synthesis-filter", 1, False),
+                ("review-r2-synthesis-missing", 1, False),
+                ("review-r2-synthesis-complete", 1, False),
+                ("review-r2-synthesis-complete", 0, True),
+            ):
+                status, raw, calls, _ = request(handle, method, path, body, auth=auth, generation=generation)
+                assert status == 200 and calls == expected_calls, (locale, generation, status, calls, raw)
+                if case == "synthesis-sse":
+                    frames = [frame.splitlines() for frame in raw.strip().split("\n\n")]
+                    result = next(json.loads(frame[1][6:]) for frame in frames if frame[0] == "event: done")
+                    assert result["answer"] == "".join(
+                        json.loads(frame[1][6:]) for frame in frames if frame[0] == "event: chunk"
+                    )
+                else:
+                    result = json.loads(raw)
+                assert result["cacheHit"] is cached
+                if generation != "review-r2-synthesis-complete":
+                    assert result["source"] == "deterministic_fallback" and not result.get("cacheToken"), (
+                        locale, generation, result["answer"], result["source"], result.get("cacheToken"),
+                    )
+                    assert "后续说明" not in result["answer"]
+                else:
+                    assert result["source"] == ("cache" if cached else "llm")
+                    assert result["answer"] == expected_answer
+                    assert result["cacheToken"]
+                    if cached:
+                        assert result["cacheToken"] == token
+                    token = result["cacheToken"]
+
+
 @pytest.mark.timeout(120)
 async def test_review_2055_internal_dashboard_without_role_uses_its_own_locale_cache(analysis_cache):
     if isinstance(analysis_cache, MemoryCache):

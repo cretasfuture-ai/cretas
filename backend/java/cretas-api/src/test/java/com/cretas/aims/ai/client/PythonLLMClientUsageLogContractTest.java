@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>Test IDs: UT-LLMU-01 through UT-LLMU-05.
  */
 @ExtendWith(MockitoExtension.class)
-class PythonLLMClientUsageLogTest {
+class PythonLLMClientUsageLogContractTest {
 
     private static final String TAG = "[LLM_USAGE]";
 
