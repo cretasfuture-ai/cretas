@@ -4,6 +4,7 @@ import { useAuthStore } from '@/store/modules/auth';
 import { get } from '@/api/request';
 import { Search, Refresh } from '@element-plus/icons-vue';
 import { balanceProcessLabel } from './balanceProcessLabel';
+import { displayProcessUnit } from '@/utils/processSheetUnits';
 import {
   averageScopeNote,
   calculationNote,
@@ -298,12 +299,12 @@ function handleReset() {
         </el-table-column>
         <el-table-column label="投入量" width="150" align="right">
           <template #default="{ row }">
-            {{ row.inputRecordCount === 0 ? '—' : formatQuantity(row.inputQuantity, row.inputUnit) }}
+            {{ row.inputRecordCount === 0 ? '—' : formatQuantity(row.inputQuantity, displayProcessUnit(row.inputUnit)) }}
           </template>
         </el-table-column>
         <el-table-column label="产出量" width="150" align="right">
           <template #default="{ row }">
-            {{ row.outputRecordCount === 0 ? '—' : formatQuantity(row.outputQuantity, row.outputUnit) }}
+            {{ row.outputRecordCount === 0 ? '—' : formatQuantity(row.outputQuantity, displayProcessUnit(row.outputUnit)) }}
           </template>
         </el-table-column>
         <el-table-column label="转化率" min-width="210" align="center">
