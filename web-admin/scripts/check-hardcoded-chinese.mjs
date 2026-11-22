@@ -13,15 +13,28 @@ const displayProps = new Set([
 const displayCall = /^(?:(?:ElMessage|ElNotification|ElMessageBox)(?:\.(?:success|error|warning|info|confirm|alert|prompt))?|(?:window\.)?(?:alert|confirm|prompt)|toast\.add|(?:message|notification)\.(?:success|error|warning|info))$/;
 const isDisplayProp = name => displayProps.has(name.replace(/[A-Z]/g, char => '-' + char.toLowerCase()));
 
+function unwrap(node) {
+  while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) ||
+         ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node)) {
+    node = node.expression;
+  }
+  return node;
+}
+
 export function findVisibleChinese(code, path) {
   if (!code.trim()) return [];
   const findings = [];
   const visibleBindings = new Set();
+  const visibleLookups = new Map();
   const bindings = new Map();
+  const literalMaps = new Map();
+  const renderFactories = new Map();
   const add = (text, line) => {
     const normalized = text.trim().replace(/\s+/g, ' ');
     if (han.test(normalized)) findings.push({ text: normalized, line });
   };
+  const isRenderCall = (node, file) => ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+    renderFactories.get(file)?.has(node.expression.text);
   function expression(node, file, line, trackBindings = false) {
     if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
       add(node.text, line);
@@ -31,7 +44,17 @@ export function findVisibleChinese(code, path) {
       visibleBindings.add(node.text);
       return;
     }
-    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return;
+    if (ts.isElementAccessExpression(node)) {
+      const target = unwrap(node.expression);
+      if (trackBindings && ts.isIdentifier(target)) {
+        const index = unwrap(node.argumentExpression);
+        const key = ts.isStringLiteralLike(index) || ts.isNumericLiteral(index) ? index.text : null;
+        if (!visibleLookups.has(target.text)) visibleLookups.set(target.text, new Set());
+        visibleLookups.get(target.text).add(key);
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(node)) return;
     if (ts.isConditionalExpression(node)) {
       expression(node.whenTrue, file, line, trackBindings);
       expression(node.whenFalse, file, line, trackBindings);
@@ -47,7 +70,9 @@ export function findVisibleChinese(code, path) {
       expression(node.right, file, line, trackBindings);
       return;
     }
-    if (ts.isCallExpression(node) && /^(?:t|\$t|i18n\.global\.t)$/.test(node.expression.getText(file))) return;
+    // Each render call is scanned at its own children argument.
+    if (isRenderCall(node, file) ||
+        (ts.isCallExpression(node) && /^(?:t|\$t|i18n\.global\.t)$/.test(node.expression.getText(file)))) return;
     if (ts.isPropertyAssignment(node)) return expression(node.initializer, file, line, trackBindings);
     node.forEachChild(child => expression(child, file, line, trackBindings));
   }
@@ -72,10 +97,38 @@ export function findVisibleChinese(code, path) {
     const kind = path.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const file = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true, kind);
     const lineAt = node => offset + file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
+    const factories = new Set(['h']);
+    for (const statement of file.statements) {
+      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) ||
+          statement.moduleSpecifier.text !== 'vue') continue;
+      const imports = statement.importClause?.namedBindings;
+      if (!imports || !ts.isNamedImports(imports)) continue;
+      for (const item of imports.elements) {
+        if ((item.propertyName ?? item.name).text === 'h') factories.add(item.name.text);
+      }
+    }
+    renderFactories.set(file, factories);
     function visit(node) {
       const line = lineAt(node);
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
         bindings.set(node.name.text, { node: node.initializer, file, line });
+        const initializer = unwrap(node.initializer);
+        if (ts.isSourceFile(node.parent.parent.parent) && ts.isObjectLiteralExpression(initializer)) {
+          literalMaps.set(node.name.text, { properties: initializer.properties, lineAt });
+        }
+      }
+      if (isRenderCall(node, file) && node.arguments.length >= 2) {
+        if (node.arguments.length === 2) {
+          const children = unwrap(node.arguments[1]);
+          // The two-argument overload can take props directly or by reference.
+          if (!ts.isObjectLiteralExpression(children) && !ts.isIdentifier(children)) {
+            expression(children, file, lineAt(children), true);
+          }
+        } else {
+          for (const children of node.arguments.slice(2)) {
+            expression(children, file, lineAt(children), true);
+          }
+        }
       }
       if (ts.isCallExpression(node) && displayCall.test(node.expression.getText(file))) {
         for (const arg of node.arguments.slice(0, 2)) {
@@ -108,6 +161,20 @@ export function findVisibleChinese(code, path) {
   for (const name of visibleBindings) {
     const binding = bindings.get(name);
     if (binding) expression(binding.node, binding.file, binding.line, true);
+  }
+  // Resolve displayed keys only against local literal maps. The selector and
+  // data read from rows, refs, and API responses are runtime values.
+  for (const [name, keys] of visibleLookups) {
+    const map = literalMaps.get(name);
+    if (!map) continue;
+    for (const property of map.properties) {
+      if (!ts.isPropertyAssignment(property)) continue;
+      const key = property.name;
+      const matches = keys.has(null) ||
+        ((ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) && keys.has(key.text));
+      const value = unwrap(property.initializer);
+      if (matches && ts.isStringLiteralLike(value)) add(value.text, map.lineAt(value));
+    }
   }
   return findings;
 }

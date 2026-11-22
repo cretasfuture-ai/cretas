@@ -36,4 +36,43 @@ describe('new Chinese UI copy gate', () => {
     expect(addedVisibleChinese(baseline, baseline.replace('</template>', '<span>历史文案</span></template>'), 'view.vue'))
       .toHaveLength(1);
   });
+
+  it('blocks new labels in a status map displayed through a template lookup', () => {
+    const baseline = `
+      <template><span>{{ statusLabels[comparison.status] }}</span></template>
+      <script setup lang="ts">
+      const statusLabels = { NOT_COMPARABLE: '不可比较', OK: '已核验' } as const;
+      </script>`;
+    const source = baseline.replace("'不可比较'", "'当前记录暂不可比较'");
+    expect(addedVisibleChinese(baseline, source, 'status.vue').map(issue => issue.text))
+      .toEqual(['当前记录暂不可比较']);
+  });
+
+  it('blocks visible Vue h children while preserving existing render copy and runtime data', () => {
+    const baseline = `
+      import { h, h as vnode } from 'vue';
+      const attributes = { id: '内部属性' };
+      export const render = () => h('div', [h('span', '历史提示')]);
+    `;
+    const source = baseline.replace("h('span', '历史提示')", `
+      h('span', '历史提示'),
+      h('span', '保存成功'),
+      vnode('span', { id: '内部标记' }, ['已保存']),
+      h('span', row.productName),
+      h('span', attributes),
+      h('span', { id: '内部编号' })
+    `);
+    expect(addedVisibleChinese(baseline, source, 'render.ts').map(issue => issue.text))
+      .toEqual(['保存成功', '已保存']);
+  });
+
+  it('ignores selector keys, unused map entries, and runtime member lookups', () => {
+    const source = `
+      <template><div>{{ statusLabels['已审'] }} {{ row.productName }} {{ row['业务名'] }}</div></template>
+      <script setup lang="ts">
+      const statusLabels = { '已审': 'Reviewed', '待审': '未显示的标签' } satisfies Record<string, string>;
+      const row = await loadProduct();
+      </script>`;
+    expect(addedVisibleChinese('', source, 'status.vue')).toEqual([]);
+  });
 });
