@@ -39,7 +39,9 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
@@ -261,6 +263,7 @@ public class SmartBIServiceImpl implements SmartBIService {
         final RequestAttributes capturedAttrs = RequestContextHolder.getRequestAttributes();
 
         final DateRange finalRange = range;
+        Executor dashboardExecutor = task -> DASHBOARD_EXECUTOR.execute(RequestLocaleContext.capture(task));
         CompletableFuture<DashboardResponse> salesFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
