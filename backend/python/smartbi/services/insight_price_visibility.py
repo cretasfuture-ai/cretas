@@ -13,7 +13,8 @@ from smartbi.services.factory_charts.finance_auth import java_base_url
 logger = logging.getLogger(__name__)
 _CURRENCY = r"元|人民币|美元|港元|日元|欧元|CNY|RMB|USD|EUR|HKD|JPY|GBP|dollars?"
 _NUMBER = r"[0-9]+(?:[,.][0-9]+)*|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+"
-_PRICE_LABEL = r"售价|单价|价格|成本|金额|营业额|销售额|营收|总额|利润|毛利|实付|应收|应付|price|cost|amount|revenue|profit"
+_PRICE_LABEL = r"售价|单价|价格|成本|金额|营业额|销售额|营收|总额|利润|毛利|实付|应收|应付|\b(?:price|cost|amount|revenue|profit)\b"
+_PRICE_LABEL_RE = re.compile(_PRICE_LABEL, re.IGNORECASE)
 _MONEY = re.compile(
     rf"(?:[¥$€£]|{_CURRENCY})\s*[-+]?\s*(?:{_NUMBER})"
     rf"|(?:{_NUMBER})\s*(?:万亿|万|亿|千)?\s*(?:{_CURRENCY})"
@@ -22,11 +23,23 @@ _MONEY = re.compile(
     re.IGNORECASE,
 )
 _UNQUALIFIED = re.compile(r"[0-9]+(?:[,.][0-9]+)*(?![0-9]|[,.][0-9])(?!\s*(?:%|笔|单|家|件|次|个|项|倍|条))")
+_DATE_OR_CODE = re.compile(
+    r"\b\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?\b|\d{4}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)?"
+    r"|(?:\bSKU|产品编码|工单号|批次号)\s*[:#-]?\s*[A-Za-z0-9_-]+", re.IGNORECASE,
+)
 
 
 def contains_amount(text: str, *, include_unqualified: bool = False) -> bool:
     normalized = unicodedata.normalize("NFKC", text)
     return bool(_MONEY.search(normalized) or (include_unqualified and _UNQUALIFIED.search(normalized)))
+
+
+def contains_amount_label(text: str) -> bool:
+    """Treat a reference that combines a price label with an unqualified value as sensitive."""
+    normalized = unicodedata.normalize("NFKC", text)
+    return contains_amount(normalized) or (
+        bool(_PRICE_LABEL_RE.search(normalized)) and bool(_UNQUALIFIED.search(_DATE_OR_CODE.sub("", normalized)))
+    )
 
 
 def redact_amounts(text: str, *, include_unqualified: bool = False) -> str:

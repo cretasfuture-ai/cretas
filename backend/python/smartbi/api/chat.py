@@ -47,7 +47,7 @@ from services.insight_dimensions import (
 from services.insight_generator import InsightGenerator
 from smartbi.services.insights.llm_client import StreamCompletion
 from smartbi.services.insight_price_visibility import (
-    can_view_insight_prices, contains_amount, redact_amounts, restricted_chat_scope,
+    can_view_insight_prices, contains_amount, contains_amount_label, redact_amounts, restricted_chat_scope,
 )
 from common.smartbi_analysis_cache import analysis_result, cached_response, fingerprint, request_scope, result_key
 from common.llm_router import is_complete_finish_reason, text_with_finish_reason
@@ -1255,7 +1255,7 @@ def _restricted_operating_rows(rows) -> list[dict]:
             if _OPERATING_MEASURE.fullmatch(field) and isinstance(value, (int, float)):
                 if not isinstance(value, bool) and math.isfinite(value):
                     projected[field] = value
-            elif field.lower() in _OPERATING_DIMENSIONS and isinstance(value, str) and not contains_amount(value):
+            elif field.lower() in _OPERATING_DIMENSIONS and isinstance(value, str) and not contains_amount_label(value):
                 projected[field] = value
         # Reuse Gold financial projection without mutating the shared upload cache.
         safe = {key: value for key, value in _apply_rbac_strip(projected, None).items() if value is not None}

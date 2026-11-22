@@ -131,7 +131,8 @@ async def test_live_chart_deterministic_mode_never_persists_or_serves_absolute_a
 @pytest.mark.parametrize("source", ["body", "upload"])
 async def test_live_general_chat_grant_revoke_and_project_input(entry, monkeypatch, source):
     client, policy = entry
-    rows = [{"产品": "甲", "产品名称": "售价优惠99.9套餐", "渠道": "price tier 98.8", "产量": 73,
+    rows = [{"产品": "甲", "产品名称": "售价会员专享限时优惠活动特选高蛋白新品双人套餐99.9",
+             "渠道": "98.8 special campaign member price", "产量": 73,
              "销售额": 78123, "材料成本": 54321, "未识别数值": 72489}]
     seen = []
 

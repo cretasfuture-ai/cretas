@@ -34,7 +34,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from common.smartbi_analysis_cache import AnalysisCacheUnavailable, fingerprint, invalidate, request_scope
-from smartbi.services.insight_price_visibility import can_view_insight_prices, contains_amount, restricted_chat_scope
+from smartbi.services.insight_price_visibility import can_view_insight_prices, contains_amount_label, restricted_chat_scope
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Chart Auto-Insight"])
@@ -193,7 +193,7 @@ async def chart_insight(request: Request, body: ChartInsightRequest) -> Dict[str
     restricted = server_permission_tier == "finance_hidden"
 
     def safe_metadata(value: str, default: str) -> str:
-        return default if restricted and contains_amount(value) else value
+        return default if restricted and contains_amount_label(value) else value
 
     ctx = ChartInsightContext(
         chart_type=safe_metadata(body.chart_type, "other"),

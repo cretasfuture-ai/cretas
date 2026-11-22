@@ -41,7 +41,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from common.smartbi_analysis_cache import AnalysisScope, analysis_result, result_key
-from smartbi.services.insight_price_visibility import contains_amount
+from smartbi.services.insight_price_visibility import contains_amount_label
 from .claim_recompute import recompute_claim, infer_sign_from_prose
 from ..distillation_capture import persist_distillation_sample, compute_input_hash
 
@@ -235,7 +235,7 @@ def _comparison_insight(ctx: ChartInsightContext) -> Optional[InsightResult]:
 
         suggestion = _comparison_suggestion(ctx, high_label, low_label, high, low)
 
-    if ctx.permission_tier == "finance_hidden" and contains_amount(f"{finding} {suggestion}"):
+    if ctx.permission_tier == "finance_hidden" and contains_amount_label(f"{finding} {suggestion}"):
         return None
     return InsightResult(finding=finding, suggestion=suggestion, source="rules")
 
@@ -1065,7 +1065,7 @@ class ChartInsightService:
         # C1.2: claims-pinning validation (recompute + numeric-adjacency gate)
         if llm_obj is not None and resolved_ctx.permission_tier == "finance_hidden":
             combined_text = " ".join(str(llm_obj.get(key) or "") for key in ("finding", "implication", "suggestion"))
-            if contains_amount(combined_text):
+            if contains_amount_label(combined_text):
                 logger.info("[chart-insight] rejected amount in restricted answer")
                 raise _RestrictedChartAnswer
         validated = _validate_claims(llm_obj, resolved_ctx) if llm_obj is not None else None
@@ -1127,7 +1127,7 @@ class ChartInsightService:
         fields = (finding, implication, suggestion)
         if any(value is not None and not isinstance(value, str) for value in fields):
             return None
-        if permission_tier == "finance_hidden" and contains_amount(" ".join(filter(None, fields))):
+        if permission_tier == "finance_hidden" and contains_amount_label(" ".join(filter(None, fields))):
             return None
         return InsightResult(
             finding=finding, implication=implication, suggestion=suggestion,
