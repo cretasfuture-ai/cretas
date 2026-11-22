@@ -71,6 +71,9 @@ async def entry(monkeypatch, analysis_cache):
     async def chat_stream(self, user, system, *, completion, **kwargs):
         locale = next((locale for locale in LOCALES if f"({locale})" in (system or "")), "zh-CN")
         assert locale == "zh-CN" or "出成率 =" in system
+        if locale == "it-IT":
+            assert "投入 = quantità in ingresso" in system
+            assert "产出 = quantità prodotta" in system
         question_num = ("投入", "产出", "出成率").index(user.split("？", 1)[0])
         calls.append((locale, question_num))
         yield ANSWERS[locale][question_num]

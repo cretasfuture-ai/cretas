@@ -33,6 +33,11 @@ def output_prompt(prompt: str | None, locale: str) -> str:
     decimal = "Use a decimal comma, with no thousands separators." if locale == "it-IT" else (
         "Use a decimal point, with no thousands separators."
     )
+    foreign_prose = (
+        "Translate all source-language metric labels and ordinary words. "
+        "In foreign-language prose, keep Chinese characters only in exact business names and codes. "
+        if locale != DEFAULT_AI_LOCALE else ""
+    )
     return (
         f"{prompt or ''}\n\nWrite all user-visible prose in {_LANGUAGES[locale]} ({locale}), "
         "even if the question and source data use another language. This overrides conflicting prose language "
@@ -40,7 +45,7 @@ def output_prompt(prompt: str | None, locale: str) -> str:
         "Use short, complete sentences, name what each figure measures, explain why an action helps, "
         "and omit Markdown formatting. "
         "Preserve field keys, verified figures, units, ISO dates, and exact business names and codes. "
-        f"{decimal}\nWhen using the following terms, use the approved wording:\n{glossary}"
+        f"{foreign_prose}{decimal}\nWhen using the following terms, use the approved wording:\n{glossary}"
     )
 
 

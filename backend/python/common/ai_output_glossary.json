@@ -26,6 +26,16 @@
     "en-US": "packaging",
     "it-IT": "confezionamento"
   },
+  "投入": {
+    "zh-CN": "投入",
+    "en-US": "input quantity",
+    "it-IT": "quantità in ingresso"
+  },
+  "产出": {
+    "zh-CN": "产出",
+    "en-US": "output quantity",
+    "it-IT": "quantità prodotta"
+  },
   "出成率": {
     "zh-CN": "出成率",
     "en-US": "production yield",
