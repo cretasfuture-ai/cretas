@@ -240,7 +240,7 @@ public class ProductionDemandQueryTool extends AbstractBusinessTool {
             }
             String names = candidates.stream().limit(10)
                     .map(pd -> pd.getProductName() != null ? pd.getProductName() : unnamedProduct())
-                    .collect(Collectors.joining(say("、", ", ", ")));
+                    .collect(Collectors.joining(say("、", ", ", ", ")));
             Map<String, Object> data = buildEmptyEnvelope();
             data.put("needProductChoice", true);
             return buildSimpleResult(say("没有找到您指的产品。%s%s。请告诉我是哪几个。",

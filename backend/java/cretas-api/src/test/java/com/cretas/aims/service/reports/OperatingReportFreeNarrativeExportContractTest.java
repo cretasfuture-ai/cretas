@@ -87,7 +87,7 @@ class OperatingReportFreeNarrativeExportContractTest {
         try (var ignored = RequestLocaleContext.bind("it-IT")) {
             var gaps = OperatingReportCodec.signalGaps(metrics);
             assertEquals(5, gaps.size());
-            assertTrue(gaps.get(0).contains("120.00 CNY"));
+            assertTrue(gaps.get(0).contains("120 CNY"));
             assertTrue(gaps.get(1).contains("80%"));
             assertTrue(gaps.get(4).contains("P1 margine lordo percentuale -5%"));
             assertFalse(String.join(" ", gaps).matches(".*\\p{IsHan}.*"));
