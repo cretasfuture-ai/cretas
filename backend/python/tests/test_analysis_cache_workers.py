@@ -240,6 +240,41 @@ async def test_route_across_workers_restart_and_negative_feedback(analysis_cache
     assert len(initial) == len(CASES)
 
 
+@pytest.mark.timeout(150)
+async def test_chart_language_entries_survive_api_worker_restart(analysis_cache):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("set SMARTBI_TEST_ANALYSIS_REDIS_URL to a private Redis for process evidence")
+    url = os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"]
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    languages = ("zh-CN", "en-US", "it-IT")
+    first = {}
+
+    def chart(worker_handle, language):
+        status, raw, calls, _ = request(
+            worker_handle, "POST", PATH, payload(),
+            auth={**headers(), "Accept-Language": language},
+        )
+        assert status == 200
+        result = json.loads(raw)["data"]
+        assert result["source"] == "llm", result
+        return result, calls
+
+    with worker(url, namespace) as primary:
+        for language in languages:
+            result, calls = chart(primary, language)
+            assert calls == 1 and result["cacheHit"] is False
+            first[language] = result
+    assert len({result["finding"] for result in first.values()}) == 3
+    assert len({result["cacheToken"] for result in first.values()}) == 3
+
+    with worker(url, namespace) as restarted:
+        assert primary[1] != restarted[1]
+        for language in languages:
+            result, calls = chart(restarted, language)
+            assert calls == 0 and result == {**first[language], "cacheHit": True}
+            print(f"LOCALE_RESTART language={language} first=1 restart=0 pids={primary[1]},{restarted[1]}")
+
+
 async def test_feedback_tokens_are_tenant_role_and_revision_bound(analysis_cache):
     if isinstance(analysis_cache, MemoryCache):
         pytest.skip("set SMARTBI_TEST_ANALYSIS_REDIS_URL to a private Redis for process evidence")

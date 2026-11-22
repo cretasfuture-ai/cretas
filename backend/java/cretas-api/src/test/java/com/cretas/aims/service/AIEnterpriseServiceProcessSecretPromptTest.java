@@ -166,7 +166,8 @@ class AIEnterpriseServiceProcessSecretPromptTest {
         assertThat(response.getErrorMessage()).isEqualTo(ProcessSecretLlmCostScope.WITHHELD_REASON);
         verify(python, never()).analyzeGeneral(anyString(), any(), any());
         verify(processing, never()).getBatchCostAnalysis(anyString(), anyString());
-        verify(results, never()).findFirstByFactoryIdAndBatchIdAndReportTypeOrderByCreatedAtDesc(any(), any(), any());
+        verify(results, never()).findFirstByFactoryIdAndBatchIdAndReportTypeAndOutputLocaleOrderByCreatedAtDesc(
+                any(), any(), any(), any());
     }
 
     @Test

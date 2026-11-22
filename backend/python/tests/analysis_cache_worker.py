@@ -76,6 +76,17 @@ async def _serve(channel, redis_keys, signing_key):
 
     async def chart_model(ctx):
         reply = model_result(ctx)
+        if ctx.locale != "zh-CN":
+            text()  # count the model call as usual
+            label = ctx.series_labels[0]
+            share = reply["claims"][0]["value"]
+            reply["finding"] = (
+                f"The share of {label} was {share:.1f}% of the total."
+                if ctx.locale == "en-US" else
+                f"La quota di {label} è del {share:.1f}% sul totale.".replace(".", ",", 1)
+            )
+            reply["suggestion"] = None
+            return reply
         reply["finding"] += text()
         return reply
 

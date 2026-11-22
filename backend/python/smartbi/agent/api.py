@@ -30,6 +30,8 @@ from common.llm_router import is_complete_finish_reason
 from smartbi.agent.orchestrator import AgentOrchestrator, InsightResponse, RESULT_SOURCE_LLM
 from smartbi.config import get_pg_pool, get_settings
 from common.smartbi_analysis_cache import analysis_result, normalize_question, request_scope, result_key
+from common.ai_output_language import DEFAULT_AI_LOCALE, request_ai_locale
+from smartbi.services.insights.answer_language import MESSAGES
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +87,7 @@ async def get_insights_custom(
         llm_base_url=settings.llm_base_url,
         llm_api_key=settings.llm_api_key,
         llm_model=settings.llm_insight_model,
+        locale=request_ai_locale(request),
     )
     if request_scope(request) is None:
         # The current Java relay has factory identity but no user role. Its
@@ -141,6 +144,7 @@ async def get_insights_custom_stream(
         llm_base_url=settings.llm_base_url,
         llm_api_key=settings.llm_api_key,
         llm_model=settings.llm_insight_model,
+        locale=request_ai_locale(request),
     )
 
     async def event_generator():
@@ -174,7 +178,10 @@ async def get_insights_custom_stream(
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except Exception as e:
             logger.exception("stream_insight failed: %s", e)
-            err = {"type": "error", "message": str(e)}
+            language = request_ai_locale(request)
+            err = {"type": "error", "message": (
+                str(e) if language == DEFAULT_AI_LOCALE else MESSAGES[language]["unavailable"]
+            )}
             yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(

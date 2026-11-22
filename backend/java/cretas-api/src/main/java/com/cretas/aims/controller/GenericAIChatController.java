@@ -1,5 +1,6 @@
 package com.cretas.aims.controller;
 
+import com.cretas.aims.i18n.AiOutputLanguage;
 import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.dto.ChatCompletionRequest;
@@ -88,6 +89,7 @@ public class GenericAIChatController {
     @RateLimit(count = 240, period = 60, limitType = LimitType.USER, message = "AI对话请求过于频繁，请稍后再试")
     public ApiResponse<GenericChatResponse> chat(
             @RequestBody GenericChatRequest request) {
+        String language = RequestLocaleContext.currentLanguage();
 
         log.info("通用 AI Chat 请求: messages={}, temperature={}, maxTokens={}",
                 request.getMessages() != null ? request.getMessages().size() : 0,
@@ -101,7 +103,7 @@ public class GenericAIChatController {
                 throw new BusinessException(400, EGRESS_REFUSED_MESSAGE);
             }
             // 转换消息格式
-            List<ChatMessage> chatMessages = convertMessages(request.getMessages(), redacted);
+            List<ChatMessage> chatMessages = convertMessages(request.getMessages(), redacted, language);
 
             // 自动检测是否需要 thinking 模式
             String lastUserMsg = "";
@@ -155,6 +157,11 @@ public class GenericAIChatController {
             String content = redacted.restore(extractContent(aiResponse));
             Integer tokensUsed = extractTokensUsed(aiResponse);
             String finishReason = extractFinishReason(aiResponse);
+            if (AiOutputLanguage.foreign(language)
+                    && (!AiOutputLanguage.valid(redacted.withoutRestoredNames(content), language)
+                        || "length".equals(finishReason))) {
+                throw new BusinessException(502, AiOutputLanguage.unavailable(language));
+            }
 
             log.info("AI Chat 响应: model={}, thinking={}, tokensUsed={}, elapsed={}ms, finishReason={}",
                     model, enableThinking, tokensUsed, elapsed, finishReason);
@@ -196,6 +203,8 @@ public class GenericAIChatController {
         emitter.onError(e -> log.error("Chat stream error: {}", ErrorSanitizer.sanitize(e)));
 
         String factoryId = SecurityUtils.currentFactoryId();
+        String language = RequestLocaleContext.currentLanguage();
+        boolean validateBeforeSend = AiOutputLanguage.foreign(language);
         sseExecutor.execute(RequestLocaleContext.capture(() -> {
             try {
                 LlmEgressRedactor.Result redacted = redactMessages(request.getMessages(), factoryId);
@@ -205,9 +214,10 @@ public class GenericAIChatController {
                     emitter.complete();
                     return;
                 }
-                List<ChatMessage> chatMessages = convertMessages(request.getMessages(), redacted);
+                List<ChatMessage> chatMessages = convertMessages(request.getMessages(), redacted, language);
                 // 代号可能被拆在两个 token 里: 攒到闭合再换回真名推给前端
                 LlmEgressRedactor.StreamRestorer restorer = redacted.streamRestorer(token -> {
+                    if (validateBeforeSend) return;
                     try {
                         emitter.send(SseEmitter.event().name("token").data(token));
                     } catch (BusinessException be) {
@@ -270,6 +280,16 @@ public class GenericAIChatController {
                             Integer tokensUsed = extractTokensUsed(response);
                             String finishReason = extractFinishReason(response);
                             String fullContent = redacted.restore(extractContent(response));
+                            if (validateBeforeSend) {
+                                if (!AiOutputLanguage.valid(redacted.withoutRestoredNames(fullContent), language)
+                                        || "length".equals(finishReason)) {
+                                    emitter.send(SseEmitter.event().name("error").data(objectMapper.writeValueAsString(
+                                            Map.of("message", AiOutputLanguage.unavailable(language)))));
+                                    emitter.complete();
+                                    return;
+                                }
+                                emitter.send(SseEmitter.event().name("token").data(fullContent));
+                            }
                             log.info("Chat stream done: model={}, thinking={}, tokensUsed={}, elapsed={}ms",
                                     model, enableThinking, tokensUsed, streamElapsed);
                             Map<String, Object> doneData = new java.util.LinkedHashMap<>();
@@ -310,12 +330,13 @@ public class GenericAIChatController {
      * 转换消息格式
      */
     private List<ChatMessage> convertMessages(List<GenericChatRequest.Message> messages,
-                                              LlmEgressRedactor.Result redacted) {
+                                              LlmEgressRedactor.Result redacted, String language) {
         if (messages == null || messages.isEmpty()) {
             throw new IllegalArgumentException("消息列表不能为空");
         }
 
         List<ChatMessage> out = new java.util.ArrayList<>();
+        if (AiOutputLanguage.foreign(language)) out.add(ChatMessage.system(AiOutputLanguage.instructions(language)));
         for (int i = 0; i < messages.size(); i++) {
             GenericChatRequest.Message msg = messages.get(i);
             String content = redacted.text(i);

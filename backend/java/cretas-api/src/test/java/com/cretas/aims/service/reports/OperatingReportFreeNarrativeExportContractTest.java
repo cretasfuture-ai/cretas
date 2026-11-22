@@ -1,6 +1,7 @@
 package com.cretas.aims.service.reports;
 
 import com.cretas.aims.entity.AIAnalysisResult;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
@@ -49,6 +50,29 @@ class OperatingReportFreeNarrativeExportContractTest {
         var snap = snapshot("12", List.of());
         String legacy = "{\"insights\":[{\"kind\":\"REVIEW_RECORDED_VALUE\",\"metricId\":\"marginHigh.p1.rate\",\"action\":\"REVIEW_PROFIT\"}]}";
         assertEquals(1, codec.parseModelOutput(legacy, snap).size());
+    }
+
+    @Test void italianExportRendersNewConclusionsAndRuleTemplatesAndKeepsHistoricalNarrative() throws Exception {
+        var newNarrative = new Insight(InsightKind.NARRATIVE, null, null,
+                "Il margine lordo è del {{marginHigh.p2.rate}}.", List.of("marginHigh.p2.rate"));
+        var rule = new Insight(InsightKind.REVIEW_RECORDED_VALUE, "marginHigh.p1.rate", Action.REVIEW_PROFIT);
+        var oldNarrative = new Insight(InsightKind.NARRATIVE, null, null,
+                "旧报告中牛肉毛利率为{{marginHigh.p1.rate}}。", List.of("marginHigh.p1.rate"));
+        try (var ignored = RequestLocaleContext.bind("it-IT")) {
+            var report = snapshot("12", List.of(newNarrative, rule, oldNarrative));
+            var text = codec.render(codec.decode(codec.encode(report)).orElseThrow(), true);
+            assertTrue(text.contains("Il margine lordo è del 55%."), text);
+            assertTrue(text.contains("Ricontrolla le scritture contabilizzate"), text);
+            assertTrue(text.contains("旧报告中牛肉毛利率为40%"), text);
+            assertFalse(codec.render(report, false).contains("Il margine lordo"));
+            byte[] pptx = new OperatingReportExporter().pptx(text, "Rapporto operativo");
+            try (var show = new org.apache.poi.xslf.usermodel.XMLSlideShow(new java.io.ByteArrayInputStream(pptx))) {
+                assertTrue(show.getSlides().stream().flatMap(slide -> slide.getShapes().stream())
+                        .filter(org.apache.poi.xslf.usermodel.XSLFTextShape.class::isInstance)
+                        .map(org.apache.poi.xslf.usermodel.XSLFTextShape.class::cast)
+                        .anyMatch(shape -> shape.getText().contains("Il margine lordo è del 55%.")));
+            }
+        }
     }
 
     @Test void narrativeIsHiddenForReadersWhoCannotSeePricesAndForMaskedProducts() {
