@@ -34,6 +34,9 @@ public class ToolRegistry {
      */
     private final Map<String, ToolExecutor> toolMap = new ConcurrentHashMap<>();
 
+    /** Named runtime resolution for dedicated tools, excluded from all discovery indexes. */
+    private final Map<String, ToolExecutor> gatewayOnlyTools = new ConcurrentHashMap<>();
+
     /** Governance index: ActionType -> toolNames */
     private final Map<ToolExecutor.ActionType, Set<String>> actionTypeIndex = new ConcurrentHashMap<>();
 
@@ -84,18 +87,19 @@ public class ToolRegistry {
                 continue;
             }
 
-            if (toolMap.containsKey(toolName)) {
+            ToolExecutor existing = getExecutor(toolName).orElse(null);
+            if (existing != null) {
                 log.error("❌ 工具名称冲突: {} (已存在: {}, 当前: {})",
                         toolName,
-                        toolMap.get(toolName).getClass().getSimpleName(),
+                        existing.getClass().getSimpleName(),
                         executor.getClass().getSimpleName());
                 continue;
             }
 
-            toolMap.put(toolName, executor);
-
-            // Build governance indexes
-            indexTool(toolName, executor);
+            if (!registerExecutor(toolName, executor)) {
+                log.info("注册专用网关工具: name={}, class={}", toolName, executor.getClass().getSimpleName());
+                continue;
+            }
 
             log.info("✅ 注册工具: name={}, class={}, action={}, risk={}",
                     toolName,
@@ -116,7 +120,7 @@ public class ToolRegistry {
      * @return Optional 包装的执行器
      */
     public Optional<ToolExecutor> getExecutor(String toolName) {
-        return Optional.ofNullable(toolMap.get(toolName));
+        return Optional.ofNullable(toolMap.getOrDefault(toolName, gatewayOnlyTools.get(toolName)));
     }
 
     /**
@@ -126,7 +130,7 @@ public class ToolRegistry {
      * @return true 表示存在且启用
      */
     public boolean hasExecutor(String toolName) {
-        return toolMap.containsKey(toolName);
+        return toolMap.containsKey(toolName) || gatewayOnlyTools.containsKey(toolName);
     }
 
     /**
@@ -352,18 +356,29 @@ public class ToolRegistry {
             return false;
         }
 
-        if (toolMap.containsKey(name)) {
+        if (hasExecutor(name)) {
             log.warn("⚠️  registerExternal: 工具名称已存在 — {}", name);
             return false;
         }
 
-        toolMap.put(name, executor);
-        indexTool(name, executor);
+        boolean discoverable = registerExecutor(name, executor);
         log.info("✅ 注册外部工具: name={}, class={}", name, executor.getClass().getSimpleName());
 
         // Gate-keeping: check similarity with existing tools
-        checkSimilarityForNewTool(name);
+        if (discoverable) {
+            checkSimilarityForNewTool(name);
+        }
 
+        return true;
+    }
+
+    private boolean registerExecutor(String name, ToolExecutor executor) {
+        if (executor.isGatewayOnly()) {
+            gatewayOnlyTools.put(name, executor);
+            return false;
+        }
+        toolMap.put(name, executor);
+        indexTool(name, executor);
         return true;
     }
 
@@ -375,6 +390,9 @@ public class ToolRegistry {
      */
     public boolean unregisterExternal(String name) {
         ToolExecutor removed = toolMap.remove(name);
+        if (removed == null) {
+            removed = gatewayOnlyTools.remove(name);
+        }
         if (removed != null) {
             log.info("🗑️  注销外部工具: name={}", name);
             return true;
@@ -593,6 +611,7 @@ public class ToolRegistry {
      */
     public void clear() {
         toolMap.clear();
+        gatewayOnlyTools.clear();
         actionTypeIndex.clear();
         riskLevelIndex.clear();
         domainTagIndex.clear();
