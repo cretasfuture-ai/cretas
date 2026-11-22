@@ -200,11 +200,11 @@ public class SmartBIServiceImpl implements SmartBIService {
     // ==================== 经营驾驶舱 ====================
 
     /** Shared thread pool for parallel dashboard queries (bounded to avoid connection pool exhaustion) */
-    private static final ExecutorService DASHBOARD_EXECUTOR = Executors.newFixedThreadPool(4);
+    private final ExecutorService dashboardExecutor = Executors.newFixedThreadPool(4);
 
     @PreDestroy
     public void shutdownExecutor() {
-        DASHBOARD_EXECUTOR.shutdown();
+        dashboardExecutor.shutdown();
     }
 
     @Override
@@ -252,7 +252,7 @@ public class SmartBIServiceImpl implements SmartBIService {
         // 并行获取各维度数据 (每个 service 方法有自己的 @Transactional)
         //
         // RBAC FIX (Jun 2026): RequestContextHolder is thread-local. The child
-        // threads spawned by DASHBOARD_EXECUTOR cannot see the caller's request
+        // threads spawned by dashboardExecutor cannot see the caller's request
         // context, so GoldFinanceClient.currentUserRole() returns null in those
         // threads → Python _apply_rbac_strip nulls all revenue → factory
         // dashboards show ¥0. Fix: capture the RequestAttributes on the request
@@ -270,7 +270,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                DASHBOARD_EXECUTOR);
+                dashboardExecutor);
         CompletableFuture<List<RankingItem>> deptRankingFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -280,7 +280,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                DASHBOARD_EXECUTOR);
+                dashboardExecutor);
         CompletableFuture<List<RankingItem>> regionRankingFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -290,7 +290,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                DASHBOARD_EXECUTOR);
+                dashboardExecutor);
         CompletableFuture<ChartConfig> deptTrendFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -300,7 +300,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                DASHBOARD_EXECUTOR);
+                dashboardExecutor);
 
         // 等待所有查询完成 (join+get wrapped in try-catch for serial fallback)
         DashboardResponse salesDashboard;

@@ -94,6 +94,7 @@ class SmartBiAnalysisVersionContractTest {
     private MockWebServer python;
     private PythonLLMClient model;
     private PythonSmartBIClient smartBiClient;
+    private SmartBIServiceImpl dashboardService;
     private MockMvc mvc;
     private JwtUtil jwt;
 
@@ -123,17 +124,14 @@ class SmartBiAnalysisVersionContractTest {
         var recommendations = mock(RecommendationService.class);
         var data = mock(SmartBiSalesDataRepository.class);
         when(data.countByFactoryIdAndDateRange(anyString(), any(), any())).thenReturn(1L);
-        var service = new SmartBIServiceImpl(sales, department, region, finance, mock(SmartBIIntentService.class),
-                mock(SmartBIPromptService.class), recommendations, mock(SmartBiAnalysisCacheRepository.class),
-                mock(SmartBiUsageRecordRepository.class), mock(SmartBiBillingConfigRepository.class),
-                mock(SmartBiQueryHistoryRepository.class), data, mapper);
-        ReflectionTestUtils.setField(service, "agentInsightsClient", agent);
-        ReflectionTestUtils.setField(service, "pythonLLMClient", model);
-        ReflectionTestUtils.setField(service, "versionedAiResultCache", cache);
-        ReflectionTestUtils.setField(service, "llmInsightEnabled", true);
+        dashboardService = newDashboardService(sales, department, region, finance, recommendations, data);
+        ReflectionTestUtils.setField(dashboardService, "agentInsightsClient", agent);
+        ReflectionTestUtils.setField(dashboardService, "pythonLLMClient", model);
+        ReflectionTestUtils.setField(dashboardService, "versionedAiResultCache", cache);
+        ReflectionTestUtils.setField(dashboardService, "llmInsightEnabled", true);
         var controller = new SmartBIDashboardController(sales, department, region, finance,
                 mock(InventoryHealthAnalysisService.class), mock(ProcurementAnalysisService.class),
-                recommendations, service, null, null);
+                recommendations, dashboardService, null, null);
         ReflectionTestUtils.setField(controller, "agentInsightsClient", agent);
 
         jwt = new JwtUtil();
@@ -150,8 +148,18 @@ class SmartBiAnalysisVersionContractTest {
                 .addInterceptors(auth).build();
     }
 
+    private SmartBIServiceImpl newDashboardService(
+            SalesAnalysisService sales, DepartmentAnalysisService department, RegionAnalysisService region,
+            FinanceAnalysisService finance, RecommendationService recommendations, SmartBiSalesDataRepository data) {
+        return new SmartBIServiceImpl(sales, department, region, finance, mock(SmartBIIntentService.class),
+                mock(SmartBIPromptService.class), recommendations, mock(SmartBiAnalysisCacheRepository.class),
+                mock(SmartBiUsageRecordRepository.class), mock(SmartBiBillingConfigRepository.class),
+                mock(SmartBiQueryHistoryRepository.class), data, mapper);
+    }
+
     @AfterEach
     void stopServer() throws Exception {
+        if (dashboardService != null) dashboardService.shutdownExecutor();
         if (python != null) python.shutdown();
     }
 
@@ -263,6 +271,16 @@ class SmartBiAnalysisVersionContractTest {
         dashboard(OTHER_FACTORY, "viewer", "核对订单");
         assertThat(python.getRequestCount()).isEqualTo(3);
         assertThat(store).hasSize(3);
+    }
+
+    @Test
+    void closingAnotherDashboardServiceKeepsThisInstancesInsightsAvailable() throws Exception {
+        var closedService = newDashboardService(null, null, null, null, null, null);
+        closedService.shutdownExecutor();
+
+        enqueueModel(INSIGHTS, "stop");
+        dashboard(FACTORY, "viewer", "核对订单");
+        assertThat(python.getRequestCount()).isEqualTo(1);
     }
 
     @Test
