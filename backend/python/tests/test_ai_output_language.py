@@ -170,7 +170,7 @@ async def test_foreign_currency_does_not_bypass_price_visibility(entry, monkeypa
 
     client, _, _, _ = entry
     monkeypatch.setattr(llm_router, "call_chain", AsyncMock(return_value={
-        "choices": [{"message": {"content": json.dumps({"finding": text})}}]
+        "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"finding": text})}}]
     }))
     fixture = payload(factory_id=FACTORY, series_values=[730, 270], series_labels=["P1", "P2"])
     visible = await client.post(PATH, json=fixture, headers={**headers(FACTORY), "Accept-Language": locale})
@@ -178,6 +178,26 @@ async def test_foreign_currency_does_not_bypass_price_visibility(entry, monkeypa
     hidden = await client.post(PATH, json=fixture,
                                headers={**headers(FACTORY, role="warehouse_worker"), "Accept-Language": locale})
     assert hidden.json()["data"] is None and hidden.json()["code"] == "RESULT_UNAVAILABLE"
+
+
+async def test_italian_chart_retries_incomplete_provider_output_before_caching(entry, monkeypatch):
+    from common import llm_router
+
+    client, _, _, _ = entry
+    model = AsyncMock(side_effect=[
+        {"choices": [{"finish_reason": reason, "message": {"content": json.dumps({"finding": ANSWERS["it-IT"][4]})}}]}
+        for reason in ("length", "stop")
+    ])
+    monkeypatch.setattr(llm_router, "call_chain", model)
+    fixture = payload(factory_id=FACTORY, series_values=[730, 270], series_labels=["BCP2026100003", "BCP2026100004"])
+    auth = {**headers(FACTORY), "Accept-Language": "it-IT"}
+    partial = (await client.post(PATH, json=fixture, headers=auth)).json()["data"]
+    assert partial["source"] == "rules" and not partial.get("cacheToken")
+    complete = (await client.post(PATH, json=fixture, headers=auth)).json()["data"]
+    assert complete["source"] == "llm" and not complete["cacheHit"] and complete["cacheToken"]
+    cached = (await client.post(PATH, json=fixture, headers=auth)).json()["data"]
+    assert cached["cacheHit"] and cached["finding"] == complete["finding"]
+    assert model.await_count == 2
 
 
 async def test_wrong_language_chat_is_neither_emitted_nor_cached(entry, monkeypatch):
