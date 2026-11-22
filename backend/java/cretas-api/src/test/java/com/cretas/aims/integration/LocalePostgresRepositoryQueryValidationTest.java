@@ -1,7 +1,11 @@
 package com.cretas.aims.integration;
 
+import com.cretas.aims.ai.capability.FactoryCapabilityPackRoutingPolicy;
+import com.cretas.aims.ai.client.PythonLLMClient;
+import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.audit.PlatformDataAccessLogInterceptor;
 import com.cretas.aims.client.AgentInsightsClient;
+import com.cretas.aims.client.GoldFinanceClient;
 import com.cretas.aims.config.DemoReadOnlyInterceptor;
 import com.cretas.aims.config.JwtAuthInterceptor;
 import com.cretas.aims.config.ModuleEnabledInterceptor;
@@ -9,9 +13,15 @@ import com.cretas.aims.config.PermissionInterceptor;
 import com.cretas.aims.config.RequireRoleInterceptor;
 import com.cretas.aims.config.WebMvcConfig;
 import com.cretas.aims.config.smartbi.PythonSmartBIConfig;
+import com.cretas.aims.controller.AIIntentConfigController;
 import com.cretas.aims.controller.FactorySettingsController;
 import com.cretas.aims.controller.SmartBIDashboardController;
 import com.cretas.aims.controller.UserController;
+import com.cretas.aims.dto.ai.IntentExecuteRequest;
+import com.cretas.aims.dto.ai.IntentExecuteResponse;
+import com.cretas.aims.dto.intent.MultiIntentResult;
+import com.cretas.aims.dto.intent.MultiIntentResult.ExecutionStrategy;
+import com.cretas.aims.dto.intent.MultiIntentResult.SingleIntentMatch;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.FactorySettings;
 import com.cretas.aims.entity.User;
@@ -25,20 +35,39 @@ import com.cretas.aims.repository.FactorySettingsRepository;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.security.DataScopeRouteInterceptor;
 import com.cretas.aims.security.ProcessSecretGuardInterceptor;
+import com.cretas.aims.service.AIIntentService;
+import com.cretas.aims.service.ConversationMemoryService;
 import com.cretas.aims.service.FactoryAIService;
+import com.cretas.aims.service.KeywordEffectivenessService;
 import com.cretas.aims.service.MobileService;
+import com.cretas.aims.service.ParameterExtractionLearningService;
 import com.cretas.aims.service.PermissionService;
+import com.cretas.aims.service.consent.LlmEgressGuard;
+import com.cretas.aims.service.execution.BusinessTypeGate;
+import com.cretas.aims.service.execution.IntentExecutionOrchestrator;
+import com.cretas.aims.service.execution.MultiIntentExecutionService;
+import com.cretas.aims.service.execution.SseStreamingService;
 import com.cretas.aims.service.impl.FactorySettingsServiceImpl;
+import com.cretas.aims.service.impl.IntentConfigRollbackService;
+import com.cretas.aims.service.impl.IntentExecutorServiceImpl;
 import com.cretas.aims.service.impl.UserServiceImpl;
+import com.cretas.aims.service.intent.FrontlineAiWriteGrantService;
+import com.cretas.aims.service.intent.IntentConfigManagementService;
+import com.cretas.aims.service.intent.IntentConfigWriteGuard;
 import com.cretas.aims.service.mobile.WebLoginSessionService;
 import com.cretas.aims.service.processsecret.ProcessSecretAccessService;
+import com.cretas.aims.service.smartbi.GoldDashboardBuilder;
+import com.cretas.aims.service.smartbi.MetricCalculatorService;
+import com.cretas.aims.service.smartbi.impl.FinanceAnalysisServiceImpl;
 import com.cretas.aims.repository.inventory.PurchaseOrderRepository;
 import com.cretas.aims.utils.ExcelUtil;
 import com.cretas.aims.utils.JwtUtil;
 import com.cretas.aims.service.TokenBlacklistService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import okhttp3.OkHttpClient;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -54,6 +83,7 @@ import org.springframework.boot.autoconfigure.security.servlet.UserDetailsServic
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
@@ -74,10 +104,17 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
 /** Embedded Tomcat over TCP, production MVC/auth/settings/SSE wiring and isolated PostgreSQL. */
@@ -89,6 +126,9 @@ import static org.mockito.Mockito.when;
         "spring.jpa.database-platform=org.hibernate.dialect.PostgreSQLDialect",
         "spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.PostgreSQLDialect",
         "spring.datasource.hikari.data-source-properties.stringtype=unspecified",
+        "smartbi.gold.shadow-read.enabled=true",
+        "smartbi.gold.read-primary.enabled=false",
+        "cretas.ai.multi-intent.enabled=true",
         "spring.sql.init.mode=never",
         "management.endpoint.health.validate-group-membership=false"
 })
@@ -99,7 +139,13 @@ class LocalePostgresRepositoryQueryValidationTest {
     private static final String WEIMEI = "FOOD_0000_001";
     private static final String OTHER = "QA-LOCALE-OTHER";
     private static final String SCHEMA = "locale_contract_" + UUID.randomUUID().toString().replace("-", "");
+    private static final String LLM_PATH = "/api/llm/chat";
+    private static final String GOLD_PATH = "/api/smartbi/gold/finance-summary";
+    private static final BlockingQueue<UpstreamRequest> llmRequests = new LinkedBlockingQueue<>();
+    private static final BlockingQueue<UpstreamRequest> goldRequests = new LinkedBlockingQueue<>();
     private static HttpServer upstream;
+
+    private record UpstreamRequest(String method, URI uri, String language) {}
 
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration(exclude = {SecurityAutoConfiguration.class,
@@ -110,8 +156,30 @@ class LocalePostgresRepositoryQueryValidationTest {
             DemoReadOnlyInterceptor.class, RequireRoleInterceptor.class, GlobalExceptionHandler.class,
             RequestLocaleInterceptor.class, FactoryLocaleResolver.class, UserMapper.class, UserServiceImpl.class,
             FactorySettingsServiceImpl.class, FactorySettingsController.class, UserController.class,
-            SmartBIDashboardController.class, PythonSmartBIConfig.class, AgentInsightsClient.class})
+            SmartBIDashboardController.class, PythonSmartBIConfig.class, AgentInsightsClient.class,
+            FinanceAnalysisServiceImpl.class, AIIntentConfigController.class, IntentExecutorServiceImpl.class,
+            MultiIntentExecutionService.class, PythonLLMClient.class})
     static class Runtime {
+        @Bean
+        SseStreamingService sseStreamingService(AIIntentService intents, ObjectMapper mapper) {
+            // The multi-intent endpoint uses this service's real worker pool, without its streaming pipeline.
+            return new SseStreamingService(intents, null, null, null, mapper, null, null, null, null, null);
+        }
+
+        @Bean
+        GoldFinanceClient goldFinanceClient(PythonSmartBIConfig config) {
+            return new GoldFinanceClient(config);
+        }
+
+        @Bean
+        OkHttpClient aiServiceHttpClient() {
+            return new OkHttpClient();
+        }
+
+        @Bean
+        String pythonAiInternalSecret() {
+            return UUID.randomUUID().toString();
+        }
     }
 
     @MockBean TokenBlacklistService blacklist;
@@ -129,13 +197,27 @@ class LocalePostgresRepositoryQueryValidationTest {
     @MockBean com.cretas.aims.service.smartbi.SalesAnalysisService salesAnalysis;
     @MockBean com.cretas.aims.service.smartbi.DepartmentAnalysisService departmentAnalysis;
     @MockBean com.cretas.aims.service.smartbi.RegionAnalysisService regionAnalysis;
-    @MockBean com.cretas.aims.service.smartbi.FinanceAnalysisService financeAnalysis;
+    @MockBean MetricCalculatorService metricCalculator;
+    @MockBean GoldDashboardBuilder goldDashboard;
     @MockBean com.cretas.aims.service.smartbi.InventoryHealthAnalysisService inventoryAnalysis;
     @MockBean com.cretas.aims.service.smartbi.ProcurementAnalysisService procurementAnalysis;
     @MockBean com.cretas.aims.service.smartbi.RecommendationService recommendations;
     @MockBean com.cretas.aims.service.smartbi.SmartBIService smartBIService;
     @MockBean com.cretas.aims.service.smartbi.chart.AdaptiveChartGenerator chartGenerator;
     @MockBean com.cretas.aims.service.smartbi.DynamicAnalysisService dynamicAnalysis;
+    @MockBean AIIntentService intentRecognition;
+    @MockBean IntentExecutionOrchestrator childIntents;
+    @MockBean IntentConfigManagementService intentConfigs;
+    @MockBean IntentConfigWriteGuard intentConfigWriteGuard;
+    @MockBean KeywordEffectivenessService keywordEffectiveness;
+    @MockBean IntentConfigRollbackService rollbackService;
+    @MockBean ParameterExtractionLearningService parameterLearning;
+    @MockBean ConversationMemoryService conversationMemory;
+    @MockBean LlmEgressGuard egress;
+    @MockBean BusinessTypeGate businessType;
+    @MockBean FactoryCapabilityPackRoutingPolicy capabilityPack;
+    @MockBean WriteGuardService writeGuard;
+    @MockBean FrontlineAiWriteGrantService frontlineGrants;
 
     @Autowired FactoryRepository factories;
     @Autowired FactorySettingsRepository settings;
@@ -145,6 +227,7 @@ class LocalePostgresRepositoryQueryValidationTest {
     @Autowired ObjectMapper json;
     @Autowired JwtUtil jwt;
     @Autowired AgentInsightsClient insights;
+    @Autowired PythonLLMClient llm;
     @LocalServerPort int port;
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
@@ -166,6 +249,14 @@ class LocalePostgresRepositoryQueryValidationTest {
         registry.add("spring.jpa.properties.hibernate.default_schema", () -> SCHEMA);
         registry.add("cretas.jwt.secret", () -> UUID.randomUUID().toString());
         upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        upstream.createContext(LLM_PATH, exchange -> replyJson(exchange, llmRequests,
+                """
+                {"choices":[{"message":{"role":"assistant","content":"fixture summary"}}]}
+                """));
+        upstream.createContext(GOLD_PATH, exchange -> replyJson(exchange, goldRequests,
+                """
+                {"total_revenue":777777,"bill_count":5,"store_count":1}
+                """));
         upstream.createContext("/", exchange -> {
             String observed = exchange.getRequestHeaders().getFirst("Accept-Language");
             byte[] sse = ("data: received=" + observed + "\n\n").getBytes(StandardCharsets.UTF_8);
@@ -177,6 +268,19 @@ class LocalePostgresRepositoryQueryValidationTest {
         });
         upstream.start();
         registry.add("python-smartbi.url", () -> "http://127.0.0.1:" + upstream.getAddress().getPort());
+    }
+
+    private static void replyJson(HttpExchange exchange, BlockingQueue<UpstreamRequest> requests, String body)
+            throws IOException {
+        try (exchange) {
+            exchange.getRequestBody().readAllBytes();
+            requests.add(new UpstreamRequest(exchange.getRequestMethod(), exchange.getRequestURI(),
+                    exchange.getRequestHeaders().getFirst("Accept-Language")));
+            byte[] response = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, response.length);
+            exchange.getResponseBody().write(response);
+        }
     }
 
     @AfterAll
@@ -296,6 +400,98 @@ class LocalePostgresRepositoryQueryValidationTest {
         var personal = request("GET", route, actor, null, null);
         assertLanguage(personal, "en-US");
         assertThat(personal.body()).contains("received=en-US");
+    }
+
+    @Test
+    void parallelMultiIntentForwardsItalianToPython() throws Exception {
+        verifyMultiIntentLocale(ExecutionStrategy.PARALLEL);
+    }
+
+    @Test
+    void sequentialMultiIntentForwardsItalianToPython() throws Exception {
+        verifyMultiIntentLocale(ExecutionStrategy.SEQUENTIAL);
+    }
+
+    private void verifyMultiIntentLocale(ExecutionStrategy strategy) throws Exception {
+        String input = "Summarize production efficiency and show the factory display language";
+        String pythonIntent = "REPORT_EFFICIENCY";
+        String sqlIntent = "QUERY";
+        when(intentConfigs.resolveBusinessDomain(WEIMEI)).thenReturn("FACTORY");
+        when(intentRecognition.recognizeMultiIntent(input, WEIMEI)).thenReturn(MultiIntentResult.builder()
+                .isMultiIntent(true)
+                .executionStrategy(strategy)
+                .overallConfidence(0.99)
+                .intents(List.of(readIntent(pythonIntent, 0), readIntent(sqlIntent, 1)))
+                .build());
+
+        // Keep recognition and the child handlers deterministic. The first child
+        // uses the real Python transport, and the second reads the isolated database.
+        CountDownLatch started = new CountDownLatch(2);
+        BlockingQueue<Thread> workers = new LinkedBlockingQueue<>();
+        when(childIntents.executeWithExplicitIntent(eq(WEIMEI), any(IntentExecuteRequest.class), any(),
+                eq("factory_super_admin"))).thenAnswer(invocation -> {
+            IntentExecuteRequest child = invocation.getArgument(1);
+            workers.add(Thread.currentThread());
+            started.countDown();
+            if (strategy == ExecutionStrategy.PARALLEL && !started.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Both child intents must start concurrently");
+            }
+            String code = child.getIntentCode();
+            String value = switch (code) {
+                case "REPORT_EFFICIENCY" -> llm.chatLowTemp("Summarize the read-only fixture", input);
+                case "QUERY" -> settings.findByFactoryId(WEIMEI).orElseThrow().getLanguage();
+                default -> throw new IllegalStateException("Unexpected fixture intent: " + code);
+            };
+            return IntentExecuteResponse.builder().intentRecognized(true).intentCode(code).status("SUCCESS")
+                    .resultData(Map.of("value", value)).build();
+        });
+
+        String route = "/api/mobile/" + WEIMEI + "/ai-intents/execute/multi";
+        var response = request("POST", route, token(WEIMEI, "en-US", "factory_super_admin"), "it-IT",
+                json.writeValueAsString(Map.of("userInput", input)));
+        assertLanguage(response, "it-IT");
+        JsonNode execution = data(response);
+        assertThat(execution.path("status").asText()).as(response.body()).isEqualTo("COMPLETED");
+        assertThat(execution.path("metadata").path("executionStrategy").asText()).isEqualTo(strategy.name());
+        JsonNode results = execution.path("resultData").path("intentResults");
+        assertThat(results.size()).isEqualTo(2);
+        assertThat(results.get(0).path("data").path("value").asText()).isEqualTo("fixture summary");
+        assertThat(results.get(1).path("data").path("value").asText())
+                .isEqualTo(settings.findByFactoryId(WEIMEI).orElseThrow().getLanguage());
+        assertThat(workers).hasSize(2);
+        String threadPrefix = strategy == ExecutionStrategy.PARALLEL ? "intent-sse" : "http-nio-";
+        assertThat(workers).allSatisfy(worker -> assertThat(worker.getName()).startsWith(threadPrefix));
+        assertThat(upstreamRequest(llmRequests, "POST", LLM_PATH).language())
+                .as("%s Python outbound Accept-Language", strategy).isEqualTo("it-IT");
+        assertThat(llmRequests).isEmpty();
+    }
+
+    private static SingleIntentMatch readIntent(String code, int order) {
+        return SingleIntentMatch.builder().intentCode(code).intentName(code).confidence(0.99)
+                .executionOrder(order).build();
+    }
+
+    @Test
+    void dashboardGoldShadowReadForwardsEnglishToPython() throws Exception {
+        String route = "/api/mobile/" + WEIMEI + "/smart-bi/dashboard?period=month";
+        var response = request("GET", route, token(WEIMEI, "it-IT", "factory_super_admin"), "en-US", null);
+        assertLanguage(response, "en-US");
+        assertThat(data(response).path("finance").path("charts").size()).as(response.body()).isPositive();
+        assertThat(response.body()).doesNotContain("777777");
+
+        UpstreamRequest upstreamRequest = upstreamRequest(goldRequests, "GET", GOLD_PATH);
+        assertThat(upstreamRequest.uri().getQuery()).contains("factory_id=" + WEIMEI);
+        assertThat(upstreamRequest.language()).as("Gold shadow outbound Accept-Language").isEqualTo("en-US");
+        assertThat(goldRequests).isEmpty();
+    }
+
+    private static UpstreamRequest upstreamRequest(BlockingQueue<UpstreamRequest> requests, String method, String path)
+            throws InterruptedException {
+        UpstreamRequest received = requests.poll(5, TimeUnit.SECONDS);
+        assertThat(received).as("Python request to %s", path).isNotNull();
+        assertThat(received.method()).isEqualTo(method);
+        assertThat(received.uri().getPath()).isEqualTo(path);
+        return received;
     }
 
     private static Factory newFactory(String id) {
