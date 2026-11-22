@@ -1,5 +1,6 @@
 package com.cretas.aims.client;
 
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.config.smartbi.PythonSmartBIConfig;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.security.PriceSensitive;
@@ -56,6 +57,7 @@ public class AgentInsightsClient {
         this.http = new OkHttpClient.Builder()
                 .followRedirects(false)
                 .followSslRedirects(false)
+                .addInterceptor(RequestLocaleContext::forwardToPython)
                 .connectTimeout(config.getConnectTimeout(), TimeUnit.MILLISECONDS)
                 // LLM latency: budget 90s for upstream Aliyun/Zhipu cold calls.
                 .readTimeout(90_000, TimeUnit.MILLISECONDS)
