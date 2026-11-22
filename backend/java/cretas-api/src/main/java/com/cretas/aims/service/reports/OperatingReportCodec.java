@@ -183,7 +183,8 @@ public class OperatingReportCodec {
             text.append("## ").append(label(section.title())).append("\n")
                     .append(label(section.basis())).append("\n\n");
             for (OperatingReportSnapshot.Metric metric : section.metrics()) {
-                text.append("- ").append(label(metric.label())).append("：");
+                text.append("- ").append(label(OperatingReportOutputText.metricLabel(metric.label(), language)))
+                        .append(choose(language, "：", ": ", ": "));
                 if (metric.value() == null && PROCESS_SECRET_MASK.equals(metric.missingReason())) text.append(PROCESS_SECRET_MASK);
                 else if (metric.value() == null && CO_PRODUCT_MASK.equals(metric.missingReason())) text.append(CO_PRODUCT_MASK);
                 else if (metric.value() == null) text.append("数据缺失（").append(label(metric.missingReason())).append("）");
@@ -241,7 +242,9 @@ public class OperatingReportCodec {
                 default -> "本期未生成可展示的业务结论；数字见上方各项数据。\n";
             });
             appendFollowUp(text, snapshot, metrics);
-        } else text.append("财务段落与 AI 财务解读已按价格权限裁剪。\n");
+        } else text.append(choose(language, "财务段落与 AI 财务解读已按价格权限裁剪。\n",
+                "Financial figures and analysis are hidden because you lack price access.\n",
+                "I dati e l'analisi finanziaria sono nascosti perché non hai accesso ai prezzi.\n"));
         return text.toString();
     }
 
@@ -278,14 +281,15 @@ public class OperatingReportCodec {
 
     /** 跟进分析: 由已校验的解读动作汇总, 每条说清跟进什么; 没有可跟进项就如实写明。 */
     private void appendFollowUp(StringBuilder text, OperatingReportSnapshot snapshot, Map<String, OperatingReportSnapshot.Metric> metrics) {
+        String language = RequestLocaleContext.currentLanguage();
         java.util.LinkedHashSet<String> items = new java.util.LinkedHashSet<>();
         if (snapshot.insights() != null) for (var insight : snapshot.insights()) {
             if (insight.kind() == OperatingReportSnapshot.InsightKind.NARRATIVE || insight.action() == null) continue;
             var metric = metrics.get(insight.metricId());
-            items.add((metric == null ? "" : label(metric.label()) + "：") + actionText(insight.action()));
+            items.add((metric == null ? "" : label(OperatingReportOutputText.metricLabel(metric.label(), language))
+                    + choose(language, "：", ": ", ": ")) + actionText(insight.action()));
         }
         items.addAll(signalGaps(metrics));
-        String language = RequestLocaleContext.currentLanguage();
         text.append(switch (language) {
             case "en-US" -> "\n## Follow-up checks\n";
             case "it-IT" -> "\n## Controlli da seguire\n";
@@ -369,7 +373,7 @@ public class OperatingReportCodec {
         for (var m : metrics.values()) {
             if (m.id() != null && (m.id().startsWith("marginLow.") || m.id().startsWith("marginHigh.")) && m.id().endsWith(".rate")
                     && m.value() != null && m.value().signum() < 0)
-                negative.add(m.label() + " " + display(m.value(), "%") + "%");
+                negative.add(OperatingReportOutputText.metricLabel(m.label(), language) + " " + display(m.value(), "%") + "%");
         }
         if (!negative.isEmpty()) out.add(choose(language, "产品毛利率为负：", "Products with a negative gross margin: ",
                 "Prodotti con margine lordo negativo: ") + String.join(choose(language, "、", ", ", ", "), negative)

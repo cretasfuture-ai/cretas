@@ -161,6 +161,46 @@ async def test_chart_feedback_cannot_invalidate_a_different_language(entry):
     assert len(calls) == 4
 
 
+@pytest.mark.parametrize(("locale", "text"), [
+    ("en-US", "P1 makes up 73.0% of the total. P1 is valued at 730 pounds."),
+    ("it-IT", "La quota di P1 è del 73,0%. P1 vale 730 dollari."),
+])
+async def test_foreign_currency_does_not_bypass_price_visibility(entry, monkeypatch, locale, text):
+    from common import llm_router
+
+    client, _, _, _ = entry
+    monkeypatch.setattr(llm_router, "call_chain", AsyncMock(return_value={
+        "choices": [{"message": {"content": json.dumps({"finding": text})}}]
+    }))
+    fixture = payload(factory_id=FACTORY, series_values=[730, 270], series_labels=["P1", "P2"])
+    visible = await client.post(PATH, json=fixture, headers={**headers(FACTORY), "Accept-Language": locale})
+    assert visible.json()["data"]["source"] == "llm"
+    hidden = await client.post(PATH, json=fixture,
+                               headers={**headers(FACTORY, role="warehouse_worker"), "Accept-Language": locale})
+    assert hidden.json()["data"] is None and hidden.json()["code"] == "RESULT_UNAVAILABLE"
+
+
+async def test_wrong_language_chat_is_neither_emitted_nor_cached(entry, monkeypatch):
+    client, calls, _, _ = entry
+
+    async def wrong_stream(self, *args, completion, **kwargs):
+        calls.append("invalid")
+        yield "这批投入了6300公斤。"
+        completion.completed = True
+
+    monkeypatch.setattr(chat.InsightGenerator, "_call_llm_stream_text", wrong_stream)
+    auth = {**headers(FACTORY), "Accept-Language": "it-IT"}
+    for _ in range(2):
+        result = await client.post("/api/chat/general-analysis-stream", headers=auth, json={
+            "message": "这批投入多少？已知投入6300公斤。", "allow_tenant_data_fallback": False,
+        })
+        events = _events(result)
+        assert "error" in events and "chunk" not in events and "done" not in events
+        assert "6300" not in result.text
+    assert calls == ["invalid", "invalid"]
+    chat._capture_qa_distillation.assert_not_awaited()
+
+
 @pytest.mark.parametrize(("locale", "valid", "invented", "wrong_terminology"), [
     ("en-US", "On 2026-11-17 the share of BCP2026100003 was 73.0%.", "The total was 991,234 kg.",
      "The share was 73.0%. Check the ordine di lavoro."),

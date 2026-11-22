@@ -1,5 +1,7 @@
 package com.cretas.aims.service.reports;
 
+import com.cretas.aims.i18n.AiOutputLanguage;
+
 import java.util.Map;
 
 final class OperatingReportOutputText {
@@ -44,11 +46,18 @@ final class OperatingReportOutputText {
             new Text("请结合以上查询值复核。", "Check the records behind the figures shown above.",
                     "Controlla le registrazioni alla base dei valori mostrati sopra.")
     );
+    private static final Map<String, Text> METRIC_LABELS = Map.of(
+            "毛利率", new Text("毛利率", "gross margin percentage", "margine lordo percentuale"),
+            "订单数", new Text("订单数", "order count", "numero di ordini"),
+            "应收账款", new Text("应收账款", "accounts receivable", "crediti verso clienti"),
+            "销售额", new Text("销售额", "sales", "vendite"),
+            "产品成本", new Text("产品成本", "product costs", "costi dei prodotti")
+    );
 
     private OperatingReportOutputText() { }
 
     static String choose(String language, String chinese, String english, String italian) {
-        return new Text(chinese, english, italian).forLanguage(language);
+        return AiOutputLanguage.choose(language, chinese, english, italian);
     }
 
     static String action(OperatingReportSnapshot.Action action, String language) {
@@ -57,5 +66,15 @@ final class OperatingReportOutputText {
 
     static String reason(OperatingReportSnapshot.InsightKind kind, String language) {
         return REASONS.get(kind).forLanguage(language);
+    }
+
+    static String metricLabel(String label, String language) {
+        if (!AiOutputLanguage.foreign(language) || label == null) return label;
+        for (var term : METRIC_LABELS.entrySet()) {
+            if (label.endsWith(term.getKey())) {
+                return label.substring(0, label.length() - term.getKey().length()) + term.getValue().forLanguage(language);
+            }
+        }
+        return label;
     }
 }

@@ -63,8 +63,10 @@ class OperatingReportFreeNarrativeExportContractTest {
             var text = codec.render(codec.decode(codec.encode(report)).orElseThrow(), true);
             assertTrue(text.contains("Il margine lordo è del 55%."), text);
             assertTrue(text.contains("Ricontrolla le scritture contabilizzate"), text);
+            assertTrue(text.contains("酱卤牛肉 margine lordo percentuale: Controlla le registrazioni"), text);
             assertTrue(text.contains("旧报告中牛肉毛利率为40%"), text);
             assertFalse(codec.render(report, false).contains("Il margine lordo"));
+            assertTrue(codec.render(report, false).contains("non hai accesso ai prezzi"));
             byte[] pptx = new OperatingReportExporter().pptx(text, "Rapporto operativo");
             try (var show = new org.apache.poi.xslf.usermodel.XMLSlideShow(new java.io.ByteArrayInputStream(pptx))) {
                 assertTrue(show.getSlides().stream().flatMap(slide -> slide.getShapes().stream())
@@ -72,6 +74,23 @@ class OperatingReportFreeNarrativeExportContractTest {
                         .map(org.apache.poi.xslf.usermodel.XSLFTextShape.class::cast)
                         .anyMatch(shape -> shape.getText().contains("Il margine lordo è del 55%.")));
             }
+        }
+    }
+
+    @Test void localizedFollowUpSignalsKeepVerifiedFigures() {
+        var metrics = new java.util.LinkedHashMap<String, Metric>();
+        metrics.put("aging.days1_30", new Metric("aging.days1_30", "逾期", new BigDecimal("120"), "元", null, null, "q"));
+        metrics.put("margin.cost", new Metric("margin.cost", "产品成本", BigDecimal.TEN, "元", null, new BigDecimal("0.8"), "q"));
+        metrics.put("sales.unassigned", new Metric("sales.unassigned", "未分配订单", BigDecimal.ONE, "单", null, null, "q"));
+        metrics.put("province.noAddress", new Metric("province.noAddress", "无地址", BigDecimal.TEN, "元", null, null, "q"));
+        metrics.put("marginLow.p1.rate", new Metric("marginLow.p1.rate", "P1 毛利率", new BigDecimal("-5"), "%", null, null, "q"));
+        try (var ignored = RequestLocaleContext.bind("it-IT")) {
+            var gaps = OperatingReportCodec.signalGaps(metrics);
+            assertEquals(5, gaps.size());
+            assertTrue(gaps.get(0).contains("120.00 CNY"));
+            assertTrue(gaps.get(1).contains("80%"));
+            assertTrue(gaps.get(4).contains("P1 margine lordo percentuale -5%"));
+            assertFalse(String.join(" ", gaps).matches(".*\\p{IsHan}.*"));
         }
     }
 
