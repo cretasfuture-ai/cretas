@@ -150,13 +150,14 @@ it('下拉菜单保留分组、禁用、命令原始值及显示事件', () => {
   const wrapper = mountCompat(compat.CompatDropdown, { props: { trigger: 'click' }, slots: {
     default: '菜单', dropdown: () => h(compat.CompatDropdownMenu, {}, () => [
       h(compat.CompatDropdownItem, { command: payload }, () => '订单'),
-      h(compat.CompatDropdownItem, { divided: true, disabled: true }, () => '禁用'),
+      h(compat.CompatDropdownItem, { divided: true, disabled: true, title: '无成品批次' }, () => '禁用'),
     ]),
   } });
   const nuxt = wrapper.getComponent(globals.stubs.UDropdownMenu);
   const items = nuxt.props('items');
   expect(items).toHaveLength(2);
   expect(items[1][0].disabled).toBe(true);
+  expect(wrapper.get('[title="无成品批次"]').text()).toBe('禁用');
   items[0][0].onSelect();
   nuxt.vm.$emit('update:open', true);
   expect(wrapper.emitted('command')).toEqual([[payload]]);

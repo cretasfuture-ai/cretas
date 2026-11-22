@@ -19,7 +19,12 @@ const password = env.TEST_F006_ADMIN_PASS;
 if (!username?.includes('lsmdemo') || !password) throw new Error('缺少演示厂登录配置');
 const directory = resolve(output);
 await mkdir(directory, { recursive: true });
-const pilot = JSON.parse(await readFile(new URL('./pilot.json', import.meta.url), 'utf8'));
+const allPilot = JSON.parse(await readFile(new URL('./pilot.json', import.meta.url), 'utf8'));
+const routeFilter = process.env.PROTO_NUXT_VISUAL_ROUTES?.split(',').map(route => route.trim()).filter(Boolean) ?? [];
+if (new Set(routeFilter).size !== routeFilter.length || routeFilter.some(route => !allPilot.some(row => row.route === route))) {
+  throw new Error('选择的路由必须是试点清单里的不同路由');
+}
+const pilot = routeFilter.length ? allPilot.filter(row => routeFilter.includes(row.route)) : allPilot;
 const viewport = { width: 1440, height: 1000 };
 const tolerance = 24;
 const threshold = 0.12;
@@ -93,7 +98,7 @@ async function login(page, origin, lane) {
 
 async function screenshot(page, name) {
   return page.screenshot({ path: resolve(directory, `${name}.png`), animations: 'disabled', caret: 'hide',
-    mask: [page.locator('input[type=password]')], timeout: 12000 });
+    mask: [page.locator('input[type=password]')], timeout: 30000 });
 }
 
 async function compare(page, left, right) {
@@ -116,12 +121,14 @@ async function compare(page, left, right) {
   }, { a: left.toString('base64'), b: right.toString('base64'), tolerance });
 }
 
-async function capture(page, origin, row, lane, index) {
+async function capture(page, origin, row, lane, index, state) {
+  state.stage = 'goto';
   const initial = seen[index].length;
   const name = row.route.split('/').filter(Boolean).join('-');
   const navigation = await page.goto(new URL(row.route, origin).href, { waitUntil: 'domcontentloaded', timeout: 45000 });
   const main = page.locator('main.app-content');
-  await main.waitFor({ timeout: 20000 });
+  state.stage = 'page-content';
+  await main.waitFor({ timeout: 30000 });
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   await page.waitForLoadState('networkidle', { timeout: 9000 }).catch(() => {});
   const path = new URL(page.url()).pathname;
@@ -129,7 +136,9 @@ async function capture(page, origin, row, lane, index) {
   const accessDenied = await main.getByText(/无权访问|权限不足|没有访问权限/).first().isVisible();
   const emptyHint = await main.getByText(/暂无数据|没有数据|无符合条件|暂无记录/).first().isVisible();
   const file = `${name}-${lane}`;
+  state.stage = 'screenshot';
   const image = await screenshot(page, file);
+  state.stage = 'interaction';
   const details = { path, http: navigation?.status(), expectedRoute: path === row.route, tableRows, accessDenied, emptyHint, file: `${file}.png`, interaction: '未配置' };
   const interaction = row.interaction && main.getByRole('button', { name: row.interaction, exact: true });
   if (interaction && await interaction.first().isVisible() && await interaction.first().isEnabled()) {
@@ -160,12 +169,13 @@ try {
     const captures = [];
     for (const [index, page] of pages.entries()) {
       const lane = index ? 'after' : 'before';
+      const state = {};
       try {
-        const captureResult = await capture(page, origins[index], row, lane, index);
+        const captureResult = await capture(page, origins[index], row, lane, index, state);
         result[lane] = captureResult.details;
         captures.push(captureResult.image);
       } catch (error) {
-        result[lane] = { error: error.name, path: new URL(page.url()).pathname };
+        result[lane] = { error: error.name, stage: state.stage, path: new URL(page.url()).pathname };
       }
     }
     if (captures.length === 2 && result.before.expectedRoute && result.after.expectedRoute && !result.before.accessDenied && !result.after.accessDenied) {

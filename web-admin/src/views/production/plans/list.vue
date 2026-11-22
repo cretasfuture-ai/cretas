@@ -5394,6 +5394,7 @@ function guardProductionPlanAi(params: Record<string, unknown>) {
                 {{ selectableSalesOrders.find((o) => String(o.id) === eid)?.orderNo || eid }}
               </CompatTag>
             </div>
+            <!-- @vue-generic {string} -->
             <CompatSelect
               :placeholder="t('production.plans_list.placeholder_82f20b12ce7d')"
               filterable
