@@ -718,6 +718,10 @@ install_if_changed \
     /etc/systemd/system/cretas-corpus-refresh.service.d/python-runtime.conf
 
 systemctl daemon-reload
+if ! systemctl is-enabled --quiet "$timer" || ! systemctl is-active --quiet "$timer"; then
+    echo "[ERROR] $timer must be enabled and active after reload" >&2
+    exit 1
+fi
 mapfile -t expected_schedules < <(sed -n 's/^OnCalendar=//p' "$bundle/$timer")
 if [ "${#expected_schedules[@]}" -eq 0 ]; then
     echo "[ERROR] $timer has no calendar schedule in the release bundle" >&2

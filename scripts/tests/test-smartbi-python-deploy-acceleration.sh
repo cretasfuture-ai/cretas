@@ -103,6 +103,9 @@ done
     rsync() {
         [ "$#" -eq 4 ] && [[ "$4" == "$SERVER:$REMOTE_SYSTEMD_BUNDLE/"* ]] \
             || fail "unexpected Gold ETL bundle upload: $*"
+        if [ "${FAILED_UPLOAD:-}" = "${4#"$SERVER:$REMOTE_SYSTEMD_BUNDLE/"}" ]; then
+            return 23
+        fi
         cp "$3" "${4#*:}"
     }
     systemd-analyze() { [ "$1" = verify ] && [ -f "$2" ] && [ -f "$3" ]; }
@@ -114,6 +117,11 @@ done
                 else
                     rm -f -- "$reloaded_timer"
                 fi
+                ;;
+            is-enabled|is-active)
+                [ "$2" = --quiet ] && [ "$3" = "$timer" ] \
+                    || fail "unexpected timer state request: $*"
+                [ "${UNAVAILABLE_TIMER_STATE:-}" != "$1" ]
                 ;;
             show)
                 if [ "$2" = "$timer" ]; then
@@ -149,6 +157,31 @@ done
     cmp "$TMP_DIR/original.timer" "$reloaded_timer" \
         || fail "rollback did not reload the original Gold ETL timer"
 
+    for FAILED_UPLOAD in cretas-python.service "$timer" \
+        cretas-gold-etl-refresh.service.d/python-runtime.conf \
+        cretas-corpus-refresh.service.d/python-runtime.conf; do
+        if sync_python_runtime_units; then
+            fail "deployment ignored failed upload: $FAILED_UPLOAD"
+        else
+            [ "$?" -eq 23 ] || fail "deployment lost the upload exit status: $FAILED_UPLOAD"
+        fi
+        [ ! -e "$REMOTE_SYSTEMD_BUNDLE/rollback" ] \
+            || fail "deployment entered install after failed upload: $FAILED_UPLOAD"
+        cmp "$TMP_DIR/original.timer" "$reloaded_timer"
+    done
+    unset FAILED_UPLOAD
+
+    export UNAVAILABLE_TIMER_STATE
+    for UNAVAILABLE_TIMER_STATE in is-enabled is-active; do
+        if sync_python_runtime_units > "$TMP_DIR/timer-state-failure.log" 2>&1; then
+            fail "deployment accepted failed timer check: $UNAVAILABLE_TIMER_STATE"
+        fi
+        grep -Fq 'must be enabled and active after reload' "$TMP_DIR/timer-state-failure.log"
+        restore_python_runtime_units
+        cmp "$TMP_DIR/original.timer" "$reloaded_timer"
+    done
+    unset UNAVAILABLE_TIMER_STATE
+
     export DROP_MORNING_SCHEDULE=1
     if sync_python_runtime_units > "$TMP_DIR/timer-reload-failure.log" 2>&1; then
         fail "deployment accepted a missing 08:20 calendar after reload"
@@ -167,13 +200,17 @@ done
     cmp "$ROOT/scripts/systemd/$timer" "$reloaded_timer" \
         || fail "same-release retry rolled back an earlier successful timer install"
 
-    # A release on a host without a prior timer must restore that absence.
+    # A host without a prior active timer must fail and roll back to its previous state.
     rm -- "$installed_timer"
-    sync_python_runtime_units
-    cmp "$ROOT/scripts/systemd/$timer" "$reloaded_timer"
+    export UNAVAILABLE_TIMER_STATE=is-active
+    if sync_python_runtime_units > "$TMP_DIR/timer-absent-failure.log" 2>&1; then
+        fail "deployment accepted a timer that was never started"
+    fi
+    grep -Fq 'must be enabled and active after reload' "$TMP_DIR/timer-absent-failure.log"
     restore_python_runtime_units
     [ ! -e "$installed_timer" ] && [ ! -e "$reloaded_timer" ] \
         || fail "rollback left behind a timer that was absent before deploy"
+    echo "PASS: Gold ETL timer upload, activation, calendars and rollback"
 )
 
 REMOTE_BODY="$TMP_DIR/remote-dependencies.sh"
