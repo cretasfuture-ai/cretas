@@ -76,6 +76,106 @@ for postgres_environment in \
         || fail "main Python unit lost PostgreSQL runtime contract: $postgres_environment"
 done
 
+# Run the deployer's actual upload, install and restore functions against a local fake host.
+(
+    PROJECT_ROOT="$ROOT"
+    SERVER=fake-host
+    SYSTEMD_ROOT="$TMP_DIR/systemd"
+    REMOTE_SYSTEMD_RELEASE="$TMP_DIR/release-systemd/0123456789abcdef0123456789abcdef01234567"
+    timer=cretas-gold-etl-refresh.timer
+    installed_timer="$SYSTEMD_ROOT/$timer"
+    reloaded_timer="$TMP_DIR/reloaded.timer"
+    mkdir -p "$SYSTEMD_ROOT"
+    sed '/^OnCalendar=\*-\*-\* 08:20:00$/d' "$ROOT/scripts/systemd/$timer" > "$installed_timer"
+    cp "$installed_timer" "$TMP_DIR/original.timer"
+    if cmp -s "$installed_timer" "$ROOT/scripts/systemd/$timer"; then
+        fail "the old Gold ETL timer fixture must differ from the candidate"
+    fi
+
+    ssh() {
+        [ "$1" = "$SERVER" ] || fail "unexpected host: $1"
+        shift
+        local body="$TMP_DIR/remote-systemd.sh"
+        sed -e "s|/www/wwwroot/cretas/code/.release-systemd|$TMP_DIR/release-systemd|g" \
+            -e "s|/etc/systemd/system|$SYSTEMD_ROOT|g" > "$body"
+        bash -c 'source "$1" "${@:5}"' _ "$body" "$@"
+    }
+    rsync() {
+        [ "$#" -eq 4 ] && [[ "$4" == "$SERVER:$REMOTE_SYSTEMD_BUNDLE/"* ]] \
+            || fail "unexpected Gold ETL bundle upload: $*"
+        cp "$3" "${4#*:}"
+    }
+    systemd-analyze() { [ "$1" = verify ] && [ -f "$2" ] && [ -f "$3" ]; }
+    systemctl() {
+        case "$1" in
+            daemon-reload)
+                if [ -f "$installed_timer" ]; then
+                    cp "$installed_timer" "$reloaded_timer"
+                else
+                    rm -f -- "$reloaded_timer"
+                fi
+                ;;
+            show)
+                if [ "$2" = "$timer" ]; then
+                    [ "$3" = -p ] && [ "$4" = TimersCalendar ] && [ "$5" = --value ] \
+                        || fail "unexpected timer property request: $*"
+                    local schedules
+                    schedules="$(sed -n 's/^OnCalendar=/{ OnCalendar=/p' "$reloaded_timer")"
+                    if [ "${DROP_MORNING_SCHEDULE:-0}" = 1 ]; then
+                        schedules="$(sed '/08:20:00$/d' <<<"$schedules")"
+                    fi
+                    sed 's/$/ ; next_elapse=n\/a }/' <<<"$schedules"
+                else
+                    printf '%s\n' '/venv-current/bin/python'
+                fi
+                ;;
+            *) fail "unexpected systemctl call: $*" ;;
+        esac
+    }
+    export timer installed_timer reloaded_timer
+    export -f systemd-analyze systemctl fail
+
+    awk '/^(sync|restore)_python_runtime_units\(\) \{/ { capture=1 }
+         capture { print }
+         capture && /^RUNTIME_(INSTALL|RESTORE)$/ { getline; print; capture=0 }' \
+        "$DEPLOY_SCRIPT" > "$TMP_DIR/runtime-functions.sh"
+    source "$TMP_DIR/runtime-functions.sh"
+    log() { :; }
+
+    sync_python_runtime_units
+    cmp "$ROOT/scripts/systemd/$timer" "$reloaded_timer" \
+        || fail "daemon-reload did not receive the candidate Gold ETL timer"
+    restore_python_runtime_units
+    cmp "$TMP_DIR/original.timer" "$reloaded_timer" \
+        || fail "rollback did not reload the original Gold ETL timer"
+
+    export DROP_MORNING_SCHEDULE=1
+    if sync_python_runtime_units > "$TMP_DIR/timer-reload-failure.log" 2>&1; then
+        fail "deployment accepted a missing 08:20 calendar after reload"
+    fi
+    grep -Fq 'did not load calendar schedule: *-*-* 08:20:00' "$TMP_DIR/timer-reload-failure.log" \
+        || fail "deployment did not report the missing calendar"
+    unset DROP_MORNING_SCHEDULE
+    restore_python_runtime_units
+    cmp "$TMP_DIR/original.timer" "$reloaded_timer" \
+        || fail "failed timer verification did not restore the original schedule"
+
+    # A failed redeploy of a successful release must keep the already deployed timer.
+    sync_python_runtime_units
+    sync_python_runtime_units
+    restore_python_runtime_units
+    cmp "$ROOT/scripts/systemd/$timer" "$reloaded_timer" \
+        || fail "same-release retry rolled back an earlier successful timer install"
+
+    # A release on a host without a prior timer must restore that absence.
+    rm -- "$installed_timer"
+    sync_python_runtime_units
+    cmp "$ROOT/scripts/systemd/$timer" "$reloaded_timer"
+    restore_python_runtime_units
+    [ ! -e "$installed_timer" ] && [ ! -e "$reloaded_timer" ] \
+        || fail "rollback left behind a timer that was absent before deploy"
+)
+
 REMOTE_BODY="$TMP_DIR/remote-dependencies.sh"
 awk '/<<'\''ENDSSH'\''/ { capture=1; next } capture && /^ENDSSH$/ { exit } capture { print }' \
     "$DEPLOY_SCRIPT" > "$REMOTE_BODY"
