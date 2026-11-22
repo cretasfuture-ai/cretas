@@ -232,7 +232,7 @@ jobs:
       - if: ${{ needs.changes.outputs.run != 'false' }}
         run: npm ci --legacy-peer-deps
       - name: Check new hardcoded Chinese UI copy
-        if: ${{ needs.changes.outputs.run != 'false' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+        if: ${{ needs.changes.outputs.run != 'false' }}
         working-directory: .
         env:
           I18N_BASE_SHA: ${{ github.event.merge_group.base_sha }}
