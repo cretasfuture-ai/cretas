@@ -177,14 +177,16 @@ public class OperatingReportCodec {
         StringBuilder text = new StringBuilder("# 经营分析报告\n\n报告期间：")
                 .append(snapshot.periodStart()).append(" 至 ").append(snapshot.periodEnd())
                 .append("\n取数时间：").append(snapshot.fetchedAt()).append("\n\n");
-        if (noOrders(snapshot)) text.append("> ").append(NO_DATA_NOTICE).append("\n\n");
+        if (noOrders(snapshot)) text.append("> ").append(choose(language, NO_DATA_NOTICE,
+                "There were no sales orders in this period. Choose a period with orders to analyze sales.",
+                "In questo periodo non ci sono ordini di vendita. Per analizzare le vendite, scegli un periodo con ordini."))
+                .append("\n\n");
         for (OperatingReportSnapshot.Section section : snapshot.sections()) {
             if (section.priceSensitive() && !canViewPrices) continue;
             text.append("## ").append(label(section.title())).append("\n")
                     .append(label(section.basis())).append("\n\n");
             for (OperatingReportSnapshot.Metric metric : section.metrics()) {
-                text.append("- ").append(label(OperatingReportOutputText.metricLabel(metric.label(), language)))
-                        .append(choose(language, "：", ": ", ": "));
+                text.append("- ").append(label(metric.label())).append("：");
                 if (metric.value() == null && PROCESS_SECRET_MASK.equals(metric.missingReason())) text.append(PROCESS_SECRET_MASK);
                 else if (metric.value() == null && CO_PRODUCT_MASK.equals(metric.missingReason())) text.append(CO_PRODUCT_MASK);
                 else if (metric.value() == null) text.append("数据缺失（").append(label(metric.missingReason())).append("）");
@@ -221,7 +223,8 @@ public class OperatingReportCodec {
                 var metric = metrics.get(insight.metricId());
                 if (metric == null) continue;
                 any = true;
-                text.append("- ").append(label(metric.label())).append("：");
+                text.append("- ").append(label(OperatingReportOutputText.metricLabel(metric, language)))
+                        .append(choose(language, "：", ": ", ": "));
                 text.append(OperatingReportOutputText.reason(insight.kind(), language));
                 if (!"zh-CN".equals(language)) text.append(' ');
                 text.append(OperatingReportOutputText.action(insight.action(), language)).append('\n');
@@ -286,7 +289,7 @@ public class OperatingReportCodec {
         if (snapshot.insights() != null) for (var insight : snapshot.insights()) {
             if (insight.kind() == OperatingReportSnapshot.InsightKind.NARRATIVE || insight.action() == null) continue;
             var metric = metrics.get(insight.metricId());
-            items.add((metric == null ? "" : label(OperatingReportOutputText.metricLabel(metric.label(), language))
+            items.add((metric == null ? "" : label(OperatingReportOutputText.metricLabel(metric, language))
                     + choose(language, "：", ": ", ": ")) + actionText(insight.action()));
         }
         items.addAll(signalGaps(metrics));
@@ -373,7 +376,7 @@ public class OperatingReportCodec {
         for (var m : metrics.values()) {
             if (m.id() != null && (m.id().startsWith("marginLow.") || m.id().startsWith("marginHigh.")) && m.id().endsWith(".rate")
                     && m.value() != null && m.value().signum() < 0)
-                negative.add(OperatingReportOutputText.metricLabel(m.label(), language) + " " + display(m.value(), "%") + "%");
+                negative.add(OperatingReportOutputText.metricLabel(m, language) + " " + display(m.value(), "%") + "%");
         }
         if (!negative.isEmpty()) out.add(choose(language, "产品毛利率为负：", "Products with a negative gross margin: ",
                 "Prodotti con margine lordo negativo: ") + String.join(choose(language, "、", ", ", ", "), negative)

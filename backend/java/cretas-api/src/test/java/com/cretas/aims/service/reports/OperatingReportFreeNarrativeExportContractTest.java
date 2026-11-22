@@ -91,6 +91,8 @@ class OperatingReportFreeNarrativeExportContractTest {
             assertTrue(gaps.get(1).contains("80%"));
             assertTrue(gaps.get(4).contains("P1 margine lordo percentuale -5%"));
             assertFalse(String.join(" ", gaps).matches(".*\\p{IsHan}.*"));
+            assertEquals("Vendite rispetto al periodo precedente", OperatingReportOutputText.metricLabel(
+                    new Metric("sales.mom", "环比", BigDecimal.TEN, "%", null, null, "q"), "it-IT"));
         }
     }
 

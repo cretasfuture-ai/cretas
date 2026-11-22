@@ -68,13 +68,26 @@ final class OperatingReportOutputText {
         return REASONS.get(kind).forLanguage(language);
     }
 
-    static String metricLabel(String label, String language) {
+    static String metricLabel(OperatingReportSnapshot.Metric metric, String language) {
+        String label = metric.label();
         if (!AiOutputLanguage.foreign(language) || label == null) return label;
+        String fixed = switch (metric.id()) {
+            case "sales.mom" -> choose(language, label, "Sales compared with the previous period",
+                    "Vendite rispetto al periodo precedente");
+            case "sales.yoy" -> choose(language, label, "Sales compared with the same period last year",
+                    "Vendite rispetto allo stesso periodo dell'anno precedente");
+            case "aging.over90" -> choose(language, label, "Receivables overdue by more than 90 days",
+                    "Crediti verso clienti scaduti da oltre 90 giorni");
+            case "margin.profit" -> choose(language, label, "Gross profit covered by cost records",
+                    "Utile lordo coperto dai dati sui costi");
+            default -> null;
+        };
+        if (fixed != null) return fixed;
         for (var term : METRIC_LABELS.entrySet()) {
             if (label.endsWith(term.getKey())) {
                 return label.substring(0, label.length() - term.getKey().length()) + term.getValue().forLanguage(language);
             }
         }
-        return label;
+        return choose(language, label, "Recorded indicator", "Indicatore registrato");
     }
 }
