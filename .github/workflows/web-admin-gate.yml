@@ -235,8 +235,16 @@ jobs:
         if: ${{ needs.changes.outputs.run != 'false' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         working-directory: .
         env:
-          I18N_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          I18N_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          I18N_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # The synthetic merge can use a newer base than the event payload.
+            # cat-file preserves parent IDs in the shallow checkout.
+            [[ "$(git cat-file commit HEAD | sed -n '3s/^parent //p')" == "$I18N_PR_HEAD_SHA" ]]
+            I18N_BASE_SHA=$(git cat-file commit HEAD | sed -n '2s/^parent //p')
+          fi
+          [[ "$I18N_BASE_SHA" =~ ^[a-f0-9]{40}$ ]]
           git fetch --no-tags --depth=1 origin "$I18N_BASE_SHA"
           node web-admin/scripts/check-hardcoded-chinese.mjs "$I18N_BASE_SHA" HEAD
       # 只跑单测。build / vue-tsc 仍留在 ci.yml 的 full_audit 里 ——
