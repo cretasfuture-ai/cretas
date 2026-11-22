@@ -24,6 +24,14 @@ public final class AiOutputLanguage {
         return "en-US".equals(language) || "it-IT".equals(language);
     }
 
+    public static String choose(String language, String chinese, String english, String italian) {
+        return switch (language) {
+            case "en-US" -> english;
+            case "it-IT" -> italian;
+            default -> chinese;
+        };
+    }
+
     public static String instructions(String language) {
         String name = "it-IT".equals(language) ? "Italian" : "English";
         String terms = "it-IT".equals(language)
