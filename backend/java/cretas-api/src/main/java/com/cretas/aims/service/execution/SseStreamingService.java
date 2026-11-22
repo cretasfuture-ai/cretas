@@ -7,6 +7,7 @@ import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.capability.FactoryCapabilityPack;
 import com.cretas.aims.ai.capability.FactoryCapabilityPackRoutingPolicy;
 import com.cretas.aims.ai.dto.ChatCompletionRequest;
+import com.cretas.aims.ai.dto.ChatCompletionResponse;
 import com.cretas.aims.ai.dto.ChatMessage;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolRegistry;
@@ -287,7 +288,7 @@ public class SseStreamingService {
 
     public SseEmitter executeStream(String factoryId, IntentExecuteRequest request,
                                      Long userId, String userRole) {
-        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
+        SseEmitter emitter = new com.cretas.aims.util.Utf8SseEmitter(SSE_TIMEOUT_MS);
 
         emitter.onCompletion(() -> log.debug("SSE connection completed: factoryId={}", factoryId));
         emitter.onTimeout(() -> log.warn("SSE connection timeout: factoryId={}", factoryId));
@@ -2009,34 +2010,31 @@ public class SseStreamingService {
                 "thinking", useThinking,
                 "questionType", questionType.name()));
 
-        // 模型的 token 先攒在这里不下发: 整段过了业务事实护栏才发给用户 (被拦的回复一个字也不出去)
-        StringBuilder held = new StringBuilder();
-        com.cretas.aims.service.consent.LlmEgressRedactor.StreamRestorer restorer =
-                redacted.streamRestorer(held::append);
+        // 等上游完整正文通过完成态和业务事实校验后再下发。
         // 攒的这段时间用户看不到 token: 先发 progress (沿用既有事件类型), 免得首字等待像卡住
         sendSseEvent(emitter, "progress", Map.of("stage", "generating",
                 "message", AiOutputLanguage.generating(language, GENERATING_PROGRESS_MESSAGE)));
         try {
             dashScopeClient.chatCompletionStream(aiRequest,
-                restorer,
+                ignored -> {},
                 response -> {
                     try {
-                        restorer.flush();
-                        String modelContent = response.getContent() != null
-                                ? redacted.restore(response.getContent()) : held.toString();
-                        String fullContent = chatBusinessFactGuard.enforce(CHAT_FACT_GUARD_SITE, userInput,
-                                modelContent, questionType == QuestionType.GENERAL_QUESTION);
-                        Integer tokensUsed = response.getUsage() != null
-                                ? response.getUsage().getTotalTokens() : null;
-                        String finishReason = response.getChoices() != null && !response.getChoices().isEmpty()
-                                ? response.getChoices().get(0).getFinishReason() : "stop";
-                        if (AiOutputLanguage.foreign(language)
-                                && (!AiOutputLanguage.valid(redacted.withoutRestoredNames(fullContent), language)
-                                    || "length".equals(finishReason))) {
+                        if (response == null || !response.isCompleteText()) {
                             sendSseEvent(emitter, "error", Map.of("message", AiOutputLanguage.unavailable(language)));
                             emitter.complete();
                             return;
                         }
+                        String modelContent = redacted.restore(response.getContent());
+                        String fullContent = chatBusinessFactGuard.enforce(CHAT_FACT_GUARD_SITE, userInput,
+                                modelContent, questionType == QuestionType.GENERAL_QUESTION);
+                        Integer tokensUsed = response.getUsage() != null
+                                ? response.getUsage().getTotalTokens() : null;
+                        if (!AiOutputLanguage.valid(redacted.withoutRestoredNames(fullContent), language)) {
+                            sendSseEvent(emitter, "error", Map.of("message", AiOutputLanguage.unavailable(language)));
+                            emitter.complete();
+                            return;
+                        }
+                        String finishReason = response.getChoices().getFirst().getFinishReason();
                         if (!fullContent.isEmpty()) sendSseEvent(emitter, "token", fullContent);
 
                         IntentExecuteResponse fullResult = IntentExecuteResponse.builder()
@@ -2127,9 +2125,8 @@ public class SseStreamingService {
             restorer.flush();
             String content = chatBusinessFactGuard.enforce(MINI_FACT_GUARD_SITE, userInput,
                     redacted.restore(answer.content()), true);
-            if (AiOutputLanguage.foreign(language)
-                    && (!AiOutputLanguage.valid(redacted.withoutRestoredNames(content), language)
-                        || "length".equals(answer.finishReason()))) {
+            if (!ChatCompletionResponse.isCompleteText(answer.finishReason(), answer.content())
+                    || !AiOutputLanguage.valid(redacted.withoutRestoredNames(content), language)) {
                 sendSseEvent(emitter, "error", Map.of("message", AiOutputLanguage.unavailable(language)));
                 emitter.complete();
                 return;

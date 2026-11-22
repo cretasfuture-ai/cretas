@@ -1851,7 +1851,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         pool_syn = await _get_pool_syn()
                         if pool_syn:
                             window = await _resolve_window(pool_syn, factory_id_hdr, None, None, question=user_q)
-                            engine = ComprehensiveSynthesisEngine(pool_syn)
+                            engine = ComprehensiveSynthesisEngine(pool_syn, locale=locale)
                             # P2 multi-turn memory (2026-07-09): pass the
                             # already-looked-up (Phase 0, top of this handler)
                             # bounded turns_history so a follow-up like "展开

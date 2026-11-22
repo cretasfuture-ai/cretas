@@ -9,6 +9,7 @@ from io import BytesIO
 import pytest
 
 from common import smartbi_analysis_cache as storage
+from common.ai_output_language import valid_output
 from tests.analysis_cache_fixtures import MemoryCache, analysis_cache  # noqa: F401
 from tests.analysis_cache_worker import serve
 from tests.test_chart_insight_answer_cache import FACTORY, OTHER_FACTORY, PATH, SECRET, headers, payload
@@ -273,6 +274,94 @@ async def test_chart_language_entries_survive_api_worker_restart(analysis_cache)
             result, calls = chart(restarted, language)
             assert calls == 0 and result == {**first[language], "cacheHit": True}
             print(f"LOCALE_RESTART language={language} first=1 restart=0 pids={primary[1]},{restarted[1]}")
+
+
+@pytest.mark.timeout(150)
+async def test_review_2055_factory_and_synthesis_use_locale_and_reuse_results(analysis_cache):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("requires private Redis for process evidence")
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
+        for case in ("factory-analysis", "synthesis-json", "synthesis-sse"):
+            method, path, build, _ = CASES[case]
+            body = build(100)
+            if case == "synthesis-sse":
+                body["question"] += "（综合说明）"
+            answers = {}
+            for locale in ("zh-CN", "en-US", "it-IT"):
+                auth = {**headers(), "Accept-Language": locale}
+                for index, count in enumerate((1, 0)):
+                    status, raw, calls, _ = request(handle, method, path, body, auth=auth, generation="review-locale")
+                    assert status == 200 and calls == count, (case, locale, index, status, calls, raw)
+                    if case == "synthesis-sse":
+                        frames = [frame.splitlines() for frame in raw.strip().split("\n\n")]
+                        result = next(json.loads(frame[1][6:]) for frame in frames if frame[0] == "event: done")
+                        chunks = "".join(json.loads(frame[1][6:]) for frame in frames if frame[0] == "event: chunk")
+                        assert chunks == result["answer"]
+                    else:
+                        result = json.loads(raw)
+                        if case == "factory-analysis":
+                            result = result["data"]
+                            assert result["facts"][0]["value"] == 100
+                    answer = result["answer"]
+                    assert "100" in answer and valid_output(answer, locale), (case, locale, answer)
+                    assert result["cacheHit"] is bool(index), (case, locale, result)
+                    if index == 0:
+                        answers[locale] = answer
+                    else:
+                        assert answer == answers[locale]
+            assert len(set(answers.values())) == 3
+
+        for _ in range(2):
+            method, path, build, _ = CASES["synthesis-json"]
+            body = {**build(100), "question": "错误语种阴性对照"}
+            status, raw, calls, _ = request(handle, method, path, body,
+                auth={**headers(), "Accept-Language": "it-IT"}, generation="review-invalid-language")
+            result = json.loads(raw)
+            assert status == 200 and calls == 1 and result["cacheHit"] is False
+            assert result["source"] == "deterministic_fallback" and "Non è disponibile" in result["answer"]
+
+
+@pytest.mark.timeout(120)
+async def test_review_2055_internal_dashboard_without_role_uses_its_own_locale_cache(analysis_cache):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("requires private Redis for process evidence")
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
+        for case in ("dashboard-json", "dashboard-sse"):
+            method, path, _, _ = CASES[case]
+            for factory, role in ((FACTORY, "finance_manager"), (FACTORY, None), (OTHER_FACTORY, None)):
+                auth = {"X-Internal-Secret": SECRET, "X-Factory-Id": factory, "Accept-Language": "it-IT"}
+                if role:
+                    auth["X-User-Role"] = role
+                for index, count in enumerate((1, 0)):
+                    status, raw, calls, _ = request(handle, method, path, auth=auth, generation="review-locale")
+                    assert status == 200 and calls == count, (case, factory, role, index, status, calls, raw)
+                    if case == "dashboard-sse":
+                        frames = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: ")]
+                        result = next(frame for frame in frames if frame["type"] == "done")
+                        answer = "".join(frame["text"] for frame in frames if frame["type"] == "delta")
+                    else:
+                        result = json.loads(raw)
+                        answer = result["answer"]
+                    assert result["cacheHit"] is bool(index) and answer == "Il fatturato è di 100 CNY."
+
+
+async def test_review_2055_llm_http_stream_only_signals_normal_completion(analysis_cache):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("requires private Redis for process evidence")
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
+        for generation in ("provider-complete", "provider-length", "provider-filter", "provider-missing"):
+            status, raw, calls, _ = request(handle, "POST", "/api/llm/chat-stream",
+                {"messages": [{"role": "user", "content": "fixture"}]},
+                auth={"X-Internal-Secret": SECRET, "X-Factory-Id": FACTORY}, generation=generation)
+            assert status == 200 and calls == 1, raw
+            events = [json.loads(line[6:]) for line in raw.splitlines()
+                      if line.startswith("data: ") and line != "data: [DONE]"]
+            assert any(event["type"] == "delta" for event in events)
+            assert [event.get("finish_reason") for event in events if event["type"] == "complete"] == (
+                ["stop"] if generation == "provider-complete" else [])
 
 
 async def test_feedback_tokens_are_tenant_role_and_revision_bound(analysis_cache):

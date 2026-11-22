@@ -1,6 +1,7 @@
 """Replay the bilingual gateway contract through JWT-authenticated SmartBI routes."""
 import json
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -239,3 +240,17 @@ def test_foreign_numbers_still_require_evidence(locale, valid, invented, wrong_t
     assert not chart_insight_service._validate_claims({"finding": valid + " " + invented}, context)
     assert not valid_output(wrong_terminology, locale)
     assert not valid_output("Il totale è del 73,0%。请检查实际产量与工序记录。", locale)
+def test_java_disallowed_aliases_match_python_glossary():
+    backend = Path(__file__).resolve().parents[2]
+    java = (backend / "java/cretas-api/src/main/java/com/cretas/aims/i18n/AiOutputLanguage.java").read_text(encoding="utf-8")
+    glossary = json.loads((backend / "python/common/ai_output_glossary.json").read_text(encoding="utf-8"))
+    expected = {}
+    for term in glossary.values():
+        for locale, aliases in term.get("disallowed", {}).items():
+            expected.setdefault(locale, set()).update(aliases)
+    declaration = java.split("DISALLOWED_TERMS = Map.of(", 1)[1].split(");", 1)[0]
+    actual = {
+        locale: set(re.findall(r'"([^"]+)"', aliases))
+        for locale, aliases in re.findall(r'"([^"]+)",\s*Set\.of\(([^)]+)\)', declaration)
+    }
+    assert actual == expected

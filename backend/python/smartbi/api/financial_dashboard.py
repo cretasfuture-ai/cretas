@@ -1,5 +1,6 @@
 """Financial Dashboard API — Chart generation, batch, analysis, PPT/PDF/Excel export."""
 import logging
+from common.ai_output_language import request_ai_locale
 from common.process_secret_harness import with_process_secret_harness
 import json
 import copy
@@ -803,7 +804,9 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 missing = gap.get('missing') if isinstance(gap.get('missing'), list) else []
                 limitations.extend(str(item) for item in missing[:8] if item)
         limitations = list(dict.fromkeys(limitations))[:16]
-    answer = conversation.render_answer(request.question, selected, facts, limitations)
+    answer = conversation.render_answer(
+        request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
+    )
     conversation.touch_context(context, request.question, selected_ids, unresolved_product=False,
                                unresolved_period=False, period_error=None, scope=scope)
     return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,

@@ -153,13 +153,14 @@ public class GenericAIChatController {
             ChatCompletionResponse aiResponse = dashScopeClient.chatCompletion(aiRequest);
             long elapsed = System.currentTimeMillis() - t0;
 
+            if (aiResponse == null || !aiResponse.isCompleteText()) {
+                throw new BusinessException(502, AiOutputLanguage.unavailable(language));
+            }
             // 提取响应内容 (代号换回真名)
             String content = redacted.restore(extractContent(aiResponse));
             Integer tokensUsed = extractTokensUsed(aiResponse);
             String finishReason = extractFinishReason(aiResponse);
-            if (AiOutputLanguage.foreign(language)
-                    && (!AiOutputLanguage.valid(redacted.withoutRestoredNames(content), language)
-                        || "length".equals(finishReason))) {
+            if (!AiOutputLanguage.valid(redacted.withoutRestoredNames(content), language)) {
                 throw new BusinessException(502, AiOutputLanguage.unavailable(language));
             }
 
@@ -196,7 +197,7 @@ public class GenericAIChatController {
                description = "SSE 流式输出，逐 token 推送。事件: meta, token, done, error")
     @RateLimit(count = 240, period = 60, limitType = LimitType.USER, message = "AI对话请求过于频繁，请稍后再试")
     public SseEmitter chatStream(@RequestBody GenericChatRequest request) {
-        SseEmitter emitter = new SseEmitter(120_000L);
+        SseEmitter emitter = new com.cretas.aims.util.Utf8SseEmitter(120_000L);
 
         emitter.onCompletion(() -> log.debug("Chat stream completed"));
         emitter.onTimeout(() -> log.warn("Chat stream timeout"));
@@ -278,24 +279,24 @@ public class GenericAIChatController {
                             restorer.flush();
                             long streamElapsed = System.currentTimeMillis() - streamT0;
                             Integer tokensUsed = extractTokensUsed(response);
-                            String finishReason = extractFinishReason(response);
                             String fullContent = redacted.restore(extractContent(response));
+                            if (response == null || !response.isCompleteText()
+                                    || !AiOutputLanguage.valid(redacted.withoutRestoredNames(fullContent), language)) {
+                                emitter.send(SseEmitter.event().name("error").data(objectMapper.writeValueAsString(
+                                        Map.of("message", AiOutputLanguage.unavailable(language)))));
+                                emitter.complete();
+                                return;
+                            }
                             if (validateBeforeSend) {
-                                if (!AiOutputLanguage.valid(redacted.withoutRestoredNames(fullContent), language)
-                                        || "length".equals(finishReason)) {
-                                    emitter.send(SseEmitter.event().name("error").data(objectMapper.writeValueAsString(
-                                            Map.of("message", AiOutputLanguage.unavailable(language)))));
-                                    emitter.complete();
-                                    return;
-                                }
                                 emitter.send(SseEmitter.event().name("token").data(fullContent));
                             }
+                            String finishReason = extractFinishReason(response);
                             log.info("Chat stream done: model={}, thinking={}, tokensUsed={}, elapsed={}ms",
                                     model, enableThinking, tokensUsed, streamElapsed);
                             Map<String, Object> doneData = new java.util.LinkedHashMap<>();
                             doneData.put("fullContent", fullContent);
                             doneData.put("tokensUsed", tokensUsed != null ? tokensUsed : 0);
-                            doneData.put("finishReason", finishReason != null ? finishReason : "stop");
+                            doneData.put("finishReason", finishReason);
                             doneData.put("model", model);
                             emitter.send(SseEmitter.event().name("done")
                                     .data(objectMapper.writeValueAsString(doneData)));

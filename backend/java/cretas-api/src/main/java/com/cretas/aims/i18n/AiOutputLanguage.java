@@ -1,7 +1,10 @@
 package com.cretas.aims.i18n;
 
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /** Output language for user-visible narrative. Structured fields stay in their original contract. */
 public final class AiOutputLanguage {
@@ -13,8 +16,15 @@ public final class AiOutputLanguage {
     private static final Pattern ITALIAN = Pattern.compile(
             "\\b(?:il|lo|la|le|gli|di|del|della|per|con|sono|dei|dal|controlla|costo|lotto"
                     + "|confezionamento|produzione|resa|fatturato|quantità|aumento|calo)\\b|(?<!\\p{L})è(?!\\p{L})");
-    private static final Pattern NONSTANDARD_ITALIAN = Pattern.compile(
-            "\\b(?:ordine di lavoro|passo di produzione|accounts receivable)\\b");
+    static final Map<String, Set<String>> DISALLOWED_TERMS = Map.of(
+            "en-US", Set.of("job order", "ordine di lavoro"),
+            "it-IT", Set.of("production step", "passo di produzione", "work order", "ordine di lavoro",
+                    "production yield", "tasso di rendimento", "revenue", "gross margin",
+                    "accounts receivable", "conti da ricevere"));
+    private static final Map<String, Pattern> NONSTANDARD = DISALLOWED_TERMS.entrySet().stream()
+            .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> Pattern.compile(
+                    "(?<![\\p{L}\\p{N}_])(?:" + entry.getValue().stream().map(Pattern::quote)
+                            .collect(Collectors.joining("|")) + ")(?![\\p{L}\\p{N}_])")));
     private static final Pattern ITALIAN_DECIMAL = Pattern.compile(
             "(?<![\\p{L}\\d])(?:\\d{1,3}(?:\\.\\d{3})+|\\d+),\\d+(?![\\p{L}\\d])");
 
@@ -58,10 +68,8 @@ public final class AiOutputLanguage {
         if (letters == 0 || han * 20 > letters) return false;
         long english = ENGLISH.matcher(prose).results().count();
         long italian = ITALIAN.matcher(prose).results().count();
-        if ("it-IT".equals(language)) {
-            return italian > english && !NONSTANDARD_ITALIAN.matcher(prose).find();
-        }
-        return english > italian && !prose.contains("job order");
+        boolean expectedLanguage = "it-IT".equals(language) ? italian > english : english > italian;
+        return expectedLanguage && !NONSTANDARD.get(language).matcher(prose).find();
     }
 
     public static String unavailable(String language) {

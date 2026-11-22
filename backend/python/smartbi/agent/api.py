@@ -42,8 +42,16 @@ PROMPT_VERSION = "dashboard-executive-insight-v1"
 MODEL_VERSION = "insights-routing-v1"
 
 
-def _cache_key(request: Request, question: str, period, data, model: str):
-    return result_key(request_scope(request), "dashboard-executive-insight", (period, data, model),
+def _dashboard_cache_scope(request: Request):
+    scope = request_scope(request)
+    if (scope is None and getattr(request.state, "auth_method", None) == "internal"
+            and request_ai_locale(request) != DEFAULT_AI_LOCALE):
+        return request_scope(request, permission="internal:no-role")
+    return scope
+
+
+def _cache_key(scope, question: str, period, data, model: str):
+    return result_key(scope, "dashboard-executive-insight", (period, data, model),
                       prompt_version=PROMPT_VERSION, model_version=MODEL_VERSION, question=question)
 
 
@@ -89,15 +97,14 @@ async def get_insights_custom(
         llm_model=settings.llm_insight_model,
         locale=request_ai_locale(request),
     )
-    if request_scope(request) is None:
-        # The current Java relay has factory identity but no user role. Its
-        # existing tenant-scoped behavior stays in place until it forwards one.
+    cache_scope = _dashboard_cache_scope(request)
+    if cache_scope is None:
         result = await orch.answer_insight(factory_id, q, (start, end))
         return {**result.to_dict(), "cacheHit": result.source in {"cache", "corpus"}}
     started = monotonic()
     period = start, end
     data = await orch._gather_data(factory_id, period)
-    async with analysis_result(_cache_key(request, q, period, data, settings.llm_insight_model)) as cached:
+    async with analysis_result(_cache_key(cache_scope, q, period, data, settings.llm_insight_model)) as cached:
         if cached.entry.hit:
             budget = await orch._budget.check_budget(factory_id)
             result = InsightResponse(cached.entry.value["answer"], "cache", 0, budget.tokens_used,
@@ -149,14 +156,15 @@ async def get_insights_custom_stream(
 
     async def event_generator():
         try:
-            if request_scope(request) is None:
+            cache_scope = _dashboard_cache_scope(request)
+            if cache_scope is None:
                 async for event in orch.stream_insight(factory_id, q, (start, end)):
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 return
             started = monotonic()
             period = start, end
             data = await orch._gather_data(factory_id, period)
-            async with analysis_result(_cache_key(request, q, period, data, settings.llm_insight_model)) as cached:
+            async with analysis_result(_cache_key(cache_scope, q, period, data, settings.llm_insight_model)) as cached:
                 if cached.entry.hit:
                     budget = await orch._budget.check_budget(factory_id)
                     events = [
