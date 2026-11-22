@@ -28,7 +28,7 @@ beforeEach(() => {
   identity.factoryId = 'F001';
   identity.user.id = 1;
   api.get.mockImplementation((url: string) => {
-    if (url.endsWith('/finance/overview')) return Promise.resolve({ success: true, data: {} });
+    if (url.endsWith('/finance/overview')) return Promise.resolve({ success: true, data: { hasLedgerEntries: true } });
     if (url.endsWith('/finance/transactions')) return Promise.resolve({ success: true, data: {
       content: [{ id: 'AR-REFUND-1', transactionNumber: 'AR-REFUND-1', transactionType: 'AR_REFUND',
         counterpartyName: '测试客户', amount: 12, balanceAfter: 88, paymentMethod: 'CASH', transactionDate: '2026-10-16',
@@ -53,7 +53,7 @@ describe('应收应付页的流水范围', () => {
     api.get.mockImplementation((url: string) => {
       if (url.endsWith('/finance/overview')) {
         return identity.user.id === 1
-          ? Promise.resolve({ success: true, data: { totalReceivable: 1050, totalPayable: 640 } })
+          ? Promise.resolve({ success: true, data: { totalReceivable: 1050, totalPayable: 640, hasLedgerEntries: true } })
           : nextOverview.promise;
       }
       const number = identity.user.id === 1 ? 'TX-ALL' : 'TX-SELF';
@@ -101,7 +101,7 @@ describe('应收应付页的流水范围', () => {
       expect.soft(wrapper.text()).not.toContain(balanceHeader);
       expect.soft(wrapper.text()).toContain('范围未确认');
 
-      overview.resolve({ success: true, data: { totalReceivable: 1050, totalPayable: 640 } });
+      overview.resolve({ success: true, data: { totalReceivable: 1050, totalPayable: 640, hasLedgerEntries: true } });
       await flushPromises();
       expect(wrapper.text()).toContain(balanceHeader);
       expect(wrapper.text()).toContain('88.00');
@@ -114,7 +114,8 @@ describe('应收应付页的流水范围', () => {
   it.each([
     { kind: 'API 失败', failOverview: () => Promise.resolve({ success: false, message: '概览读取失败' }) },
     { kind: '网络失败', failOverview: () => Promise.reject(new Error('概览读取失败')) },
-  ])('hides the balance column after an overview refresh fails ($kind)', async ({ failOverview }) => {
+    { kind: '空概览', failOverview: () => Promise.resolve({ success: true, data: {} }) },
+  ])('hides the balance column when the overview cannot confirm scope ($kind)', async ({ failOverview }) => {
     const wrapper = mount(Ledger, { global: { stubs } });
     try {
       await flushPromises();
@@ -317,7 +318,7 @@ describe('应收流水客户退款类型中文映射', () => {
   it('uses both receivable and payable overdue fields and explains snapshot aging labels', async () => {
     api.get.mockImplementation((url: string) => {
       if (url.endsWith('/finance/overview')) return Promise.resolve({ success: true, data: {
-        overdueReceivable: 12, overduePayable: 3, overdueARCount: 2, overdueAPCount: 1,
+        overdueReceivable: 12, overduePayable: 3, overdueARCount: 2, overdueAPCount: 1, hasLedgerEntries: true,
       } });
       if (url.endsWith('/finance/transactions')) return Promise.resolve({ success: true, data: {
         content: [{ id: 'AR-1', transactionNumber: 'AR-1', transactionType: 'AR_INVOICE', amount: 12, balanceAfter: 8,

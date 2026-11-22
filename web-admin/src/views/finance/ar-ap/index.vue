@@ -175,8 +175,9 @@ const ledgerScope = computed(() => {
   if (!overview.value) return 'unknown';
   const applied = overview.value.scopeApplied;
   if (applied === true) return 'restricted';
-  // 全厂概览成功时，服务端可能省略 scopeApplied。
-  return applied === undefined || applied === false ? 'all' : 'unknown';
+  if (applied === false) return 'all';
+  // 全厂概览省略 scopeApplied 时，仍会明确返回是否有挂账单据。
+  return applied === undefined && typeof overview.value.hasLedgerEntries === 'boolean' ? 'all' : 'unknown';
 });
 // 交易记录
 const transactions = ref<TableRow[]>([]);
