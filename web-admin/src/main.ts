@@ -23,6 +23,21 @@ import { installSandboxNetworkBoundary } from './demo/f006SandboxNetwork';
 installPlatformFactoryViewNetworkGuard();
 installSandboxNetworkBoundary();
 
+// On a direct visit, fetch the requested analysis view and its chart engine
+// while the application plugins are loading. Router authorization still runs
+// normally before the component mounts or requests business data.
+const initialPath = window.location.pathname.replace(/\/$/, '');
+if (initialPath === '/production-analytics/cost'
+    || initialPath === '/production-analytics'
+    || initialPath === '/production-analytics/production'
+    || initialPath === '/production/analysis-query') {
+  const view = initialPath === '/production-analytics/cost'
+    ? import('./views/production-analytics/FactoryCostAnalysis.vue')
+    : import('./views/production/analysis/index.vue');
+  void view.catch((error) => console.warn('[bootstrap] analysis preload failed:', error));
+  void import('./utils/echarts').catch((error) => console.warn('[bootstrap] chart preload failed:', error));
+}
+
 // 异步引导函数
 async function bootstrap() {
   // 1. 创建 Vue 应用
