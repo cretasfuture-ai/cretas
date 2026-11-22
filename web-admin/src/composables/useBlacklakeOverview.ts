@@ -5,8 +5,10 @@ import {
 } from '@/api/smartbi/factoryGold';
 import type { PythonServiceError } from '@/api/smartbi/common';
 import { getFactoryExternalAuthorizations, isExternalAuthorized } from '@/api/externalIntegrations';
+import { i18n } from '@/i18n';
 
 export function useBlacklakeOverview(factoryId: Ref<string>) {
+  const { t } = i18n.global;
   const source = ref<'pending' | 'native' | 'blacklake' | 'failed'>('pending');
   const data = shallowRef<ExternalProductionOverview | null>(null);
   const cost = shallowRef<ExternalCostData | null>(null);
@@ -39,16 +41,16 @@ export function useBlacklakeOverview(factoryId: Ref<string>) {
           if (cancelled) return;
           const isBlacklake = isExternalAuthorized(authorizations, 'blacklake');
           source.value = isBlacklake ? 'blacklake' : 'native';
-          if (isBlacklake) error.value = '本厂生产数据来自黑湖。当前身份没有经营分析查看权限。';
+          if (isBlacklake) error.value = t('common.dashboard.blacklake.permissionDenied');
         } catch {
           if (cancelled) return;
           source.value = 'failed';
-          error.value = '暂时无法核实本厂生产数据来源，请刷新重试';
+          error.value = t('common.dashboard.blacklake.sourceUnavailable');
         }
       } else {
         source.value = 'failed';
         error.value = cause instanceof Error && cause.message
-          ? cause.message : '暂时无法读取本厂生产来源，请刷新重试';
+          ? cause.message : t('common.dashboard.blacklake.sourceUnavailable');
       }
       return;
     }
@@ -65,7 +67,7 @@ export function useBlacklakeOverview(factoryId: Ref<string>) {
       cost.value = result.data;
     } catch (cause) {
       if (!cancelled) costError.value = cause instanceof Error && cause.message
-        ? cause.message : '黑湖工单读取失败，请刷新重试';
+        ? cause.message : t('common.dashboard.blacklake.ordersUnavailable');
     } finally {
       if (!cancelled) costLoading.value = false;
     }

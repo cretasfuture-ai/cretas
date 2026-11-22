@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import type { ExternalCostData, ExternalProductionOverview } from '@/api/smartbi/factoryGold';
+import { i18n } from '@/i18n';
+import { localeDate, localeNumber } from '@/i18n/format';
 
 defineProps<{
   data: ExternalProductionOverview | null;
@@ -9,13 +11,14 @@ defineProps<{
   costLoading: boolean;
 }>();
 
-const dateTime = new Intl.DateTimeFormat('zh-CN', {
+const { t } = i18n.global;
+const dateTime = (value: string) => localeDate(new Date(value), {
   dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Shanghai', hourCycle: 'h23',
 });
-const quantity = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 });
+const quantity = (value: number | string) => localeNumber(Number(value), { maximumFractionDigits: 6 });
 
 function displayOutput(rows: ExternalProductionOverview['latestOutput']) {
-  return rows.map(row => `${quantity.format(Number(row.quantity))} ${row.unit}`).join('、');
+  return rows.map(row => `${quantity(row.quantity)} ${row.unit}`).join(t('common.dashboard.blacklake.unitSeparator'));
 }
 </script>
 
@@ -24,40 +27,40 @@ function displayOutput(rows: ExternalProductionOverview['latestOutput']) {
     <template #header>
       <div class="overview-header">
         <div>
-          <h2>生产概览</h2>
-          <p v-if="data">本厂生产数据来自{{ data.sourceLabel }} · 成品入库良品量</p>
+          <h2>{{ t('common.dashboard.blacklake.title') }}</h2>
+          <p v-if="data">{{ t('common.dashboard.blacklake.source') }}</p>
         </div>
-        <nav v-if="data" aria-label="生产分析入口">
-          <UButton to="/production/analysis-query?tab=data-analysis" variant="soft">生产数据分析</UButton>
-          <UButton to="/production-analytics/cost" variant="outline">成本分析</UButton>
+        <nav v-if="data" :aria-label="t('common.dashboard.blacklake.navigation')">
+          <UButton to="/production/analysis-query?tab=data-analysis" variant="soft">{{ t('common.dashboard.blacklake.productionLink') }}</UButton>
+          <UButton to="/production-analytics/cost" variant="outline">{{ t('common.dashboard.blacklake.costLink') }}</UButton>
         </nav>
       </div>
     </template>
     <p v-if="error" role="alert">{{ error }}</p>
     <template v-else-if="data">
       <p v-if="data.snapshotCollectedAt" class="snapshot" :class="{ stale: data.stale }">
-        <span v-if="data.stale">数据未更新 · </span>采集于
-        <time :datetime="data.snapshotCollectedAt">{{ dateTime.format(new Date(data.snapshotCollectedAt)) }}</time>（北京时间）
+        <span v-if="data.stale">{{ t('common.dashboard.blacklake.stale') }} · </span>{{ t('common.dashboard.blacklake.collectedAt') }}
+        <time :datetime="data.snapshotCollectedAt">{{ dateTime(data.snapshotCollectedAt) }}</time> {{ t('common.dashboard.blacklake.timezone') }}
       </p>
-      <p v-else class="snapshot">黑湖快照尚未同步</p>
+      <p v-else class="snapshot">{{ t('common.dashboard.blacklake.notSynced') }}</p>
       <dl class="production-metrics">
         <div>
-          <dt>最近一天产量<span v-if="data.latestReportDate"> · {{ data.latestReportDate }}</span></dt>
-          <dd>{{ displayOutput(data.latestOutput) || '暂无成品入库记录' }}</dd>
+          <dt>{{ t('common.dashboard.blacklake.latestOutput') }}<span v-if="data.latestReportDate"> · {{ data.latestReportDate }}</span></dt>
+          <dd>{{ displayOutput(data.latestOutput) || t('common.dashboard.blacklake.emptyOutput') }}</dd>
         </div>
         <div>
-          <dt>本周产量 · {{ data.weekStart }} 至 {{ data.weekEnd }}</dt>
-          <dd>{{ displayOutput(data.weekOutput) || '暂无成品入库记录' }}</dd>
+          <dt>{{ t('common.dashboard.blacklake.weekOutput', { start: data.weekStart, end: data.weekEnd }) }}</dt>
+          <dd>{{ displayOutput(data.weekOutput) || t('common.dashboard.blacklake.emptyOutput') }}</dd>
         </div>
         <div>
-          <dt>本周工单数（按工单成本日期）</dt>
-          <dd v-if="costLoading">读取中…</dd>
+          <dt>{{ t('common.dashboard.blacklake.weekOrders') }}</dt>
+          <dd v-if="costLoading">{{ t('common.dashboard.blacklake.loading') }}</dd>
           <dd v-else-if="costError || cost?.permissionMessage">{{ costError || cost?.permissionMessage }}</dd>
-          <dd v-else-if="cost?.summary?.workOrderCount">{{ quantity.format(cost.summary.workOrderCount) }} 单</dd>
-          <dd v-else>暂无工单记录</dd>
+          <dd v-else-if="cost?.summary?.workOrderCount">{{ t('common.dashboard.blacklake.orderCount', { count: quantity(cost.summary.workOrderCount) }) }}</dd>
+          <dd v-else>{{ t('common.dashboard.blacklake.emptyOrders') }}</dd>
           <dd v-if="cost?.costCollectedAt && !cost.permissionMessage" class="snapshot" :class="{ stale: cost.stale }">
-            <span v-if="cost.stale">数据未更新 · </span>采集于
-            <time :datetime="cost.costCollectedAt">{{ dateTime.format(new Date(cost.costCollectedAt)) }}</time>
+            <span v-if="cost.stale">{{ t('common.dashboard.blacklake.stale') }} · </span>{{ t('common.dashboard.blacklake.collectedAt') }}
+            <time :datetime="cost.costCollectedAt">{{ dateTime(cost.costCollectedAt) }}</time> {{ t('common.dashboard.blacklake.timezone') }}
           </dd>
         </div>
       </dl>

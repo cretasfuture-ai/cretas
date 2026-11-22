@@ -179,14 +179,15 @@ def _cost_answer(rows, question: str) -> str | None:
     if "单位成本" in question:
         groups = defaultdict(list)
         for row in rows:
-            if row["output_unit"] and row["output_qty"] and row["output_qty"] > 0 and row["unit_cost"]:
+            if row["output_unit"] and (row["output_qty"] or 0) > 0 and (row["unit_cost"] or 0) > 0:
                 if (row["material_cost"] or 0) >= 0 and (row["total_cost"] or 0) >= 0:
                     groups[row["output_unit"]].append((row["output_qty"], row["unit_cost"]))
         if not groups:
             return None
         values = [f"{sum(qty * cost for qty, cost in entries) / sum(qty for qty, _ in entries):.4f} 元/{unit}"
                   for unit, entries in sorted(groups.items())]
-        return f"工单加权单位成本：{'；'.join(values)}（按黑湖工单产出量加权，不含制费）。"
+        return (f"工单加权单位成本：{'；'.join(values)}。按黑湖上报单价和工单产出量加权，"
+                "排除负材料或负总成本、缺少正单价或有效产出量的工单，不含制费。")
     column = "material_cost" if re.search(r"材料成本|原料成本", question) else (
         "labor_cost" if "人工成本" in question else "total_cost"
     )
