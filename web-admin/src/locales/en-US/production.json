@@ -39,6 +39,17 @@
   "production.batches_list.placeholder_cb5386f1a98a": "Batch number",
   "production.batches_list.placeholder_d1d7094bdb10": "Enter R&D sample ID (optional)",
   "production.batches_list.placeholder_d9cb05cfe837": "Optional notes",
+  "production.batches_list.text_6016bf63b0ff": "records",
   "production.batches_list.text_61d6b5c58041": "Mark as a trial batch (lab or pilot)",
-  "production.batches_list.text_7ecf934c6ca3": "Plan group"
+  "production.batches_list.text_76e547a8fa54": "Total",
+  "production.batches_list.text_7ecf934c6ca3": "Plan group",
+  "production.batches_list.text_8f4d54a421e1": "Associated R&D sample number",
+  "production.batches_list.text_92f7d4dac8fc": "(theoretical capacity)",
+  "production.batches_list.text_c8bd786bb842": "Grouped by plan",
+  "production.batches_list.text_d8393f4287a5": "Production plan",
+  "production.batches_list.text_f214aa5e42cc": "summarized batches",
+  "production.batches_list.text_f5d7b262e90c": "Production batches",
+  "production.batches_list.title_38e87cfc936e": "Create production batch",
+  "production.batches_list.title_c1f50de56eac": "Switch between ascending and descending order",
+  "production.batches_list.title_cfeaa9ca6bad": "Batch editing is currently unavailable"
 }
