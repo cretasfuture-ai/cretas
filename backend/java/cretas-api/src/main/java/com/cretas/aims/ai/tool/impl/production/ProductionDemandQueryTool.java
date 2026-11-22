@@ -214,52 +214,62 @@ public class ProductionDemandQueryTool extends AbstractBusinessTool {
         // 3. 减去在产数量 (PLANNED/IN_PROGRESS 批次的 plannedQuantity - actualQuantity)
         deductInProgressProduction(factoryId, demandByProduct);
 
-        // 4. 先排逾期最久的产品，同等紧急程度下优先处理缺口大的产品
+        // 4. 待交订单按交期判断逾期；在产量只影响是否需要新排产。
         LocalDate today = factoryToday(factoryId);
-        List<ProductDemand> shortage = demandByProduct.values().stream()
-                .filter(pd -> pd.getNetShortage().compareTo(BigDecimal.ZERO) > 0)
+        List<ProductDemand> pending = demandByProduct.values().stream()
                 .sorted(Comparator.<ProductDemand>comparingLong(pd -> overdueDays(pd.earliestDelivery, today))
                         .thenComparing(ProductDemand::getNetShortage).reversed())
-                .collect(Collectors.toList());
+                .toList();
 
-        if (shortage.isEmpty()) {
-            return buildSimpleResult("所有缺货订单已有在产批次覆盖, 无需新排产",
-                    buildEmptyEnvelope());
-        }
-
-        // 4b. 指定产品 (承接上一轮的「这几个产品」): 匹配不上就列出候选让用户选, 不猜
         List<String> wanted = requestedProductNames(params);
-        List<ProductDemand> matching = wanted.isEmpty() ? shortage : shortage.stream()
+        List<ProductDemand> scopedDemand = wanted.isEmpty() ? pending : pending.stream()
                 .filter(pd -> matchesAny(pd.getProductName(), wanted)).toList();
-        if (matching.isEmpty()) {
-            String names = shortage.stream().limit(10)
+        if (scopedDemand.isEmpty()) {
+            List<ProductDemand> candidates = pending.stream().filter(pd -> pd.getNetShortage().signum() > 0).toList();
+            String candidateLabel = "最近待排产的产品有：";
+            if (candidates.isEmpty()) {
+                candidates = pending;
+                candidateLabel = "还有订单待交的产品有：";
+            }
+            String names = candidates.stream().limit(10)
                     .map(pd -> pd.getProductName() != null ? pd.getProductName() : "(未命名)")
                     .collect(Collectors.joining("、"));
             Map<String, Object> data = buildEmptyEnvelope();
             data.put("needProductChoice", true);
-            return buildSimpleResult("没有找到您指的产品。最近待排产的产品有：" + names
+            return buildSimpleResult("没有找到您指的产品。" + candidateLabel + names
                     + "。请告诉我是哪几个。", data);
         }
-        List<ProductDemand> nonEmpty = matching.subList(0, Math.min(matching.size(), maxRows));
-        var overdueOrders = overdueOrders(matching, today);
-
-        // 5. 构建结果 (人数/班次按产线配置折算)
-        List<Map<String, Object>> rows = new ArrayList<>();
+        var overdueOrders = overdueOrders(scopedDemand, today);
+        List<ProductDemand> shortage = scopedDemand.stream()
+                .filter(pd -> pd.getNetShortage().signum() > 0).toList();
         StringBuilder text = new StringBuilder();
         if (!overdueOrders.isEmpty()) {
             text.append("有 ").append(overdueOrders.size()).append(" 笔待交订单已逾期。");
         }
+        if (shortage.isEmpty()) {
+            text.append("待交量已有在产批次覆盖，无需新排产。");
+            if (!overdueOrders.isEmpty()) {
+                text.append("\n\n客户与订单\n");
+                appendOverdueOrders(text, overdueOrders, today);
+                text.append("\n先查看在产批次何时能完成，再联系逾期订单的客户确认能否改期或先补发一部分。");
+            }
+            return buildSimpleResult(text.toString(), buildEmptyEnvelope());
+        }
+
+        // 5. 仅有净缺口的产品进入排产表，人数和班次按产线配置折算。
+        List<ProductDemand> displayed = shortage.subList(0, Math.min(shortage.size(), maxRows));
+        List<Map<String, Object>> rows = new ArrayList<>();
         boolean schedulingQuestion = params.get("userQuery") instanceof String query
                 && BusinessQueryPhrases.productionDemandQuestion(query);
-        text.append("建议安排 ").append(matching.size()).append(" 个产品生产。");
-        if (nonEmpty.size() < matching.size()) {
-            text.append("本次列出 ").append(nonEmpty.size()).append(" 项。");
+        text.append("建议安排 ").append(shortage.size()).append(" 个产品生产。");
+        if (displayed.size() < shortage.size()) {
+            text.append("本次列出 ").append(displayed.size()).append(" 项。");
         }
         text.append("\n\n| 产品 | 排多少 | 几人几班 | 最早交期 |\n")
                 .append("| --- | --- | --- | --- |\n");
         StringBuilder details = new StringBuilder("\n客户与订单\n");
         appendOverdueOrders(details, overdueOrders, today);
-        for (ProductDemand pd : nonEmpty) {
+        for (ProductDemand pd : displayed) {
             Map<String, Object> row = toRow(factoryId, pd);
             rows.add(row);
             appendScheduleRow(text, details, pd, row, schedulingQuestion, today);
@@ -274,7 +284,7 @@ public class ProductionDemandQueryTool extends AbstractBusinessTool {
         }
 
         Map<String, Object> data = new HashMap<>();
-        data.put("totalCount", nonEmpty.size());
+        data.put("totalCount", rows.size());
         data.put("products", rows);
         return buildSimpleResult(text.toString(), data);
     }
