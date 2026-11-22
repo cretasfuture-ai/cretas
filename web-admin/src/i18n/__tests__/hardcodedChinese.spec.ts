@@ -48,6 +48,18 @@ describe('new Chinese UI copy gate', () => {
       .toEqual(['当前记录暂不可比较']);
   });
 
+  it('reports a top-level let map only when its label is displayed', () => {
+    const source = `
+      <template><span>{{ labels[state] }}</span></template>
+      <script setup lang="ts">
+      let labels = { OK: '已完成' };
+      const state = 'OK';
+      </script>`;
+    const unused = source.replace('{{ labels[state] }}', '{{ state }}');
+    expect(addedVisibleChinese('', source, 'status.vue').map(issue => issue.text)).toEqual(['已完成']);
+    expect(addedVisibleChinese('', unused, 'status.vue')).toEqual([]);
+  });
+
   it('blocks visible Vue h children while preserving existing render copy and runtime data', () => {
     const baseline = `
       import { h, h as vnode } from 'vue';
@@ -96,6 +108,22 @@ describe('new Chinese UI copy gate', () => {
       </script>`;
     const changed = baseline.replace('已完成', '审核已完成').replace('未显示', '内部标签');
     expect(addedVisibleChinese(baseline, changed, 'status.vue').map(issue => issue.text)).toEqual(['审核已完成']);
+  });
+
+  it('allows a v-for row that shadows a top-level map and still checks labels outside the loop', () => {
+    const source = `
+      <template>
+        <div v-for="row in rows" :key="row.id"><span>{{ row.productName }}</span></div>
+      </template>
+      <script setup lang="ts">
+      const row = { productName: '内部样品' };
+      const labels = { OK: '已完成' };
+      const rows = await loadProducts();
+      console.debug(row);
+      </script>`;
+    const displayed = source.replace('</template>', '<span>{{ labels.OK }}</span></template>');
+    expect(addedVisibleChinese('', source, 'products.vue')).toEqual([]);
+    expect(addedVisibleChinese('', displayed, 'products.vue').map(issue => issue.text)).toEqual(['已完成']);
   });
 
   it('allows ordinary h calls, including a local parameter shadowing the Vue import', () => {

@@ -80,6 +80,7 @@ export function findVisibleChinese(code, path) {
   const visibleLookups = [];
   const bindings = new Map();
   const literalMaps = new Map();
+  const templateLoopBindings = new WeakMap();
   const checkers = new Map();
   const scriptLines = new Map();
   const add = (text, line) => {
@@ -126,22 +127,30 @@ export function findVisibleChinese(code, path) {
     if (ts.isPropertyAssignment(node)) return expression(node.initializer, file, line, trackBindings);
     node.forEachChild(child => expression(child, file, line, trackBindings));
   }
-  function readExpression(source, line) {
+  function readExpression(source, line, loopBindings) {
     const file = ts.createSourceFile(path + '.ts', '(' + source + ')', ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    templateLoopBindings.set(file, loopBindings);
     expression(file, file, line, true);
   }
-  function template(node) {
+  function template(node, loopBindings = new Set()) {
+    const loop = node.props?.find(prop => prop.type === 7 && prop.name === 'for')?.forParseResult;
+    if (loop) {
+      loopBindings = new Set(loopBindings);
+      for (const alias of [loop.value, loop.key, loop.index]) {
+        if (alias) loopBindings.add(alias.content);
+      }
+    }
     const line = node.loc?.start.line;
     if (node.type === 2) add(node.content, line);
-    if (node.type === 5) readExpression(node.content.content, line);
+    if (node.type === 5) readExpression(node.content.content, line, loopBindings);
     for (const prop of node.props ?? []) {
       if (prop.type === 6 && isDisplayProp(prop.name) && prop.value) add(prop.value.content, prop.loc.start.line);
       if (prop.type === 7 && (['text', 'html'].includes(prop.name) ||
           (prop.name === 'bind' && prop.arg?.isStatic && isDisplayProp(prop.arg.content))) && prop.exp) {
-        readExpression(prop.exp.content, prop.loc.start.line);
+        readExpression(prop.exp.content, prop.loc.start.line, loopBindings);
       }
     }
-    for (const child of node.children ?? []) template(child);
+    for (const child of node.children ?? []) template(child, loopBindings);
   }
   function script(content, offset = 0) {
     const kind = path.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
@@ -154,8 +163,9 @@ export function findVisibleChinese(code, path) {
       const line = lineAt(node);
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
         bindings.set(node.name.text, { node: node.initializer, file, line });
-        const initializer = constInitializer(node);
-        if (initializer && ts.isVariableStatement(node.parent.parent) &&
+        const initializer = unwrap(node.initializer);
+        if ((node.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) &&
+            ts.isVariableStatement(node.parent.parent) &&
             ts.isSourceFile(node.parent.parent.parent) && ts.isObjectLiteralExpression(initializer)) {
           literalMaps.set(node.name.text, initializer);
         }
@@ -212,6 +222,7 @@ export function findVisibleChinese(code, path) {
   // data read from rows, refs, and API responses are runtime values.
   const displayedMaps = new Map();
   for (const { target, file, key } of visibleLookups) {
+    if (templateLoopBindings.get(file)?.has(target.text)) continue;
     const checker = checkers.get(file);
     const map = checker
       ? constInitializer(checker.getSymbolAtLocation(target)?.valueDeclaration)
