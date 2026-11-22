@@ -2,6 +2,7 @@ import { chromium } from 'playwright';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseEnv } from 'node:util';
+import { visualPostFixture } from './visual-fixtures.mjs';
 
 const [, , before, after, output, credentialFile] = process.argv;
 if (!before || !after || !output || !credentialFile) {
@@ -22,7 +23,7 @@ const pilot = JSON.parse(await readFile(new URL('./pilot.json', import.meta.url)
 const viewport = { width: 1440, height: 1000 };
 const tolerance = 24;
 const threshold = 0.12;
-const report = { viewport, tolerance, threshold, tenant: target, actualBusinessWrites: 0, blocked: [], logins: [], rows: [] };
+const report = { viewport, tolerance, threshold, tenant: target, actualBusinessWrites: 0, blocked: [], mocked: [], logins: [], rows: [] };
 const browser = await chromium.launch({ headless: false, args: ['--lang=zh-CN'] });
 const context = await browser.newContext({ viewport, locale: 'zh-CN', deviceScaleFactor: 1, serviceWorkers: 'block' });
 const pages = await Promise.all(origins.map(() => context.newPage()));
@@ -36,6 +37,14 @@ async function guard(route) {
   const method = request.method();
   const local = origins.some(origin => origin.origin === url.origin);
   if (method === 'GET' && local) return route.continue();
+  const fixture = local && visualPostFixture(method, url.pathname);
+  if (fixture) {
+    const index = origins.findIndex(origin => origin.origin === url.origin);
+    const record = { method, path: url.pathname, lane: index === 0 ? 'before' : 'after' };
+    report.mocked.push(record);
+    seen[index].push({ ...record, kind: 'mock', status: 200 });
+    return route.fulfill({ status: 200, json: fixture });
+  }
   const auth = method === 'POST' && local && url.pathname === '/api/mobile/auth/unified-login' && loginOpen.has(url.origin);
   if (auth) {
     const payload = request.postDataJSON();
@@ -140,6 +149,7 @@ async function capture(page, origin, row, lane, index) {
     } else details.interaction = '点击后没有可见弹窗';
   } else if (interaction) details.interaction = '控件不在当前角色视图中';
   details.requests = seen[index].slice(initial);
+  details.mockedPaths = [...new Set(details.requests.filter(request => request.kind === 'mock').map(request => request.path))];
   return { details, image };
 }
 
