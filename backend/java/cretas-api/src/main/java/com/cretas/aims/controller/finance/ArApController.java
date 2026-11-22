@@ -386,7 +386,7 @@ public class ArApController {
     @RequirePermission({"finance:read_write", "finance:read"})
     public ApiResponse<ArApQueryResponses.Overview> getFinanceOverview(
             @PathVariable @NotBlank String factoryId) {
-        Map<String, Object> overview = arApService.getFinanceOverview(factoryId);
+        Map<String, Object> overview = arApService.getFinanceRecordOverview(factoryId);
         return ApiResponse.success("查询成功", objectMapper.convertValue(overview, ArApQueryResponses.Overview.class));
     }
 

@@ -1643,9 +1643,17 @@ public class ArApServiceImpl implements ArApService {
 
     @Override
     public Map<String, Object> getFinanceOverview(String factoryId) {
+        return buildFinanceOverview(factoryId, scopeOwners(factoryId));
+    }
+
+    @Override
+    public Map<String, Object> getFinanceRecordOverview(String factoryId) {
+        return buildFinanceOverview(factoryId, recordScopeOwners(factoryId));
+    }
+
+    private Map<String, Object> buildFinanceOverview(String factoryId, List<Long> owners) {
         Map<String, Object> overview = new LinkedHashMap<>();
         LocalDate today = LocalDate.now();
-        List<Long> owners = scopeOwners(factoryId);
         if (owners != null) {
             overview.put("scopeApplied", true);
             overview.put("scopeLabel", "当前授权范围");

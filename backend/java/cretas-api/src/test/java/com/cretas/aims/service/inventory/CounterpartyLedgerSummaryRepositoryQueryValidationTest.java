@@ -29,11 +29,13 @@ import com.cretas.aims.service.impl.CustomerServiceImpl;
 import com.cretas.aims.service.impl.SupplierServiceImpl;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.BooleanNode;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.domain.EntityScan;
@@ -42,6 +44,7 @@ import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.jdbc.Sql;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -53,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
@@ -308,6 +312,66 @@ class CounterpartyLedgerSummaryRepositoryQueryValidationTest extends TradeJpaQue
         assertHttpTotals(mvc, all, ALL_ROLE, ap, "SUP-1", 5, "815", "275", "HIDDEN");
     }
 
+    @ParameterizedTest(name = "role default={0}, factory override={1}")
+    @CsvSource({"SELF, , true", "ALL, SELF, true", "ALL, , false"})
+    @Sql(statements = """
+            CREATE TABLE IF NOT EXISTS factory_role_data_scopes (
+                factory_id VARCHAR(50) NOT NULL,
+                role_code VARCHAR(50) NOT NULL,
+                data_scope VARCHAR(32) NOT NULL,
+                PRIMARY KEY (factory_id, role_code)
+            );
+            """)
+    void httpOverviewMatchesVisibleTransactions(String roleScope, String factoryOverride, boolean restricted) throws Exception {
+        em.find(User.class, userId).setRoleCode(SELF_ROLE);
+        Long other = TradeJpaFixtures.createUser(em, F, "overview-other", SELF_ROLE);
+        roles.saveAndFlush(RoleDefinition.builder().roleCode(SELF_ROLE).displayName("财务测试角色")
+                .dataScope(roleScope).build());
+        if (factoryOverride != null) {
+            jdbc.update("INSERT INTO factory_role_data_scopes (factory_id, role_code, data_scope) VALUES (?, ?, ?)",
+                    F, SELF_ROLE, factoryOverride);
+        }
+        tx(CounterpartyType.CUSTOMER, "CUS-1", ArApTransactionType.AR_INVOICE, "150").setOperatedBy(userId);
+        tx(CounterpartyType.CUSTOMER, "CUS-2", ArApTransactionType.AR_INVOICE, "900").setOperatedBy(other);
+        tx(CounterpartyType.SUPPLIER, "SUP-1", ArApTransactionType.AP_INVOICE, "40").setOperatedBy(userId);
+        tx(CounterpartyType.SUPPLIER, "SUP-2", ArApTransactionType.AP_INVOICE, "600").setOperatedBy(other);
+        em.flush();
+        em.clear();
+
+        MockMvc mvc = ledgerHttp(jdbc);
+        String root = "/api/mobile/" + F + "/finance";
+        JsonNode rows = getAs(mvc, get(root + "/transactions"), userId, SELF_ROLE).required("content");
+        JsonNode overview = getAs(mvc, get(root + "/overview"), userId, SELF_ROLE);
+        BigDecimal visibleReceivable = BigDecimal.ZERO;
+        BigDecimal visiblePayable = BigDecimal.ZERO;
+        assertThat(rows).hasSize(restricted ? 2 : 4);
+        for (JsonNode row : rows) {
+            assertThat(row.path("balanceAfter").isNumber()).as("running balance visibility").isEqualTo(!restricted);
+            switch (row.required("transactionType").asText()) {
+                case "AR_INVOICE" -> visibleReceivable = visibleReceivable.add(row.required("amount").decimalValue());
+                case "AP_INVOICE" -> visiblePayable = visiblePayable.add(row.required("amount").decimalValue());
+                default -> throw new AssertionError("Expected only invoice transactions: " + row);
+            }
+        }
+        assertThat(visibleReceivable).isEqualByComparingTo(restricted ? "150" : "1050");
+        assertThat(visiblePayable).isEqualByComparingTo(restricted ? "40" : "640");
+        BigDecimal expectedReceivable = visibleReceivable;
+        BigDecimal expectedPayable = visiblePayable;
+        assertSoftly(softly -> {
+            softly.assertThat(overview.required("totalReceivable").numberValue()).as("overview receivable").isNotNull();
+            softly.assertThat(overview.required("totalPayable").numberValue()).as("overview payable").isNotNull();
+            softly.assertThat(overview.required("totalReceivable").decimalValue()).as("overview receivable")
+                    .isEqualByComparingTo(expectedReceivable);
+            softly.assertThat(overview.required("totalPayable").decimalValue()).as("overview payable")
+                    .isEqualByComparingTo(expectedPayable);
+            softly.assertThat(overview.required("ledgerEntryCount").asInt()).as("overview ledger entry count").isEqualTo(rows.size());
+            softly.assertThat(overview.get("scopeApplied")).as("overview scopeApplied")
+                    .isEqualTo(restricted ? BooleanNode.TRUE : null);
+            softly.assertThat(overview.path("scopeLabel").textValue()).as("overview scopeLabel")
+                    .isEqualTo(restricted ? "当前授权范围" : null);
+        });
+    }
+
     private MockMvc ledgerHttp(boolean explicitOverride) {
         roles.saveAndFlush(RoleDefinition.builder().roleCode(SELF_ROLE).displayName("财务测试角色")
                 .dataScope(explicitOverride ? "ALL" : "SELF").build());
@@ -322,6 +386,10 @@ class CounterpartyLedgerSummaryRepositoryQueryValidationTest extends TradeJpaQue
         doReturn("ALL").when(config).queryForObject(readScope, String.class, F, ALL_ROLE);
         doReturn(explicitOverride ? 1L : 0L).when(config).queryForObject(
                 "SELECT COUNT(*) FROM factory_role_data_scopes WHERE factory_id=? AND role_code=?", Long.class, F, SELF_ROLE);
+        return ledgerHttp(config);
+    }
+
+    private MockMvc ledgerHttp(JdbcTemplate config) {
         DataScopeResolver resolver = new DataScopeResolver(users, roles, config);
         BusinessRowScope scope = new BusinessRowScope(resolver, config);
         ReflectionTestUtils.setField(svc, "businessRowScope", scope);
@@ -329,7 +397,7 @@ class CounterpartyLedgerSummaryRepositoryQueryValidationTest extends TradeJpaQue
         ReflectionTestUtils.setField(financeScope, "businessRowScope", scope);
         var finance = new ArApServiceImpl(transactions, customers, suppliers);
         ReflectionTestUtils.setField(finance, "financeRowScopeQuery", financeScope);
-        var arAp = new ArApController(finance, null, null, null, null);
+        var arAp = new ArApController(finance, new ObjectMapper().findAndRegisterModules(), null, null, null);
         ReflectionTestUtils.setField(arAp, "financeRowScopeQuery", financeScope);
 
         var customer = new CustomerServiceImpl(customers, null, null);
@@ -391,9 +459,9 @@ class CounterpartyLedgerSummaryRepositoryQueryValidationTest extends TradeJpaQue
     }
 
     private JsonNode getAs(MockMvc mvc, MockHttpServletRequestBuilder request, long id, String role) throws Exception {
-        String body = mvc.perform(request.requestAttr("userId", id).requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE,
+        byte[] body = mvc.perform(request.requestAttr("userId", id).requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE,
                         new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, id, F, role)))
-                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
         return new ObjectMapper().readTree(body).required("data");
     }
 }
