@@ -75,4 +75,60 @@ describe('new Chinese UI copy gate', () => {
       </script>`;
     expect(addedVisibleChinese('', source, 'status.vue')).toEqual([]);
   });
+
+  it('blocks text constants passed as two-argument Vue h children', () => {
+    const baseline = `
+      import { h as vnode } from 'vue';
+      const copy = ('保存成功' as const);
+      const alias = copy + '。';
+      export const render = () => [vnode('span', copy), vnode('span', alias)];
+    `;
+    expect(addedVisibleChinese('', baseline, 'render.ts').map(issue => issue.text)).toEqual(['保存成功', '保存成功。']);
+    expect(addedVisibleChinese(baseline, baseline + '// unrelated edit', 'render.ts')).toEqual([]);
+  });
+
+  it('reports only the statically displayed dot-notation label', () => {
+    const baseline = `
+      <template><span>{{ labels.OK }} {{ row.productName }}</span></template>
+      <script setup lang="ts">
+      const labels = { OK: '已完成', unused: '未显示' } as const;
+      const row = await loadProduct();
+      </script>`;
+    const changed = baseline.replace('已完成', '审核已完成').replace('未显示', '内部标签');
+    expect(addedVisibleChinese(baseline, changed, 'status.vue').map(issue => issue.text)).toEqual(['审核已完成']);
+  });
+
+  it('allows ordinary h calls, including a local parameter shadowing the Vue import', () => {
+    const ordinary = `
+      const h = (prefix, key) => prefix + key;
+      export const cacheKey = h('unit:', '内部键');
+    `;
+    const shadowed = `
+      import { h } from 'vue';
+      export const view = () => h('span', '界面文案');
+      export const cacheKey = (h) => h('unit:', '内部键');
+    `;
+    const external = `
+      import { h } from './cache-keys';
+      export const cacheKey = h('unit:', '内部键');
+    `;
+    expect(addedVisibleChinese('', ordinary, 'key.ts')).toEqual([]);
+    expect(addedVisibleChinese('', external, 'key.ts')).toEqual([]);
+    expect(addedVisibleChinese('', shadowed, 'render.ts').map(issue => issue.text)).toEqual(['界面文案']);
+  });
+
+  it('allows h props referenced by a variable and runtime text, including a shadowed constant', () => {
+    const source = `
+      import { h } from 'vue';
+      const props = { id: '内部编号' };
+      const copy = '仅用于日志';
+      console.debug(copy);
+      export const render = (copy, row) => [
+        h('span', copy),
+        h('span', props),
+        h('span', row.productName),
+      ];
+    `;
+    expect(addedVisibleChinese('', source, 'render.ts')).toEqual([]);
+  });
 });

@@ -21,20 +21,71 @@ function unwrap(node) {
   return node;
 }
 
+function constInitializer(declaration) {
+  if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer ||
+      !ts.isVariableDeclarationList(declaration.parent) || !(declaration.parent.flags & ts.NodeFlags.Const)) return;
+  return unwrap(declaration.initializer);
+}
+
+function sourceChecker(file) {
+  const options = { noLib: true, noResolve: true, allowJs: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = name => name === file.fileName ? file : undefined;
+  return ts.createProgram([file.fileName], options, host).getTypeChecker();
+}
+
+function isVueImport(declaration) {
+  const clause = ts.isImportSpecifier(declaration) ? declaration.parent.parent : declaration.parent;
+  const statement = clause.parent;
+  return ts.isImportClause(clause) && !clause.isTypeOnly && ts.isImportDeclaration(statement) &&
+    ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === 'vue';
+}
+
+function isVueRenderCall(node, checker) {
+  if (!checker || !ts.isCallExpression(node)) return false;
+  const callee = unwrap(node.expression);
+  if (ts.isIdentifier(callee)) {
+    return checker.getSymbolAtLocation(callee)?.declarations?.some(declaration =>
+      ts.isImportSpecifier(declaration) && !declaration.isTypeOnly &&
+      (declaration.propertyName ?? declaration.name).text === 'h' && isVueImport(declaration));
+  }
+  return ts.isPropertyAccessExpression(callee) && callee.name.text === 'h' &&
+    checker.getSymbolAtLocation(callee.expression)?.declarations?.some(declaration =>
+      ts.isNamespaceImport(declaration) && isVueImport(declaration));
+}
+
+function staticText(node, checker, active = new Set()) {
+  node = unwrap(node);
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isIdentifier(node)) {
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    const initializer = constInitializer(declaration);
+    if (!initializer || active.has(declaration)) return;
+    active.add(declaration);
+    const text = staticText(initializer, checker, active);
+    active.delete(declaration);
+    return text;
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = staticText(node.left, checker, active);
+    const right = staticText(node.right, checker, active);
+    if (left !== undefined && right !== undefined) return left + right;
+  }
+}
+
 export function findVisibleChinese(code, path) {
   if (!code.trim()) return [];
   const findings = [];
   const visibleBindings = new Set();
-  const visibleLookups = new Map();
+  const visibleLookups = [];
   const bindings = new Map();
   const literalMaps = new Map();
-  const renderFactories = new Map();
+  const checkers = new Map();
+  const scriptLines = new Map();
   const add = (text, line) => {
     const normalized = text.trim().replace(/\s+/g, ' ');
     if (han.test(normalized)) findings.push({ text: normalized, line });
   };
-  const isRenderCall = (node, file) => ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
-    renderFactories.get(file)?.has(node.expression.text);
   function expression(node, file, line, trackBindings = false) {
     if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
       add(node.text, line);
@@ -44,17 +95,16 @@ export function findVisibleChinese(code, path) {
       visibleBindings.add(node.text);
       return;
     }
-    if (ts.isElementAccessExpression(node)) {
+    if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
       const target = unwrap(node.expression);
       if (trackBindings && ts.isIdentifier(target)) {
-        const index = unwrap(node.argumentExpression);
-        const key = ts.isStringLiteralLike(index) || ts.isNumericLiteral(index) ? index.text : null;
-        if (!visibleLookups.has(target.text)) visibleLookups.set(target.text, new Set());
-        visibleLookups.get(target.text).add(key);
+        const index = ts.isPropertyAccessExpression(node) ? node.name : unwrap(node.argumentExpression);
+        const key = ts.isPropertyAccessExpression(node) || ts.isStringLiteralLike(index) ||
+          ts.isNumericLiteral(index) ? index.text : null;
+        visibleLookups.push({ target, file, key });
       }
       return;
     }
-    if (ts.isPropertyAccessExpression(node)) return;
     if (ts.isConditionalExpression(node)) {
       expression(node.whenTrue, file, line, trackBindings);
       expression(node.whenFalse, file, line, trackBindings);
@@ -71,7 +121,7 @@ export function findVisibleChinese(code, path) {
       return;
     }
     // Each render call is scanned at its own children argument.
-    if (isRenderCall(node, file) ||
+    if (isVueRenderCall(node, checkers.get(file)) ||
         (ts.isCallExpression(node) && /^(?:t|\$t|i18n\.global\.t)$/.test(node.expression.getText(file)))) return;
     if (ts.isPropertyAssignment(node)) return expression(node.initializer, file, line, trackBindings);
     node.forEachChild(child => expression(child, file, line, trackBindings));
@@ -95,33 +145,29 @@ export function findVisibleChinese(code, path) {
   }
   function script(content, offset = 0) {
     const kind = path.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    const file = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true, kind);
+    const file = ts.createSourceFile(path.endsWith('.vue') ? path + '.ts' : path, content, ts.ScriptTarget.Latest, true, kind);
     const lineAt = node => offset + file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
-    const factories = new Set(['h']);
-    for (const statement of file.statements) {
-      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) ||
-          statement.moduleSpecifier.text !== 'vue') continue;
-      const imports = statement.importClause?.namedBindings;
-      if (!imports || !ts.isNamedImports(imports)) continue;
-      for (const item of imports.elements) {
-        if ((item.propertyName ?? item.name).text === 'h') factories.add(item.name.text);
-      }
-    }
-    renderFactories.set(file, factories);
+    const checker = sourceChecker(file);
+    checkers.set(file, checker);
+    scriptLines.set(file, lineAt);
     function visit(node) {
       const line = lineAt(node);
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
         bindings.set(node.name.text, { node: node.initializer, file, line });
-        const initializer = unwrap(node.initializer);
-        if (ts.isSourceFile(node.parent.parent.parent) && ts.isObjectLiteralExpression(initializer)) {
-          literalMaps.set(node.name.text, { properties: initializer.properties, lineAt });
+        const initializer = constInitializer(node);
+        if (initializer && ts.isVariableStatement(node.parent.parent) &&
+            ts.isSourceFile(node.parent.parent.parent) && ts.isObjectLiteralExpression(initializer)) {
+          literalMaps.set(node.name.text, initializer);
         }
       }
-      if (isRenderCall(node, file) && node.arguments.length >= 2) {
+      if (isVueRenderCall(node, checker) && node.arguments.length >= 2) {
         if (node.arguments.length === 2) {
           const children = unwrap(node.arguments[1]);
-          // The two-argument overload can take props directly or by reference.
-          if (!ts.isObjectLiteralExpression(children) && !ts.isIdentifier(children)) {
+          if (ts.isIdentifier(children)) {
+            // Two arguments can mean props. Resolve references only when they are proven text.
+            const text = staticText(children, checker);
+            if (text !== undefined) add(text, lineAt(children));
+          } else if (!ts.isObjectLiteralExpression(children)) {
             expression(children, file, lineAt(children), true);
           }
         } else {
@@ -164,16 +210,25 @@ export function findVisibleChinese(code, path) {
   }
   // Resolve displayed keys only against local literal maps. The selector and
   // data read from rows, refs, and API responses are runtime values.
-  for (const [name, keys] of visibleLookups) {
-    const map = literalMaps.get(name);
-    if (!map) continue;
+  const displayedMaps = new Map();
+  for (const { target, file, key } of visibleLookups) {
+    const checker = checkers.get(file);
+    const map = checker
+      ? constInitializer(checker.getSymbolAtLocation(target)?.valueDeclaration)
+      : literalMaps.get(target.text);
+    if (!map || !ts.isObjectLiteralExpression(map)) continue;
+    if (!displayedMaps.has(map)) displayedMaps.set(map, new Set());
+    displayedMaps.get(map).add(key);
+  }
+  for (const [map, keys] of displayedMaps) {
+    const lineAt = scriptLines.get(map.getSourceFile());
     for (const property of map.properties) {
       if (!ts.isPropertyAssignment(property)) continue;
       const key = property.name;
       const matches = keys.has(null) ||
         ((ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) && keys.has(key.text));
       const value = unwrap(property.initializer);
-      if (matches && ts.isStringLiteralLike(value)) add(value.text, map.lineAt(value));
+      if (matches && ts.isStringLiteralLike(value)) add(value.text, lineAt(value));
     }
   }
   return findings;
