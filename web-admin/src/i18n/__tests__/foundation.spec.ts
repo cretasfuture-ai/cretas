@@ -9,6 +9,7 @@ import { navigationLabel } from '../navigation';
 import pilotChinese from './fixtures/production-pilot-zh-CN.json?raw';
 import { effectiveLocale, setExplicitLocale, setFactoryLocale, setLocaleContext } from '../preferences';
 import { financeManagerMenu, groupedMenuConfig, menuConfig, platformMenuConfig, wholesalerMenuConfig, type MenuItem } from '@/components/layout/menuConfig';
+import { formatDateCell, formatQty } from '@/utils/tableFormatters';
 
 afterEach(() => {
   localStorage.clear();
@@ -79,6 +80,15 @@ describe('Web locale foundation', () => {
     expect(effectiveLocale.value).toBe('it-IT');
     setLocaleContext();
     expect(effectiveLocale.value).toBe('en-US');
+  });
+
+  it('formats shared table cells in the selected locale and retains invalid source dates', () => {
+    setExplicitLocale('it-IT');
+    expect(formatQty(null, null, 1234.5)).toBe('1.234,5');
+    expect(formatDateCell(null, null, '2026-11-22')).toBe('22/11/26');
+    expect(formatDateCell(null, null, '2026-99-22')).toBe('2026-99-22');
+    setExplicitLocale('zh-CN');
+    expect(formatDateCell(null, null, new Date(2026, 10, 22))).toBe('2026-11-22');
   });
 
   it('covers static menu titles and group headings in both foreign languages', () => {
