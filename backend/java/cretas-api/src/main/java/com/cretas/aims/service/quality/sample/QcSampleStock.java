@@ -16,6 +16,7 @@ import com.cretas.aims.entity.quality.SemiQcHoldLot;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.MaterialBatchRepository;
 import com.cretas.aims.repository.MaterialConsumptionRepository;
+import com.cretas.aims.repository.ProductionBatchRepository;
 import com.cretas.aims.repository.SemiFinishedInventoryRepository;
 import com.cretas.aims.repository.SemiFinishedInventoryTransactionRepository;
 import com.cretas.aims.repository.foodsafety.ProcessTimeLimitEventRepository;
@@ -25,6 +26,7 @@ import com.cretas.aims.repository.quality.QcReleaseRecordRepository;
 import com.cretas.aims.repository.quality.QcSampleStockMovementRepository;
 import com.cretas.aims.repository.quality.SemiQcHoldLotRepository;
 import com.cretas.aims.service.quality.release.MaterialQcRejectionGuard;
+import com.cretas.aims.service.quality.release.QcReleaseService;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
@@ -82,6 +84,8 @@ class QcSampleStock {
     private final QcSampleStockMovementRepository movementRepository;
     private final QcReleaseRecordRepository qcReleaseRepository;
     private final ProcessTimeLimitEventRepository timeLimitRepository;
+    private final ProductionBatchRepository productionBatchRepository;
+    private final QcReleaseService qcReleaseService;
 
     /** 一次扣减或冲销在账上的结果。 */
     record Posting(BigDecimal before, BigDecimal after, String materialTypeId) {}
@@ -174,7 +178,14 @@ class QcSampleStock {
         return new Posting(before, row.computeBalance(), null);
     }
 
-    Posting giveBack(QcSampleConsumption c, Locked locked, Long operatorId) {
+    Posting giveBack(QcSampleConsumption c, Long operatorId) {
+        // 与质检保持相同的锁序。用登记快照锁来源计划，并核实来源批次仍在计划内。
+        String planId = c.getProductionPlanId();
+        boolean sourceInPlan = c.getStockType() == StockType.FINISHED_GOODS
+                && planId != null && !planId.isBlank() && c.getProductionBatchId() != null
+                && productionBatchRepository.lockAllIdsInPlan(c.getFactoryId(), planId)
+                        .contains(c.getProductionBatchId());
+        Locked locked = lock(c.getFactoryId(), c.getStockType(), c.getStockId());
         BigDecimal quantity = c.getStockQuantity();
         if (locked.row() instanceof MaterialBatch batch) {
             if (batch.getStatus() == MaterialBatchStatus.SCRAPPED) {
@@ -204,7 +215,10 @@ class QcSampleStock {
             BigDecimal before = batch.physicalBalance();
             batch.setSampleConsumedQuantity(nz(batch.getSampleConsumedQuantity()).subtract(quantity));
             if (FinishedGoodsBatch.Status.DEPLETED.equals(batch.getStatus()) && batch.physicalBalance().signum() > 0) {
-                batch.setStatus(FinishedGoodsBatch.Status.AVAILABLE);
+                // 旧批次缺计划或计划已经漂移时，计划级隔离扫不到该成品，不能恢复可售。
+                batch.setStatus(sourceInPlan && planId.equals(batch.getProductionPlanId())
+                        ? qcReleaseService.finishedGoodsStatusAfterSampleReturn(c.getFactoryId(), batch)
+                        : FinishedGoodsBatch.Status.DEFECTIVE);
             }
             finishedGoodsRepository.saveAndFlush(batch);
             return new Posting(before, batch.physicalBalance(), null);

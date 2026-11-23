@@ -19,6 +19,9 @@ import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
 import com.cretas.aims.service.workflow.WorkflowEngineService;
 import com.cretas.aims.service.inventory.ReturnedGoodsCostResolver;
 import com.cretas.aims.service.finance.DisposalCostAccountingService;
+import com.cretas.aims.service.quality.sample.QcSampleNet;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -76,6 +79,9 @@ public class DisposalRecordService implements IDisposalRecordService {
     @Autowired(required = false)
     private com.cretas.aims.repository.quality.QcSampleStockMovementRepository sampleMovementRepository;
 
+    @PersistenceContext
+    private EntityManager entityManager;
+
     /** 唯一有实物扣减与费用过账口径的处置方式 (approveDisposal / DisposalCostAccountingService 同一集合)。 */
     private static final Set<String> PHYSICAL_DISPOSAL_TYPES = Set.of("SCRAP", "DESTROY");
 
@@ -115,7 +121,7 @@ public class DisposalRecordService implements IDisposalRecordService {
         assertSupportedDisposalType(record.getDisposalType());
         assertSingleInventoryTarget(record);
         if (record.getFinishedGoodsBatchId() != null && !record.getFinishedGoodsBatchId().isBlank()) {
-            assertFinishedGoodsDisposalBalance(record);
+            assertFinishedGoodsDisposalBalance(record, false);
         } else if (RETURN_TO_CUSTOMER.equals(record.getDisposalType())) {
             throw returnToCustomerOnlyForCustomerGoods();
         }
@@ -203,7 +209,7 @@ public class DisposalRecordService implements IDisposalRecordService {
         return value == null || value.isBlank();
     }
 
-    private void assertFinishedGoodsDisposalBalance(DisposalRecord record) {
+    private void assertFinishedGoodsDisposalBalance(DisposalRecord record, boolean returned) {
         FinishedGoodsBatch batch = finishedGoodsBatchRepository.findById(record.getFinishedGoodsBatchId())
                 .orElseThrow(() -> new BusinessException(404, "报损成品批次不存在"));
         if (record.getFactoryId() == null || !record.getFactoryId().equals(batch.getFactoryId())) {
@@ -215,6 +221,9 @@ public class DisposalRecordService implements IDisposalRecordService {
         }
         BigDecimal available = batch.getAvailableQuantity();
         assertOwnershipDisposalRules(record, batch);
+        if (returned && available != null && quantity.compareTo(resubmittableQuantity(available)) > 0) {
+            throw resubmissionExceedsBalance(available, batch.getUnit());
+        }
         if (batch.getStatus() == null || !DISPOSAL_ELIGIBLE_FG_STATUSES.contains(batch.getStatus())
                 || available == null || available.signum() <= 0
                 || quantity.compareTo(available) > 0) {
@@ -385,6 +394,7 @@ public class DisposalRecordService implements IDisposalRecordService {
                 throw new BusinessException(403, "无权操作该批次")
                         .withHint("批次不属于当前工厂");
             }
+            QcSampleNet.lockMaterial(entityManager, record.getFactoryId(), batch);
 
             // H1 (审计 round2): 库存不足判定 + 扣减必须用真实可用量
             // currentQuantity = receiptQuantity - usedQuantity - reservedQuantity (MaterialBatch.getCurrentQuantity),
@@ -395,7 +405,7 @@ public class DisposalRecordService implements IDisposalRecordService {
             //     (applyWastageToInventory 改用 currentQuantity 把关 + 增 usedQuantity, 与本范式一致).
             BigDecimal available = batch.getCurrentQuantity() != null
                     ? batch.getCurrentQuantity() : BigDecimal.ZERO;
-            BigDecimal sampledMaterial = com.cretas.aims.service.quality.sample.QcSampleNet.ofMaterial(
+            BigDecimal sampledMaterial = QcSampleNet.ofMaterial(
                     sampleMovementRepository, batch.getFactoryId(), batch.getId());
             if (available.subtract(disposalQty).signum() < 0 && sampledMaterial.signum() > 0) {
                 throw returnToApplicant(record, disposalQty, available, sampledMaterial, batch.getQuantityUnit());
@@ -427,7 +437,7 @@ public class DisposalRecordService implements IDisposalRecordService {
             adj.setNotes("disposalRecordId=" + record.getId() + " approverRole=" + requestRole);
             materialBatchAdjustmentRepository.save(adj);
 
-            batch.setUsedQuantity(usedAfter.setScale(2, RoundingMode.HALF_UP));
+            batch.setUsedQuantity(QcSampleNet.materialUsedQuantity(usedAfter, sampledMaterial));
             batch.setLastUsedAt(LocalDateTime.now());
             if (availableAfter.compareTo(BigDecimal.ZERO) <= 0) {
                 // 交接单 11-11 二.1: 数量用尽不盖掉质量结论 (不良品/质检中/过期/报废保持原状态)
@@ -602,7 +612,7 @@ public class DisposalRecordService implements IDisposalRecordService {
     private DisposalReturnedException returnToApplicant(DisposalRecord record, BigDecimal requested,
                                                         BigDecimal remaining, BigDecimal sampled, String unit) {
         String u = unit == null ? "" : com.cretas.aims.service.unit.UnitDisplayNames.display(unit);
-        String left = remaining.max(BigDecimal.ZERO).stripTrailingZeros().toPlainString() + u;
+        String left = resubmittableQuantity(remaining).stripTrailingZeros().toPlainString() + u;
         String message = "申请报损 " + requested.stripTrailingZeros().toPlainString() + u + " 超过剩余实物 " + left
                 + "（已抽样消耗 " + sampled.stripTrailingZeros().toPlainString() + u + "），已退回申请人改量重提";
         record.returnForChange(message);
@@ -848,7 +858,7 @@ public class DisposalRecordService implements IDisposalRecordService {
         }
 
         if (existing.getFinishedGoodsBatchId() != null && !existing.getFinishedGoodsBatchId().isBlank()) {
-            assertFinishedGoodsDisposalBalance(existing);
+            assertFinishedGoodsDisposalBalance(existing, returned);
         }
         if (returned) {
             assertResubmittable(factoryId, existing);
@@ -866,13 +876,25 @@ public class DisposalRecordService implements IDisposalRecordService {
         }
         MaterialBatch batch = materialBatchRepository.findByIdAndFactoryId(record.getMaterialBatchId(), factoryId)
                 .orElseThrow(() -> new BusinessException(404, "报损批次不存在"));
-        if (record.getDisposalQuantity().compareTo(batch.getCurrentQuantity()) > 0) {
-            throw new BusinessException(409, "报损数量超过批次剩余 "
-                    + batch.getCurrentQuantity().stripTrailingZeros().toPlainString()
-                    + com.cretas.aims.service.unit.UnitDisplayNames.display(batch.getQuantityUnit()))
-                    .withHint("请改到剩余数量以内再提交")
-                    .withHintTarget("disposalQuantity");
+        BigDecimal available = batch.getCurrentQuantity();
+        if (record.getDisposalQuantity().signum() <= 0) {
+            throw new BusinessException(422, "报损数量必须大于0").withHintTarget("disposalQuantity");
         }
+        if (record.getDisposalQuantity().compareTo(resubmittableQuantity(available)) > 0) {
+            throw resubmissionExceedsBalance(available, batch.getQuantityUnit());
+        }
+    }
+
+    private static BigDecimal resubmittableQuantity(BigDecimal available) {
+        return available.max(BigDecimal.ZERO).setScale(2, RoundingMode.DOWN);
+    }
+
+    private static BusinessException resubmissionExceedsBalance(BigDecimal available, String unit) {
+        return new BusinessException(409, "报损数量超过批次剩余 "
+                + resubmittableQuantity(available).stripTrailingZeros().toPlainString()
+                + com.cretas.aims.service.unit.UnitDisplayNames.display(unit))
+                .withHint("请改到剩余数量以内再提交")
+                .withHintTarget("disposalQuantity");
     }
 
     private DisposalRecord hydrateReadback(DisposalRecord record) {

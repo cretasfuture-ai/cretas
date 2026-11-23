@@ -222,8 +222,7 @@ public class QcSampleConsumptionService {
         QcSampleStockMovement original = movementRepository.findByFactoryIdAndConsumptionIdAndMovementType(
                         factoryId, id, QcSampleStockMovement.CONSUMPTION)
                 .orElseThrow(() -> new IllegalStateException("抽样登记 " + id + " 已扣减但没有扣减流水"));
-        QcSampleStock.Locked locked = stock.lock(factoryId, c.getStockType(), c.getStockId());
-        QcSampleStock.Posting posting = stock.giveBack(c, locked, operatorId);
+        QcSampleStock.Posting posting = stock.giveBack(c, operatorId);
         LocalDateTime now = LocalDateTime.now();
         movementRepository.saveAndFlush(movement(c, operatorId, now, posting)
                 .movementType(QcSampleStockMovement.REVERSAL)
