@@ -122,7 +122,8 @@ class IntentRetest1124EntryContractTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"查一下青豆的物料档案", "请问物料青豆的档案是什么", "查询青豆物料的库存",
-            "现在青豆还有多少库存", "查询青豆、玉米物料的库存", "查询青豆库存", "查询青豆、玉米库存"})
+            "现在青豆还有多少库存", "查询青豆、玉米物料的库存", "查询青豆库存", "查询青豆、玉米库存",
+            "看看青豆库存", "查查青豆库存"})
     void namedMaterialQueriesNeverReadUnfilteredBatches(String input) throws Exception {
         var h = harness();
         var directory = mock(FactoryEntityDirectoryRepository.class);
@@ -158,7 +159,8 @@ class IntentRetest1124EntryContractTest {
     @org.junit.jupiter.params.provider.CsvSource(value = {
             "查询物料的库存|||", "查询过期的原料批次|EXPIRED||", "查询所有仓库的物料库存|||",
             "查看本厂所有物料批次|||", "查询本厂各个仓库内的原料库存|||", "查询全部库存|||",
-            "查询过期库存|EXPIRED||", "查询2024年11月的库存||2024-11-01|2024-11-30"
+            "查询过期库存|EXPIRED||", "查询2024年11月的库存||2024-11-01|2024-11-30",
+            "看看预留的原料批次|RESERVED||", "查一查过期的原料批次|EXPIRED||"
     }, delimiter = '|')
     void inventoryAndStatusQueriesWithoutAMaterialNameKeepTheirFilters(
             String input, String status, LocalDate from, LocalDate to) throws Exception {

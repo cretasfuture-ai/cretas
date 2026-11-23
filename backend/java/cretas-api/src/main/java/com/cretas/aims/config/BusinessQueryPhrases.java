@@ -34,7 +34,7 @@ public final class BusinessQueryPhrases {
             WEEK_EXPIRY + "[？?，,。\\h]+(?:该|应该|要)?怎么处理" + END);
     private static final String LOOKUP = "(?:(?:请(?:帮我)?|帮我|给我)\\h*)?(?:(?:查询|查看|查一下|看一下|查|看)\\h*)?";
     private static final String POLITE_PREFIX = "(?:(?:请帮我|请|帮我|给我)\\h*)?";
-    private static final String READ_VERB = "(?:查询|查看|搜索|查一下|看一下|查|看)\\h*";
+    private static final String READ_VERB = "(?:查询|查看|搜索|查(?:一下|一查|查)?|看(?:一下|一看|看)?)\\h*";
     private static final String NAMED_LOOKUP = "(?:请问\\h*|" + POLITE_PREFIX + ")(?:" + READ_VERB + ")?";
     private static final String ARCHIVE_LOOKUP = "(?:请问\\h*(?:" + READ_VERB + ")?|" + POLITE_PREFIX + READ_VERB + ")";
     private static final String MATERIAL_WORD = "(?:原材料|物料|原料)";
