@@ -351,5 +351,15 @@
   "quality.label_qc_review_workbench.copy_bca2222e661d": "bca2222e661d26367c24d0414e3cea20892dbfbecce07d3d9f2930bb8a592be6",
   "quality.label_qc_review_workbench.copy_c794cb2771ff": "c794cb2771ff5297b4f873e4c125c1aeb3a31276516c8dd2918c3c8f577906ee",
   "quality.label_qc_review_workbench.copy_820fb7dbfdf0": "820fb7dbfdf08f61c44020b5b72041cba2e45272b64ac87594b546e5bbf9cc45",
-  "quality.label_qc_review_workbench.copy_73ac44e352b0": "73ac44e352b0b2473f5f61328e02207b66fbd687a9a8efe286a14f0a714d9dd8"
+  "quality.label_qc_review_workbench.copy_73ac44e352b0": "73ac44e352b0b2473f5f61328e02207b66fbd687a9a8efe286a14f0a714d9dd8",
+  "quality.label_qc_review_workbench.photo_status_dffbe62f68e5": "dffbe62f68e5c08f868ed4ef65bcc32a877e3eea55203fba0e4678669dd3b711",
+  "quality.label_qc_review_workbench.selection_tool_c11330b85234": "c11330b85234f9c0ad4090462673fec35602b2917cdcfcb192cba692c5fe8d64",
+  "quality.label_qc_review_workbench.mark_actual_missing_label_4498911349d1": "4498911349d18a17e4b9cc0af7dd9be516515eebb5f626b5854e3ec768fc4ebb",
+  "quality.label_qc_review_workbench.review_only_suspects_42e704c6824c": "42e704c6824c035451db25b5fad884f4e03622bc4a0d8c7d72a2ab2177ea7d19",
+  "quality.label_qc_review_workbench.add_missed_label_tool_c8a07b314582": "c8a07b314582ab6c8bdf8050ab34441fece7bbbe09a7dfb216c3e09c40e73d9f",
+  "quality.label_qc_review_workbench.added_label_tray_c708d97d3a84": "c708d97d3a841af3b4c6cf562e3f900ef7e8203c5279776e6b9e0d899efeca55",
+  "quality.label_qc_review_workbench.selected_tray_number_7a2e00e4e2ea": "7a2e00e4e2ea4a29b06dadeaddd1e82beb73a0c959caadb7bce6899eed6e23c8",
+  "quality.label_qc_review_workbench.tray_label_presence_8474d3a7cd72": "8474d3a7cd72da8e53344f3aa3a6ab53291bbbda53a1b8d60f18150fb3faaec8",
+  "quality.label_qc_review_workbench.change_object_label_31acee45177f": "31acee45177f1fda1b668f625365d0a6b11fefd4919648204e639875e6177117",
+  "quality.label_qc_review_workbench.prediction_confidence_cf0ac62311af": "cf0ac62311afbd4597b295c2101e0cd85d7e0bfd119eddf2007fbd563a125996"
 }

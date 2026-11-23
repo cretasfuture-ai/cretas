@@ -984,9 +984,9 @@ const { customers, customerReadStatus, customerReadHint, canRetryCustomers, load
     const res = await get<ProductionPlanCustomerOption[] | { content: ProductionPlanCustomerOption[] }>(
       `/${factory}/customers`, { params: { size: 200 } },
     );
-    if (!res.success) throw new Error(res.message || '客户列表加载失败');
+    if (!res.success) throw new Error(res.message || t('production.plans_list.customer_list_error_04d5699c833c'));
     const rows = Array.isArray(res.data) ? res.data : res.data?.content;
-    if (!Array.isArray(rows)) throw new Error('客户列表响应无效，请重试');
+    if (!Array.isArray(rows)) throw new Error(t('production.plans_list.customer_list_invalid_ae0ab9afa24d'));
     return rows;
   },
 );
@@ -1214,7 +1214,7 @@ async function loadSettlementStatuses(rows: TableRow[]) {
       const planId = String(row.id);
       const res = await getProductionSettlement(factoryId.value, planId, { _silent: true });
       if (!res.success || !res.data) {
-        throw new Error(res.message || '加载结单状态失败');
+        throw new Error(res.message || t('production.plans_list.text_e4e097972320'));
       }
       // 2026-08-19 起后端如实回答: 没有仓库确认单 → 200 + settled=false (不再抛 404)。
       // 老后端不返回这个字段, isNotSettledPayload 认 === false, 不会误判。

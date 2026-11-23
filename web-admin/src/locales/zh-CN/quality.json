@@ -392,5 +392,15 @@
   "quality.label_qc_review_workbench.copy_bca2222e661d": "第 {photo}/{total} 张",
   "quality.label_qc_review_workbench.copy_c794cb2771ff": "{error}，请修正后再提交",
   "quality.label_qc_review_workbench.copy_820fb7dbfdf0": "{error}，请修正后再切换盒子",
-  "quality.label_qc_review_workbench.copy_73ac44e352b0": "{error}，请修正后再切换照片"
+  "quality.label_qc_review_workbench.copy_73ac44e352b0": "{error}，请修正后再切换照片",
+  "quality.label_qc_review_workbench.photo_status_dffbe62f68e5": "第 {photo} 张，{status}",
+  "quality.label_qc_review_workbench.selection_tool_c11330b85234": "选择",
+  "quality.label_qc_review_workbench.mark_actual_missing_label_4498911349d1": "框出实物确实缺{label}的位置",
+  "quality.label_qc_review_workbench.review_only_suspects_42e704c6824c": "本页只需处理下方 {count} 个疑点，不要求逐盒标注",
+  "quality.label_qc_review_workbench.add_missed_label_tool_c8a07b314582": "漏识{label} · 单击",
+  "quality.label_qc_review_workbench.added_label_tray_c708d97d3a84": "已补{label} · 盒 {tray} ×",
+  "quality.label_qc_review_workbench.selected_tray_number_7a2e00e4e2ea": "盒子 {tray}",
+  "quality.label_qc_review_workbench.tray_label_presence_8474d3a7cd72": "白标 {white} · 彩标 {color}",
+  "quality.label_qc_review_workbench.change_object_label_31acee45177f": "改为{label}",
+  "quality.label_qc_review_workbench.prediction_confidence_cf0ac62311af": "{label} · 置信度 {confidence}"
 }

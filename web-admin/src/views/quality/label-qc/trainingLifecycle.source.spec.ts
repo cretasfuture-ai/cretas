@@ -145,9 +145,14 @@ const workbench = sourceWithChinese(source('src/views/quality/label-qc/LabelQcRe
     expect(confirmLabel).not.toBeNull();
     expect(useT().zh(confirmLabel![1]!, { label: '缺白标' })).toBe('确认问题：缺白标');
     expect(workbench).toContain('<Close /> 误报 / 无问题 <kbd>W</kbd>');
-    expect(workbench).toContain("resolveSelected('MISSING_WHITE_LABEL')\">缺白标 <kbd>E</kbd>");
-    expect(workbench).toContain("resolveSelected('MISSING_COLOR_LABEL')\">缺彩标 <kbd>R</kbd>");
-    expect(workbench).toContain("resolveSelected('UNJUDGEABLE')\">无法判断 <kbd>T</kbd>");
+    for (const [label, copy, shortcut] of [
+      ['MISSING_WHITE_LABEL', '缺白标', 'E'],
+      ['MISSING_COLOR_LABEL', '缺彩标', 'R'],
+      ['UNJUDGEABLE', '无法判断', 'T'],
+    ]) {
+      expect(workbench).toContain(`resolveSelected('${label}')">{{ labelText('${label}') }} <kbd>${shortcut}</kbd>`);
+      expect(workbench).toContain(`get ${label}() { return '${copy}'; }`);
+    }
     expect(workbench).toContain("white: { key: 'Z', text: '白标'");
     expect(workbench).toContain("color: { key: 'X', text: '彩标'");
   });

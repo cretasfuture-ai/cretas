@@ -392,5 +392,15 @@
   "quality.label_qc_review_workbench.copy_bca2222e661d": "Foto {photo}/{total}",
   "quality.label_qc_review_workbench.copy_c794cb2771ff": "{error}. Correggere prima dell’invio.",
   "quality.label_qc_review_workbench.copy_820fb7dbfdf0": "{error}. Correggere prima di cambiare scatola.",
-  "quality.label_qc_review_workbench.copy_73ac44e352b0": "{error}. Correggere prima di cambiare foto."
+  "quality.label_qc_review_workbench.copy_73ac44e352b0": "{error}. Correggere prima di cambiare foto.",
+  "quality.label_qc_review_workbench.photo_status_dffbe62f68e5": "Foto {photo}, {status}",
+  "quality.label_qc_review_workbench.selection_tool_c11330b85234": "Seleziona",
+  "quality.label_qc_review_workbench.mark_actual_missing_label_4498911349d1": "Riquadrare il punto in cui manca l’etichetta: {label}",
+  "quality.label_qc_review_workbench.review_only_suspects_42e704c6824c": "Esaminare i {count} elementi segnalati di seguito. Non è necessario annotare ogni vaschetta.",
+  "quality.label_qc_review_workbench.add_missed_label_tool_c8a07b314582": "Etichetta non rilevata: {label} · clic",
+  "quality.label_qc_review_workbench.added_label_tray_c708d97d3a84": "Aggiunta: {label} · vaschetta {tray} ×",
+  "quality.label_qc_review_workbench.selected_tray_number_7a2e00e4e2ea": "Vaschetta {tray}",
+  "quality.label_qc_review_workbench.tray_label_presence_8474d3a7cd72": "Etichetta bianca: {white} · Etichetta a colori: {color}",
+  "quality.label_qc_review_workbench.change_object_label_31acee45177f": "Cambia in {label}",
+  "quality.label_qc_review_workbench.prediction_confidence_cf0ac62311af": "{label} · Confidenza {confidence}"
 }

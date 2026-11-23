@@ -5,7 +5,7 @@ import { CompatDialog, CompatForm, CompatFormItem, CompatOption, CompatPaginatio
 import { useCompatMessages } from '@/components/compat/messages';
 const { ElMessage } = useCompatMessages();
 import { useT } from '@/i18n-pilot/useT';
-const { t } = useT();
+const { t, zh } = useT();
 
 import { ref, onMounted, computed, h } from 'vue';
 import { useRouter } from 'vue-router';
@@ -306,10 +306,10 @@ function productNameOf(row: BatchTableRow) {
   return String(row.productTypeName || row.productName || row.productTypeId || '-');
 }
 
-function sourceProcessOf(row: BatchTableRow) {
-  if (row.isSyntheticPlanGroup) return '生产计划';
+function sourceProcessOf(row: BatchTableRow, translate = zh) {
+  if (row.isSyntheticPlanGroup) return translate('production.batches_list.text_d8393f4287a5');
   if (row.batchType === 'CLERK_WIP' && row.sourceProcessOrder) {
-    return `第${row.sourceProcessOrder}道${row.sourceProcessCode ? ` / ${row.sourceProcessCode}` : ''}`;
+    return translate('production.batches_list.stage_order_3739c04215dd', { order: row.sourceProcessOrder, code: row.sourceProcessCode ? ' / ' + row.sourceProcessCode : '' });
   }
   return '-';
 }
@@ -319,12 +319,12 @@ const productFilters = computed(() => Array.from(new Set(tableData.value.map(pro
   .sort((a, b) => a.localeCompare(b, 'zh-CN'))
   .map((value) => ({ text: value, value })));
 
-const sourceProcessFilters = computed(() => Array.from(new Set(displayTableData.value.flatMap((row) => [
-  sourceProcessOf(row),
-  ...(row.children || []).map(sourceProcessOf)
-])))
-  .sort((a, b) => a.localeCompare(b, 'zh-CN'))
-  .map((value) => ({ text: value, value })));
+const sourceProcessFilters = computed(() => {
+  const rows = displayTableData.value.flatMap((row) => [row, ...(row.children || [])]);
+  const options = new Map(rows.map((row) => [sourceProcessOf(row), sourceProcessOf(row, t)]));
+  return Array.from(options, ([value, text]) => ({ text, value }))
+    .sort((a, b) => a.text.localeCompare(b.text, 'zh-CN'));
+});
 
 const supervisorFilters = computed(() => Array.from(new Set(tableData.value
   .map((row) => String(row.supervisorName || '-'))))

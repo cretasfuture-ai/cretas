@@ -1253,7 +1253,7 @@ onBeforeUnmount(() => {
             active: index === activePhotoIndex,
             complete: drafts[index] && isPhotoComplete(drafts[index]!),
           }"
-          :aria-label="`第 ${index + 1} 张，${drafts[index] && isPhotoComplete(drafts[index]!) ? t('quality.label_qc_review_workbench.text_f28461bb49c8') : t('quality.label_qc_review_workbench.text_a8b0bd9c65f7')}`"
+          :aria-label="t('quality.label_qc_review_workbench.photo_status_dffbe62f68e5', { photo: index + 1, status: drafts[index] && isPhotoComplete(drafts[index]!) ? t('quality.label_qc_review_workbench.text_f28461bb49c8') : t('quality.label_qc_review_workbench.text_a8b0bd9c65f7') })"
           @click="selectPhoto(index)"
         >
           <img v-if="photo.imageUrl" :src="photo.imageUrl" :alt="t('quality.label_qc_review_workbench.text_e815658bbb85', { value1: String(index + 1) })">
@@ -1305,7 +1305,7 @@ onBeforeUnmount(() => {
               :aria-pressed="toolMode === 'select' && activeLabel === null"
               @click="selectReviewTool"
             >
-              选择<kbd>V</kbd>
+              {{ t('quality.label_qc_review_workbench.selection_tool_c11330b85234') }}<kbd>V</kbd>
             </button>
           </div>
           <span class="bar-sep" />
@@ -1348,7 +1348,7 @@ onBeforeUnmount(() => {
             <strong>{{ t('quality.label_qc_review_workbench.copy_ca8cfaad63c3', { label: objectLabelText(supplementalLabelType) }) }}</strong> {{ t('quality.label_qc_review_workbench.copy_a64a0c1edaa4') }}
           </span>
           <span v-else-if="toolMode === 'box'">
-            <strong>框出实物确实缺{{ activeLabel === 'MISSING_WHITE_LABEL' ? t('quality.label_qc_review_workbench.text_3203d9c79267') : t('quality.label_qc_review_workbench.text_e83c11a13b94') }}的位置</strong> {{ t('quality.label_qc_review_workbench.copy_87349d3f7412') }}
+            <strong>{{ t('quality.label_qc_review_workbench.mark_actual_missing_label_4498911349d1', { label: activeLabel === 'MISSING_WHITE_LABEL' ? objectLabelText('WHITE_LABEL') : objectLabelText('COLOR_LABEL') }) }}</strong> {{ t('quality.label_qc_review_workbench.copy_87349d3f7412') }}
           </span>
           <span v-else>
             <strong>{{ t('quality.label_qc_review_workbench.copy_a8e7f6957eb1') }}</strong> {{ t('quality.label_qc_review_workbench.copy_8dd003a5a99e') }}
@@ -1505,9 +1505,9 @@ onBeforeUnmount(() => {
                 </button>
               </div>
               <div class="correction-row">
-                <button type="button" :disabled="!canReview" @click="resolveSelected('MISSING_WHITE_LABEL')">缺白标 <kbd>E</kbd></button>
-                <button type="button" :disabled="!canReview" @click="resolveSelected('MISSING_COLOR_LABEL')">缺彩标 <kbd>R</kbd></button>
-                <button type="button" :disabled="!canReview" @click="resolveSelected('UNJUDGEABLE')">无法判断 <kbd>T</kbd></button>
+                <button type="button" :disabled="!canReview" @click="resolveSelected('MISSING_WHITE_LABEL')">{{ labelText('MISSING_WHITE_LABEL') }} <kbd>E</kbd></button>
+                <button type="button" :disabled="!canReview" @click="resolveSelected('MISSING_COLOR_LABEL')">{{ labelText('MISSING_COLOR_LABEL') }} <kbd>R</kbd></button>
+                <button type="button" :disabled="!canReview" @click="resolveSelected('UNJUDGEABLE')">{{ labelText('UNJUDGEABLE') }} <kbd>T</kbd></button>
               </div>
             </template>
 
@@ -1520,9 +1520,9 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="human-decisions">
-                <button type="button" :disabled="!canReview" @click="setHumanLabel('MISSING_WHITE_LABEL')">缺白标 <kbd>E</kbd></button>
-                <button type="button" :disabled="!canReview" @click="setHumanLabel('MISSING_COLOR_LABEL')">缺彩标 <kbd>R</kbd></button>
-                <button type="button" :disabled="!canReview" @click="setHumanLabel('UNJUDGEABLE')">无法判断 <kbd>T</kbd></button>
+                <button type="button" :disabled="!canReview" @click="setHumanLabel('MISSING_WHITE_LABEL')">{{ labelText('MISSING_WHITE_LABEL') }} <kbd>E</kbd></button>
+                <button type="button" :disabled="!canReview" @click="setHumanLabel('MISSING_COLOR_LABEL')">{{ labelText('MISSING_COLOR_LABEL') }} <kbd>R</kbd></button>
+                <button type="button" :disabled="!canReview" @click="setHumanLabel('UNJUDGEABLE')">{{ labelText('UNJUDGEABLE') }} <kbd>T</kbd></button>
                 <button type="button" class="delete" :disabled="!canReview" @click="deleteHumanItem"><Delete />{{ t('quality.label_qc_review_workbench.text_3033a9d3e9c1') }}</button>
               </div>
             </template>
@@ -1548,7 +1548,7 @@ onBeforeUnmount(() => {
           <section v-if="objectDraft && !showTechnicalObjectReview" class="object-review-card object-review-summary">
             <div>
               <span>{{ t('quality.label_qc_review_workbench.text_58cbd11a3219') }}</span>
-              <strong>本页只需处理下方 {{ currentAiPendingCount }} 个疑点，不要求逐盒标注</strong>
+              <strong>{{ t('quality.label_qc_review_workbench.review_only_suspects_42e704c6824c', { count: currentAiPendingCount }) }}</strong>
               <p>{{ t('quality.label_qc_review_workbench.copy_57c133f1ec5b') }}</p>
             </div>
             <button type="button" @click="showTechnicalObjectReview = true">{{ t('quality.label_qc_review_workbench.text_b84aa0b620d5') }}</button>
@@ -1566,13 +1566,13 @@ onBeforeUnmount(() => {
             </div>
             <div class="label-coverage-counts">
               <span>
-                盒子 <strong>{{ labelCoverage.detectedTrayCount }}/{{ labelCoverage.expectedTrayCount }}</strong>
+                {{ t('quality.label_qc_review_workbench.text_b36d2d3d27a7') }} <strong>{{ labelCoverage.detectedTrayCount }}/{{ labelCoverage.expectedTrayCount }}</strong>
               </span>
               <span>
-                白标 <strong>{{ labelCoverage.whiteLabelCount }}/{{ labelCoverage.expectedTrayCount }}</strong>
+                {{ objectLabelText('WHITE_LABEL') }} <strong>{{ labelCoverage.whiteLabelCount }}/{{ labelCoverage.expectedTrayCount }}</strong>
               </span>
               <span>
-                彩标 <strong>{{ labelCoverage.colorLabelCount }}/{{ labelCoverage.expectedTrayCount }}</strong>
+                {{ objectLabelText('COLOR_LABEL') }} <strong>{{ labelCoverage.colorLabelCount }}/{{ labelCoverage.expectedTrayCount }}</strong>
               </span>
             </div>
             <p v-if="hasOptionalCoverageWarning" class="label-coverage-warning">
@@ -1595,7 +1595,7 @@ onBeforeUnmount(() => {
                 :style="{ '--supplement-color': objectColor(type) }"
                 @click="beginLabelSupplement(type)"
               >
-                漏识{{ objectLabelText(type) }} · 单击 <kbd>{{ type === 'WHITE_LABEL' ? '5' : '6' }}</kbd>
+                {{ t('quality.label_qc_review_workbench.add_missed_label_tool_c8a07b314582', { label: objectLabelText(type) }) }} <kbd>{{ type === 'WHITE_LABEL' ? '5' : '6' }}</kbd>
               </button>
             </div>
             <div v-if="addedLabelObjects.length" class="supplemented-label-list">
@@ -1606,7 +1606,7 @@ onBeforeUnmount(() => {
                 :disabled="!canReview"
                 @click="deleteSupplementalLabel(entry.tray, entry.label)"
               >
-                已补{{ objectLabelText(entry.label.type) }} · 盒 {{ entry.tray.trayIndex + 1 }} ×
+                {{ t('quality.label_qc_review_workbench.added_label_tray_c708d97d3a84', { label: objectLabelText(entry.label.type), tray: entry.tray.trayIndex + 1 }) }}
               </button>
             </div>
             <small>{{ t('quality.label_qc_review_workbench.copy_158b13e32e21') }}</small>
@@ -1647,8 +1647,8 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="tray-context-row">
-                <strong>盒子 {{ selectedTray.trayIndex + 1 }}</strong>
-                <span>白标 {{ presenceText(selectedTray.whitePresence) }} · 彩标 {{ presenceText(selectedTray.colorPresence) }}</span>
+                <strong>{{ t('quality.label_qc_review_workbench.selected_tray_number_7a2e00e4e2ea', { tray: selectedTray.trayIndex + 1 }) }}</strong>
+                <span>{{ t('quality.label_qc_review_workbench.tray_label_presence_8474d3a7cd72', { white: presenceText(selectedTray.whitePresence), color: presenceText(selectedTray.colorPresence) }) }}</span>
               </div>
 
               <div class="presence-editor">
@@ -1685,7 +1685,7 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-if="selectedObject" class="object-actions">
-                <button type="button" :disabled="!canReview" @click="toggleObjectType(selectedObject)">改为{{ selectedObject.type === 'WHITE_LABEL' ? t('quality.label_qc_review_workbench.text_e83c11a13b94') : t('quality.label_qc_review_workbench.text_3203d9c79267') }}</button>
+                <button type="button" :disabled="!canReview" @click="toggleObjectType(selectedObject)">{{ t('quality.label_qc_review_workbench.change_object_label_31acee45177f', { label: objectLabelText(selectedObject.type === 'WHITE_LABEL' ? 'COLOR_LABEL' : 'WHITE_LABEL') }) }}</button>
                 <button type="button" :class="{ on: selectedObject.truncated }" :disabled="!canReview" @click="toggleTruncated(selectedObject)">{{ selectedObject.truncated ? t('quality.label_qc_review_workbench.text_13c688d95846') : t('quality.label_qc_review_workbench.text_4ec37860fdc4') }}</button>
                 <button type="button" class="danger-link" :disabled="!canReview" @click="deleteObjectLabel(selectedObject)">{{ t('quality.label_qc_review_workbench.text_ea0cc8fba47d') }}</button>
               </div>
@@ -1707,7 +1707,7 @@ onBeforeUnmount(() => {
               :key="item.key"
               class="rejected-item"
             >
-              <span>{{ labelText(item.aiLabel) }} · 置信度 {{ confidence(item.aiConfidence) }}</span>
+              <span>{{ t('quality.label_qc_review_workbench.prediction_confidence_cf0ac62311af', { label: labelText(item.aiLabel), confidence: confidence(item.aiConfidence) }) }}</span>
               <button
                 type="button"
                 :disabled="!canReview"
@@ -1774,7 +1774,7 @@ onBeforeUnmount(() => {
 
     <footer class="review-navigation">
       <button type="button" class="previous" :disabled="activePhotoIndex === 0" @click="previousPhoto">
-        上一张 <kbd>A</kbd>
+        {{ t('quality.label_qc_review_workbench.text_bcf200709dbc') }} <kbd>A</kbd>
       </button>
       <div class="current-state" :class="{ complete: currentPhotoComplete }">
         <span>{{ t('quality.label_qc_review_workbench.copy_bca2222e661d', { photo: activePhotoIndex + 1, total: drafts.length }) }}</span>

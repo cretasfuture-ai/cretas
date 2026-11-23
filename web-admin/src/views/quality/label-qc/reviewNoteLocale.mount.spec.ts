@@ -34,6 +34,8 @@ it('renders the default rejection note in Italian and emits the original Chinese
     props: { factoryId: 'F-1', detail, canReview: true, submitting: false, retrying: false },
     global: { stubs: { ElInput: { props: ['modelValue'], template: '<input :value="modelValue" />' } } },
   });
+  expect(page.findAll('[aria-label]').map((node) => node.attributes('aria-label')))
+    .toContain('Foto 1, In attesa di conferma');
   const vm = page.vm as unknown as {
     selectedKey: string | null;
     rejectAiCandidate: () => void;

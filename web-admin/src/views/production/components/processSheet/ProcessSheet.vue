@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useT } from '@/i18n-pilot/useT';
-const { t } = useT();
+const { t, zh } = useT();
 import { ref, computed, watch } from 'vue';
 import { displayProcessUnit } from '@/utils/processSheetUnits';
 import {
@@ -164,6 +164,12 @@ function workflowUpstreamKey(proc: ProcEntry, idx: number): string | null {
   return null;
 }
 
+function displayProcessLabel(proc: ProcEntry): string {
+  return proc.workflowContext && !proc.workflowContext.processName
+    ? t('production.process_sheet.workflow_step_label_68b44ec6ab8a', { order: proc.order })
+    : proc.label;
+}
+
 /**
  * 2B Task F1 (additive): workflow 快照 (WorkflowProcessDescriptor[]) → ProcEntry[]。
  *
@@ -218,7 +224,7 @@ function mapWorkflowProcesses(descriptors: WorkflowProcessDescriptor[]): ProcEnt
         workProcessId: proc.workProcessId,
         code,
         order: proc.processOrder,
-        label: proc.processName || `工序${proc.processOrder}`,
+        label: proc.processName || zh('production.process_sheet.workflow_step_label_68b44ec6ab8a', { order: proc.processOrder }),
         allowInjection: proc.allowFinishedGoodsSource === true || hasUpstreamMaterialInput,
         allowMultipleUpstreamSources: proc.allowMultipleUpstreamSources === true,
         isFirstProcess: idx === 0,
@@ -269,7 +275,7 @@ async function resolveProcesses() {
   try {
     wfResp = await getWorkflowSheetConfig(props.factoryId, props.planId);
   } catch (e) {
-    const detail = e instanceof Error ? e.message : '未知错误';
+    const detail = e instanceof Error ? e.message : t('production.process_sheet.unknown_error_13a46616e16f');
     throw new Error(`Workflow 配置请求失败：${detail}`);
   }
 
@@ -301,7 +307,7 @@ async function resolveProcesses() {
     try {
       mapped = mapWorkflowProcesses(wfConfig.processes);
     } catch (error) {
-      const detail = error instanceof Error ? error.message : '未知端口错误';
+      const detail = error instanceof Error ? error.message : t('production.process_sheet.unknown_port_error_e2950ab19a75');
       throw new Error(`Workflow 配置无效：${detail}`);
     }
     if (mapped.length !== wfConfig.processes.length || mapped.length === 0) {
@@ -411,7 +417,7 @@ async function resolveSeasoningProcesses(): Promise<{ configured: Set<string>; p
     };
   } catch (error) {
     if (isNotFoundError(error)) return { configured: new Set(), potEnabled: new Set() };
-    const detail = error instanceof Error ? error.message : '未知错误';
+    const detail = error instanceof Error ? error.message : t('production.process_sheet.unknown_error_13a46616e16f');
     throw new Error(t('production.process_sheet.text_47bc83471e9b', { value1: String(detail) }));
   }
 }
@@ -477,7 +483,7 @@ async function loadAll() {
   } catch (e) {
     if (seq !== loadAllSeq) return;
     console.error('[ProcessSheet] loadAll error', e);
-    const detail = e instanceof Error ? e.message : '未知错误';
+    const detail = e instanceof Error ? e.message : t('production.process_sheet.unknown_error_13a46616e16f');
     loadError.value = detail.startsWith('Workflow 配置')
       ? t('production.process_sheet.text_835db560f833', { value1: String(detail) })
       : t('production.process_sheet.text_959daed532a9', { value1: String(detail) });
@@ -551,7 +557,8 @@ function upstreamItems(proc: ProcEntry): ProcessSheetInventoryItem[] {
 function upstreamLabelOf(proc: ProcEntry): string | undefined {
   // 与 upstreamItems 同一个上游 (Workflow 按工艺图, legacy 取前一道)
   const upKey = upstreamKeyOf.value[procKey(proc)];
-  return upKey ? PROCESSES.value.find((p) => procKey(p) === upKey)?.label : undefined;
+  const upstream = upKey ? PROCESSES.value.find((p) => procKey(p) === upKey) : undefined;
+  return upstream ? displayProcessLabel(upstream) : undefined;
 }
 
 function hasSubmittedRow(proc: ProcEntry): boolean {
@@ -580,7 +587,7 @@ function upstreamSubmissionMessage(proc: ProcEntry): string | undefined {
   }
   const idx = PROCESSES.value.findIndex((item) => procKey(item) === procKey(proc));
   if (idx <= 0) return undefined;
-  return t('production.process_sheet.upstream_pending_34717ddd7c6f', { value1: String(PROCESSES.value[idx - 1].label) });
+  return t('production.process_sheet.upstream_pending_34717ddd7c6f', { value1: displayProcessLabel(PROCESSES.value[idx - 1]) });
 }
 
 /** 正式报工后上游产出变了, 重新读一次各道「能不能报」(只更新这两个字段, 不重建工序列表)。 */
@@ -676,7 +683,7 @@ defineExpose({ hasUnsavedRows });
       >
         <template #label>
             <span class="process-tab-label" :data-testid="`process-tab-${proc.order}`">
-            <span>{{ proc.label }}</span>
+            <span>{{ displayProcessLabel(proc) }}</span>
             <el-tag v-if="processTabState(proc) === 'reported'" type="success" size="small">{{ t('production.process_sheet.text_444951280d5d') }}</el-tag>
             <el-tag v-else-if="processTabState(proc) === 'current'" type="primary" size="small">{{ t('production.process_sheet.text_cb62ebd689ee') }}</el-tag>
             <el-tag v-else type="info" size="small">{{ t('production.process_sheet.text_6d5f2a830343') }}</el-tag>
@@ -684,17 +691,17 @@ defineExpose({ hasUnsavedRows });
         </template>
         <!-- Vertical stack: data-entry table (full width) → 半成品库存 (full width below) -->
         <div class="process-entry-layout">
-          <section class="process-entry-context" :aria-label="t('production.process_sheet.text_33343f0a7cfb', { value1: String(proc.label) })">
+          <section class="process-entry-context" :aria-label="t('production.process_sheet.text_33343f0a7cfb', { value1: displayProcessLabel(proc) })">
             <div>
               <strong>{{ t('production.process_sheet.text_49b87d229cb6') }}</strong>
-              <span>{{ t('production.process_sheet.flow_step_fd0623384806', { label: proc.label, order: proc.order }) }}</span>
+              <span>{{ t('production.process_sheet.flow_step_fd0623384806', { label: displayProcessLabel(proc), order: proc.order }) }}</span>
             </div>
             <div>
               <span>{{ t('production.process_sheet.input_unit_53dcd494f2ef', { unit: proc.inputUnit }) }}</span>
               <span>{{ t('production.process_sheet.output_unit_2f114110d318', { unit: displayProcessUnit(proc.outputUnit || proc.inputUnit) }) }}</span>
             </div>
           </section>
-          <section class="process-flow-strip" :aria-label="t('production.process_sheet.text_666466a0d9d1', { value1: String(proc.label) })">
+          <section class="process-flow-strip" :aria-label="t('production.process_sheet.text_666466a0d9d1', { value1: displayProcessLabel(proc) })">
             <div class="process-flow-node process-flow-node--input">
               <span class="process-flow-kicker">{{ t('production.process_sheet.text_21477bfd41fb') }}</span>
               <strong>{{ t('production.process_sheet.text_c9ca331093f5') }}</strong>
@@ -703,7 +710,7 @@ defineExpose({ hasUnsavedRows });
             <span class="process-flow-arrow" aria-hidden="true">→</span>
             <div class="process-flow-node process-flow-node--process">
               <span class="process-flow-kicker">{{ t('production.process_sheet.text_61a57bed7bd8') }}</span>
-              <strong>{{ proc.label }}</strong>
+              <strong>{{ displayProcessLabel(proc) }}</strong>
               <small>{{ t('production.process_sheet.text_74c7ffd822e6') }}</small>
             </div>
             <span class="process-flow-arrow" aria-hidden="true">→</span>
@@ -714,7 +721,7 @@ defineExpose({ hasUnsavedRows });
             </div>
           </section>
           <div class="process-entry-workspace">
-            <section class="process-entry-stage" :aria-label="t('production.process_sheet.text_dd44687d4c18', { value1: String(proc.label) })">
+            <section class="process-entry-stage" :aria-label="t('production.process_sheet.text_dd44687d4c18', { value1: displayProcessLabel(proc) })">
           <!-- Data entry table — full width -->
           <ProcessDataTable
             :ref="(el: any) => dataTableRefs[procKey(proc)] = el"
@@ -724,6 +731,7 @@ defineExpose({ hasUnsavedRows });
             :process-order="proc.order"
             :native-client-row-id="nativeDemoRunKey ? `${nativeDemoRunKey}:p${proc.order}` : undefined"
             :process-label="proc.label"
+            :process-display-label="displayProcessLabel(proc)"
             :allow-semi-finished-injection="proc.allowInjection"
             :allow-multiple-upstream-sources="proc.allowMultipleUpstreamSources"
             :is-first-process="proc.isFirstProcess"
@@ -748,9 +756,9 @@ defineExpose({ hasUnsavedRows });
 
             </section>
           <!-- 半成品库存 — full width below the grid -->
-          <aside class="process-entry-inventory" :aria-label="t('production.process_sheet.text_4e03a26e8407', { value1: String(proc.label) })">
+          <aside class="process-entry-inventory" :aria-label="t('production.process_sheet.text_4e03a26e8407', { value1: displayProcessLabel(proc) })">
             <div style="font-size:12px;font-weight:600;color:var(--cs-muted);margin-bottom:6px">
-              {{ t('production.process_sheet.wip_stock_dc47d939581a', { label: proc.label }) }}
+              {{ t('production.process_sheet.wip_stock_dc47d939581a', { label: displayProcessLabel(proc) }) }}
             </div>
             <InventoryTable
               :ref="(el: any) => inventoryTableRefs[procKey(proc)] = el"
