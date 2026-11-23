@@ -3,11 +3,15 @@ package com.cretas.aims.service.execution;
 import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.grounding.FactoryNumberProvenance;
 import com.cretas.aims.dto.ai.IntentExecuteResponse;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.math.BigDecimal;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -358,6 +362,110 @@ class WorkdeskOutputSummarizerTest {
         assertThat(gate.total(WorkdeskOutputSummarizer.PROVENANCE_SITE)).isEqualTo(1);
         assertThat(gate.count(WorkdeskOutputSummarizer.PROVENANCE_SITE,
                 FactoryNumberProvenance.Decision.PASS)).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"38 元", "¥38", "38 yuan", "RMB 38", "38 euro"})
+    void apply_sameValueWithCurrencyDoesNotPassForNetWeight(String amount) {
+        FactoryNumberProvenance gate = installGate();
+        IntentExecuteResponse response = dirtyWorkdeskResponse();
+        response.setResultData(Map.of("netWeight", 38, "unit", "kg"));
+        when(mockLlm.chatFast(anyString(), anyString())).thenReturn("实际出库金额为 " + amount + "。");
+
+        summarizer.apply(response);
+
+        assertThat(gate.total(WorkdeskOutputSummarizer.PROVENANCE_SITE)).isEqualTo(1);
+        assertThat(gate.count(WorkdeskOutputSummarizer.PROVENANCE_SITE,
+                FactoryNumberProvenance.Decision.PASS)).isZero();
+        assertThat(response.getFormattedText()).doesNotContain("实际出库金额为");
+        assertThat(response.getFormattedText()).contains(WorkdeskOutputSummarizer.PROVENANCE_FALLBACK_HEADER.trim());
+        assertThat(response.getMessage()).isEqualTo(response.getFormattedText());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"38 kg", "38千克", "38公斤"})
+    void apply_sameValueWithWeightDoesNotPassForAmount(String weight) {
+        FactoryNumberProvenance gate = installGate();
+        IntentExecuteResponse response = dirtyWorkdeskResponse();
+        response.setResultData(Map.of("totalAmount", 38));
+        when(mockLlm.chatFast(anyString(), anyString())).thenReturn("实际出库重量为 " + weight + "。");
+
+        summarizer.apply(response);
+
+        assertThat(gate.total(WorkdeskOutputSummarizer.PROVENANCE_SITE)).isEqualTo(1);
+        assertThat(gate.count(WorkdeskOutputSummarizer.PROVENANCE_SITE,
+                FactoryNumberProvenance.Decision.PASS)).isZero();
+        assertThat(response.getFormattedText()).doesNotContain("实际出库重量为");
+    }
+
+    @Test
+    void apply_englishCurrencyConflictKeepsVerifiedSentence() {
+        FactoryNumberProvenance gate = installGate();
+        IntentExecuteResponse response = dirtyWorkdeskResponse();
+        response.setResultData(Map.of("netWeight", 38, "unit", "kg", "batchCount", 7));
+        String verified = "The shipment contains 7 batches for checking.";
+        when(mockLlm.chatFast(anyString(), anyString()))
+                .thenReturn("The amount for the shipment is 38 yuan. " + verified);
+
+        try (var ignored = RequestLocaleContext.bind("en-US")) {
+            summarizer.apply(response);
+        }
+
+        assertThat(gate.count(WorkdeskOutputSummarizer.PROVENANCE_SITE,
+                FactoryNumberProvenance.Decision.REDACTED)).isEqualTo(1);
+        assertThat(response.getFormattedText()).contains(verified).doesNotContain("38 yuan");
+        assertThat(response.getMessage()).isEqualTo(response.getFormattedText());
+    }
+
+    @Test
+    void apply_italianCurrencyConflictKeepsVerifiedSentenceAndDecimal() {
+        FactoryNumberProvenance gate = installGate();
+        IntentExecuteResponse response = dirtyWorkdeskResponse();
+        response.setResultData(Map.of("netWeight", new BigDecimal("1234.5"), "unit", "kg"));
+        String verified = "Il peso della spedizione è di 1.234,5 kg.";
+        when(mockLlm.chatFast(anyString(), anyString()))
+                .thenReturn("Il costo della spedizione è di 1.234,5 euro. " + verified);
+
+        try (var ignored = RequestLocaleContext.bind("it-IT")) {
+            summarizer.apply(response);
+        }
+
+        assertThat(gate.count(WorkdeskOutputSummarizer.PROVENANCE_SITE,
+                FactoryNumberProvenance.Decision.REDACTED)).isEqualTo(1);
+        assertThat(response.getFormattedText()).contains(verified).doesNotContain("1.234,5 euro");
+    }
+
+    @Test
+    void apply_sameValueCanDescribeBothWeightAndAmountWhenBothAreInToolData() {
+        FactoryNumberProvenance gate = installGate();
+        IntentExecuteResponse response = dirtyWorkdeskResponse();
+        response.setResultData(Map.of("netWeight", 38, "unit", "kg", "totalAmount", 38, "batchCount", 7));
+        String verified = "截至 2026-10-03，实际出库重量 38 千克，实际金额 ¥38，共 7 批。";
+        when(mockLlm.chatFast(anyString(), anyString())).thenReturn(verified);
+
+        summarizer.apply(response);
+
+        assertThat(response.getFormattedText()).isEqualTo(verified);
+        assertThat(response.getMessage()).isEqualTo(verified);
+        assertThat(gate.count(WorkdeskOutputSummarizer.PROVENANCE_SITE, FactoryNumberProvenance.Decision.PASS))
+                .isEqualTo(1);
+    }
+
+    @Test
+    void apply_existingEnglishUnsourcedNumberKeepsLocalizedUnavailableResponse() {
+        FactoryNumberProvenance gate = installGate();
+        IntentExecuteResponse response = dirtyWorkdeskResponse();
+        response.setResultData(Map.of("netWeight", 38, "unit", "kg"));
+        when(mockLlm.chatFast(anyString(), anyString()))
+                .thenReturn("The cost for the shipment is 999 yuan. The weight is 38 kg.");
+
+        try (var ignored = RequestLocaleContext.bind("en-US")) {
+            summarizer.apply(response);
+        }
+
+        assertThat(gate.count(WorkdeskOutputSummarizer.PROVENANCE_SITE,
+                FactoryNumberProvenance.Decision.FALLBACK_TEMPLATE)).isEqualTo(1);
+        assertThat(response.getFormattedText()).isEqualTo("A verified answer in English is unavailable. Please try again.");
     }
 
     @Test

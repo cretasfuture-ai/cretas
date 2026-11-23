@@ -29,6 +29,82 @@ class FactoryNumberProvenanceTest {
         return gate.audit(answer, sources).unsourced().stream().map(v -> v.token().raw()).toList();
     }
 
+    @Test
+    void sameValueConflictUsesExistingAuditAndRedaction() {
+        var source = Map.of("weights", List.of(Map.of("net_weight", new BigDecimal("38.00"))));
+        String kept = "其余明细已经按出库记录核对并已同步到对应的查询结果。";
+        String answer = "实际出库金额为 38 元。" + kept;
+
+        var result = gate.enforceWithUnits("workdesk", answer, "zh-CN", null, source);
+
+        assertThat(result.decision()).isEqualTo(Decision.REDACTED);
+        assertThat(result.audit().unsourced()).extracting(v -> v.token().raw()).containsExactly("38");
+        assertThat(result.text()).contains(kept).doesNotContain("38 元");
+        assertThat(gate.count("workdesk", Decision.REDACTED)).isEqualTo(1);
+        assertThat(gate.enforce("legacy", answer, null, source).decision()).isEqualTo(Decision.PASS);
+    }
+
+    @Test
+    void rowUnitTypesTheMeasuredValueAndNotAnUnrelatedField() {
+        var source = Map.of("quantity", "38.00", "unit", "kg", "batchCount", 38, "reference", 46);
+
+        var result = gate.enforceWithUnits("workdesk", "金额为 38 元。报价为 46 元。", "zh-CN", null, source);
+
+        assertThat(result.audit().unsourced()).extracting(v -> v.token().raw()).containsExactly("38");
+        assertThat(result.audit().counted()).isEqualTo(2);
+        assertThat(gate.enforceWithUnits("workdesk", "重量为 38 kg。", "zh-CN", null, source).decision())
+                .isEqualTo(Decision.PASS);
+        assertThat(gate.enforceWithUnits("workdesk", "Peso totale: 38 kg.", "it-IT", null,
+                Map.of("value", 38, "valueUnit", "euro")).audit().unsourced()).hasSize(1);
+    }
+
+    @Test
+    void sameValueInBothDimensionsOrAnUnknownFieldRemainsSourced() {
+        String twice = "出库重量为 38 公斤，金额为 ¥38。";
+        List<?> source = List.of(Map.of("netWeight", 38), Map.of("totalAmount", new BigDecimal("38.00")));
+
+        var both = gate.enforceWithUnits("workdesk", twice, "zh-CN", null, source);
+        assertThat(both.text()).isEqualTo(twice);
+        assertThat(both.audit().verdicts()).extracting(FactoryNumberProvenance.Verdict::rule)
+                .containsExactly("same-value", "same-value");
+
+        String money = "实际出库金额为 38 元。";
+        assertThat(gate.enforceWithUnits("workdesk", money, "zh-CN", null,
+                Map.of("unknownMetric", 38, "netWeight", 38)).decision()).isEqualTo(Decision.PASS);
+        assertThat(gate.enforceWithUnits("workdesk", money, "zh-CN", null,
+                Map.of("unknownMetric", 38)).decision()).isEqualTo(Decision.PASS);
+        assertThat(gate.enforceWithUnits("workdesk", "实际出库金额为 38 元。", "zh-CN", null,
+                Map.of("netWeight", 38, "rows", java.util.Collections.nCopies(38, Map.of())))
+                .audit().unsourced()).hasSize(1);
+    }
+
+    @Test
+    void compoundUnitsAndLegacyNumericRulesKeepTheirVerdicts() {
+        var source = Map.of("netWeight", 38, "totalAmount", 52, "batchCount", 7, "yieldRate", 0.85);
+        String answer = "2026-10-03，批次共 7 批，出成率 85%，重量 38，"
+                + "重量 38 kg，金额 52 元，报价 38 元/kg、38元/千克、¥38/kg、38 euro al kg。";
+
+        var checked = gate.enforceWithUnits("workdesk", answer, "zh-CN", null, source);
+
+        assertThat(checked.decision()).isEqualTo(Decision.PASS);
+        assertThat(checked.audit()).isEqualTo(gate.audit(answer, source));
+        assertThat(checked.audit().counted()).isEqualTo(9);
+    }
+
+    @Test
+    void kilogramAndTonneWordingKeepsLegacyConversionVerdicts() {
+        String answer = "重量为 3000 千克，也就是 3 吨。";
+        var oneWeight = Map.of("netWeight", 3000, "unit", "kg");
+        var bothWeights = List.of(oneWeight, Map.of("netWeight", 3, "unit", "吨"));
+
+        var directlySourced = gate.enforceWithUnits("workdesk", answer, "zh-CN", null, bothWeights);
+        assertThat(directlySourced.decision()).isEqualTo(Decision.PASS);
+        assertThat(directlySourced.audit()).isEqualTo(gate.audit(answer, bothWeights));
+        var derived = gate.enforceWithUnits("workdesk", answer, "zh-CN", null, oneWeight);
+        assertThat(derived.audit()).isEqualTo(gate.audit(answer, oneWeight));
+        assertThat(derived.audit().unsourced()).extracting(v -> v.token().raw()).containsExactly("3");
+    }
+
     @Nested
     @DisplayName("(c) 不算「数字」的东西")
     class NotNumbers {
