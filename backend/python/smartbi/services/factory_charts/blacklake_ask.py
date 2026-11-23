@@ -12,6 +12,12 @@ from .planner_catalog import _UNIT_SCOPE, _unit
 UNIT_COST_LIMIT = "黑湖成本不含制造费用"
 
 _CODE = re.compile(r"(?:产品(?:编码)?|SKU)\s*[:：]?\s*([A-Z]+(?: [A-Z]+)?\d{5,})(?![A-Z0-9])")
+_DAY_RANGE = re.compile(
+    r"(?:\d{1,2}\s*月\s*\d{1,2}\s*[日号]\s*(?:起)?\s*(?:至|到|[-–—~～])\s*"
+    r"(?:\d{4}\s*年\s*)?(?:\d{1,2}\s*月\s*)?\d{1,2}\s*[日号])"
+    r"|(?:\d{4}-\d{2}-\d{2}\s*(?:至|到|[-–—~～]|to|al)\s*\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE,
+)
 _METRICS = {
     "good": ("良品量", "good quantity", "quantità conforme"),
     "defects": ("不良数量", "defective quantity", "quantità non conforme"),
@@ -79,6 +85,18 @@ def _text(locale, zh, en, it):
     if locale == "it-IT":
         return it
     return en if locale == "en-US" else zh
+
+
+def day_range_notice(question, locale):
+    if not _DAY_RANGE.search(question):
+        return None
+    return _text(
+        locale,
+        "黑湖问数按整月统计。提问中的起止日未参与筛选，以下以报表期间为准。",
+        "Blacklake totals cover whole months. The requested days were not used to filter the report period below.",
+        "I totali di Blacklake si riferiscono a mesi interi. I giorni richiesti non sono stati usati "
+        "per filtrare il periodo del report qui sotto.",
+    )
 
 
 def period_name(period, locale=DEFAULT_AI_LOCALE):

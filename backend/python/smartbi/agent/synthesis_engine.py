@@ -87,6 +87,7 @@ from common.llm_redactor import (
     restore_in_scope,
 )
 from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, valid_output
+from smartbi.agent.synthesis_dates import has_impossible_date
 from common.llm_router import call_chain, is_complete_finish_reason, SLOT
 from smartbi.agent.budget_tracker import AgentBudgetTracker
 from smartbi.agent.dimension_catalog import (
@@ -565,7 +566,8 @@ HONEST_LABEL_CLAUSE = (
     "例如写'试点参数（建议值，需老板确认）：14天'，不要直接写'试点14天'。"
 )
 
-SYNTHESIS_CONTRACT_VERSION = "factory-dimensions-v1"
+# Older entries can contain model-generated calendar dates that were never checked.
+SYNTHESIS_CONTRACT_VERSION = "factory-dimensions-v2"
 
 
 
@@ -1632,6 +1634,13 @@ class ComprehensiveSynthesisEngine:
                     reason="叙述模型暂时不可用",
                 )
 
+            if has_impossible_date(answer):
+                post_budget = await self._budget.consume(factory_id, tokens)
+                return self._deterministic_fallback_response(
+                    factbook, plan, insight_summary, post_budget, t0,
+                    reason="生成的说明含无效日期", tokens=tokens,
+                )
+
             # 7. Grounding hard-check (backfill真值 + flag fabricated names).
             answer, fc_meta = self._reconciler.reconcile(answer, factbook)
             if foreign and not valid_output(
@@ -2020,7 +2029,7 @@ class ComprehensiveSynthesisEngine:
         try:
             prompt = self._build_thin_restate_prompt(question, attribution)
             answer, tokens = await self._call_thin_restate_llm(prompt, factory_id)
-            if answer and _thin_restate_ok(answer, attribution):
+            if answer and not has_impossible_date(answer) and _thin_restate_ok(answer, attribution):
                 return answer, tokens
             logger.info("[synthesis] thin restate rejected by whitelist → full synthesis")
         except Exception as e:
@@ -3212,6 +3221,8 @@ class ComprehensiveSynthesisEngine:
             "确定性分解；其他跨维关系必须写成可能/推测/待验证，"
             "并明确相关不等于因果。标为缺失的维度只能说明未提供和需要补数，绝不能用来支持"
             "肯定或否定结论。严格遵守诚实标注规则。"
+            "分析窗口和报表日期必须忠于已提供的数据。建议的具体期限如未给定，用相对时长表达，"
+            "不要自拟日历日期。"
         )
         return "\n".join(lines)
 

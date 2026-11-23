@@ -430,6 +430,64 @@ async def test_review_2055_r2_synthesis_caches_only_completed_text(analysis_cach
                     token = result["cacheToken"]
 
 
+@pytest.mark.parametrize("case", ["synthesis-json", "synthesis-sse"])
+async def test_postdeploy_synthesis_rejects_impossible_dates_and_caches_october_end(analysis_cache, case):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("requires private Redis for process evidence")
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    method, path, _, _ = CASES[case]
+    body = {"question": "综合分析2026年10月的生产情况，列出可核实的良品产量和单位，说明主要变化。",
+            "start_date": "2026-10-01", "end_date": "2026-10-31"}
+    with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
+        def fetch(auth, generation):
+            status, raw, calls, _ = request(handle, method, path, body, auth=auth, generation=generation)
+            assert status == 200, raw
+            if case == "synthesis-json":
+                return json.loads(raw), calls
+            frames = [frame.splitlines() for frame in raw.strip().split("\n\n")]
+            result = next(json.loads(frame[1][6:]) for frame in frames if frame[0] == "event: done")
+            assert result["answer"] == "".join(
+                json.loads(frame[1][6:]) for frame in frames if frame[0] == "event: chunk"
+            )
+            return result, calls
+
+        for locale, impossible, october_end in (
+            ("it-IT", "31 novembre 2026", "31 ottobre 2026"),
+            ("zh-CN", "2026年11月31日", "2026年10月31日"),
+            ("en-US", "November 31, 2026", "October 31, 2026"),
+        ):
+            auth = headers() if locale == "zh-CN" else {**headers(), "Accept-Language": locale}
+            old_token = None
+            if locale == "it-IT":
+                old, calls = fetch(auth, "review-postdeploy-date-legacy")
+                assert calls == 1 and old["source"] == "llm" and october_end in old["answer"]
+                old_token = old["cacheToken"]
+                old_digest = old_token.split(".")[0].encode()
+                entries = await analysis_cache.hgetall(namespace["_VALUES"])
+                old_field, = [field for field in entries if field.endswith(b":" + old_digest)]
+                record = json.loads(entries[old_field])
+                record["value"]["answer"] = "Consiglio: controllare i registri entro il 31 novembre 2026."
+                await analysis_cache.hset(namespace["_VALUES"], old_field, json.dumps(record))
+            token = None
+            for generation, source, expected_calls in (
+                ("review-postdeploy-date-invalid", "deterministic_fallback", 1),
+                ("review-postdeploy-date-valid", "llm", 1),
+                ("review-postdeploy-date-valid", "cache", 0),
+            ):
+                result, calls = fetch(auth, generation)
+                assert impossible not in result["answer"], (locale, result["answer"])
+                assert calls == expected_calls, (locale, generation, calls)
+                assert result["source"] == source and result["cacheHit"] is (source == "cache")
+                if source == "deterministic_fallback":
+                    assert not result.get("cacheToken")
+                else:
+                    assert october_end in result["answer"] and valid_output(result["answer"], locale)
+                    assert result.get("cacheToken") and result["cacheToken"] != old_token
+                    if source == "cache":
+                        assert result["cacheToken"] == token
+                    token = result["cacheToken"]
+
+
 @pytest.mark.timeout(120)
 async def test_review_2055_internal_dashboard_without_role_uses_its_own_locale_cache(analysis_cache):
     if isinstance(analysis_cache, MemoryCache):
