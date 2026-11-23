@@ -1456,7 +1456,7 @@
   "production.plans_list.import_result_0c94064a3d39": "Totale: {total}\nRiuscite: {success}\nNon riuscite: {failed}{details}",
   "production.plans_list.import_failed_daba46ff5114": "Importazione non riuscita: {error}",
   "production.plans_list.workflow_baseline_name_29a6a560131e": "Quantità di riferimento pianificata del Workflow",
-  "production.plans_list.finished_quantity_name_b4167e2ad6e0": "Quantità pianificata di prodotto finito",
+  "production.plans_list.finished_quantity_name_b4167e2ad6e0": "Quantità pianificata di prodotti finiti",
   "production.plans_list.unconfigured_unit_0f5d79ae3ca4": "Unità non configurata",
   "production.plans_list.unit_label_a822c733364e": "{label} ({unit})",
   "production.plans_list.unit_label_optional_bb934a897ca7": "{label} (facoltativa, {unit})",

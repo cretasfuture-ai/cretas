@@ -18,12 +18,17 @@ describe('T1 production and quality catalogs', () => {
     const source = catalog('zh-CN/' + module);
     const target = catalog(locale + '/' + module);
     const imported = catalog(locale + '/.source-hashes/' + module);
+    const translationsByOriginal = new Map<string, string>();
     expect(Object.keys(imported).length).toBeGreaterThan(module === 'production' ? 500 : 140);
     expect(Object.keys(target).sort()).toEqual(Object.keys(source).sort());
     for (const [key, hash] of Object.entries(imported)) {
       expect(typeof source[key], key).toBe('string');
       expect(sourceHash(source[key]), key).toBe(hash);
       expect(validateTranslation(source[key], target[key], glossary, locale), key).toEqual({});
+      const rendered = target[key].toLocaleLowerCase(locale);
+      const previous = translationsByOriginal.get(source[key]);
+      if (previous !== undefined) expect(rendered, key).toBe(previous);
+      translationsByOriginal.set(source[key], rendered);
     }
   });
 });
