@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useT } from '@/i18n-pilot/useT';
+const { t } = useT();
 import { ref, computed, watch } from 'vue';
 import { displayProcessUnit } from '@/utils/processSheetUnits';
 import {
@@ -616,7 +618,7 @@ defineExpose({ hasUnsavedRows });
     <div style="padding:0 4px 12px;flex-shrink:0;display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
       <div>
         <div style="font-size:15px;font-weight:600;color:var(--cs-text)">
-          逐工序报工
+          {{ t('production.process_sheet.text_4e0131570ab8') }}
           <span v-if="displayProductName" data-testid="process-sheet-product-name" style="font-weight:400;color:var(--cs-muted);margin-left:8px">{{ displayProductName }}</span>
           <span v-if="plannedQuantity" style="font-size:12px;color:var(--cs-muted);margin-left:8px">
             {{ formatWorkflowPlannedOutput(plannedQuantity, plannedUnit, terminalWorkflowOutput) }}
@@ -633,7 +635,7 @@ defineExpose({ hasUnsavedRows });
       <el-segmented
         data-testid="process-sheet-view-mode"
         :model-value="viewMode"
-        :options="[{ label: '表格', value: 'grid' }, { label: '卡片', value: 'card' }]"
+        :options="[{ label: t('production.process_sheet.text_22d9e7c54b88'), value: 'grid' }, { label: t('production.process_sheet.text_fb5640f8e12e'), value: 'card' }]"
         size="small"
         style="flex-shrink:0;align-self:center"
         @change="onViewModeChange"
@@ -648,7 +650,7 @@ defineExpose({ hasUnsavedRows });
         :closable="false"
         show-icon
       />
-      <el-button type="primary" style="margin-top:12px" @click="loadAll">重试</el-button>
+      <el-button type="primary" style="margin-top:12px" @click="loadAll">{{ t('production.process_sheet.text_b8784c8dd563') }}</el-button>
     </div>
 
     <template v-else>
@@ -656,7 +658,7 @@ defineExpose({ hasUnsavedRows });
       <el-collapse v-model="yieldOverviewActive" style="flex-shrink:0;margin-bottom:8px">
       <el-collapse-item name="yield">
         <template #title>
-          <span style="font-size:12px;font-weight:600;color:var(--cs-muted)">双出成率总览 — 全工序（对上工序 / 对原料）</span>
+          <span style="font-size:12px;font-weight:600;color:var(--cs-muted)">{{ t('production.process_sheet.text_df80eb9791c1') }}</span>
         </template>
         <YieldCardTable ref="yieldCardRef" :factory-id="factoryId" :plan-id="planId" />
       </el-collapse-item>
@@ -675,16 +677,16 @@ defineExpose({ hasUnsavedRows });
         <template #label>
             <span class="process-tab-label" :data-testid="`process-tab-${proc.order}`">
             <span>{{ proc.label }}</span>
-            <el-tag v-if="processTabState(proc) === 'reported'" type="success" size="small">已报工</el-tag>
-            <el-tag v-else-if="processTabState(proc) === 'current'" type="primary" size="small">当前</el-tag>
-            <el-tag v-else type="info" size="small">待报工</el-tag>
+            <el-tag v-if="processTabState(proc) === 'reported'" type="success" size="small">{{ t('production.process_sheet.text_444951280d5d') }}</el-tag>
+            <el-tag v-else-if="processTabState(proc) === 'current'" type="primary" size="small">{{ t('production.process_sheet.text_cb62ebd689ee') }}</el-tag>
+            <el-tag v-else type="info" size="small">{{ t('production.process_sheet.text_6d5f2a830343') }}</el-tag>
           </span>
         </template>
         <!-- Vertical stack: data-entry table (full width) → 半成品库存 (full width below) -->
         <div class="process-entry-layout">
-          <section class="process-entry-context" :aria-label="`${proc.label} 报工上下文`">
+          <section class="process-entry-context" :aria-label="t('production.process_sheet.text_33343f0a7cfb', { value1: String(proc.label) })">
             <div>
-              <strong>报工上下文</strong>
+              <strong>{{ t('production.process_sheet.text_49b87d229cb6') }}</strong>
               <span>{{ proc.label }} · 第 {{ proc.order }} 道</span>
             </div>
             <div>
@@ -692,27 +694,27 @@ defineExpose({ hasUnsavedRows });
               <span>产出单位：{{ displayProcessUnit(proc.outputUnit || proc.inputUnit) }}</span>
             </div>
           </section>
-          <section class="process-flow-strip" :aria-label="`${proc.label} 投入到产出流程`">
+          <section class="process-flow-strip" :aria-label="t('production.process_sheet.text_666466a0d9d1', { value1: String(proc.label) })">
             <div class="process-flow-node process-flow-node--input">
-              <span class="process-flow-kicker">投入</span>
-              <strong>物料 / 上游半成品</strong>
-              <small>按实际批次与数量登记</small>
+              <span class="process-flow-kicker">{{ t('production.process_sheet.text_21477bfd41fb') }}</span>
+              <strong>{{ t('production.process_sheet.text_c9ca331093f5') }}</strong>
+              <small>{{ t('production.process_sheet.text_78094e6fcf75') }}</small>
             </div>
             <span class="process-flow-arrow" aria-hidden="true">→</span>
             <div class="process-flow-node process-flow-node--process">
-              <span class="process-flow-kicker">本工序</span>
+              <span class="process-flow-kicker">{{ t('production.process_sheet.text_61a57bed7bd8') }}</span>
               <strong>{{ proc.label }}</strong>
-              <small>记录日期、工时与人员</small>
+              <small>{{ t('production.process_sheet.text_74c7ffd822e6') }}</small>
             </div>
             <span class="process-flow-arrow" aria-hidden="true">→</span>
             <div class="process-flow-node process-flow-node--output">
-              <span class="process-flow-kicker">产出</span>
-              <strong>半成品 / 成品</strong>
-              <small>填写实际产出并生成批次</small>
+              <span class="process-flow-kicker">{{ t('production.process_sheet.text_4c97f9db086d') }}</span>
+              <strong>{{ t('production.process_sheet.text_e5fbca3ba774') }}</strong>
+              <small>{{ t('production.process_sheet.text_13186f3d2bdc') }}</small>
             </div>
           </section>
           <div class="process-entry-workspace">
-            <section class="process-entry-stage" :aria-label="`${proc.label} 投入、执行与产出`">
+            <section class="process-entry-stage" :aria-label="t('production.process_sheet.text_dd44687d4c18', { value1: String(proc.label) })">
           <!-- Data entry table — full width -->
           <ProcessDataTable
             :ref="(el: any) => dataTableRefs[procKey(proc)] = el"
@@ -746,7 +748,7 @@ defineExpose({ hasUnsavedRows });
 
             </section>
           <!-- 半成品库存 — full width below the grid -->
-          <aside class="process-entry-inventory" :aria-label="`${proc.label} 半成品库存`">
+          <aside class="process-entry-inventory" :aria-label="t('production.process_sheet.text_4e03a26e8407', { value1: String(proc.label) })">
             <div style="font-size:12px;font-weight:600;color:var(--cs-muted);margin-bottom:6px">
               {{ proc.label }} 半成品库存
             </div>

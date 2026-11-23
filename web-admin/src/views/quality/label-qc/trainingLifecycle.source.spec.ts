@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { sourceWithChinese } from '@/i18n-pilot/sourceForTests';
+import { useT } from '@/i18n-pilot/useT';
 
 const source = (path: string): string =>
   readFileSync(resolve(process.cwd(), path), 'utf8');
@@ -9,7 +10,7 @@ const source = (path: string): string =>
 describe('label QC training lifecycle UI contract', () => {
   const page = sourceWithChinese(source('src/views/quality/label-qc/index.vue'));
   const api = source('src/api/labelQc.ts');
-  const workbench = source('src/views/quality/label-qc/LabelQcReviewWorkbench.vue');
+const workbench = sourceWithChinese(source('src/views/quality/label-qc/LabelQcReviewWorkbench.vue'));
 
   it('separates daily review, reviewed-data management, and archives', () => {
     expect(page).toContain('待人工审核');
@@ -168,7 +169,9 @@ describe('label QC training lifecycle UI contract', () => {
   it('releases the submitting state before queue refresh and keeps timeout retries idempotent', () => {
     expect(page).toContain('prepareLabelQcReviewAttempt(');
     expect(page).toContain('reviewRequestId: attempt.requestId');
-    expect(page).toContain('本批暂未确认提交成功，标注已保留，可直接重试');
+    const warningKey = page.match(/ElMessage\.warning\(t\('([^']+)', \{ value1: String\(message\) \}\)\)/)?.[1];
+    expect(warningKey).toBeDefined();
+    expect(useT().zh(warningKey!, { value1: '超时' })).toBe('本批暂未确认提交成功，标注已保留，可直接重试：超时');
     expect(page).toContain('本批已提交成功，但待审列表刷新失败');
     expect(page.indexOf('submitting.value = false;', page.indexOf('async function submitReview')))
       .toBeLessThan(page.indexOf('await load();', page.indexOf('async function submitReview')));

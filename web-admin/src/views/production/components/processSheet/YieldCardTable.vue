@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useT } from '@/i18n-pilot/useT';
+const { t } = useT();
 /**
  * F006 双出成率: 计划级半成品库存卡 (全工序汇总视图).
  *
@@ -262,11 +264,11 @@ defineExpose({ refresh });
     class="yield-card-error"
   >
     <template #title>
-      出成率数据加载失败
+      {{ t('production.yield_card_table.text_3afaae138ad4') }}
     </template>
     <template #default>
       <span>{{ errorMessage }}</span>
-      <el-button link type="primary" size="small" @click="refresh">刷新重试</el-button>
+      <el-button link type="primary" size="small" @click="refresh">{{ t('production.yield_card_table.text_9e6320b91e09') }}</el-button>
     </template>
   </el-alert>
   <div v-if="missingYieldCount > 0 || missingCostCount > 0" class="yield-card-warnings">
@@ -308,7 +310,7 @@ defineExpose({ refresh });
       size="small"
       class="yield-card-reset-widths"
       @click="resetColumnWidths"
-    >恢复默认列宽</el-button>
+    >{{ t('production.yield_card_table.text_95902143ec62') }}</el-button>
   </div>
   <el-table
     :data="rows"
@@ -318,20 +320,20 @@ defineExpose({ refresh });
     stripe
     table-layout="fixed"
     class="yield-card-table resizable-column-table"
-    empty-text="暂无半成品库存记录"
+    :empty-text="t('production.yield_card_table.empty_text_02be53f8627b')"
     style="width: 100%"
     :row-class-name="() => ''"
     @header-dragend="handleHeaderDragend"
   >
-    <el-table-column prop="processOrder" label="序号" :width="Math.max(80, columnWidth('processOrder') || 80)" align="center" sortable :render-header="sortableHeader" />
-    <el-table-column prop="processDate" label="流程日期" :width="columnWidth('processDate')" align="center" sortable :render-header="sortableHeader">
+    <el-table-column prop="processOrder" :label="t('production.yield_card_table.label_1fc12f2e417b')" :width="Math.max(80, columnWidth('processOrder') || 80)" align="center" sortable :render-header="sortableHeader" />
+    <el-table-column prop="processDate" :label="t('production.yield_card_table.label_f8e3274f8fc5')" :width="columnWidth('processDate')" align="center" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ fmtDate(row.processDate) }}
       </template>
     </el-table-column>
     <el-table-column
       prop="processName"
-      label="工序"
+      :label="t('production.yield_card_table.label_648cd106a0b7')"
       min-width="180"
       :width="columnWidth('processName')"
       show-overflow-tooltip
@@ -344,62 +346,62 @@ defineExpose({ refresh });
         {{ row.processName || '—' }}
       </template>
     </el-table-column>
-    <el-table-column prop="batchNumber" label="批次号" min-width="230" :width="columnWidth('batchNumber')" show-overflow-tooltip sortable :render-header="sortableHeader" />
-    <el-table-column prop="sourceBatchNumber" label="来源批次" min-width="210" :width="columnWidth('sourceBatchNumber')" show-overflow-tooltip sortable :render-header="sortableHeader">
+    <el-table-column prop="batchNumber" :label="t('production.yield_card_table.label_cb5386f1a98a')" min-width="230" :width="columnWidth('batchNumber')" show-overflow-tooltip sortable :render-header="sortableHeader" />
+    <el-table-column prop="sourceBatchNumber" :label="t('production.yield_card_table.label_a4152d73d258')" min-width="210" :width="columnWidth('sourceBatchNumber')" show-overflow-tooltip sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ row.sourceBatchNumber || '—' }}
       </template>
     </el-table-column>
-    <el-table-column prop="feedQuantity" label="领用(kg)" :width="columnWidth('feedQuantity')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="feedQuantity" :label="t('production.yield_card_table.label_883c5f0ae201')" :width="columnWidth('feedQuantity')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ fmtQty(row.feedQuantity) }}
       </template>
     </el-table-column>
-    <el-table-column prop="sourceConsumedRatio" label="领用占比" :width="columnWidth('sourceConsumedRatio')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="sourceConsumedRatio" :label="t('production.yield_card_table.label_095a42ac2de1')" :width="columnWidth('sourceConsumedRatio')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ fmtRate(row.sourceConsumedRatio) }}
       </template>
     </el-table-column>
-    <el-table-column prop="inheritedRawEquivalentQuantity" label="继承原料(kg)" :width="columnWidth('inheritedRawEquivalentQuantity')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="inheritedRawEquivalentQuantity" :label="t('production.yield_card_table.label_f765cffcb978')" :width="columnWidth('inheritedRawEquivalentQuantity')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ fmtQty(row.inheritedRawEquivalentQuantity, 2) }}
       </template>
     </el-table-column>
-    <el-table-column prop="produced" label="产出" :width="columnWidth('produced')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="produced" :label="t('production.yield_card_table.label_4c97f9db086d')" :width="columnWidth('produced')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ reportingQuantity(row, 'produced') }}
       </template>
     </el-table-column>
-    <el-table-column prop="used" label="已用" :width="columnWidth('used')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="used" :label="t('production.yield_card_table.label_937683da32c1')" :width="columnWidth('used')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ reportingQuantity(row, 'used') }}
       </template>
     </el-table-column>
-    <el-table-column prop="remaining" label="剩余" :width="columnWidth('remaining')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="remaining" :label="t('production.yield_card_table.label_d6822b04178d')" :width="columnWidth('remaining')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         <span :style="{ color: (row.remaining ?? 0) <= 0 ? 'var(--cs-danger)' : 'var(--cs-success)' }">
           {{ reportingQuantity(row, 'remaining') }}
         </span>
       </template>
     </el-table-column>
-    <el-table-column prop="rowTotalCost" label="分摊成本" :width="columnWidth('rowTotalCost')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="rowTotalCost" :label="t('production.yield_card_table.label_2a54843297af')" :width="columnWidth('rowTotalCost')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ fmtMoney(row.rowTotalCost) }}
       </template>
     </el-table-column>
-    <el-table-column prop="unitPrice" label="单价(¥)" :width="columnWidth('unitPrice')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="unitPrice" :label="t('production.yield_card_table.label_3cd1767d8eac')" :width="columnWidth('unitPrice')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         {{ fmtPrice(reportingUnitPrice(row)) }}
       </template>
     </el-table-column>
-    <el-table-column prop="stepYieldRate" label="对上工序出成" :width="columnWidth('stepYieldRate')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="stepYieldRate" :label="t('production.yield_card_table.label_8c02d17aa86f')" :width="columnWidth('stepYieldRate')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         <span :style="{ color: rateColor(row.stepYieldRate), fontWeight: 'bold' }">
           {{ fmtRate(row.stepYieldRate) }}
         </span>
       </template>
     </el-table-column>
-    <el-table-column prop="cumulativeYieldRate" label="对原料累计" :width="columnWidth('cumulativeYieldRate')" align="right" sortable :render-header="sortableHeader">
+    <el-table-column prop="cumulativeYieldRate" :label="t('production.yield_card_table.label_5910a1ce9213')" :width="columnWidth('cumulativeYieldRate')" align="right" sortable :render-header="sortableHeader">
       <template #default="{ row }">
         <span :style="{ color: rateColor(row.cumulativeYieldRate) }">
           {{ fmtRate(row.cumulativeYieldRate) }}
@@ -408,7 +410,7 @@ defineExpose({ refresh });
     </el-table-column>
     <el-table-column
       prop="status"
-      label="状态"
+      :label="t('production.yield_card_table.label_6320b4a8722a')"
       :width="columnWidth('status')"
       align="center"
       :filters="statusFilters"
@@ -416,7 +418,7 @@ defineExpose({ refresh });
     >
       <template #default="{ row }">
         <el-tag :type="row.status === 'ACTIVE' ? 'success' : (row.status === 'COMPLETED' ? 'primary' : 'info')" size="small">
-          {{ row.status === 'ACTIVE' ? '可用' : (row.status === 'COMPLETED' ? '成品' : '耗尽') }}
+          {{ row.status === 'ACTIVE' ? t('production.yield_card_table.text_4d99c976beb8') : (row.status === 'COMPLETED' ? t('production.yield_card_table.text_55bf161cae0a') : t('production.yield_card_table.text_4f00787f5494')) }}
         </el-tag>
       </template>
     </el-table-column>

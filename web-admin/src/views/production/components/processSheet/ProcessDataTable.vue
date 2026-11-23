@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useT } from '@/i18n-pilot/useT';
+const { t } = useT();
 import { ref, computed, watch } from 'vue';
 import { sameUnit } from '@/utils/unitPricing';
 import { ElMessage, ElMessageBox } from 'element-plus';
@@ -1962,8 +1964,8 @@ function outputViewsAll(row: SheetRow): OutputLineView[] {
         : null,
       weightHint: line.finished
         ? (outputLineWeightKg(line) == null
-            ? '未配置单位净重，无法计算成品重量'
-            : `成品重量 ${formattedWeight(outputLineWeightKg(line))}`)
+            ? t('production.process_data_table.text_bc540703165e')
+            : t('production.process_data_table.text_dc5a4563d38f', { value1: String(formattedWeight(outputLineWeightKg(line))) }))
         : null,
       inlineReworkViews: [],
     };
@@ -2053,7 +2055,7 @@ function upstreamWarning(row: SheetRow): string | null {
       // ①c FG 投料 max 守卫: 计数单位(盒装)成品经每盒克重折算 kg 可投量; kg 源按原 kg 比较。
       const fg = fgOptions.value.find((f) => f.batchNumber === row.upstreamBatch);
       if (!fg) return null;
-      if (isCountUnit(fg.unit)) return countUnitFeedWarning(fg.unit, fg.gramsPerUnit, fgAvailable(fg), usage, '该成品来源');
+      if (isCountUnit(fg.unit)) return countUnitFeedWarning(fg.unit, fg.gramsPerUnit, fgAvailable(fg), usage, t('production.process_data_table.text_b0c088af9fb4'));
       if (usage > fgAvailable(fg)) return `用量 ${usage}${processUnits.value.inputUnit} 超出成品库存余 ${fgAvailable(fg)}${fg.unit || 'kg'}`;
       return null;
     }
@@ -2061,7 +2063,7 @@ function upstreamWarning(row: SheetRow): string | null {
       // SFI 投料 max 守卫: 计数单位(盒装)半成品经每盒克重折算; kg 源按原 kg 比较。
       const sfi = sfiOptions.value.find((s) => s.intermediateBatchNo === row.upstreamBatch);
       if (!sfi) return null;
-      if (isCountUnit(sfi.unit)) return countUnitFeedWarning(sfi.unit, sfi.gramsPerUnit, sfiAvailable(sfi), usage, '该半成品来源');
+      if (isCountUnit(sfi.unit)) return countUnitFeedWarning(sfi.unit, sfi.gramsPerUnit, sfiAvailable(sfi), usage, t('production.process_data_table.text_8b635dcefe58'));
       if (usage > sfiAvailable(sfi)) return `用量 ${usage}${processUnits.value.inputUnit} 超出半成品库存余 ${sfiAvailable(sfi)}${sfi.unit || 'kg'}`;
       return null;
     }
@@ -2116,7 +2118,7 @@ function upstreamWarning(row: SheetRow): string | null {
   if (usesAutoMaterialTotals(row)) {
     const missing = row.materialInputTotals.find(
       (item) => item.selected && (item.quantity == null || item.quantity <= 0));
-    if (missing) return `请填写「${missing.materialName}」的投料总量`;
+    if (missing) return t('production.process_data_table.text_1596cb154624', { value1: String(missing.materialName) });
   }
   return null;
 }
@@ -2835,11 +2837,11 @@ let fgLoadSeq = 0;
 
 const addRowBlockedReason = computed(() => {
   if (!props.workflowContext || props.isFirstProcess || !supportsUpstreamSources.value) return null;
-  if (sfiLoading.value || fgLoading.value) return '正在加载可用上游库存，请稍候';
+  if (sfiLoading.value || fgLoading.value) return t('production.process_data_table.text_e72e7aae0d95');
   const hasSource = props.upstreamItems.some((item) => item.remaining > 0)
     || sfiOptions.value.length > 0
     || fgOptions.value.length > 0;
-  return hasSource ? null : '暂无可用上游库存，请先完成上游报工或联系仓管补料';
+  return hasSource ? null : t('production.process_data_table.text_3cd2c5c1f2ff');
 });
 
 /**
@@ -3380,11 +3382,11 @@ function onInputSourceAdd(row: SheetRow, template?: SelectableUpstreamRef): void
 /** 来源批余量提示文字 (兼顾 in-plan 在制 WIP 与常驻 SFI / 成品FG)。 */
 function srcRemainingLabel(src: UpstreamRef): string {
   const wip = props.upstreamItems.find((b) => b.batchNumber === src.sourceBatchNumber);
-  if (wip) return `余${wip.remaining}${wip.unit || processUnits.value.inputUnit}`;
+  if (wip) return t('production.process_data_table.text_5409c0af65a6', { value1: String(wip.remaining), value2: String(wip.unit || processUnits.value.inputUnit) });
   const fg = fgOptions.value.find((f) => f.batchNumber === src.sourceBatchNumber);
-  if (fg) return `成品余${fgAvailable(fg)}${fg.unit || 'kg'}`;
+  if (fg) return t('production.process_data_table.text_131927cace36', { value1: String(fgAvailable(fg)), value2: String(fg.unit || 'kg') });
   const sfi = sfiOptions.value.find((s) => s.intermediateBatchNo === src.sourceBatchNumber);
-  if (sfi) return `半成品余${sfiAvailable(sfi)}${sfi.unit || 'kg'}`;
+  if (sfi) return t('production.process_data_table.text_584a255685d8', { value1: String(sfiAvailable(sfi)), value2: String(sfi.unit || 'kg') });
   return '';
 }
 
@@ -3541,10 +3543,10 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
         <span v-else-if="workflowOutput">
           计划产出：{{ workflowOutputLabel }}
           <el-tag size="small" :type="workflowOutput.finished ? 'success' : 'warning'" style="margin-left:6px">
-            {{ workflowOutput.finished ? '成品' : '半成品' }}
+            {{ workflowOutput.finished ? t('production.process_data_table.text_55bf161cae0a') : t('production.process_data_table.text_763f1c2543bd') }}
           </el-tag>
         </span>
-        <span v-else style="color:var(--cs-muted)">本工序 workflow 未配置产出端口</span>
+        <span v-else style="color:var(--cs-muted)">{{ t('production.process_data_table.text_4830d80976a4') }}</span>
         <span v-if="workflowRawInputsLabel" style="margin-left:12px;color:var(--cs-muted)">
           需要原料：{{ workflowRawInputsLabel }}
         </span>
@@ -3568,11 +3570,11 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
       show-icon
     >
       <template #title>
-        <span>待检状态未知：上道在制批次的质检状态没加载出来</span>
+        <span>{{ t('production.process_data_table.text_0f94b1961b64') }}</span>
       </template>
       <div>
         下拉里不会标出哪些批次在等质检放行；选中待检批次时保存会被拒绝。
-        <el-link type="primary" underline="always" data-testid="qc-held-reload" @click="loadQcHeldBatches">重新加载</el-link>
+        <el-link type="primary" underline="always" data-testid="qc-held-reload" @click="loadQcHeldBatches">{{ t('production.process_data_table.text_7bdd5ce1e298') }}</el-link>
       </div>
     </el-alert>
     <el-alert
@@ -3592,13 +3594,13 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
       show-icon
     >
       <template #title>
-        <span>当前计划绑定的原料已失效，暂不能报工</span>
+        <span>{{ t('production.process_data_table.text_acf0e4acd47c') }}</span>
       </template>
       <div>
         失效原料：{{ unresolvedWorkflowRawInputs.map((p) => p.materialName || p.skuId).join('、') }}。
         报工页只填写各原料实际投入量，不能临时更换原料。
         <el-link :href="workflowConfigHref" type="primary" underline="always">
-          去产品-工序配置重新绑定
+          {{ t('production.process_data_table.text_d3f1d178f2ce') }}
         </el-link>
         ，然后重新创建生产计划。
       </div>
@@ -3626,12 +3628,12 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
         <div class="sp-settled-header" @click="settledExpanded = !settledExpanded">
           <el-icon style="margin-right:4px"><component :is="settledExpanded ? ArrowDown : ArrowRight" /></el-icon>
           <span>已小结 {{ settledRows.length }} 道（已转结到生产批次，计划保持开放）</span>
-          <el-tag type="info" size="small" style="margin-left:8px">只读</el-tag>
+          <el-tag type="info" size="small" style="margin-left:8px">{{ t('production.process_data_table.text_3b5ec3533b0e') }}</el-tag>
         </div>
         <template v-if="settledExpanded">
           <div v-for="row in settledRows" :key="row.clientRowId" class="sp-card sp-card-settled">
             <div class="sp-card-header">
-              <el-tag type="info" size="small" style="white-space:nowrap">已小结</el-tag>
+              <el-tag type="info" size="small" style="white-space:nowrap">{{ t('production.process_data_table.text_ffe92f89c820') }}</el-tag>
               <span v-if="row.batchNumber" class="sp-card-batchnum">{{ row.batchNumber }}</span>
               <span class="sp-settled-summary">{{ settledRowSummary(row) }}</span>
               <span v-if="row.interimSettledAt" class="sp-settled-ts">
@@ -3641,7 +3643,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
               <el-button
                 v-if="hasHistory(row)"
                 link size="small" :icon="Clock"
-                title="操作记录"
+                :title="t('production.process_data_table.title_b2db0d03bb7d')"
                 @click="openHistory(row)" />
             </div>
           </div>
@@ -3651,19 +3653,19 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
       <div v-if="historicalRows.length > 0" class="sp-settled-section" data-testid="legacy-readonly-row">
         <div class="sp-settled-header">
           <span>已入账/历史数据（只读） · {{ historicalRows.length }} 行</span>
-          <el-tag type="info" size="small" style="margin-left:8px">不可修改</el-tag>
+          <el-tag type="info" size="small" style="margin-left:8px">{{ t('production.process_data_table.text_f0502b6bfaaf') }}</el-tag>
         </div>
         <div v-for="row in historicalRows" :key="row.clientRowId" class="sp-card sp-card-settled">
           <div class="sp-card-header">
-            <el-tag type="info" size="small">历史记录</el-tag>
+            <el-tag type="info" size="small">{{ t('production.process_data_table.text_5467922dce50') }}</el-tag>
             <span v-if="row.batchNumber" class="sp-card-batchnum">{{ row.batchNumber }}</span>
             <span class="sp-settled-summary">{{ settledRowSummary(row) }}</span>
             <div style="flex:1" />
             <el-button
               v-if="hasHistory(row)"
               link size="small" :icon="Clock"
-              title="查看操作记录"
-              aria-label="查看操作记录"
+              :title="t('production.process_data_table.title_cc7376fd5b69')"
+              :aria-label="t('production.process_data_table.aria_label_cc7376fd5b69')"
               @click="openHistory(row)" />
           </div>
         </div>
@@ -3678,27 +3680,27 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
           <el-tag
             :type="row.submissionStatus === 'SUBMITTED' ? 'success' : row.rowStatus === 'DRAFT' ? 'warning' : 'info'"
             size="small" style="white-space:nowrap">
-            {{ row.submissionStatus === 'SUBMITTED' ? '已正式报工' : row.rowStatus === 'DRAFT' ? '草稿' : '新建' }}
+            {{ row.submissionStatus === 'SUBMITTED' ? t('production.process_data_table.text_a33928383c09') : row.rowStatus === 'DRAFT' ? t('production.process_data_table.text_2a2fd29bd27a') : t('production.process_data_table.text_50ef2f4cf6a4') }}
           </el-tag>
           <el-tooltip v-if="upstreamWarning(row)" :content="upstreamWarning(row)!" placement="top">
             <el-icon style="color:var(--cs-warning);cursor:pointer"><Warning /></el-icon>
           </el-tooltip>
           <span v-if="row.batchNumber" class="sp-card-batchnum">{{ row.batchNumber }}</span>
-          <span v-else class="sp-card-batchnum sp-card-batchnum-pending">(保存后生成批次号)</span>
+          <span v-else class="sp-card-batchnum sp-card-batchnum-pending">{{ t('production.process_data_table.text_7a0226c7678e') }}</span>
           <div style="flex:1" />
           <el-button
             v-if="hasHistory(row)"
             link size="small" :icon="Clock"
-            title="查看操作记录"
-            aria-label="查看操作记录"
+            :title="t('production.process_data_table.title_cc7376fd5b69')"
+            :aria-label="t('production.process_data_table.aria_label_cc7376fd5b69')"
             @click="openHistory(row)"
             style="margin-left:4px" />
           <el-button
             v-if="row.submissionStatus !== 'SUBMITTED'"
             type="danger" link size="small" :icon="Delete"
             :loading="row.deleting"
-            title="删除本行"
-            aria-label="删除本行"
+            :title="t('production.process_data_table.title_7b5509fba8d3')"
+            :aria-label="t('production.process_data_table.aria_label_7b5509fba8d3')"
             @click="handleDelete(row)"
             style="margin-left:4px" />
         </div>
@@ -3734,7 +3736,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
             data-testid="production-date"
             class="sp-card-field sp-card-field-full sp-reporting-date"
           >
-            <label class="sp-card-label">生产日期</label>
+            <label class="sp-card-label">{{ t('production.process_data_table.text_5f7ee6022bd9') }}</label>
             <el-date-picker
               v-model="row.productionDate"
               type="date"
@@ -3744,12 +3746,12 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
             />
           </div>
           <div class="sp-card-field sp-card-field-full sp-stage-heading sp-stage-heading-primary">
-            <span><b>①</b> 投入</span>
+            <span><b>①</b> {{ t('production.process_data_table.text_21477bfd41fb') }}</span>
             <small v-if="isPortOutputMode">按 Workflow 端口逐行录入；不同物料或批次新增投入行。</small>
-            <small v-else>先确认本工序实际投入，再填写产出与作业信息。</small>
+            <small v-else>{{ t('production.process_data_table.text_4df9a1ea65a1') }}</small>
           </div>
           <div v-if="isPortOutputMode" class="sp-card-field sp-card-field-full sp-port-section-note">
-            <strong>系统自动处理</strong>
+            <strong>{{ t('production.process_data_table.text_c0e5d6ec1f95') }}</strong>
             <span>每条投入在本报工组中只扣减一次；固定 BOM 中的包材与工序调料会在正式报工时按生产库批次自动分配并计入成本。</span>
           </div>
 
@@ -3767,11 +3769,11 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 :class="{ 'sp-in-table--sel': anyInputSelector(row) }"
               >
                 <div class="sp-in-head" aria-hidden="true">
-                  <span v-if="anyInputSelector(row)">选用</span>
-                  <span>本次投入原料</span>
-                  <span><i class="sp-required">*</i>投料总量</span>
-                  <span>生产仓可用</span>
-                  <span>来源批次</span>
+                  <span v-if="anyInputSelector(row)">{{ t('production.process_data_table.text_ecf48370147e') }}</span>
+                  <span>{{ t('production.process_data_table.text_7b2c3765ee19') }}</span>
+                  <span><i class="sp-required">*</i>{{ t('production.process_data_table.text_5496e44d2fec') }}</span>
+                  <span>{{ t('production.process_data_table.text_a5ddd4d98236') }}</span>
+                  <span>{{ t('production.process_data_table.text_a4152d73d258') }}</span>
                 </div>
                 <div
                   v-for="item in row.materialInputTotals"
@@ -3786,7 +3788,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                       :model-value="item.selected"
                       :disabled="portSelectionDisabled(portById(item.workflowPortId))"
                       data-testid="port-selected"
-                      :aria-label="`选用 ${item.materialName}`"
+                      :aria-label="t('production.process_data_table.text_089b06fbebfd', { value1: String(item.materialName) })"
                       @change="(selected: boolean) => setPortSelected(row, portById(item.workflowPortId), selected)"
                     />
                   </span>
@@ -3804,7 +3806,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                     >{{ portSelectionSummary(portById(item.workflowPortId)) }}</span>
                   </span>
                   <span class="sp-in-cell">
-                    <span class="sp-inline-input" role="group" aria-label="投料总量与单位">
+                    <span class="sp-inline-input" role="group" :aria-label="t('production.process_data_table.aria_label_555e44b15d02')">
                       <el-input-number
                         v-model="item.quantity"
                         :disabled="!item.selected"
@@ -3813,7 +3815,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                         controls-position="right"
                         @change="autoFillInputsByShare(row, item)"
                         size="small"
-                        :aria-label="`${item.materialName} 投料总量`"
+                        :aria-label="t('production.process_data_table.text_92e6670c7856', { value1: String(item.materialName) })"
                       />
                       <span data-testid="input-unit-readonly" class="sp-fixed-unit">{{ displayProcessUnit(item.unit) }}</span>
                     </span>
@@ -3846,17 +3848,17 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                       class="sp-in-expired"
                     >{{ expiredElsewhereText(item) }}</span>
                   </span>
-                  <span class="sp-in-cell sp-in-note">来源批次由系统按生产库入库顺序自动分摊</span>
+                  <span class="sp-in-cell sp-in-note">{{ t('production.process_data_table.text_12e2a578f00e') }}</span>
                 </div>
               </div>
             </template>
             <template v-else>
             <div data-testid="legacy-raw-batch-picker" class="sp-card-field">
-              <label class="sp-card-label">原料批次</label>
+              <label class="sp-card-label">{{ t('production.process_data_table.text_89c47ef5e018') }}</label>
               <el-select
                 v-model="row.rawBatchId"
                 :loading="rawBatchLoading"
-                placeholder="选原料批次"
+                :placeholder="t('production.process_data_table.placeholder_c7eb4571fdba')"
                 filterable clearable
                 style="width:100%" size="small">
                 <el-option
@@ -3868,16 +3870,16 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                      "暂无可用批次", 让操作员误以为真无库存, 首次打开必闪现空态。 -->
                 <template #loading>
                   <span style="padding:8px;color:var(--cs-muted);font-size:12px">
-                    <el-icon class="is-loading" style="vertical-align:-2px"><Loading /></el-icon> 加载中，请稍候…
+                    <el-icon class="is-loading" style="vertical-align:-2px"><Loading /></el-icon> {{ t('production.process_data_table.text_159874e8729d') }}
                   </span>
                 </template>
                 <template #empty>
-                  <span style="padding:8px;color:var(--cs-muted);font-size:12px">暂无可用原料批次，请先入库/领料</span>
+                  <span style="padding:8px;color:var(--cs-muted);font-size:12px">{{ t('production.process_data_table.text_045d81519dbe') }}</span>
                 </template>
               </el-select>
               <!-- 防呆: 未选批次时内联红色提示 (Rule 1 + 4位一体: 预先显示边界) -->
               <span v-if="!row.rawBatchId" style="display:block;margin-top:3px;font-size:11px;color:var(--cs-danger)">
-                请先选择原料批次，再保存此行
+                {{ t('production.process_data_table.text_d5eab3e72e31') }}
               </span>
               <!-- 防呆: 未落仓批次已从下拉隐藏, 显式提示原因 (Rule 5: 不做 dead-end) -->
               <span v-if="rawBatchExcludedNoWarehouseCount > 0" style="display:block;margin-top:3px;font-size:11px;color:var(--cs-warning)">
@@ -3886,7 +3888,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
             </div>
             <div class="sp-card-field">
               <label class="sp-card-label">{{ firstProcessInputLabel }}</label>
-              <span class="sp-inline-input" role="group" :aria-label="`${firstProcessInputLabel}与单位`">
+              <span class="sp-inline-input" role="group" :aria-label="t('production.process_data_table.text_64f098f25a48', { value1: String(firstProcessInputLabel) })">
                 <el-input-number
                   v-model="row.rawBatchQty"
                   :min="0" :precision="2"
@@ -3927,7 +3929,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 :loading="sfiLoading"
                 :aria-label="sourceTitle"
                 style="width:100%" size="small">
-                <el-option-group v-if="wipOptionsDisplay.length" label="本计划在制半成品">
+                <el-option-group v-if="wipOptionsDisplay.length" :label="t('production.process_data_table.label_e38e6c379a4d')">
                   <el-option
                     v-for="item in wipOptionsDisplay" :key="item.batchNumber"
                     :label="wipLabel(item)"
@@ -3953,13 +3955,13 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
             <!-- 成品工序: 实际投入量可手填 (2026-07-30 Steve 拍板: 投入不一定等于上一道产出).
                  未填时沿用所选批次可用量; 超量只提示不阻断, 账实差异由盘点纠正. -->
             <div v-if="isQidiao" class="sp-card-field">
-              <label class="sp-card-label">本次投入量 (kg)</label>
+              <label class="sp-card-label">{{ t('production.process_data_table.text_570fcc849fd4') }}</label>
               <el-input-number
                 v-model="row.finishedInputKg"
                 :min="0" :precision="3" :controls="false"
                 :placeholder="String(resolvedFinishedInputKg(row) ?? '')"
                 data-testid="finished-input-kg"
-                aria-label="本次投入量 (kg)"
+                :aria-label="t('production.process_data_table.aria_label_570fcc849fd4')"
                 style="width:100%" size="small" />
               <div v-if="finishedInputOverAvailableHint(row)" class="sp-input-warn">
                 {{ finishedInputOverAvailableHint(row) }}
@@ -3990,7 +3992,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
               hint="批次由 Workflow 端口收敛；数量按实际投入填写"
               :loading="sfiLoading"
               :show-add-source="workflowUpstreamInputs.length === 0"
-              add-source-label="+ 来源批"
+              :add-source-label="t('production.process_data_table.add_source_label_cceff01ef38c')"
               :batch-placeholder="sourcePickerPlaceholder"
               @toggle-select="(index: number, selected: boolean) => onInputSourceToggle(row, index, selected)"
               @select-batch="(index: number, key: string) => onInputSourceBatchSelect(row, index, key)"
@@ -4007,7 +4009,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
             data-testid="seasoning-pot-count"
             class="sp-card-field sp-card-field-full sp-card-expand-section"
           >
-            <label class="sp-card-label">锅数</label>
+            <label class="sp-card-label">{{ t('production.process_data_table.text_41524330e6d1') }}</label>
             <el-input-number
               :model-value="row.potCount"
               @update:model-value="(v: number) => onPotCountChange(row, v)"
@@ -4020,7 +4022,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
           </div>
 
           <div class="sp-card-field sp-card-field-full sp-stage-heading">
-            <span><b>②</b> 工序执行</span>
+            <span><b>②</b> {{ t('production.process_data_table.text_ac34643690a9') }}</span>
             <!-- 端口模式下开始/结束时间与人数已并进下方产出行, 这里只剩工序参数 -->
             <small v-if="isPortOutputMode">填写本工序的作业参数；开始、结束时间和人数随每条产出一起录入。</small>
             <small v-else>先填写作业参数，再按实际作业记录开始、结束时间和人数。</small>
@@ -4034,7 +4036,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
               <label class="sp-card-label">
                 {{ col.label }}
                 <!-- A: 自定义字段列头轻提示 (由管理员在工序配置里定义) -->
-                <el-tooltip v-if="isCustomFieldCol(col.key)" content="自定义字段（由管理员在「工序配置」里定义）" placement="top">
+                <el-tooltip v-if="isCustomFieldCol(col.key)" :content="t('production.process_data_table.content_b530655ba555')" placement="top">
                   <el-icon class="sp-th-custom-hint"><QuestionFilled /></el-icon>
                 </el-tooltip>
               </label>
@@ -4053,7 +4055,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 :class="{ 'sp-param-hint-bad': paramOutOfRange(row, col.key) }"
                 :data-testid="`custom-field-standard-${col.key}`">
                 <template v-if="paramOutOfRange(row, col.key)">
-                  {{ paramOutOfRange(row, col.key) === 'HIGH' ? '偏高' : '偏低' }} ·
+                  {{ paramOutOfRange(row, col.key) === 'HIGH' ? t('production.process_data_table.text_cde6311d914f') : t('production.process_data_table.text_fd9b72d8dec6') }} ·
                 </template>
                 {{ paramStandardText(col.key) }}
               </div>
@@ -4072,8 +4074,8 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 @update:model-value="(v: [string,string] | null) => row.fields[col.key] = v ?? null"
                 type="daterange"
                 range-separator="~"
-                start-placeholder="开始日期"
-                end-placeholder="结束日期"
+                :start-placeholder="t('production.process_data_table.start_placeholder_760506491eef')"
+                :end-placeholder="t('production.process_data_table.end_placeholder_895cd52fbbb6')"
                 value-format="YYYY-MM-DD"
                 style="width:100%" size="small" />
 
@@ -4147,7 +4149,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
 
           <!-- Labor expander -->
           <div v-if="!isPortOutputMode" class="sp-card-field sp-card-field-full">
-            <label class="sp-card-label">工时</label>
+            <label class="sp-card-label">{{ t('production.process_data_table.text_b24c8b905cb4') }}</label>
             <el-button link size="small" @click="row.laborExpanded = !row.laborExpanded" style="font-size:12px">
               <el-icon style="margin-right:3px"><component :is="row.laborExpanded ? ArrowDown : ArrowRight" /></el-icon>
               {{ calcTotalHours(row).toFixed(1) }}h · {{ row.laborSegments.length }}段
@@ -4155,7 +4157,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
           </div>
           <div v-if="!isPortOutputMode && row.laborExpanded" class="sp-card-field sp-card-field-full sp-card-expand-section">
             <div style="font-size:12px;font-weight:600;color:var(--cs-text);margin-bottom:8px">
-              工时录入 — {{ row.batchNumber || '(未保存行)' }}
+              工时录入 — {{ row.batchNumber || t('production.process_data_table.text_d611b860c179') }}
             </div>
             <WorkHoursTable v-model="row.laborSegments" />
           </div>
@@ -4165,11 +4167,11 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
           v-if="row.inputAllocations.length"
           class="sp-allocation-result"
           data-testid="automatic-input-allocations"
-          aria-label="本次实际扣料"
+          :aria-label="t('production.process_data_table.aria_label_819ecb2ee56f')"
         >
           <div class="sp-allocation-result-title">
-            <strong><el-icon><Check /></el-icon> 本次实际扣料</strong>
-            <span>已按生产库临期优先（FEFO）锁定批次并计入成本</span>
+            <strong><el-icon><Check /></el-icon> {{ t('production.process_data_table.text_819ecb2ee56f') }}</strong>
+            <span>{{ t('production.process_data_table.text_567a4dd640c0') }}</span>
           </div>
           <div class="sp-allocation-result-list">
             <div
@@ -4186,13 +4188,13 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
               <span>{{ allocation.quantity }} {{ displayProcessUnit(allocation.unit) }}</span>
               <span v-if="allocation.unitPrice != null">实际批次移动平均价 ¥{{ Number(allocation.unitPrice).toFixed(4) }}/{{ displayProcessUnit(allocation.unit) }}</span>
               <strong v-if="allocation.totalCost != null" class="sp-allocation-cost">成本 ¥{{ Number(allocation.totalCost).toFixed(2) }}</strong>
-              <span v-else class="sp-allocation-cost-missing">成本未归集</span>
+              <span v-else class="sp-allocation-cost-missing">{{ t('production.process_data_table.text_806358849e47') }}</span>
             </div>
           </div>
         </section>
         <div class="sp-card-submit">
           <div class="sp-card-submit-copy">
-            <strong><b>④</b> 确认提交</strong>
+            <strong><b>④</b> {{ t('production.process_data_table.text_9ebe36f8cf23') }}</strong>
             <span>正式报工后锁定本行，并自动分配生产库批次、扣减库存和计入成本。</span>
           </div>
           <el-button
@@ -4200,15 +4202,15 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
             class="sp-draft-action"
             :loading="row.saving"
             :disabled="!!draftSaveDisabledReason(row) || row.saving"
-            :title="draftSaveDisabledReason(row) || '只保存草稿，不占用生产库库存'"
+            :title="draftSaveDisabledReason(row) || t('production.process_data_table.text_d3aab059c70d')"
             @click="handleSave(row, 'draft')"
-          >保存草稿</el-button>
+          >{{ t('production.process_data_table.text_5329e3f0ee46') }}</el-button>
           <!--
             disabled 元素不触发鼠标事件, 原生 title 弹不出来也没法调速度。
             用 el-tooltip 包一层 span 才能既显示原因又立刻弹出(show-after=0)。
           -->
           <el-tooltip
-            :content="submitDisabledReason(row) || '正式报工并由系统自动分摊生产库批次'"
+            :content="submitDisabledReason(row) || t('production.process_data_table.text_e7897859664f')"
             placement="top"
             :show-after="0"
             :hide-after="0"
@@ -4220,7 +4222,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 :loading="row.saving"
                 :disabled="!!submitDisabledReason(row) || row.saving"
                 @click="handleSave(row, 'submit')"
-              >正式报工</el-button>
+              >{{ t('production.process_data_table.text_d54c7cc9a5af') }}</el-button>
             </span>
           </el-tooltip>
         </div>
@@ -4250,10 +4252,10 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
           data-testid="add-process-row"
           :icon="Plus"
           :disabled="!!addRowBlockedReason"
-          :title="addRowBlockedReason || '新增报工行'"
+          :title="addRowBlockedReason || t('production.process_data_table.text_1a3f4d6fb64e')"
           @click="addRow"
           style="width:100%"
-          plain>+ 新增行</el-button>
+          plain>{{ t('production.process_data_table.text_d6f516ba2ad3') }}</el-button>
       </div>
     </template>
 
@@ -4269,19 +4271,19 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
              ================================================================ -->
         <thead>
           <tr>
-            <th class="sp-th sp-th-status">状态</th>
-            <th v-if="isPortOutputMode" class="sp-th sp-th-date">生产日期</th>
+            <th class="sp-th sp-th-status">{{ t('production.process_data_table.text_6320b4a8722a') }}</th>
+            <th v-if="isPortOutputMode" class="sp-th sp-th-date">{{ t('production.process_data_table.text_5f7ee6022bd9') }}</th>
 
             <!-- 修油: raw batch + out-weight cols appear before generic cols -->
             <!-- 2026-08-02: 与下面 tbody 的门**必须逐字一致**, 否则整行错位(见下方注释)。 -->
             <template v-if="isXiuYou || workflowRawInputs.length > 0">
-              <th class="sp-th">{{ workflowRawInputs.length ? '投料物料' : '原料批次' }}</th>
-              <th class="sp-th sp-th-num">{{ workflowRawInputs.length ? '投料总量' : firstProcessInputLabel }}</th>
+              <th class="sp-th">{{ workflowRawInputs.length ? t('production.process_data_table.text_bd2207127556') : t('production.process_data_table.text_89c47ef5e018') }}</th>
+              <th class="sp-th sp-th-num">{{ workflowRawInputs.length ? t('production.process_data_table.text_5496e44d2fec') : firstProcessInputLabel }}</th>
               <!-- 「生产仓可用」独立成列 —— 条件必须与下面 tbody 的第三个 <td> 严格互为镜像:
                    tbody 用的是 usesAutoMaterialTotals(row) (行级, 含 !row.legacyExplicitRawInput),
                    thead 是表级只能用 workflowRawInputs.length, 所以 legacy 行补一个空 <td> 占位。
                    缺了这一格, 从这列往后**整行都会错位一格** (卡片模板已有表头, 表格模板漏过一次)。 -->
-              <th v-if="workflowRawInputs.length" class="sp-th">生产仓可用</th>
+              <th v-if="workflowRawInputs.length" class="sp-th">{{ t('production.process_data_table.text_a5ddd4d98236') }}</th>
             </template>
 
             <!-- 单来源上游 (含去舌苔 —— 原来是重复的第二份分支, 表头完全一样) -->
@@ -4294,7 +4296,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
               <th class="sp-th">{{ sourceTitle }}</th>
             </template>
 
-            <th v-if="needsPotCount" class="sp-th sp-th-num">锅数（系统等分）</th>
+            <th v-if="needsPotCount" class="sp-th sp-th-num">{{ t('production.process_data_table.text_40b7ff913048') }}</th>
 
             <!-- Generic cols from config (skip special-cased keys) -->
             <template v-for="col in cols" :key="col.key">
@@ -4307,18 +4309,18 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                   }">
                 {{ col.label }}
                 <!-- A: 自定义字段列头轻提示 (由管理员在工序配置里定义) -->
-                <el-tooltip v-if="isCustomFieldCol(col.key)" content="自定义字段（由管理员在「工序配置」里定义）" placement="top">
+                <el-tooltip v-if="isCustomFieldCol(col.key)" :content="t('production.process_data_table.content_b530655ba555')" placement="top">
                   <el-icon class="sp-th-custom-hint"><QuestionFilled /></el-icon>
                 </el-tooltip>
               </th>
             </template>
 
             <!-- System batch (readonly) -->
-            <th class="sp-th sp-th-batch">批次号</th>
+            <th class="sp-th sp-th-batch">{{ t('production.process_data_table.text_cb5386f1a98a') }}</th>
             <!-- Labor expander trigger -->
-            <th v-if="!isPortOutputMode" class="sp-th sp-th-labor">工时</th>
+            <th v-if="!isPortOutputMode" class="sp-th sp-th-labor">{{ t('production.process_data_table.text_b24c8b905cb4') }}</th>
             <!-- Actions -->
-            <th class="sp-th sp-th-actions">操作</th>
+            <th class="sp-th sp-th-actions">{{ t('production.process_data_table.text_ed31fbb483ee') }}</th>
           </tr>
         </thead>
 
@@ -4340,7 +4342,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
           <template v-if="settledExpanded">
             <tr v-for="row in settledRows" :key="row.clientRowId" class="sp-tr sp-tr-settled">
               <td class="sp-td sp-td-status">
-                <el-tag type="info" size="small" style="white-space:nowrap">已小结</el-tag>
+                <el-tag type="info" size="small" style="white-space:nowrap">{{ t('production.process_data_table.text_ffe92f89c820') }}</el-tag>
               </td>
               <td v-if="isPortOutputMode" data-testid="production-date" class="sp-td sp-td-date">
                 <el-date-picker
@@ -4366,7 +4368,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 <el-button
                   v-if="hasHistory(row)"
                   link size="small" :icon="Clock"
-                  title="操作记录"
+                  :title="t('production.process_data_table.title_b2db0d03bb7d')"
                   @click="openHistory(row)" />
               </td>
             </tr>
@@ -4378,15 +4380,15 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
             <td :colspan="999">已入账/历史数据（只读） · {{ historicalRows.length }} 行，不可修改</td>
           </tr>
           <tr v-for="row in historicalRows" :key="row.clientRowId" class="sp-tr sp-tr-settled">
-            <td class="sp-td"><el-tag type="info" size="small">历史记录</el-tag></td>
+            <td class="sp-td"><el-tag type="info" size="small">{{ t('production.process_data_table.text_5467922dce50') }}</el-tag></td>
             <td class="sp-td">{{ settledRowSummary(row) }}</td>
             <td class="sp-td sp-td-batch"><span class="sp-readonly sp-batch-num">{{ row.batchNumber || '—' }}</span></td>
             <td class="sp-td" :colspan="999">
               <el-button
                 v-if="hasHistory(row)"
                 link size="small" :icon="Clock"
-                title="查看操作记录"
-                aria-label="查看操作记录"
+                :title="t('production.process_data_table.title_cc7376fd5b69')"
+                :aria-label="t('production.process_data_table.aria_label_cc7376fd5b69')"
                 @click="openHistory(row)" />
             </td>
           </tr>
@@ -4404,7 +4406,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 <el-tag
                   :type="row.submissionStatus === 'SUBMITTED' ? 'success' : row.rowStatus === 'DRAFT' ? 'warning' : 'info'"
                   size="small" style="white-space:nowrap">
-                  {{ row.submissionStatus === 'SUBMITTED' ? '已正式报工' : row.rowStatus === 'DRAFT' ? '草稿' : '新建' }}
+                  {{ row.submissionStatus === 'SUBMITTED' ? t('production.process_data_table.text_a33928383c09') : row.rowStatus === 'DRAFT' ? t('production.process_data_table.text_2a2fd29bd27a') : t('production.process_data_table.text_50ef2f4cf6a4') }}
                 </el-tag>
                 <el-tooltip v-if="upstreamWarning(row)" :content="upstreamWarning(row)!" placement="top">
                   <el-icon style="color:var(--cs-warning);margin-left:3px;cursor:pointer"><Warning /></el-icon>
@@ -4424,7 +4426,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                   v-model="row.productionDate"
                   type="date"
                   value-format="YYYY-MM-DD"
-                  placeholder="选择日期"
+                  :placeholder="t('production.process_data_table.placeholder_680c78ec60f4')"
                   style="width:130px"
                   size="small"
                   :disabled="row.submissionStatus === 'SUBMITTED'"
@@ -4457,7 +4459,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                         :disabled="portSelectionDisabled(portById(item.workflowPortId))"
                         data-testid="port-selected"
                         @change="(selected: boolean) => setPortSelected(row, portById(item.workflowPortId), selected)"
-                      >选用</el-checkbox>
+                      >{{ t('production.process_data_table.text_ecf48370147e') }}</el-checkbox>
                       <el-input-number
                         v-model="item.quantity"
                         :disabled="!item.selected"
@@ -4507,7 +4509,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                     data-testid="legacy-raw-batch-picker"
                     v-model="row.rawBatchId"
                     :loading="rawBatchLoading"
-                    placeholder="选原料批次"
+                    :placeholder="t('production.process_data_table.placeholder_c7eb4571fdba')"
                     filterable
                     clearable
                     style="width:220px"
@@ -4521,16 +4523,16 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                     <!-- 防呆(load-race 修复): 见卡片视图同款注释 — 独立 #loading slot 防"加载中"误显"暂无" -->
                     <template #loading>
                       <span style="padding:8px;color:var(--cs-muted);font-size:12px">
-                        <el-icon class="is-loading" style="vertical-align:-2px"><Loading /></el-icon> 加载中，请稍候…
+                        <el-icon class="is-loading" style="vertical-align:-2px"><Loading /></el-icon> {{ t('production.process_data_table.text_159874e8729d') }}
                       </span>
                     </template>
                     <template #empty>
-                      <span style="padding:8px;color:var(--cs-muted);font-size:12px">暂无可用原料批次，请先入库/领料</span>
+                      <span style="padding:8px;color:var(--cs-muted);font-size:12px">{{ t('production.process_data_table.text_045d81519dbe') }}</span>
                     </template>
                   </el-select>
                   <!-- 防呆: 未选批次时内联红色提示 (Rule 1 + 4位一体: 预先显示边界) -->
                   <div v-if="!row.rawBatchId" style="margin-top:2px;font-size:11px;color:var(--cs-danger);white-space:nowrap">
-                    请先选择原料批次
+                    {{ t('production.process_data_table.text_fe6341164444') }}
                   </div>
                   <!-- 防呆: 未落仓批次已从下拉隐藏, 显式提示原因 (Rule 5: 不做 dead-end) -->
                   <el-tooltip
@@ -4576,7 +4578,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                     :loading="sfiLoading"
                     :aria-label="sourceTitle"
                     style="width:200px" size="small">
-                    <el-option-group v-if="wipOptionsDisplay.length" label="本计划在制半成品">
+                    <el-option-group v-if="wipOptionsDisplay.length" :label="t('production.process_data_table.label_e38e6c379a4d')">
                       <el-option
                         v-for="item in wipOptionsDisplay"
                         :key="item.batchNumber"
@@ -4601,13 +4603,13 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                   </el-select>
                   <!-- 成品工序: 实际投入量可手填, 与下拉同格避免新增列错位 (卡片模板有同一块, 改动需同步). -->
                   <div v-if="isQidiao" class="sp-inline-input-kg">
-                    <span class="sp-inline-input-label">投入</span>
+                    <span class="sp-inline-input-label">{{ t('production.process_data_table.text_21477bfd41fb') }}</span>
                     <el-input-number
                       v-model="row.finishedInputKg"
                       :min="0" :precision="3" :controls="false"
                       :placeholder="String(resolvedFinishedInputKg(row) ?? '')"
                       data-testid="finished-input-kg"
-                      aria-label="本次投入量 (kg)"
+                      :aria-label="t('production.process_data_table.aria_label_570fcc849fd4')"
                       style="width:96px" size="small" />
                     <span class="sp-inline-input-label">kg</span>
                   </div>
@@ -4673,7 +4675,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                     :class="{ 'sp-param-hint-bad': paramOutOfRange(row, col.key) }"
                     :data-testid="`custom-field-standard-${col.key}`">
                     <template v-if="paramOutOfRange(row, col.key)">
-                      {{ paramOutOfRange(row, col.key) === 'HIGH' ? '偏高' : '偏低' }} ·
+                      {{ paramOutOfRange(row, col.key) === 'HIGH' ? t('production.process_data_table.text_cde6311d914f') : t('production.process_data_table.text_fd9b72d8dec6') }} ·
                     </template>
                     {{ paramStandardText(col.key) }}
                   </div>
@@ -4693,8 +4695,8 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                     @update:model-value="(v: [string,string] | null) => row.fields[col.key] = v ?? null"
                     type="daterange"
                     range-separator="~"
-                    start-placeholder="开始"
-                    end-placeholder="结束"
+                    :start-placeholder="t('production.process_data_table.start_placeholder_d2bb025a2e51')"
+                    :end-placeholder="t('production.process_data_table.end_placeholder_c7b24e7997e9')"
                     value-format="YYYY-MM-DD"
                     style="width:230px" size="small" />
 
@@ -4751,7 +4753,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
 
               <!-- Batch number (readonly) -->
               <td class="sp-td sp-td-batch">
-                <span class="sp-readonly sp-batch-num">{{ row.batchNumber || '(保存后生成)' }}</span>
+                <span class="sp-readonly sp-batch-num">{{ row.batchNumber || t('production.process_data_table.text_96ce5e7b4835') }}</span>
               </td>
 
               <!-- Labor expander trigger -->
@@ -4769,16 +4771,16 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                   size="small"
                   :loading="row.saving"
                           :disabled="!!draftSaveDisabledReason(row) || row.saving"
-                          :title="draftSaveDisabledReason(row) || '只保存草稿，不占用生产库库存'"
+                          :title="draftSaveDisabledReason(row) || t('production.process_data_table.text_d3aab059c70d')"
                   @click="handleSave(row, 'draft')"
-                  style="padding:3px 6px">保存草稿</el-button>
+                  style="padding:3px 6px">{{ t('production.process_data_table.text_5329e3f0ee46') }}</el-button>
                 <!--
                   disabled 元素不触发鼠标事件, 原生 title 弹不出来(卡片模板同款注释, 见 3822 行)。
                   用 el-tooltip 包一层 span 才能在按钮点不亮时也说清楚原因(缺陷 32)。
                 -->
                 <el-tooltip
                   v-if="!isPortOutputMode"
-                  :content="submitDisabledReason(row) || '正式报工并自动分摊生产库批次'"
+                  :content="submitDisabledReason(row) || t('production.process_data_table.text_2ee2442575fe')"
                   placement="top"
                   :show-after="0"
                   :hide-after="0"
@@ -4789,22 +4791,22 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                       :loading="row.saving"
                       :disabled="!!submitDisabledReason(row) || row.saving"
                       data-testid="process-report-submit" @click="handleSave(row, 'submit')"
-                      style="padding:3px 6px;margin-left:4px">正式报工</el-button>
+                      style="padding:3px 6px;margin-left:4px">{{ t('production.process_data_table.text_d54c7cc9a5af') }}</el-button>
                   </span>
                 </el-tooltip>
                 <el-button
                   v-if="hasHistory(row)"
                   link size="small" :icon="Clock"
-                  title="查看操作记录"
-                  aria-label="查看操作记录"
+                  :title="t('production.process_data_table.title_cc7376fd5b69')"
+                  :aria-label="t('production.process_data_table.aria_label_cc7376fd5b69')"
                   @click="openHistory(row)"
                   style="margin-left:4px" />
                 <el-button
                   v-if="row.submissionStatus !== 'SUBMITTED'"
                   type="danger" link size="small" :icon="Delete"
                   :loading="row.deleting"
-                  title="删除本行"
-                  aria-label="删除本行"
+                  :title="t('production.process_data_table.title_7b5509fba8d3')"
+                  :aria-label="t('production.process_data_table.aria_label_7b5509fba8d3')"
                   @click="handleDelete(row)"
                   style="margin-left:4px" />
               </td>
@@ -4827,13 +4829,13 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 :class="['sp-tr-expand', ri % 2 === 0 ? 'sp-tr-even' : 'sp-tr-odd']">
               <td :colspan="999" class="sp-td-expand">
                 <div class="sp-expand-section">
-                  <div class="sp-expand-title">{{ sourceTitle }} — {{ row.batchNumber || '(未保存行)' }}</div>
+                  <div class="sp-expand-title">{{ sourceTitle }} — {{ row.batchNumber || t('production.process_data_table.text_d611b860c179') }}</div>
                   <ProcessInputSourceTable
                     :views="inputSourceViews(row)"
                     hint="批次由 Workflow 端口收敛；数量按实际投入填写"
                     :loading="sfiLoading"
                     :show-add-source="workflowUpstreamInputs.length === 0"
-                    add-source-label="+ 来源批"
+                    :add-source-label="t('production.process_data_table.add_source_label_cceff01ef38c')"
                     :batch-placeholder="sourcePickerPlaceholder"
                     @toggle-select="(index: number, selected: boolean) => onInputSourceToggle(row, index, selected)"
                     @select-batch="(index: number, key: string) => onInputSourceBatchSelect(row, index, key)"
@@ -4886,10 +4888,10 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
 
             <tr v-if="row.inputAllocations.length" :key="row.clientRowId + '-allocations'" class="sp-tr-expand">
               <td :colspan="999" class="sp-td-expand">
-                <section class="sp-allocation-result" data-testid="automatic-input-allocations" aria-label="本次实际扣料">
+                <section class="sp-allocation-result" data-testid="automatic-input-allocations" :aria-label="t('production.process_data_table.aria_label_819ecb2ee56f')">
                   <div class="sp-allocation-result-title">
-                    <strong><el-icon><Check /></el-icon> 本次实际扣料</strong>
-                    <span>已按生产库临期优先（FEFO）锁定批次并计入成本</span>
+                    <strong><el-icon><Check /></el-icon> {{ t('production.process_data_table.text_819ecb2ee56f') }}</strong>
+                    <span>{{ t('production.process_data_table.text_567a4dd640c0') }}</span>
                   </div>
                   <div class="sp-allocation-result-list">
                     <div
@@ -4906,7 +4908,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                       <span>{{ allocation.quantity }} {{ displayProcessUnit(allocation.unit) }}</span>
                       <span v-if="allocation.unitPrice != null">实际批次移动平均价 ¥{{ Number(allocation.unitPrice).toFixed(4) }}/{{ displayProcessUnit(allocation.unit) }}</span>
                       <strong v-if="allocation.totalCost != null" class="sp-allocation-cost">成本 ¥{{ Number(allocation.totalCost).toFixed(2) }}</strong>
-                      <span v-else class="sp-allocation-cost-missing">成本未归集</span>
+                      <span v-else class="sp-allocation-cost-missing">{{ t('production.process_data_table.text_806358849e47') }}</span>
                     </div>
                   </div>
                 </section>
@@ -4934,7 +4936,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                   />
                   <div class="sp-card-submit sp-grid-submit">
                     <div class="sp-card-submit-copy">
-                      <strong><b>④</b> 确认提交</strong>
+                      <strong><b>④</b> {{ t('production.process_data_table.text_9ebe36f8cf23') }}</strong>
                       <span>正式报工后自动分配生产库批次，并完成库存与成本记录。</span>
                     </div>
                     <el-button
@@ -4943,9 +4945,9 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                       class="sp-draft-action"
                       :loading="row.saving"
                       :disabled="!!draftSaveDisabledReason(row) || row.saving"
-                      :title="draftSaveDisabledReason(row) || '只保存草稿，不占用生产库库存'"
+                      :title="draftSaveDisabledReason(row) || t('production.process_data_table.text_d3aab059c70d')"
                       @click="handleSave(row, 'draft')"
-                    >保存草稿</el-button>
+                    >{{ t('production.process_data_table.text_5329e3f0ee46') }}</el-button>
                     <!--
                       disabled 元素不触发鼠标事件, 原生 title 弹不出来也没法调速度。
                       用 el-tooltip 包一层 span 才能既显示原因又立刻弹出(show-after=0);
@@ -4953,7 +4955,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                       按钮只是灰着, 悬停/点击都问不出原因。
                     -->
                     <el-tooltip
-                      :content="submitDisabledReason(row) || '正式报工并由系统自动分摊生产库批次'"
+                      :content="submitDisabledReason(row) || t('production.process_data_table.text_e7897859664f')"
                       placement="top"
                       :show-after="0"
                       :hide-after="0"
@@ -4965,7 +4967,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                           :loading="row.saving"
                           :disabled="!!submitDisabledReason(row) || row.saving"
                           @click="handleSave(row, 'submit')"
-                        >正式报工</el-button>
+                        >{{ t('production.process_data_table.text_d54c7cc9a5af') }}</el-button>
                       </span>
                     </el-tooltip>
                   </div>
@@ -4986,7 +4988,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
                 :class="['sp-tr-expand', ri % 2 === 0 ? 'sp-tr-even' : 'sp-tr-odd']">
               <td :colspan="999" class="sp-td-expand">
                 <div class="sp-expand-section">
-                  <div class="sp-expand-title">工时录入 — {{ row.batchNumber || '(未保存行)' }}</div>
+                  <div class="sp-expand-title">工时录入 — {{ row.batchNumber || t('production.process_data_table.text_d611b860c179') }}</div>
                   <WorkHoursTable v-model="row.laborSegments" />
                 </div>
               </td>
@@ -5012,11 +5014,11 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
         data-testid="add-process-row"
         :icon="Plus"
         :disabled="!!addRowBlockedReason"
-        :title="addRowBlockedReason || '新增报工行'"
+        :title="addRowBlockedReason || t('production.process_data_table.text_1a3f4d6fb64e')"
         @click="addRow"
         style="width:100%"
         plain>
-        + 新增行
+        {{ t('production.process_data_table.text_d6f516ba2ad3') }}
       </el-button>
     </div>
     </template><!-- /grid layout -->
@@ -5026,7 +5028,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
          ==================================================================== -->
     <el-dialog
       v-model="historyVisible"
-      title="操作记录"
+      :title="t('production.process_data_table.title_b2db0d03bb7d')"
       width="560px"
       append-to-body>
       <div style="margin-bottom:8px;font-size:12px;color:var(--cs-muted)">
@@ -5035,7 +5037,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
       <div v-loading="historyLoading">
         <el-empty
           v-if="!historyLoading && historyRows.length === 0"
-          description="暂无操作记录" :image-size="60" />
+          :description="t('production.process_data_table.description_68c16d82a9bf')" :image-size="60" />
         <el-timeline v-else>
           <el-timeline-item
             v-for="h in historyRows" :key="h.id"
@@ -5051,13 +5053,13 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
               </span>
             </div>
             <div style="font-size:12px;color:var(--cs-muted);white-space:pre-wrap;word-break:break-all">
-              {{ h.diffSummary || '(无变更摘要)' }}
+              {{ h.diffSummary || t('production.process_data_table.text_623b7ce1f52b') }}
             </div>
           </el-timeline-item>
         </el-timeline>
       </div>
       <template #footer>
-        <el-button @click="historyVisible = false">关闭</el-button>
+        <el-button @click="historyVisible = false">{{ t('production.process_data_table.text_3fd47edce45b') }}</el-button>
       </template>
     </el-dialog>
 
@@ -5066,7 +5068,7 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
     <!-- 就地补「每单位重量」: 报工时只缺这一个字段, 不必打开完整产品表单 -->
     <el-dialog
       v-model="specDialog.visible"
-      :title="`设置「${specDialog.materialName}」的每${specDialog.unit}重量`"
+      :title="t('production.process_data_table.text_e6b36f8bd190', { value1: String(specDialog.materialName), value2: String(specDialog.unit) })"
       width="420px"
       append-to-body
     >
@@ -5085,8 +5087,8 @@ defineExpose({ hasUnsavedRows, refreshSharedInventories });
         <span class="sp-spec-suffix">克 / {{ specDialog.unit }}</span>
       </div>
       <template #footer>
-        <el-button @click="specDialog.visible = false">取消</el-button>
-        <el-button type="primary" :loading="specDialog.saving" @click="saveSpec">保存并重算</el-button>
+        <el-button @click="specDialog.visible = false">{{ t('production.process_data_table.text_2cd0f3be8738') }}</el-button>
+        <el-button type="primary" :loading="specDialog.saving" @click="saveSpec">{{ t('production.process_data_table.text_7a4f781445e2') }}</el-button>
       </template>
     </el-dialog>
 </template>
