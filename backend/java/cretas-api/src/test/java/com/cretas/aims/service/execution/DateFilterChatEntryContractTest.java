@@ -10,6 +10,7 @@ import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.ai.tool.impl.alert.AlertListTool;
 import com.cretas.aims.ai.tool.impl.crm.OrderListTool;
 import com.cretas.aims.ai.tool.impl.crm.OrderQueryTool;
+import com.cretas.aims.ai.tool.impl.crm.CustomerSearchTool;
 import com.cretas.aims.ai.tool.impl.foodsafety.BatchTraceByCustomerDateTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialBatchQueryTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialExpiringAlertTool;
@@ -175,6 +176,77 @@ class DateFilterChatEntryContractTest {
     }
 
     // ------------------------------------------------------------------ 销售订单
+
+    @ParameterizedTest
+    @ValueSource(strings = {"2026年11月1日至2026年11月24日", "2026-11-01 至 2026-11-24", "2026年11月1日至24日"})
+    void explicitOrderDatesWinOverTheDefaultWindow(String dates) throws Exception {
+        SalesService sales = salesReturning();
+        IntentExecuteResponse response = run(withMapper(new OrderListTool(sales)), "ORDER_LIST", "CRM",
+                "查询" + dates + "的销售订单，按下单时间从近到远列第一页", true, ROLE);
+        verify(sales).getSalesOrdersFiltered(F, null, LocalDate.of(2026, 11, 1), LocalDate.of(2026, 11, 24), 1, 20);
+        verify(sales, never()).getSalesOrders(anyString(), anyInt(), anyInt());
+        assertThat(mapper.writeValueAsString(response.getResultData()))
+                .contains("appliedTimeRange", "2026-11-01", "2026-11-24");
+        assertThat(response.getMessage()).doesNotContain("没说时间");
+    }
+
+    @Test
+    void invalidExplicitOrderRangeAsksForCorrectionWithoutReadingOrders() throws Exception {
+        SalesService sales = salesReturning();
+        IntentExecuteResponse response = run(withMapper(new OrderListTool(sales)), "ORDER_LIST", "CRM",
+                "查询2026年11月31日至2026年12月1日的销售订单", true, ROLE);
+        assertThat(response.getStatus()).isEqualTo("NEED_CLARIFICATION");
+        assertThat(response.getMessage()).contains("订单日期无效");
+        verifyNoInteractions(sales);
+    }
+
+    @Test
+    void namedCustomerSearchListsEveryExactMatchWithACode() throws Exception {
+        var customers = mock(com.cretas.aims.service.CustomerService.class);
+        var replay = (ToolCallRedundancyService) ReflectionTestUtils.getField(dispatch, "redundancyService");
+        when(replay.isRedundant(eq("default"), eq("customer_search"), anyMap())).thenReturn(true);
+        when(replay.getCachedResult(eq("default"), eq("customer_search"), anyMap()))
+                .thenReturn(Optional.of("{\"success\":true,\"data\":{\"message\":\"旧缓存未按名筛选\"}}"));
+        var directory = mock(com.cretas.aims.repository.FactoryEntityDirectoryRepository.class);
+        var resolver = new com.cretas.aims.service.entity.FactoryEntityResolver(directory,
+                mock(com.cretas.aims.repository.intent.FlywheelMasterDataRepository.class));
+        when(directory.findCustomerRows(F)).thenReturn(java.util.stream.IntStream.rangeClosed(1, 6)
+                .mapToObj(i -> new Object[]{"customer-" + i, "华联", "HL-" + i, "测试地址", "18800009999", null, true})
+                .toList());
+        when(customers.searchCustomersByName(eq(F), anyString())).thenReturn(List.of());
+        CustomerSearchTool tool = withMapper(new CustomerSearchTool());
+        ReflectionTestUtils.setField(tool, "customerService", customers);
+        ReflectionTestUtils.setField(tool, "entityResolver", resolver);
+
+        IntentExecuteResponse response = run(tool, "CUSTOMER_SEARCH", "CRM",
+                "查询名叫华联的客户档案，有同名的请全部列出来", true, ROLE);
+
+        verify(directory).findCustomerRows(F);
+        verifyNoInteractions(customers);
+        verify(replay, never()).getCachedResult(anyString(), anyString(), anyMap());
+        assertThat(response.getMessage()).contains("华联", "HL-1", "HL-2", "HL-3", "HL-4", "HL-5", "HL-6")
+                .doesNotContain("测试地址", "18800009999", "9999");
+        assertThat(mapper.writeValueAsString(response.getResultData())).doesNotContain("测试地址", "18800009999");
+    }
+
+    @Test
+    void unparsedArchiveTargetsAskForOneNameBeforeAnyLookup() throws Exception {
+        var customers = mock(com.cretas.aims.service.CustomerService.class);
+        var batches = mock(MaterialBatchService.class);
+        var customerTool = withMapper(new CustomerSearchTool());
+        var materialTool = withMapper(new MaterialBatchQueryTool());
+        ReflectionTestUtils.setField(customerTool, "customerService", customers);
+        ReflectionTestUtils.setField(materialTool, "materialBatchService", batches);
+
+        var customer = run(customerTool, "CUSTOMER_SEARCH", "CRM", "查询客户华联，联华的档案", true, ROLE);
+        var material = run(materialTool, "MATERIAL_BATCH_QUERY", "MATERIAL", "查一下物料鲜牛腱，食品盒的档案", true, ROLE);
+
+        assertThat(customer.getStatus()).isEqualTo("NEED_CLARIFICATION");
+        assertThat(customer.getMessage()).contains("客户名称");
+        assertThat(material.getStatus()).isEqualTo("NEED_CLARIFICATION");
+        assertThat(material.getMessage()).contains("物料名称");
+        verifyNoInteractions(customers, batches);
+    }
 
     @ParameterizedTest(name = "识别分支={0}")
     @ValueSource(booleans = {true, false})

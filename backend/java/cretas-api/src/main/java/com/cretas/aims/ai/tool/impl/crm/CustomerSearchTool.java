@@ -1,7 +1,11 @@
 package com.cretas.aims.ai.tool.impl.crm;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.ai.tool.SameNameMatches;
+import com.cretas.aims.config.BusinessQueryPhrases;
 import com.cretas.aims.dto.customer.CustomerDTO;
+import com.cretas.aims.service.entity.EntityKind;
+import com.cretas.aims.service.entity.FactoryEntityResolver;
 import com.cretas.aims.service.CustomerService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,6 +28,9 @@ public class CustomerSearchTool extends AbstractBusinessTool {
 
     @Autowired
     private CustomerService customerService;
+
+    @Autowired
+    private FactoryEntityResolver entityResolver;
 
     @Override
     public String getToolName() {
@@ -72,6 +79,27 @@ public class CustomerSearchTool extends AbstractBusinessTool {
     @Override
     protected Map<String, Object> doExecute(String factoryId, Map<String, Object> params, Map<String, Object> context) throws Exception {
         log.info("执行客户搜索 - 工厂ID: {}, 参数: {}", factoryId, params);
+
+        String input = getString(params, "originalUserInput", getString(params, "userInput"));
+        Optional<String> archiveName = BusinessQueryPhrases.customerArchiveName(input);
+        if (archiveName.isPresent()) {
+            if (archiveName.get().isBlank()) {
+                throw new IllegalArgumentException("请提供要查询的客户名称。");
+            }
+            var resolution = entityResolver.resolve(factoryId, EntityKind.CUSTOMER, archiveName.get());
+            var matches = resolution.matches().stream().map(candidate -> {
+                String code = candidate.fields().get("customerCode");
+                String label = code == null || code.isBlank() ? "客户ID " + candidate.id() : "客户编码 " + code;
+                if (!candidate.active()) {
+                    label += "，已停用";
+                }
+                return new SameNameMatches.Match(candidate.id(), candidate.name(), label, null);
+            }).toList();
+            return SameNameMatches.archiveResult("客户", resolution, matches);
+        }
+        if (BusinessQueryPhrases.mentionsCustomerArchive(input)) {
+            throw new IllegalArgumentException("请说清要查询的客户名称。");
+        }
 
         String keyword = getString(params, "keyword", "");
         Integer limit = getInteger(params, "limit", 20);

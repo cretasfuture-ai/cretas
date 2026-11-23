@@ -32,6 +32,26 @@ public final class BusinessQueryPhrases {
     private static final Pattern EXPIRY_WEEK = Pattern.compile(WEEK_EXPIRY + END);
     private static final Pattern EXPIRY_DISPOSAL = Pattern.compile(
             WEEK_EXPIRY + "[？?，,。\\h]+(?:该|应该|要)?怎么处理" + END);
+    private static final String LOOKUP = "(?:(?:请(?:帮我)?|帮我|给我)\\h*)?(?:(?:查询|查看|查一下|看一下|查|看)\\h*)?";
+    private static final String MATERIAL_WORD = "(?:原材料|物料|原料)";
+    private static final String ARCHIVE_NAME = "([^\\r\\n，,。？?；;]{0,120}?)";
+    private static final Pattern MATERIAL_ARCHIVE = Pattern.compile(
+            LOOKUP + MATERIAL_WORD + "\\h*" + ARCHIVE_NAME + "(?:的)?\\h*档案" + END);
+    private static final Pattern MATERIAL_BATCH_NAME = Pattern.compile(
+            LOOKUP + MATERIAL_WORD + "\\h*" + ARCHIVE_NAME + "(?:的)?\\h*(?:库存|批次)(?:还有多少|有多少|有哪些)?" + END);
+    private static final Pattern MATERIAL_ARCHIVE_CUE = Pattern.compile("^" + LOOKUP + MATERIAL_WORD + "[^。？?]{0,512}档案");
+    private static final String CUSTOMER_ARCHIVE_END = "(?:\\h*[,，]\\h*(?:有同名的)?(?:请)?(?:全部|都)列出(?:来)?)?" + END;
+    private static final Pattern NAMED_CUSTOMER_ARCHIVE = Pattern.compile(
+            LOOKUP + "(?:名叫|名称为|叫做)\\h*" + ARCHIVE_NAME + "(?:的)?\\h*客户(?:档案|资料)?" + CUSTOMER_ARCHIVE_END);
+    private static final Pattern CUSTOMER_ARCHIVE = Pattern.compile(
+            LOOKUP + "客户\\h*(?:名叫|名称为|叫做)?\\h*" + ARCHIVE_NAME + "(?:的)?\\h*(?:档案|资料)" + CUSTOMER_ARCHIVE_END);
+    private static final Pattern CUSTOMER_ARCHIVE_CUE = Pattern.compile(
+            "^" + LOOKUP + "(?:名叫|名称为|叫做|客户)[^。？?]{0,512}(?:档案|资料)");
+    private static final Pattern NAME_HAS_OTHER_REQUEST = Pattern.compile("顺便|另外|然后|并且|同时|以及|再查|再列");
+    private static final Pattern QUANTITY_RANKING = Pattern.compile(
+            LOOKUP + "(?:(?:本月|上个月|上月|这个月|当月|本周|这周|上周|今年|去年|近\\h*\\d+\\h*天)的?\\h*)?"
+                    + "产品销售(?:排行|排名)\\h*[,，]?\\h*按(?:销售)?(?:数量|销量|件数)(?:排序|排)"
+                    + "(?:\\h*[,，]?\\h*不按(?:销售)?金额(?:排)?)?(?:\\h*[,，]?\\h*有哪些)?" + END);
 
     private BusinessQueryPhrases() {
     }
@@ -44,7 +64,35 @@ public final class BusinessQueryPhrases {
         if (EXPIRY_LIST.matcher(text).matches() || EXPIRY_WEEK.matcher(text).matches()) {
             return Optional.of("MATERIAL_EXPIRING_ALERT");
         }
+        if (materialArchiveName(text).isPresent()) return Optional.of("MATERIAL_BATCH_QUERY");
+        if (customerArchiveName(text).isPresent()) return Optional.of("CUSTOMER_SEARCH");
+        if (QUANTITY_RANKING.matcher(text).matches()) return Optional.of("PRODUCT_PRODUCT_SALES_RANKING");
         return Optional.empty();
+    }
+
+    public static Optional<String> materialArchiveName(String input) {
+        return archiveName(MATERIAL_ARCHIVE, input);
+    }
+
+    public static Optional<String> materialBatchName(String input) {
+        return archiveName(MATERIAL_BATCH_NAME, input)
+                .filter(name -> !name.isBlank() && !java.util.Set.of("库存", "全部", "所有", "所有的").contains(name));
+    }
+
+    public static boolean mentionsMaterialArchive(String input) {
+        return input != null && MATERIAL_ARCHIVE_CUE.matcher(input.strip()).find();
+    }
+
+    public static Optional<String> customerArchiveName(String input) {
+        return archiveName(NAMED_CUSTOMER_ARCHIVE, input).or(() -> archiveName(CUSTOMER_ARCHIVE, input));
+    }
+
+    public static boolean mentionsCustomerArchive(String input) {
+        return input != null && CUSTOMER_ARCHIVE_CUE.matcher(input.strip()).find();
+    }
+
+    private static Optional<String> archiveName(Pattern pattern, String input) {
+        return argument(pattern, input).filter(name -> !NAME_HAS_OTHER_REQUEST.matcher(name).find());
     }
 
     public static Optional<String> salesOrderNumber(String input) {

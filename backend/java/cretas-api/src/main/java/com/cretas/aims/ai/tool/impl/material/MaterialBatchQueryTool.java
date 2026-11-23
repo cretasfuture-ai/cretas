@@ -1,11 +1,15 @@
 package com.cretas.aims.ai.tool.impl.material;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.ai.tool.SameNameMatches;
+import com.cretas.aims.config.BusinessQueryPhrases;
 import com.cretas.aims.dto.common.PageRequest;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.material.MaterialBatchDTO;
 import com.cretas.aims.dto.material.MaterialBatchListFilter;
 import com.cretas.aims.service.MaterialBatchService;
+import com.cretas.aims.service.entity.EntityKind;
+import com.cretas.aims.service.entity.FactoryEntityResolver;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -31,9 +35,8 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
     @Autowired
     private MaterialBatchService materialBatchService;
 
-    /** 物料名 → 本厂原料类型 (全名精确 / 包含候选)。缺席 (裸构造的单测) = 说了物料名也只能按编号筛。 */
-    @Autowired(required = false)
-    private com.cretas.aims.service.entity.FactoryEntityResolver entityResolver;
+    @Autowired
+    private FactoryEntityResolver entityResolver;
 
     @Override
     public String getToolName() {
@@ -167,9 +170,27 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         return Collections.emptyList();
     }
 
+    private FactoryEntityResolver.Resolution resolveMaterialName(String factoryId, String name) {
+        if (name.isBlank()) {
+            throw new IllegalArgumentException("请提供要查询的物料名称。");
+        }
+        return entityResolver.resolve(factoryId, EntityKind.MATERIAL, name);
+    }
+
     @Override
     protected Map<String, Object> doExecute(String factoryId, Map<String, Object> params, Map<String, Object> context) throws Exception {
         log.info("执行原料批次查询 - 工厂ID: {}, 参数: {}", factoryId, params);
+
+        String input = getString(params, "originalUserInput", getString(params, "userInput"));
+        Optional<String> archiveName = BusinessQueryPhrases.materialArchiveName(input);
+        if (archiveName.isPresent()) {
+            var resolution = resolveMaterialName(factoryId, archiveName.get());
+            var matches = resolution.matches().stream().map(candidate -> SameNameMatches.matchOf(candidate, null)).toList();
+            return SameNameMatches.archiveResult("物料", resolution, matches);
+        }
+        if (BusinessQueryPhrases.mentionsMaterialArchive(input)) {
+            throw new IllegalArgumentException("请说清要查询的物料名称，一次查询一种物料。");
+        }
 
         // 解析分页参数
         Integer page = getInteger(params, "page", 1);
@@ -178,21 +199,18 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         // 解析筛选参数
         String batchNumber = getString(params, "batchNumber");
         String materialTypeId = getString(params, "materialTypeId");
-        String materialName = getString(params, "materialName");
+        String materialName = BusinessQueryPhrases.materialBatchName(input).orElse(getString(params, "materialName"));
         // 说了原料名: 解析成本厂原料类型再筛。唯一命中 → 按它筛; 多个 / 只有包含候选 → 列出来让人选;
         // 一个都没有 → 说没有这种原料。⛔ 都不退回「不筛」(那就是把全部批次当成这一种原料的库存报出去)
-        if ((materialTypeId == null || materialTypeId.isBlank()) && materialName != null && !materialName.isBlank()
-                && entityResolver != null) {
-            com.cretas.aims.service.entity.FactoryEntityResolver.Resolution resolution = entityResolver.resolve(
-                    factoryId, com.cretas.aims.service.entity.EntityKind.MATERIAL, materialName.trim());
-            if (resolution.status() == com.cretas.aims.service.entity.FactoryEntityResolver.Status.UNIQUE) {
+        if (materialName != null && !materialName.isBlank()) {
+            FactoryEntityResolver.Resolution resolution = resolveMaterialName(factoryId, materialName);
+            if (resolution.status() == FactoryEntityResolver.Status.UNIQUE) {
                 materialTypeId = resolution.matches().get(0).id();
             } else {
                 Map<String, Object> result = new HashMap<>();
                 if (resolution.status() == com.cretas.aims.service.entity.FactoryEntityResolver.Status.MULTIPLE) {
                     List<com.cretas.aims.ai.tool.SameNameMatches.Match> rows = new ArrayList<>();
-                    for (com.cretas.aims.service.entity.FactoryEntityResolver.Candidate c
-                            : com.cretas.aims.ai.tool.SameNameMatches.listedCandidates(resolution)) {
+                    for (FactoryEntityResolver.Candidate c : resolution.matches()) {
                         rows.add(com.cretas.aims.ai.tool.SameNameMatches.matchOf(c, null));
                     }
                     com.cretas.aims.ai.tool.SameNameMatches.annotate(result, "原料", resolution, rows);

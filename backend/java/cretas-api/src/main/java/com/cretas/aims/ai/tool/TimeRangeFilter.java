@@ -1,7 +1,13 @@
 package com.cretas.aims.ai.tool;
 
+import com.cretas.aims.util.DateRangeUtils;
+
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * 用户在对话里说的时间 (「上个月」「昨天」) 有没有真的用在查询上 —— 用了要说按什么时间查的, 没用要说出来。
@@ -51,6 +57,38 @@ public final class TimeRangeFilter {
     /** 原话里有没有时间说法 (故意宽: 宁可保留提示也不吞掉用户真说了的时间)。 */
     private static final java.util.regex.Pattern TIME_WORDS = java.util.regex.Pattern.compile(
             "[0-9０-９]|[今昨明周月年季天日号刚]|最近|近期|早上|上午|下午|晚上|前天|后天|当月|本月");
+
+    private static final String CALENDAR_DAY = "(?:\\d{4}-\\d{2}-\\d{2}|(?:\\d{4}\\h*年\\h*)?\\d{1,2}\\h*月\\h*\\d{1,2}\\h*[日号])";
+    private static final Pattern CALENDAR_RANGE = Pattern.compile(
+            "(?<![\\d-])(" + CALENDAR_DAY + ")\\h*(?:至|到|~|～|—|–|-)\\h*("
+                    + CALENDAR_DAY + "|\\d{1,2}\\h*[日号])(?![\\d-])");
+    private static final DateTimeFormatter CHINESE_DAY =
+            DateTimeFormatter.ofPattern("uuuu年M月d日").withResolverStyle(ResolverStyle.STRICT);
+
+    /** 完整的起止日。识别到写法却不是合法日期时让调用方追问，避免退回默认区间。 */
+    public static DateRangeUtils.DateRange explicitCalendarRange(String input, LocalDate today) {
+        if (input == null) {
+            return null;
+        }
+        var match = CALENDAR_RANGE.matcher(input);
+        if (!match.find()) {
+            return null;
+        }
+        LocalDate from = calendarDay(match.group(1), today.getYear());
+        String end = match.group(2);
+        if (!end.contains("月") && !end.contains("-")) {
+            end = from.getMonthValue() + "月" + end;
+        }
+        return DateRangeUtils.range(from, calendarDay(end, from.getYear()));
+    }
+
+    private static LocalDate calendarDay(String raw, int defaultYear) {
+        if (raw.contains("-")) {
+            return LocalDate.parse(raw);
+        }
+        String date = raw.replaceAll("\\h+", "").replace('号', '日');
+        return LocalDate.parse(date.contains("年") ? date : defaultYear + "年" + date, CHINESE_DAY);
+    }
 
     /** 用户原话里是否说了时间; 没说时预处理补出的日期不能算「你说的」。 */
     public static boolean mentionsTime(String userInput) {

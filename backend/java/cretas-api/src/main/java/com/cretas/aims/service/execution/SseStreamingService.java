@@ -2162,6 +2162,23 @@ public class SseStreamingService {
         } catch (java.io.UncheckedIOException disconnected) {
             // Throwing from the transport callback closes the upstream response immediately.
             throw disconnected.getCause();
+        } catch (java.net.SocketTimeoutException timedOut) {
+            log.warn("F006 Mini question timed out: userId={}, elapsedMs={}",
+                    userId, System.currentTimeMillis() - startTime);
+            String guidance = AiOutputLanguage.foreign(language) ? AiOutputLanguage.unavailable(language)
+                    : "本地 AI 响应超时，暂时无法给出判断。可以指定要看的期间和指标，例如本月销售额、上月毛利率或本月生产情况。";
+            sendSseEvent(emitter, "result", IntentExecuteResponse.builder()
+                    .intentRecognized(false).status("FAILED").sessionId(sessionId)
+                    .message(guidance).formattedText(guidance).executedAt(LocalDateTime.now()).build());
+            Map<String, Object> complete = new LinkedHashMap<>();
+            complete.put("status", "FAILED");
+            if (sessionId != null) {
+                complete.put("sessionId", sessionId);
+            }
+            complete.put("fullContent", guidance);
+            complete.put("totalLatencyMs", System.currentTimeMillis() - startTime);
+            sendSseEvent(emitter, "complete", complete);
+            emitter.complete();
         } catch (IOException unavailable) {
             log.warn("F006 Mini question failed: userId={}, elapsedMs={}",
                     userId, System.currentTimeMillis() - startTime);
