@@ -33,7 +33,7 @@ _JUDGMENT = re.compile(
     r"(?:(?:处于|保持在|均在|在|未超出|超出)(?:合理|正常|标准|可接受)范围(?:内|外)?|没有问题|"
     r"未见明显异常波动|未见明显异常|不?符合(?:工艺)?标准|"
     r"(?:偏离|超出)(?:工艺(?:正常|合理|标准)?|正常|合理|标准)(?:区间|范围)|"
-    r"(?:均|都)?(?:无异常|正常|异常值|异常|未达标|达标|未超标|超标|不?合格)(?!率|品|件数|批次|人数|记录)|"
+    r"(?:均|都)?(?:无异常|正常|异常值|异常|[未不]?达标|未超标|超标|不?合格)(?!率|品|件数|批次|人数|记录)|"
     r"\b(?:within|outside|in) (?:the )?(?:(?:normal|acceptable|specified|expected) )?(?:range|limits?)\b|"
     r"\b(?:no (?:significant )?(?:anomal(?:y|ies)|abnormalities)|abnormal|normal|anomalous|"
     r"(?:meets?|misses?|exceeds?|below|above) (?:the )?(?:target|standard|limit)|"
@@ -147,7 +147,7 @@ _VERDICT_WORDING = re.compile(
     rf"(?P<all>全部)?(?:(?:明显|显著|严重|完全)\s*)?(?P<verdict>{_JUDGMENT.pattern})$", re.I,
 )
 _PASS_VERDICTS = {"达标", "未超标", "正常", "无异常", "合格", "符合标准", "符合工艺标准"}
-_FAIL_VERDICTS = {"未达标", "超标", "异常", "不合格", "不符合标准", "不符合工艺标准"}
+_FAIL_VERDICTS = {"未达标", "不达标", "超标", "异常", "不合格", "不符合标准", "不符合工艺标准"}
 _VAGUE_SHARE = re.compile(r"大约一半|差不多一半|接近一半|将近一半|(?:不|未)?超过一半|一半以上|近一半|约一半|"
                           r"近五成|近半(?![年月日天周])|(?:未)?过半|\b(?:nearly|almost|about|(?:not )?more than) half\b|"
                           r"\b(?:quasi|circa|oltre|non oltre) la metà\b", re.I)

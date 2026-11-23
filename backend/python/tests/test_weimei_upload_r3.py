@@ -196,6 +196,7 @@ async def test_r3_foreign_total_claims_in_post(monkeypatch, locale, answer, tota
 
 @pytest.mark.parametrize("query,temperatures,reading,verdict,keep", [
     ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均未达标", False),
+    ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均不达标", False),
     ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均达标", True),
     ("温度上限为 40℃，是否达标？", [40, 39.2], "温度最高 40℃", "均达标", True),
     ("温度低于 40℃ 才达标吗？", [40, 39.2], "温度最高 40℃", "均达标", False),
@@ -203,7 +204,7 @@ async def test_r3_foreign_total_claims_in_post(monkeypatch, locale, answer, tota
     ("温度按 35～40℃ 核对是否正常？", [43.2, 39.2], "温度最高 43.2℃", "判为正常", False),
     ("2026-10-01 温度下限为 35℃，是否达标？", [43.2, 32], "当日温度 43.2℃", "未达标", False),
     ("本周温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均达标", False),
-], ids=["r3-finding", "lower-valid", "upper-inclusive", "upper-strict", "maximum-valid",
+], ids=["r3-finding", "negative-wording", "lower-valid", "upper-inclusive", "upper-strict", "maximum-valid",
         "range", "date", "unknown-scope"])
 async def test_r4_supplied_threshold_does_not_authorize_the_verdict(
         monkeypatch, query, temperatures, reading, verdict, keep):
