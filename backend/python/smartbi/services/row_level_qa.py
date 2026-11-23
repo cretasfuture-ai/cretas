@@ -496,7 +496,7 @@ _DAY_WITH_COMPANION = re.compile(
     r"(?:是?多少)(?P<unit>公斤|kg|千克|件|批|箱|吨|分钟|人)?[。？?]?", re.I,
 )
 _BATCH_TOTAL_QUESTION = re.compile(
-    _MONTH_PREFIX + r"(?:一共|总共|合计)?(?:生产|完成)了?多少批[？?，,、]\s*"
+    _MONTH_PREFIX + r"(?:一共|总共|合计|共)?(?:生产|完成)了?多少批[？?，,、]\s*"
     r"(?:总产量|良品(?:总)?产量)(?:是)?多少(?:公斤|kg|千克)?[。？?]?", re.I,
 )
 
@@ -544,11 +544,13 @@ def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Opti
         return "\n".join(lines)
 
     count = column({"批次数", "生产批数", "生产批次", "生产批次数"})
-    good = column({"良品", "良品产量", "良品重量"}, "kg")
-    if not count or not good:
+    good = column({"良品", "良品产量", "良品重量"}, "kg|公斤|千克")
+    total_output = column({"总产量", "总生产量", "实产总量"}, "kg|公斤|千克")
+    output = good if "良品" in question else total_output or good
+    if not count or not output:
         return None
     counts = _to_num(frame[count])
-    weights = _to_num(frame[good])
+    weights = _to_num(frame[output])
     if not (counts.notna() & counts.ge(0) & counts.mod(1).eq(0) & weights.ge(0)
             & weights.lt(float("inf"))).all():
         return None
@@ -556,16 +558,25 @@ def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Opti
     weeks = counts.groupby([calendar["year"], calendar["week"]]).sum()
     highest = weeks.max()
     leaders = "、".join(f"{year}-W{week:02d}" for year, week in weeks.index[weeks.eq(highest)])
-    text = (f"共生产 {_fmt(int(counts.sum()))} 批，良品总产量 {_fmt(float(weights.sum()))} kg。\n"
+    text = (f"共生产 {_fmt(int(counts.sum()))} 批，{_metric_base(output)}合计 {_fmt(float(weights.sum()))} kg。\n"
             f"{len(weeks)} 个有记录的 ISO 周平均 {_fmt(float(weeks.mean()))} 批，"
             f"最高单周 {_fmt(int(highest))} 批（{leaders}）。")
-    waste, seconds = column({"废品", "废品重量"}, "kg"), column({"次品", "次品重量"}, "kg")
-    if waste and seconds:
-        losses = [_to_num(frame[field]) for field in (waste, seconds)]
-        if all((series.ge(0) & series.lt(float("inf"))).all() for series in losses):
-            total = weights.sum() + sum(series.sum() for series in losses)
-            if total > 0:
-                text += f"\n整体加权出成率 {_fmt(float(weights.sum() / total), pct=True)}（良品 ÷ 良品、废品和次品总重量）。"
+    if match["month"]:
+        text += " 周批次仅计所问月份的日期，跨月周可能不完整。"
+
+    rate_fields = [name for name in frame if _metric_base(name) == "出成率" and _FORMULA_RE.search(name)]
+    if len(rate_fields) == 1 and "-" not in rate_fields[0]:
+        formula = derive_ratio_from_header(rate_fields[0], frame.columns)
+        if formula and all(re.search(r"kg|公斤|千克", field, re.I) for field in (*formula[0], *formula[1])):
+            sums = {}
+            for field in set(formula[0]) | set(formula[1]):
+                values = _to_num(frame[field])
+                if not (values.ge(0) & values.lt(float("inf"))).all():
+                    return text
+                sums[field] = values.sum()
+            numerator, denominator = (sum(sums[field] for field in side) for side in formula)
+            if denominator > 0 and numerator <= denominator:
+                text += f"\n整体加权出成率 {_fmt(float(numerator / denominator), pct=True)}，按源表公式的分子、分母分别求和。"
     return text
 
 

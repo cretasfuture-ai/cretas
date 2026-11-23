@@ -39,7 +39,8 @@ async def test_incomplete_upload_narrative_never_reaches_chunk_or_answer(monkeyp
 
 
 async def test_batch_summary_uses_iso_week_totals_and_weighted_rates(monkeypatch):
-    rows = [{"日期": date, "批次数": batches, "良品kg": good, "废品kg": waste, "次品kg": 0}
+    rows = [{"日期": date, "批次数": batches, "良品kg": good, "废品kg": waste, "次品kg": 0,
+             "出成率(良品/(良品+废品+次品))": good / (good + waste)}
             for date, batches, good, waste in [("2026-10-04", 5, 190, 10), ("2026-10-05", 7, 900, 100),
                                                ("2026-10-06", 8, 0, 50), ("2026-11-02", 99, 900, 0)]]
     _, done, prompts, planner_calls = await ask(
@@ -49,25 +50,40 @@ async def test_batch_summary_uses_iso_week_totals_and_weighted_rates(monkeypatch
     assert not prompts and not planner_calls
     assert "20 批" in done["answer"] and "1,090 kg" in done["answer"]
     assert "ISO 周平均 10 批" in done["answer"] and "最高单周 15 批（2026-W41）" in done["answer"]
-    assert "87.20%" in done["answer"]
+    assert "87.20%" in done["answer"] and "跨月周可能不完整" in done["answer"]
 
 
-async def test_group_share_is_computed_from_group_52_and_total_133(monkeypatch):
+async def test_batch_summary_respects_total_output_and_input_based_rate(monkeypatch):
+    rows = [{"日期": "2026-10-05", "批次数": 4, "总产量kg": 95, "良品kg": 90,
+             "废品kg": 5, "次品kg": 0, "投入kg": 100, "出成率(良品/投入)": 0.9}]
+    _, done, prompts, _ = await ask(
+        monkeypatch, "10月共生产多少批？总产量多少？",
+        {5319: (rows, fields(rows))}, sheet_id="5319",
+    )
+    assert not prompts and "总产量合计 95 kg" in done["answer"] and "90.00%" in done["answer"]
+
+
+@pytest.mark.parametrize("wording", ["近一半", "大约一半", "超过一半", "近五成"])
+async def test_group_share_is_computed_from_group_52_and_total_133(monkeypatch, wording):
     _, done, prompts, _ = await ask(
         monkeypatch, FILM_Q, {5321: (film_rows(), FILM_FIELDS)}, sheet_id="5321", plans=[FILM_PLAN],
-        answer="FIL20-C 用量位居榜首，为 52 卷。鉴于 FIL20-C 用量占全月 133 卷中的近一半，建议关注库存。",
+        answer=f"FIL20-C 用量位居榜首，为 52 卷。鉴于 FIL20-C 用量占全月 133 卷中的{wording}，建议关注库存。",
     )
-    assert prompts and "39.1%" in done["answer"] and "近一半" not in done["answer"]
+    assert prompts and "卷中的39.1%" in done["answer"] and wording not in done["answer"]
     assert "52 卷" in done["answer"] and "133 卷" in done["answer"]
 
 
 async def test_judgment_and_invented_thresholds_are_removed_without_source_limits(monkeypatch):
     rows = [{"日期": "2026-10-01", "平均醒发分钟": 53.35, "温度℃": 43.2, "湿度%": 99}]
-    _, done, _, _ = await ask(
+    events, done, _, _ = await ask(
         monkeypatch, "10月醒发平均多少分钟？温湿度有无异常？", {5336: (rows, fields(rows))}, sheet_id="5336",
         answer="醒发平均 53.35 分钟；温湿度存在显著异常，温度最高 43.2℃，湿度最高 99%。"
-               "表明部分批次严重偏离标准区间。\n\n## 行动建议\n- 筛查温度 <35℃ 或 >40℃、湿度 <60% 或 >90%。",
+               "表明部分批次严重偏离标准区间。\n醒发平均仍为 53.35 分钟，建议温度控制在 35～40℃。"
+               "\n湿度超过 90% 的有 1 天。\n\n## 行动建议\n- 筛查温度 <35℃ 或 >40℃、湿度 <60% 或 >90%，核对日期。",
     )
     assert "53.35" in done["answer"] and "43.2℃" in done["answer"] and "99%" in done["answer"]
     assert "源表没有该指标的阈值" in done["answer"]
-    assert not any(claim in done["answer"] for claim in ("显著异常", "偏离标准", "35℃", "40℃", "60%", "90%"))
+    assert "醒发平均仍为 53.35 分钟" in done["answer"] and "湿度超过 90% 的有 1 天" in done["answer"]
+    assert "核对日期" in done["answer"]
+    assert not any(claim in done["answer"] for claim in ("显著异常", "偏离标准", "35℃", "40℃", "60%", ">90%"))
+    assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]

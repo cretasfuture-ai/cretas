@@ -86,11 +86,18 @@ _USER_RANGE = re.compile(
 )
 _THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
 _PROPOSED_BOUND = re.compile(
-    rf"(?:[<>≤≥]|高于|低于|超过|below|above|oltre|sotto)\s*{_THRESHOLD_NUMBER}\s*"
-    r"(?:℃|°[CF]|%|％|度|分钟|minutes?|minuti)", re.I,
+    rf"(?:(?:[<>≤≥]|高于|低于|超过|below|above|less than|greater than|exceeds?|oltre|sotto|sopra|"
+    rf"(?:inferiore|superiore) a|maggiore di)\s*{_THRESHOLD_NUMBER}|"
+    rf"{_THRESHOLD_NUMBER}\s*[-–—~～至]\s*{_THRESHOLD_NUMBER}|(?:控制在|应在|must be|deve essere)\s*{_THRESHOLD_NUMBER})"
+    r"\s*(?:℃|°[CF]|%|％|度|分钟|minutes?|minuti)", re.I,
 )
-_VAGUE_SHARE = re.compile(r"近一半|接近一半|约一半|将近一半|差不多一半|\b(?:nearly|almost|about) half\b|"
-                          r"\b(?:quasi|circa) la metà\b", re.I)
+_AUTHORED_BOUND = re.compile(
+    r"建议|筛查|筛选|控制在|应在|应保持|阈值|限值|标准|\b(?:should|must|threshold|standard|"
+    r"keep|screen|filter|soglia|standard|deve|mantenere|consiglia|filtrare)\b", re.I,
+)
+_VAGUE_SHARE = re.compile(r"大约一半|差不多一半|接近一半|将近一半|超过一半|一半以上|近一半|约一半|"
+                          r"近五成|近半|过半|\b(?:nearly|almost|about|more than) half\b|"
+                          r"\b(?:quasi|circa|oltre) la metà\b", re.I)
 _AGGREGATE = re.compile(r"(?:合计|总计|共计|一共|总共|小计|共|累计|\b(?:total(?:led|ed)?|subtotal|in tutto|totale)\b)", re.I)
 _EXPLICIT_COUNT_TOTAL = re.compile(r"^\s*\**\s*(?:共有|共计|一共|总计|\btotal\s*[:=]|\bin tutto\b)\s*\**", re.I)
 _ROLLUP = re.compile(rf"(?P<n>{_NUMBER})\s*\**\s*(?P<unit>kg|公斤|吨|分钟|小时|元|欧元|"
@@ -194,8 +201,9 @@ class _JudgmentAudit:
                     named.update(related)
         return named
 
-    def protected(self, text: str, advice_section: bool) -> bool:
-        if (advice_section or _ADVICE_START.match(text) or text.lstrip().startswith("#")
+    def protected(self, text: str, advice_section: bool, *, protect_advice: bool = True) -> bool:
+        if ((protect_advice and (advice_section or _ADVICE_START.match(text))) or text.lstrip().startswith("#")
+                or (not protect_advice and any(_PROPOSED_BOUND.search(quote[0]) for quote in _QUOTED.finditer(text)))
                 or any(_JUDGMENT.search(quote[0]) for quote in _QUOTED.finditer(text))
                 or any(_names_column(text, name) for name in self.category_names)):
             return True
@@ -210,8 +218,11 @@ class _JudgmentAudit:
             return sentence, False
         metrics = self.mentioned(_QUOTED.sub("", sentence)) or self.asked
         missing = metrics - self.thresholds - self.supplied
-        if bound and self.asks_verdict and missing == metrics and missing:
-            return "", True
+        if bound and missing == metrics and missing and (advice_section or _AUTHORED_BOUND.search(sentence)):
+            cleaned = _without_clauses(sentence, lambda clause: _PROPOSED_BOUND.search(clause)
+                                       and not self.protected(clause, advice_section, protect_advice=False))
+            if cleaned != sentence:
+                return cleaned, True
         if not missing or self.protected(sentence, advice_section):
             return sentence, False
         if missing != metrics:
@@ -221,14 +232,19 @@ class _JudgmentAudit:
             return stripped, True
         # Keep other clauses, including measured ranges, when a stand-alone
         # assessment has no source threshold. Split on punctuation, not decimals.
-        clauses = _CLAUSES.split(sentence)
-        kept = [clause for clause in clauses if not _JUDGMENT.search(clause)]
-        if not kept:
-            return "", True
-        cleaned = ("，" if re.search(r"[\u3400-\u9fff]", sentence) else ",").join(kept).strip()
-        if cleaned and sentence[-1] in "。.!！?？" and cleaned[-1] not in "。.!！?？":
-            cleaned += sentence[-1]
-        return cleaned, True
+        return _without_clauses(sentence, _JUDGMENT.search), True
+
+
+def _without_clauses(sentence: str, unsupported) -> str:
+    parts = _CLAUSES.split(sentence)
+    clauses = [clause for clause in parts if not unsupported(clause)]
+    if len(clauses) == len(parts):
+        return sentence
+    separator = "，" if re.search(r"[\u3400-\u9fff]", sentence) else ","
+    cleaned = separator.join(clauses).strip()
+    if cleaned and sentence[-1] in "。.!！?？" and cleaned[-1] not in "。.!！?？":
+        cleaned += sentence[-1]
+    return cleaned
 
 
 def _number(match: re.Match) -> Decimal:
@@ -489,13 +505,17 @@ def _rewrite_vague_share(sentence: str, result: ExecResult | None, locale: str) 
     total = result.totals.get(field)
     if result.metric_functions.get(field) != "sum" or not total or total <= 0:
         return sentence
-    matched = [value for label, value in result.rows if _names_column(sentence, str(label))]
-    if len(matched) != 1 or matched[0] is None or not 0 <= matched[0] <= total:
-        return sentence
-    if not _SHARE.search(sentence):
-        return sentence
-    share = f"{matched[0] / total:.1%}"
-    return _VAGUE_SHARE.sub(share.replace(".", ",") if locale == "it-IT" else share, sentence)
+    clauses = re.split(r"([，；;]|,(?!\d)|(?<!\d),)", sentence)
+    for index, clause in enumerate(clauses[::2]):
+        shares = list(_VAGUE_SHARE.finditer(clause))
+        if len(shares) != 1 or not _SHARE.search(clause[:shares[0].start()]):
+            continue
+        matched = [value for label, value in result.rows if _names_column(clause[:shares[0].start()], str(label))]
+        if len(matched) != 1 or matched[0] is None or not 0 <= matched[0] <= total:
+            continue
+        share = f"{matched[0] / total:.1%}"
+        clauses[index * 2] = _VAGUE_SHARE.sub(share.replace(".", ",") if locale == "it-IT" else share, clause)
+    return "".join(clauses)
 
 
 def _rewrite_deadlines(text: str, deadlines: set[str], day_deadlines: set[str], locale: str, *,
