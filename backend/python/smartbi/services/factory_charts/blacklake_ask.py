@@ -12,10 +12,20 @@ from .planner_catalog import _UNIT_SCOPE, _unit
 UNIT_COST_LIMIT = "黑湖成本不含制造费用"
 
 _CODE = re.compile(r"(?:产品(?:编码)?|SKU)\s*[:：]?\s*([A-Z]+(?: [A-Z]+)?\d{5,})(?![A-Z0-9])")
+_RANGE_SEPARATOR = r"\s*(?:至|到|[-–—~～]|\b(?:to|through|al)\b)\s*"
+_RANGE_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary|braio)?|mar(?:ch|zo)?|apr(?:il|ile)?|may|"
+    r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember|embre)?|dec(?:ember)?|"
+    r"gen(?:naio)?|mag(?:gio)?|giu(?:gno)?|lug(?:lio)?|ago(?:sto)?|set(?:tembre)?|ott(?:obre)?|dic(?:embre)?)\b\.?"
+)
+_RANGE_DAY = r"[0-9]{1,2}(?:st|nd|rd|th|°)?"
 _DAY_RANGE = re.compile(
-    r"(?:\d{1,2}\s*月\s*\d{1,2}\s*[日号]\s*(?:起)?\s*(?:至|到|[-–—~～])\s*"
+    rf"(?:\d{{1,2}}\s*月\s*\d{{1,2}}\s*(?:[日号]\s*(?:起)?)?{_RANGE_SEPARATOR}"
     r"(?:\d{4}\s*年\s*)?(?:\d{1,2}\s*月\s*)?\d{1,2}\s*[日号])"
-    r"|(?:\d{4}-\d{2}-\d{2}\s*(?:至|到|[-–—~～]|to|al)\s*\d{4}-\d{2}-\d{2})",
+    rf"|(?:\d{{4}}-\d{{2}}-\d{{2}}{_RANGE_SEPARATOR}\d{{4}}-\d{{2}}-\d{{2}})"
+    rf"|(?<![\d/])\d{{1,2}}/\d{{1,2}}{_RANGE_SEPARATOR}\d{{1,2}}/\d{{1,2}}(?!\d)"
+    rf"|\b{_RANGE_MONTH}\s+{_RANGE_DAY}{_RANGE_SEPARATOR}(?:{_RANGE_MONTH}\s+)?{_RANGE_DAY}\b"
+    rf"|\b{_RANGE_DAY}(?:\s+{_RANGE_MONTH})?{_RANGE_SEPARATOR}{_RANGE_DAY}\s+{_RANGE_MONTH}",
     re.IGNORECASE,
 )
 _METRICS = {

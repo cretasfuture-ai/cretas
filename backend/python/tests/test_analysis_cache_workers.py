@@ -431,16 +431,17 @@ async def test_review_2055_r2_synthesis_caches_only_completed_text(analysis_cach
 
 
 @pytest.mark.parametrize("case", ["synthesis-json", "synthesis-sse"])
-async def test_postdeploy_synthesis_rejects_impossible_dates_and_caches_october_end(analysis_cache, case):
+@pytest.mark.parametrize("guard", ["calendar", "cutoff"])
+async def test_review_2064_synthesis_dates_at_http_entry(analysis_cache, case, guard):
     if isinstance(analysis_cache, MemoryCache):
         pytest.skip("requires private Redis for process evidence")
     namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
     method, path, _, _ = CASES[case]
-    body = {"question": "综合分析2026年10月的生产情况，列出可核实的良品产量和单位，说明主要变化。",
-            "start_date": "2026-10-01", "end_date": "2026-10-31"}
     with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
-        def fetch(auth, generation):
-            status, raw, calls, _ = request(handle, method, path, body, auth=auth, generation=generation)
+        def fetch(body, auth, statement, mode="current"):
+            status, raw, calls, _ = request(
+                handle, method, path, body, auth=auth, generation=f"review-postdeploy-date-{mode}|{statement}",
+            )
             assert status == 200, raw
             if case == "synthesis-json":
                 return json.loads(raw), calls
@@ -451,41 +452,63 @@ async def test_postdeploy_synthesis_rejects_impossible_dates_and_caches_october_
             )
             return result, calls
 
-        for locale, impossible, october_end in (
-            ("it-IT", "31 novembre 2026", "31 ottobre 2026"),
-            ("zh-CN", "2026年11月31日", "2026年10月31日"),
-            ("en-US", "November 31, 2026", "October 31, 2026"),
-        ):
+        examples = {
+            "calendar": [
+                ("it-IT", ("Controllare entro il 31/11/2026.", "Controllare entro il 31 novembre 2026."),
+                 "Il periodo di analisi termina il 31/10/2026."),
+                ("en-US", ("Review the records by Nov. 31, 2026.",),
+                 "The reporting period ends on Oct. 31, 2026."),
+                ("zh-CN", ("实际数据统计截至2月29日。",), "实际数据统计截至2月28日。"),
+            ],
+            "cutoff": [
+                ("it-IT", ("Il periodo di analisi termina il 30 novembre 2026.",),
+                 "Il periodo di analisi termina il 31 ott. 2026. Il periodo precedente termina il 30 set. 2026. "
+                 "Controllare i registri entro il 30 novembre 2026."),
+                ("en-US", ("The reporting period ends on November 30, 2026.",),
+                 "The reporting period ends on 31 Oct. 2026. The previous analysis period ended on 30 Sep. 2026. "
+                 "Review the records by November 30, 2026."),
+                ("zh-CN", ("实际数据统计截至2026年11月30日。",),
+                 "实际数据统计截至10月31日。上期数据截至9月30日。建议在11月30日核对记录。"),
+            ],
+        }
+        for locale, invalid_statements, valid_statement in examples[guard]:
+            start, end = ("2026-02-01", "2026-02-28") if (locale, guard) == ("zh-CN", "calendar") else (
+                "2026-10-01", "2026-10-31",
+            )
+            body = {"question": "综合分析所选窗口的生产情况，说明主要变化。", "start_date": start, "end_date": end}
             auth = headers() if locale == "zh-CN" else {**headers(), "Accept-Language": locale}
-            old_token = None
-            if locale == "it-IT":
-                old, calls = fetch(auth, "review-postdeploy-date-legacy")
-                assert calls == 1 and old["source"] == "llm" and october_end in old["answer"]
-                old_token = old["cacheToken"]
-                old_digest = old_token.split(".")[0].encode()
-                entries = await analysis_cache.hgetall(namespace["_VALUES"])
-                old_field, = [field for field in entries if field.endswith(b":" + old_digest)]
-                record = json.loads(entries[old_field])
-                record["value"]["answer"] = "Consiglio: controllare i registri entro il 31 novembre 2026."
-                await analysis_cache.hset(namespace["_VALUES"], old_field, json.dumps(record))
-            token = None
-            for generation, source, expected_calls in (
-                ("review-postdeploy-date-invalid", "deterministic_fallback", 1),
-                ("review-postdeploy-date-valid", "llm", 1),
-                ("review-postdeploy-date-valid", "cache", 0),
-            ):
-                result, calls = fetch(auth, generation)
-                assert impossible not in result["answer"], (locale, result["answer"])
-                assert calls == expected_calls, (locale, generation, calls)
-                assert result["source"] == source and result["cacheHit"] is (source == "cache")
-                if source == "deterministic_fallback":
-                    assert not result.get("cacheToken")
-                else:
-                    assert october_end in result["answer"] and valid_output(result["answer"], locale)
-                    assert result.get("cacheToken") and result["cacheToken"] != old_token
-                    if source == "cache":
-                        assert result["cacheToken"] == token
-                    token = result["cacheToken"]
+            old_tokens = set()
+            if (locale, guard) == ("it-IT", "calendar"):
+                for version, stale in zip(("legacy-v1", "legacy-v2"), reversed(invalid_statements)):
+                    old, calls = fetch(body, auth, valid_statement, mode=version)
+                    assert calls == 1 and old["source"] == "llm" and valid_statement in old["answer"]
+                    old_tokens.add(old["cacheToken"])
+                    old_digest = old["cacheToken"].split(".")[0].encode()
+                    entries = await analysis_cache.hgetall(namespace["_VALUES"])
+                    old_field, = [field for field in entries if field.endswith(b":" + old_digest)]
+                    record = json.loads(entries[old_field])
+                    record["value"]["answer"] = stale
+                    await analysis_cache.hset(namespace["_VALUES"], old_field, json.dumps(record))
+            for invalid in invalid_statements:
+                result, calls = fetch(body, auth, invalid)
+                assert invalid not in result["answer"], (locale, result["answer"])
+                assert calls == 1 and result["source"] == "deterministic_fallback"
+                assert result["cacheHit"] is False and not result.get("cacheToken")
+            result, calls = fetch(body, auth, valid_statement)
+            assert calls == 1 and result["source"] == "llm" and result["cacheHit"] is False
+            assert valid_statement in result["answer"] and valid_output(result["answer"], locale)
+            assert result.get("cacheToken") and result["cacheToken"] not in old_tokens
+            cached, calls = fetch(body, auth, valid_statement)
+            assert calls == 0 and cached["source"] == "cache" and cached["cacheHit"] is True
+            assert (cached["answer"], cached["cacheToken"]) == (result["answer"], result["cacheToken"])
+
+            if (locale, guard) == ("it-IT", "cutoff"):
+                other_auth = {**headers(factory=OTHER_FACTORY), "Accept-Language": locale}
+                status, _, calls, _ = request(handle, method, path, {**body, "factory_id": FACTORY}, auth=other_auth)
+                assert status == 403 and calls == 0
+                other, calls = fetch(body, other_auth, valid_statement)
+                assert calls == 1 and other["cacheHit"] is False and other.get("cacheToken")
+                assert other["cacheToken"] != cached["cacheToken"]
 
 
 @pytest.mark.timeout(120)

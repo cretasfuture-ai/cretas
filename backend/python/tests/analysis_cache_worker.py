@@ -82,17 +82,12 @@ async def _serve(channel, redis_keys, signing_key):
     def narrative(prompt):
         state.calls += 1
         if state.generation.startswith("review-postdeploy-date-"):
-            invalid = state.generation.endswith("-invalid")
+            statement = state.generation.split("|", 1)[1]
             if "Italian (it-IT)" in prompt:
-                period = ("Consiglio: controllare i registri entro il 31 novembre 2026." if invalid
-                          else "Il periodo termina il 31 ottobre 2026.")
-                return f"Il fatturato è di {state.data} CNY. {period}"
+                return f"Il fatturato è di {state.data} CNY. {statement}"
             if "English (en-US)" in prompt:
-                period = ("Review the records by November 31, 2026." if invalid
-                          else "The period ends on October 31, 2026.")
-                return f"The revenue is {state.data} CNY. {period}"
-            period = "建议于2026年11月31日核对记录。" if invalid else "统计截至2026年10月31日。"
-            return f"营业收入为{state.data}元。{period}"
+                return f"The revenue is {state.data} CNY. {statement}"
+            return f"营业收入为{state.data}元。{statement}"
         if state.generation != "review-invalid-language":
             if "Italian (it-IT)" in prompt:
                 return f"Il fatturato è di {state.data} CNY."
@@ -457,14 +452,15 @@ async def _serve(channel, redis_keys, signing_key):
 
     channel.send(os.getpid())
     synthesis_contract_version = synthesis_engine.SYNTHESIS_CONTRACT_VERSION
+    legacy_versions = {"review-postdeploy-date-legacy-v1": "factory-dimensions-v1",
+                       "review-postdeploy-date-legacy-v2": "factory-dimensions-v2"}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://fixture") as client:
         while (message := await asyncio.to_thread(channel.recv)) is not None:
             method, path, headers, body, data, generation = message
             state.path, state.data, state.generation = path, data, generation
             # Generate an old cache key without changing the request or the facts.
-            synthesis_engine.SYNTHESIS_CONTRACT_VERSION = (
-                "factory-dimensions-v1" if generation == "review-postdeploy-date-legacy"
-                else synthesis_contract_version
+            synthesis_engine.SYNTHESIS_CONTRACT_VERSION = legacy_versions.get(
+                generation.partition("|")[0], synthesis_contract_version,
             )
             state.structured = path == "/api/chat/general-analysis" and bool((body or {}).get("data"))
             state.saved = None

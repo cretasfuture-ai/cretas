@@ -87,7 +87,7 @@ from common.llm_redactor import (
     restore_in_scope,
 )
 from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, valid_output
-from smartbi.agent.synthesis_dates import has_impossible_date
+from smartbi.agent.synthesis_dates import narrative_date_error
 from common.llm_router import call_chain, is_complete_finish_reason, SLOT
 from smartbi.agent.budget_tracker import AgentBudgetTracker
 from smartbi.agent.dimension_catalog import (
@@ -567,7 +567,7 @@ HONEST_LABEL_CLAUSE = (
 )
 
 # Older entries can contain model-generated calendar dates that were never checked.
-SYNTHESIS_CONTRACT_VERSION = "factory-dimensions-v2"
+SYNTHESIS_CONTRACT_VERSION = "factory-dimensions-v3"
 
 
 
@@ -1540,7 +1540,7 @@ class ComprehensiveSynthesisEngine:
                 thin_answer = thin_tokens = None
                 with redaction_scope():
                     register_values_for_egress(factbook.collect_sensitive_names())
-                    thin = await self._try_thin_restate(question, factbook.attribution, factory_id)
+                    thin = await self._try_thin_restate(question, factbook.attribution, factory_id, date_range)
                     if thin is not None:
                         thin_answer = restore_in_scope(thin[0])
                         thin_tokens = thin[1]
@@ -1634,11 +1634,14 @@ class ComprehensiveSynthesisEngine:
                     reason="叙述模型暂时不可用",
                 )
 
-            if has_impossible_date(answer):
+            date_error = narrative_date_error(answer, date_range, self.locale)
+            if date_error:
                 post_budget = await self._budget.consume(factory_id, tokens)
                 return self._deterministic_fallback_response(
                     factbook, plan, insight_summary, post_budget, t0,
-                    reason="生成的说明含无效日期", tokens=tokens,
+                    reason=("生成的说明含无效日期" if date_error == "calendar"
+                            else "生成的说明与实际分析截止日不一致"),
+                    tokens=tokens,
                 )
 
             # 7. Grounding hard-check (backfill真值 + flag fabricated names).
@@ -2023,13 +2026,14 @@ class ComprehensiveSynthesisEngine:
         return content.strip(), tokens
 
     async def _try_thin_restate(self, question: str, attribution: Dict[str, Any],
-                                factory_id: str):
+                                factory_id: str, date_range: Tuple[date, date]):
         """(answer, tokens) if the restatement passes the numeric-closure whitelist;
         else None → caller falls through to FULL synthesis (never a robotic template)."""
         try:
             prompt = self._build_thin_restate_prompt(question, attribution)
             answer, tokens = await self._call_thin_restate_llm(prompt, factory_id)
-            if answer and not has_impossible_date(answer) and _thin_restate_ok(answer, attribution):
+            if (answer and not narrative_date_error(answer, date_range, self.locale)
+                    and _thin_restate_ok(answer, attribution)):
                 return answer, tokens
             logger.info("[synthesis] thin restate rejected by whitelist → full synthesis")
         except Exception as e:
