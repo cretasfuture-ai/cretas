@@ -100,6 +100,8 @@ class DashboardPriceProjectionContractTest {
     private JwtUtil jwt;
     private MockMvc mvc;
     private MockMvc analysisMvc;
+    /** Role and id of the signed caller. */
+    private String caller = "equipment_admin";
 
     @BeforeEach
     void setUp() {
@@ -247,8 +249,9 @@ class DashboardPriceProjectionContractTest {
         grant("-", "-");
         assertNoAmounts(body(mvc, get(BASE + path)));
         assertThat(builds).as("both tiers reuse their own row").hasValue(2);
-        assertThat(rows.keySet()).containsExactlyInAnyOrder("dashboard:month", "dashboard:month:price-hidden");
-        assertThat(rows.get("dashboard:month").getKpiData()).contains("7833.47").doesNotContain("amountsHidden");
+        // equipment_admin is not in Gold's role list, so its priced builds have a row of their own.
+        assertThat(rows.keySet()).containsExactlyInAnyOrder("dashboard:month:gold-masked", "dashboard:month:price-hidden");
+        assertThat(rows.get("dashboard:month:gold-masked").getKpiData()).contains("7833.47").doesNotContain("amountsHidden");
     }
 
     @Test
@@ -259,6 +262,111 @@ class DashboardPriceProjectionContractTest {
         when(sales.getSalesOverview(anyString(), any(), any())).thenReturn(dashboard());
         grant("r", "-");
         assertThat(body(mvc, get(BASE + "/dashboard/executive?period=month"))).contains("7833.47");
+    }
+
+    /** Real builder over a Gold client that blanks amounts by the forwarded role, as Python does. */
+    private void readSalesFromGold() throws Exception {
+        var gold = mock(com.cretas.aims.client.GoldFinanceClient.class);
+        when(gold.fetchFinanceSummary(anyString(), any(), any(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
+            var facts = new HashMap<String, Object>(Map.of("bill_count", 45, "store_count", 3));
+            boolean shown = !GoldDashboardBuilder.amountsMaskedForCurrentRole();
+            facts.put("total_revenue", shown ? 7833.47 : null);
+            facts.put("avg_bill_value", shown ? 174.08 : null);
+            var store = new HashMap<String, Object>(Map.of("store_name", "一店"));
+            store.put("revenue", shown ? 2612.15 : null);
+            facts.put("top_stores", List.of(store));
+            return facts;
+        });
+        when(gold.fetchDailyTrend(anyString(), any(), any())).thenAnswer(call -> {
+            var point = new HashMap<String, Object>(Map.of("date", "2026-11-01"));
+            point.put("revenue", GoldDashboardBuilder.amountsMaskedForCurrentRole() ? null : 1627.53);
+            return Map.of("points", List.of(point));
+        });
+        when(gold.fetchTopProducts(anyString(), any(), any(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
+            var item = new HashMap<String, Object>(Map.of("product_name", "酱卤"));
+            item.put("revenue", GoldDashboardBuilder.amountsMaskedForCurrentRole() ? null : 3446.21);
+            return Map.of("top_products", List.of(item));
+        });
+        var builder = new GoldDashboardBuilder(gold);
+        when(sales.getSalesOverview(anyString(), any(), any())).thenAnswer(call -> {
+            builds.incrementAndGet();
+            return builder.buildFromGoldWithCharts(FACTORY, call.getArgument(1), call.getArgument(2));
+        });
+        builds.set(0); // stubbing above ran the previous answer once
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aViewerAndTheOwnerDoNotServeEachOthersRow(boolean viewerFirst) throws Exception {
+        readSalesFromGold();
+        config.setRoleModuleOverride(Map.of("viewer", Map.of("analytics", "r", "sales", "r", "finance", "r")));
+        var path = "/dashboard/executive?period=month";
+        for (boolean viewer : viewerFirst ? List.of(true, false, true) : List.of(false, true, false)) {
+            caller = viewer ? "viewer" : "factory_super_admin";
+            JsonNode data = mapper.readTree(body(mvc, get(BASE + path))).path("data");
+            JsonNode revenue = data.path("kpiCards").get(0);
+            assertThat(data.has("amountsHidden")).as("both may see amounts").isFalse();
+            assertThat(data.path("kpiCards").get(1).path("rawValue").asInt()).isEqualTo(45);
+            if (viewer) {
+                // Gold gave this role no amounts: unknown, never a zero that reads as a real figure.
+                assertThat(revenue.path("rawValue").isNull()).isTrue();
+                assertThat(revenue.path("value").isNull()).isTrue();
+                assertThat(data.path("rankings").path("top_stores").get(0).path("value").isNull()).isTrue();
+                assertThat(data.path("charts").has("sales_trend")).isFalse();
+                assertThat(data.path("charts").has("category_distribution")).isFalse();
+            } else {
+                assertThat(revenue.path("value").asText()).isEqualTo("7833.47");
+                assertThat(data.path("rankings").path("top_stores").get(0).path("value").decimalValue()).isEqualByComparingTo("2612.15");
+                assertThat(data.path("charts").path("sales_trend").toString()).contains("1627.53");
+                assertThat(data.path("charts").path("category_distribution").toString()).contains("3446.21");
+            }
+        }
+        assertThat(builds).as("the third read reuses its own row").hasValue(2);
+        assertThat(rows.keySet()).containsExactlyInAnyOrder("dashboard:month", "dashboard:month:gold-masked");
+    }
+
+    @Test
+    void goldMaskingRolesAreTheOnesPythonUses() throws Exception {
+        String python = java.nio.file.Files.readString(java.nio.file.Path.of("../../python/smartbi_compat/_rbac_strip.py"));
+        var block = java.util.regex.Pattern.compile("PRICE_VIEW_ROLES: frozenset\\[str\\] = frozenset\\(\\{(.*?)\\}\\)",
+                java.util.regex.Pattern.DOTALL).matcher(python);
+        assertThat(block.find()).isTrue();
+        var roles = java.util.regex.Pattern.compile("\"([a-z_]+)\"").matcher(block.group(1)).results()
+                .map(match -> match.group(1)).toList();
+        assertThat(roles).hasSize(9);
+        assertThat(ReflectionTestUtils.getField(GoldDashboardBuilder.class, "GOLD_AMOUNT_ROLES"))
+                .isEqualTo(java.util.Set.copyOf(roles));
+    }
+
+    @Test
+    void sharedSamplesAgreeWithPython() throws Exception {
+        JsonNode cases;
+        try (var source = getClass().getResourceAsStream("/dashboard-price-cases.json")) {
+            cases = mapper.readTree(source);
+        }
+        cases.path("operating").forEach(name -> {
+            assertThat(DashboardPriceProjection.namesOperating(name.asText())).as(name.asText()).isTrue();
+            assertThat(DashboardPriceProjection.namesMoney(name.asText())).as(name.asText()).isFalse();
+        });
+        cases.path("money").forEach(name -> {
+            assertThat(DashboardPriceProjection.namesMoney(name.asText())).as(name.asText()).isTrue();
+            assertThat(DashboardPriceProjection.namesOperating(name.asText())).as(name.asText()).isFalse();
+        });
+        cases.path("neither").forEach(name -> {
+            assertThat(DashboardPriceProjection.namesMoney(name.asText())).as(name.asText()).isFalse();
+            assertThat(DashboardPriceProjection.namesOperating(name.asText())).as(name.asText()).isFalse();
+        });
+        cases.path("labels").forEach(label -> assertThat(DashboardPriceProjection.labelText(
+                label.path("text").asText(), label.path("key").asText())).as(label.toString())
+                .isEqualTo(label.path("shown").asBoolean()));
+        assertThat(cases.path("trees")).hasSize(5);
+        for (JsonNode tree : cases.path("trees")) {
+            Map<?, ?> input = mapper.convertValue(tree.path("input"), Map.class);
+            JsonNode view = mapper.readTree(mapper.writeValueAsString(DashboardPriceProjection.restrictTree(input)));
+            assertThat(view).as(tree.path("name").asText()).isEqualTo(tree.path("expected"));
+            assertThat(mapper.<JsonNode>valueToTree(input)).as("the input is left alone")
+                    .isEqualTo(mapper.<JsonNode>valueToTree(mapper.convertValue(tree.path("input"), Map.class)));
+        }
     }
 
     @Test
@@ -476,12 +584,12 @@ class DashboardPriceProjectionContractTest {
         var user = new User();
         user.setId(24L);
         user.setFactoryId(FACTORY);
-        user.setRoleCode("equipment_admin");
+        user.setRoleCode(caller);
         user.setIsActive(true);
         when(users.findById(24L)).thenReturn(Optional.of(user));
         when(users.findByIdAndFactoryId(24L, FACTORY)).thenReturn(Optional.of(user));
         var response = target.perform(request
-                        .header("Authorization", "Bearer " + jwt.generateToken(24L, FACTORY, "fixture", "equipment_admin"))
+                        .header("Authorization", "Bearer " + jwt.generateToken(24L, FACTORY, "fixture", caller))
                         .header("X-User-Role", "factory_super_admin").header("X-User-Id", "999"))
                 .andExpect(status().isOk()).andReturn().getResponse();
         String text = response.getContentAsString(java.nio.charset.StandardCharsets.UTF_8);

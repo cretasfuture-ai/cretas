@@ -410,6 +410,13 @@ async def test_operating_report_source_is_complete_for_the_scheduler_and_cut_for
     assert (await read(SERVICE)).status_code == 401, "no configured key: nothing is a service call"
 
 
+@pytest.mark.parametrize("method", [None, "jwt", "INTERNAL", "public"])
+def test_only_a_verified_internal_call_is_a_service_principal(method):
+    request = SimpleNamespace(state=SimpleNamespace(auth_method=method, user_id=None), headers={})
+    assert not projection.service_principal(request)
+    assert projection.service_principal(SimpleNamespace(state=SimpleNamespace(auth_method="internal", user_id=None), headers={}))
+
+
 async def test_preset_without_a_per_reader_projection_stays_restricted_for_a_service_call(entry, presets):
     client, _policy, _ = entry
     response = await client.get(f"/api/smartbi/{FACTORY}/sales-preset/daily-report", params={"date": "2026-11-05"},

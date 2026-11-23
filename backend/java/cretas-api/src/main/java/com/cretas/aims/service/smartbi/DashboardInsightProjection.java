@@ -47,6 +47,11 @@ public final class DashboardInsightProjection {
                 .toList();
     }
 
+    /** 明确的金额 (数与货币连写)。 */
+    static boolean hasMoney(String text) {
+        return text != null && MONEY.matcher(Normalizer.normalize(text, Normalizer.Form.NFKC)).find();
+    }
+
     static boolean hasUnverifiedAmount(String text) {
         if (text == null) return false;
         String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC);

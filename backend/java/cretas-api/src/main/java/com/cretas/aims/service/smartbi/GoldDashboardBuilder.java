@@ -8,6 +8,8 @@ import com.cretas.aims.dto.smartbi.RankingItem;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -18,6 +20,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Shared helper that converts Python Gold `/api/smartbi/gold/finance-summary`
@@ -48,7 +51,22 @@ public class GoldDashboardBuilder {
     private static final int DISPLAY_SCALE = 2;
     private static final RoundingMode ROUNDING_MODE = RoundingMode.HALF_UP;
 
+    /**
+     * Roles for which Python Gold returns amounts; every other role gets them as null. Same list as
+     * {@code PRICE_VIEW_ROLES} in backend/python/smartbi_compat/_rbac_strip.py.
+     */
+    private static final Set<String> GOLD_AMOUNT_ROLES = Set.of(
+            "factory_super_admin", "platform_admin", "procurement_manager", "finance_manager", "sales_manager",
+            "dispatcher", "production_manager", "permission_admin", "department_admin");
+
     private final GoldFinanceClient goldFinanceClient;
+
+    /** Whether Gold blanks amounts for the role {@link GoldFinanceClient} forwards from the current request. */
+    public static boolean amountsMaskedForCurrentRole() {
+        Object role = RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes servlet
+                ? servlet.getRequest().getAttribute("role") : null;
+        return role == null || !GOLD_AMOUNT_ROLES.contains(role.toString());
+    }
 
     /**
      * Call Python Gold finance-summary and convert to DashboardResponse.
@@ -60,12 +78,12 @@ public class GoldDashboardBuilder {
         Map<String, Object> gold = goldFinanceClient.fetchFinanceSummary(
                 factoryId, startDate, endDate, 10);
 
-        BigDecimal revenue = toBigDecimal(gold.get("total_revenue"));
+        BigDecimal revenue = amountOrNull(gold.get("total_revenue"));
         BigDecimal bills = toBigDecimal(gold.get("bill_count"));
-        BigDecimal avgBill = toBigDecimal(gold.get("avg_bill_value"));
+        BigDecimal avgBill = amountOrNull(gold.get("avg_bill_value"));
         BigDecimal stores = toBigDecimal(gold.get("store_count"));
 
-        if (revenue.signum() == 0 && bills.signum() == 0) {
+        if ((revenue == null || revenue.signum() == 0) && bills.signum() == 0) {
             log.info("[gold-builder] factory={} range={}..{} empty Gold → null (legacy fallback)",
                     factoryId, startDate, endDate);
             return null;
@@ -99,7 +117,7 @@ public class GoldDashboardBuilder {
                 topStores.add(RankingItem.builder()
                         .rank(rank++)
                         .name(String.valueOf(store.get("store_name")))
-                        .value(toBigDecimal(store.get("revenue")))
+                        .value(amountOrNull(store.get("revenue")))
                         .build());
             }
         }
@@ -172,10 +190,10 @@ public class GoldDashboardBuilder {
                 Map<?, ?> point = (Map<?, ?>) p;
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("date", String.valueOf(point.get("date")));
-                row.put("amount", toBigDecimal(point.get("revenue"))
-                        .setScale(DISPLAY_SCALE, ROUNDING_MODE));
+                row.put("amount", scaled(point.get("revenue")));
                 data.add(row);
             }
+            if (data.stream().allMatch(row -> row.get("amount") == null)) return null;
             return ChartConfig.builder()
                     .chartType("LINE")
                     .title("销售趋势")
@@ -207,11 +225,10 @@ public class GoldDashboardBuilder {
                 if (name == null) continue;
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("category", String.valueOf(name));
-                row.put("amount", toBigDecimal(product.get("revenue"))
-                        .setScale(DISPLAY_SCALE, ROUNDING_MODE));
+                row.put("amount", scaled(product.get("revenue")));
                 data.add(row);
             }
-            if (data.isEmpty()) return null;
+            if (data.stream().allMatch(row -> row.get("amount") == null)) return null;
             return ChartConfig.builder()
                     .chartType("PIE")
                     .title("产品类别占比")
@@ -224,6 +241,15 @@ public class GoldDashboardBuilder {
                     factoryId, startDate, endDate, e.getMessage());
             return null;
         }
+    }
+
+    /** A blanked amount is unknown, not zero: zero would be shown (and cached) as a real figure. */
+    private static BigDecimal amountOrNull(Object v) {
+        return v == null ? null : toBigDecimal(v);
+    }
+
+    private static BigDecimal scaled(Object v) {
+        return v == null ? null : toBigDecimal(v).setScale(DISPLAY_SCALE, ROUNDING_MODE);
     }
 
     /** Tolerant Number → BigDecimal. */
@@ -239,6 +265,7 @@ public class GoldDashboardBuilder {
     }
 
     static String formatKpiValue(BigDecimal v, String unit) {
+        if (v == null) return null;
         if ("元".equals(unit)) {
             return v.setScale(DISPLAY_SCALE, ROUNDING_MODE).toPlainString();
         }

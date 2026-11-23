@@ -222,7 +222,10 @@ public class SmartBIServiceImpl implements SmartBIService {
         // 1. 检查缓存
         // The sales facts arrive already masked for callers without price access, so the two tiers must
         // not share a row: a masked build would otherwise be served to callers who may see amounts.
-        String tier = insightPrices != null && insightPrices.current(factoryId) ? "" : ":price-hidden";
+        // Gold masks by a fixed role list, which is not the configured price access: a caller may see amounts
+        // and still build from masked facts, and such a build is a third tier.
+        String tier = insightPrices == null || !insightPrices.current(factoryId) ? ":price-hidden"
+                : com.cretas.aims.service.smartbi.GoldDashboardBuilder.amountsMaskedForCurrentRole() ? ":gold-masked" : "";
         String cacheKey = buildCacheKey("dashboard", period) + tier;
         Optional<Object> cached = getFromCache(factoryId, cacheKey);
         if (cached.isPresent()) {

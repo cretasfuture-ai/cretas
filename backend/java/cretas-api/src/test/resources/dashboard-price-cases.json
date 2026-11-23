@@ -81,10 +81,12 @@
       "input": {"charts": {
         "by_rows": {"chartType": "LINE", "title": "订单走势", "xaxisField": "date", "yaxisField": "orderCount", "data": [{"date": "2026-11-01", "orderCount": 5}]},
         "by_config": {"chartType": "bar", "title": "订单数", "config": {"yAxis": {"name": "订单数"}, "series": [{"name": "订单数", "data": [45]}]}},
+        "by_echarts": {"chartType": "bar", "title": "订单数", "echartsOption": {"yAxis": {"name": "订单数"}, "series": [{"name": "订单数", "data": [45]}]}},
         "by_datasets": {"chartType": "bar", "title": "订单数", "data": {"labels": ["11月"], "datasets": [{"label": "订单数", "data": [45]}]}},
         "by_table": {"chartType": "bar", "title": "订单数", "dataset": {"source": [["月份", "订单数"], ["11月", 45]]}, "series": [{"name": "订单数", "type": "bar"}]},
         "echarts_money": {"chartType": "bar", "yAxisField": "orderCount", "echartsOption": {"series": [{"name": "华北", "data": [98765]}]}},
         "dict_series": {"chartType": "bar", "yAxisField": "orderCount", "series": {"华北": [98765]}},
+        "dict_series_pairs": {"chartType": "bar", "yAxisField": "orderCount", "series": {"订单数": [[98765, 45]]}},
         "bare_series": {"chartType": "bar", "yAxisField": "orderCount", "series": [98765]},
         "datasets_money": {"chartType": "bar", "yAxisField": "orderCount", "data": {"labels": ["11月"], "datasets": [{"label": "华北", "data": [98765]}]}},
         "text_figure": {"chartType": "bar", "yAxisField": "orderCount", "data": [{"date": "2026-11-01", "orderCount": 5, "extra": "98765"}]},
@@ -96,9 +98,10 @@
       "expected": {"charts": {
         "by_rows": {"chartType": "LINE", "title": "订单走势", "xaxisField": "date", "yaxisField": "orderCount", "data": [{"date": "2026-11-01", "orderCount": 5}]},
         "by_config": {"chartType": "bar", "title": "订单数", "config": {"yAxis": {"name": "订单数"}, "series": [{"name": "订单数", "data": [45]}]}},
+        "by_echarts": {"chartType": "bar", "title": "订单数", "echartsOption": {"yAxis": {"name": "订单数"}, "series": [{"name": "订单数", "data": [45]}]}},
         "by_datasets": {"chartType": "bar", "title": "订单数", "data": {"labels": ["11月"], "datasets": [{"label": "订单数", "data": [45]}]}},
         "by_table": {"chartType": "bar", "title": "订单数", "dataset": {"source": [["月份", "订单数"], ["11月", 45]]}, "series": [{"name": "订单数", "type": "bar"}]},
-        "echarts_money": {}, "dict_series": {}, "bare_series": {}, "datasets_money": {}, "text_figure": {}, "mixed": {}, "title_figure": {},
+        "echarts_money": {}, "dict_series": {}, "dict_series_pairs": {}, "bare_series": {}, "datasets_money": {}, "text_figure": {}, "mixed": {}, "title_figure": {},
         "loose_total": {}, "table_money": {}, "money": {}}}
     }
   ]
