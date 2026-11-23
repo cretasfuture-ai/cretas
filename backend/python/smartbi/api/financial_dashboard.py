@@ -18,7 +18,7 @@ from smartbi.services.financial.export_conclusions import conclusion_rows as _co
 from smartbi.services.factory_charts.export_guard import ExportGuardRoute, validate_export
 from smartbi.services.factory_charts.details import canonical_period_label
 from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation, native_period
-from smartbi.services.insights.answer_language import factory_analysis_message, factory_analysis_prompts
+from smartbi.services.insights.answer_language import factory_analysis_prompts
 from smartbi.services.factory_charts.cost_authorization import is_manufacturing_cost_column, row_product_ids
 
 logger = logging.getLogger(__name__)
@@ -258,13 +258,9 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     # before chart generation so a missing subject cannot silently become a
     # full-factory answer.
     stock_read_at = native_period.read_at() if request.include_current_stock else None
-    stock_subject_options = {}
-    if request.include_current_stock and (
-            request.analysis_subject or (stock_ask and native_period.named_stock_product(stock_ask.question))):
-        stock_subject_options['stock_materials'] = True
-    subjects = engine.analysis_subjects(datasets, can_price, **stock_subject_options)
+    subjects = engine.analysis_subjects(datasets, can_price)
     scoped_datasets, subject_gap, scope_label = engine.scope_datasets(
-        datasets, request, subjects, can_price, **stock_subject_options)
+        datasets, request, subjects, can_price)
     stock_datasets = native_period.current_stock_datasets(scoped_datasets) if request.include_current_stock else []
     if request.source != 'upload' and request.start_date and request.end_date:
         # Names resolve and the product is selected against the full catalogue (same single
@@ -303,8 +299,7 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     user_id = caller_user_id(http_request)
     if stock_readings is not None:
         pending_subject = (stock_ask and not request.analysis_subject
-                           and (native_period.named_stock_product(stock_ask.question)
-                                or conversation.resolve_subject(stock_ask.question, subjects, stock_ask.analysis_subject)[0]))
+                           and conversation.resolve_subject(stock_ask.question, subjects, stock_ask.analysis_subject)[0])
         cache_scope = request_scope(http_request) if not errors and not unavailable_stock and not pending_subject else None
         candidates, order = await ranking.rank_current_stock(
             candidates, request.use_ai and not pending_subject, cache_scope,
@@ -559,8 +554,7 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
     # A relative day/week word does not depend on the product catalogue, so fetch the
     # catalogue once for that window instead of fetching all-history and then again.
     base_scope = scope
-    discovery_question = native_period.stock_discovery_question(request.question) if source == 'business' else request.question
-    early_scope, early_error = native_period.resolve(discovery_question, scope, source=source)
+    early_scope, early_error = native_period.resolve(request.question, scope, source=source)
     if not early_error:
         scope = early_scope
     rec_request = _recommendation_request(source, upload_id, factory_id, scope, guided=True,
@@ -586,9 +580,7 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
         natural_scope, natural_error = conversation.resolve_period(native_period.strip(period_question, source), window_scope)
     if not natural_error:
         natural_scope, natural_error = native_period.finish(period_question, window_scope, natural_scope, source)
-    named_product = native_period.named_stock_product(request.question) if source == 'business' else None
-    if not (native_period.stock_question(request.question) or
-            _current_product_in_scope(resolved_subject, subjects, named_product)):
+    if not native_period.stock_question(request.question):
         natural_scope.pop(native_period.STOCK_KEY, None)
     hard_explicit = (request.period_type in {'year', 'month_range'} or
                      (request.period_type is None and any(value is not None for value in (request.year, request.start_month, request.end_month))))
@@ -615,14 +607,19 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
         except Exception:
             await conversation.release_shared_context(context)
             raise
-    if natural_scope != scope or resolved_subject:
+    if natural_scope != scope:
         scope = natural_scope
-        scope['analysis_subject'] = resolved_subject
         rec_request = _recommendation_request(source, upload_id, factory_id, scope, guided=True,
                                                analysis_subject=resolved_subject)
         recommendation_data = _recommendation_body(await factory_recommendations(rec_request, http_request))['data']
         subjects = list(recommendation_data.get('subjects') or subjects)
     unresolved = bool(subject_error)
+    if resolved_subject:
+        scope['analysis_subject'] = resolved_subject
+        rec_request = _recommendation_request(source, upload_id, factory_id, scope, guided=True,
+                                               analysis_subject=resolved_subject)
+        recommendation_data = _recommendation_body(await factory_recommendations(rec_request, http_request))['data']
+        subjects = list(recommendation_data.get('subjects') or subjects)
     try:
         context = await conversation.create_shared_context(owner, source, upload_id, scope,
                                                            question=request.question, unresolved_product=unresolved)
@@ -677,8 +674,7 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
         http_request.state.native_stock_question = request
     discovery_scope = base_scope
     if context.source == 'business' and (had_stock or native_period.stock_topic(request.question)) and not scope_error:
-        discovery_question = native_period.stock_discovery_question(request.question)
-        early_scope, early_error = native_period.resolve(discovery_question, explicit_scope, source=context.source)
+        early_scope, early_error = native_period.resolve(request.question, explicit_scope, source=context.source)
         if not early_error:
             discovery_scope = early_scope
     base_request = _recommendation_request(context.source, context.upload_id, factory_id, discovery_scope,
@@ -691,12 +687,11 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
     if context.scope.get('analysis_subject') and context.scope.get('analysis_subject') not in current_subject_ids:
         context.scope = {**context.scope, 'analysis_subject': None, 'guided': True}
         context.unresolved_product = True
-    scope, turn_subject, period_error = conversation.scope_for_context(
+    scope, _, period_error = conversation.scope_for_context(
         context, request.question, request.analysis_subject, subjects,
         year=request.year, period_type=request.period_type,
         start_month=request.start_month, end_month=request.end_month)
-    named_product = native_period.named_stock_product(request.question) if context.source == 'business' else None
-    if not allow_stock and not _current_product_in_scope(turn_subject, subjects, named_product):
+    if not allow_stock:
         scope.pop(native_period.STOCK_KEY, None)
     # Resolve against the current authorized product catalogue, never a stale
     # context copy.  An unresolved turn cannot fall back to factory scope.
@@ -754,19 +749,13 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
         recommendation_data = _recommendation_body(await factory_recommendations(final_request, http_request))['data']
         subjects = list(recommendation_data.get('subjects') or subjects)
     return await _render_factory_analysis_turn(request, http_request, factory_id, context,
-                                                recommendation_data, subjects, subject_error,
+                                                recommendation_data, subjects, None,
                                                 period_error=None, scope=scope)
 
 
-def _current_product_in_scope(subject_id, subjects, product):
-    return bool(product and subject_id and any(
-        item['id'] == subject_id and product == item['label'] for item in subjects
-    ))
-
-
-def _stock_analysis_text(data, question, window, locale, product=None):
+def _stock_analysis_text(data, question, window, locale):
     stock = data['currentStock']
-    sources = native_period.CURRENT_STOCK_SOURCES if product else native_period.stock_sources(question)
+    sources = native_period.stock_sources(question)
 
     def fact(label, source, row):
         candidate_id = next((item['id'] for item in data.get('recommendations', [])
@@ -781,12 +770,8 @@ def _stock_analysis_text(data, question, window, locale, product=None):
         return f"{fact['label']}: {conversation.render_quantity(fact['value'], fact['unit'], locale)}"
 
     lines = [native_period.stock_opening(stock['readAt'], locale)]
-    if facts and product:
-        lines.append(factory_analysis_message(locale, 'product_balance', product=product))
     lines.extend(map(render, facts))
-    if not facts and product and not stock['unavailableSources']:
-        lines.append(factory_analysis_message(locale, 'product_missing', product=product))
-    elif not facts:
+    if not facts:
         lines.append({
             'en-US': 'Current stock quantities are unavailable.',
             'it-IT': 'Le quantità attuali di magazzino non sono disponibili.',
@@ -794,7 +779,7 @@ def _stock_analysis_text(data, question, window, locale, product=None):
     missing_sources = sources.intersection(stock['unavailableSources'])
     limitations = [native_period.stock_partial_notice(missing_sources, locale)] if missing_sources else []
     lines.extend(limitations)
-    if window and not product and native_period.production_question(question):
+    if window and native_period.production_question(question):
         lines.append(native_period.opening(*window, locale))
         production_label = {'en-US': 'Production quantity', 'it-IT': 'Quantità prodotta'}.get(locale, '产量')
         production = [fact(production_label, 'production', row) for row in stock['production']]
@@ -818,10 +803,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     effective_scope = scope or context.scope
     locale = request_ai_locale(http_request)
     stock_topic = context.source == 'business' and native_period.stock_topic(request.question)
-    product = native_period.named_stock_product(request.question) if stock_topic else None
-    named_balance = _current_product_in_scope(effective_scope.get('analysis_subject'), subjects, product)
-    if stock_topic and not named_balance and (period_error or native_period.stock_change_question(request.question)
-                                              or native_period.stock_in_transit_question(request.question)):
+    if stock_topic and (period_error or native_period.stock_change_question(request.question)
+                        or native_period.stock_in_transit_question(request.question)):
         if native_period.stock_in_transit_question(request.question):
             answer, follow_ups = native_period.transit_notice(locale), []
         else:
@@ -917,20 +900,20 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                   context_id=context.context_id, subjects=subjects,
                                   follow_up_questions=factory_analysis_prompts(locale, 'product', 'cancel'))
     window = native_period.window_of(effective_scope)
-    stock_question = (named_balance or (context.source == 'business' and native_period.stock_question(request.question)
-                      and conversation._joint_axes(request.question) <= {'production', 'inventory'}))
+    stock_question = (context.source == 'business' and native_period.stock_question(request.question)
+                      and conversation._joint_axes(request.question) <= {'production', 'inventory'})
     current_stock_scope = 'currentStock' in recommendation_data or (
         effective_scope.get(native_period.STOCK_KEY)
         and (native_period.is_today(*window) if window else effective_scope.get('period_type', 'all') == 'all')
     )
     historical_stock = stock_topic and (
-        (not named_balance and native_period.historical_stock_question(request.question))
+        native_period.historical_stock_question(request.question)
         or (stock_question and (window or effective_scope.get('period_type', 'all') != 'all') and not current_stock_scope)
     )
     history_notice, history_prompt = native_period.history_notice(locale) if historical_stock else ('', '')
     stock_fallback, stock_prompt = native_period.history_notice(locale) if stock_topic else ('', '')
     stock_analysis = (stock_question and not historical_stock and 'currentStock' in recommendation_data
-                      and (named_balance or window or not native_period.production_question(request.question)))
+                      and (window or not native_period.production_question(request.question)))
     if stock_question and not historical_stock and current_stock_scope and 'currentStock' not in recommendation_data:
         answer = {
             'en-US': 'Current stock is unavailable. Please retry the source read.',
@@ -953,11 +936,11 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     if stock_analysis:
         # Quantities use the authorized source rows, even for a single SKU or
         # unit with too few points to draw a chart.
-        stock_sources = native_period.CURRENT_STOCK_SOURCES if named_balance else native_period.stock_sources(request.question)
+        stock_sources = native_period.stock_sources(request.question)
         stock_chart_ids = [item['id'] for item in catalog
                            if item['sourceKey'] in stock_sources
                            and item['id'].startswith(native_period.QUANTITY_CHART_PREFIXES[item['sourceKey']])]
-        if window and not named_balance and native_period.production_question(request.question):
+        if window and native_period.production_question(request.question):
             stock_chart_ids += [item['id'] for item in catalog
                                 if item['familyId'] == 'production.products' and item['sourceKey'] == 'production']
         stock_chart_ids = stock_chart_ids[:conversation.MAX_SELECTED_CHARTS]
@@ -965,8 +948,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         if recommendation_data.get('cacheToken'):
             stock_mode['cacheToken'] = recommendation_data['cacheToken']
         if not stock_chart_ids:
-            answer, facts, limitations = _stock_analysis_text(recommendation_data, request.question, window, locale,
-                                                              product if named_balance else None)
+            answer, facts, limitations = _stock_analysis_text(recommendation_data, request.question, window, locale)
             conversation.touch_context(context, request.question, [], scope=scope)
             return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
                                       question=request.question, status='answered' if facts else 'unavailable',
@@ -1034,18 +1016,6 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                   recommendations=[], catalog=catalog, facts=[],
                                   limitations=['所选图表不在当前授权目录中'], context_id=context.context_id,
                                   subjects=subjects, follow_up_questions=factory_analysis_prompts(locale, 'ask_again'))
-    selected = [by_id[item_id] for item_id in selected_ids]
-    if (context.source == 'business' and not stock_analysis
-            and native_period.balance_selected_for_movement(request.question, selected)):
-        notice = factory_analysis_message(locale, 'flow_missing')
-        conversation.touch_context(context, request.question, [], unresolved_product=False,
-                                   unresolved_period=False, scope=effective_scope)
-        return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
-                                  question=request.question, status='unavailable', answer=notice,
-                                  selected_ids=[], recommendations=[], catalog=[], facts=[],
-                                  limitations=[notice], context_id=context.context_id, subjects=subjects,
-                                  follow_up_questions=factory_analysis_prompts(locale, 'current_balance'),
-                                  planner_mode=planner_mode)
     # The planner only saw a metadata catalogue.  Re-read the same authorized
     # source/scope and lazily allocate contexts for its actual 1-4 selections.
     # This second pass also prevents stale IDs, source changes, or unit changes
@@ -1150,8 +1120,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
     )
     if stock_analysis:
-        answer, facts, limitations = _stock_analysis_text(recommendation_data, request.question, window, locale,
-                                                          product if named_balance else None)
+        answer, facts, limitations = _stock_analysis_text(recommendation_data, request.question, window, locale)
     elif window:
         answer = f'{native_period.opening(*window, request_ai_locale(http_request))}{answer}'
     if notice and not stock_analysis:

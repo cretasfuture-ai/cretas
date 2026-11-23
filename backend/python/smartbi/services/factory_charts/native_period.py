@@ -64,13 +64,6 @@ _ZH_BALANCE = re.compile(
     rf"(?:请问\s*)?(?:今天|现在|目前|当前)?\s*(?:{_ZH_STOCK}(?:还有多少|有多少|多少|余量|余额)?"
     rf"|(?:还有多少|有多少){_ZH_STOCK}|还有多少|产量和{_ZH_STOCK}|{_ZH_STOCK}和产量)"
 )
-_ZH_NAMED_BALANCE = re.compile(
-    r"((?:请问\s*)?(?:今天|现在|目前|当前)\s*)(.+?)(\s*(?:库存|在库)(?:还有多少|有多少|多少|余量|余额)?[？?。！!]*)"
-)
-_NAMED_BALANCE_OTHER = re.compile(
-    r"产量|产出量|采购|销售|质量|营收|利润|成本|金额|以及|(?:^|\s)[和与](?=\s|$)|[和与]$"
-    r"|\b(?:production|output|purchase|sales|cost|and|e)\b", re.I,
-)
 _EN_STOCK = r"(?:stock|inventory)"
 _EN_TIME = r"(?:(?:today(?:'s)?|now|currently) )?"
 _EN_BALANCE = re.compile(
@@ -91,14 +84,6 @@ _STOCK_FLOW = re.compile(
     r"入库|出库|收货|发货|领料|退料|盘点|\b(?:inbound|outbound|incoming|outgoing|receipts?|receiving|shipments?|shipping|"
     r"goods issue|returns?|stocktak(?:e|ing)|stock count|received|dispatched|shipped|unloaded)\b"
     r"|\b(?:entrate|uscite|ricezion\w*|spedizion\w*|preliev\w*|res[oi]|inventariazion\w*|spedit[oaie]|scaricat[oaie]|ricevut[oaie])\b", re.I)
-_MOVEMENT_ACTION = re.compile(
-    r"(?:收货|发货|入库|出库|领料|领用|退料|调拨)(?!\s*(?:批次|单))|收到|发出"
-    r"|\b(?:receiv(?:e[ds]?|ing)|ship(?:ped|ping)?|dispatch(?:ed|ing)?|deliver(?:ed|ing)?"
-    r"|issu(?:ed|ing)|(?:did|do|does|will) (?:we|you|they) issue|return(?:ed|ing)|transfer(?:red|ring)"
-    r"|ricev(?:ut[oaie]|er\w*|ev\w*|e|ono|iamo)|spedi(?:t[oaie]|r\w*|sc\w*|amo)"
-    r"|scaricat[oaie]|prelevat[oaie]|trasferit[oaie])\b",
-    re.I,
-)
 _STOCK_CHANGE = re.compile(
     r"变化|变动|波动|增减|增幅|减少|增加|差额|对比|比较|环比|同比|(?:比|较)(?:昨天|昨日|前天|上周|上月|上个月)"
     r"|\b(?:chang\w*|increas\w*|decreas\w*|compar\w*|against|versus|vs\.?|differences?)\b"
@@ -119,15 +104,6 @@ def stock_topic(question: str) -> bool:
     return bool(_STOCK_TOPIC.search(question) or _STOCK_ELLIPSIS.fullmatch(_stock_sentence(question)))
 
 
-def balance_selected_for_movement(question: str, selected: Iterable[Mapping[str, Any]]) -> bool:
-    """Check the planner's selected quantity charts before answering a movement question."""
-    for item in selected:
-        source = str(item.get("source") or "").split(" · ", 1)[0]
-        if source in CURRENT_STOCK_SOURCES and str(item.get("id") or "").startswith(QUANTITY_CHART_PREFIXES[source]):
-            return bool(_MOVEMENT_ACTION.search(question))
-    return False
-
-
 def stock_question(question: str) -> bool:
     # Full sentences are allowed. A matching noun or phrase cannot authorize
     # the snapshot if anything else in the sentence changes its meaning.
@@ -135,27 +111,6 @@ def stock_question(question: str) -> bool:
     return bool(any(pattern.fullmatch(sentence) for pattern in (_ZH_BALANCE, _EN_BALANCE, _IT_BALANCE))
                 and not (_OTHER_STOCK_METRIC.search(sentence) or _STOCK_FLOW.search(sentence)
                          or _STOCK_CHANGE.search(sentence) or _STOCK_IN_TRANSIT.search(sentence)))
-
-
-def named_stock_product(question: str) -> str | None:
-    """Find the name slot of a single-metric Chinese balance question."""
-    if stock_question(question):
-        return None
-    match = _ZH_NAMED_BALANCE.fullmatch(question.strip())
-    if not match:
-        return None
-    product = match[2].strip()
-    if not product or _HISTORY_STOCK.fullmatch(product) or _NAMED_BALANCE_OTHER.search(product):
-        return None
-    return product
-
-
-def stock_discovery_question(question: str) -> str:
-    """Read eligible snapshot rows for name discovery before resolving the subject."""
-    if named_stock_product(question):
-        match = _ZH_NAMED_BALANCE.fullmatch(question.strip())
-        return match[1] + match[3]
-    return question
 
 
 def stock_change_question(question: str) -> bool:

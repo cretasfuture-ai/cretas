@@ -103,14 +103,14 @@ _PRODUCT_ID_NAMES = {
 }
 
 
-def _product_columns(frame, source):
+def _product_columns(frame):
     """Return product name and identity columns without treating names as IDs."""
     # Trusted relationship frames may carry both the raw product label and a
     # display-safe ``产品（单位）`` dimension.  Prefer the exact raw label so
     # the catalogue remains subject-selectable instead of treating the
     # normalized aliases as an ambiguous duplicate.
     product_name = (next((column for column in frame.columns if str(column).strip() == '产品'), None)
-                    if frame.attrs.get('commerce_trusted') is True or source == 'finished-goods-inventory' else None)
+                    if frame.attrs.get('commerce_trusted') is True else None)
     product_name = product_name or columns(frame).get('product')
     identity = None
     for column in frame.columns:
@@ -143,21 +143,17 @@ def _blacklake_sku_source(source):
     return source in (SOURCE_KEY, COST_SOURCE_KEY)
 
 
-def _catalog_entries(datasets, can_price, *, stock_materials=False):
+def _catalog_entries(datasets, can_price):
     entries = {}
     names_to_ids = {}
-    material_names = set()
     for dataset in datasets:
         source = str(dataset.source).split(' · ', 1)[0].lower()
         if source.startswith(_UNSCOPABLE_SUBJECT_SOURCES):
             continue
         if getattr(dataset, 'financial', False) and not can_price:
             continue
-        if stock_materials and source == 'inventory' and '原料' in dataset.frame:
-            material_names.update(name for name in dataset.frame['原料'].dropna()
-                                  if isinstance(name, str) and name.strip() and name != '未关联物料')
         blacklake_sku = _blacklake_sku_source(source)
-        name_col, id_col = _product_columns(dataset.frame, source)
+        name_col, id_col = _product_columns(dataset.frame)
         if not name_col or name_col not in dataset.frame:
             continue
         for _, row in dataset.frame.iterrows():
@@ -200,10 +196,6 @@ def _catalog_entries(datasets, can_price, *, stock_materials=False):
             entries.pop(sid, None)
     # Name-only records may join an ID-backed subject only when that name has
     # exactly one canonical identity in the authorized catalogue.
-    for name in material_names:
-        sid = _subject_id('material', name)
-        entries[sid] = {'id': sid, 'label': name, 'name': name, 'kind': 'material', 'value': name}
-        names_to_ids.setdefault(name, set()).add(sid)
     return entries, names_to_ids
 
 
@@ -230,9 +222,9 @@ def _analysis_metadata(candidate):
     return candidate
 
 
-def analysis_subjects(datasets, can_price, *, stock_materials=False):
-    """Build the guided subject catalogue from already-authorized data only."""
-    found, names_to_ids = _catalog_entries(datasets, can_price, stock_materials=stock_materials)
+def analysis_subjects(datasets, can_price):
+    """Build the guided product catalogue from already-authorized data only."""
+    found, names_to_ids = _catalog_entries(datasets, can_price)
     labels = {}
     for name, ids in names_to_ids.items():
         if len(ids) > 1:
@@ -244,29 +236,19 @@ def analysis_subjects(datasets, can_price, *, stock_materials=False):
                    for sid, entry in found.items()), key=lambda item: (item['label'], item['id']))
 
 
-def scope_datasets(datasets, request, subjects, can_price, *, stock_materials=False):
+def scope_datasets(datasets, request, subjects, can_price):
     """Apply an opaque subject to product-bearing frames before build()."""
     if not getattr(request, 'guided', False):
         return list(datasets), None, '全厂范围'
     if not getattr(request, 'analysis_subject', None):
         return list(datasets), None, '全厂范围'
     requested = str(request.analysis_subject)
-    entries, names_to_ids = _catalog_entries(datasets, can_price, stock_materials=stock_materials)
+    entries, names_to_ids = _catalog_entries(datasets, can_price)
     chosen = entries.get(requested)
     if not chosen:
         return [], {'id': 'analysis.subject', 'title': '分析主题',
                     'missing': ['所选分析主题不在当前授权数据目录中']}, '所选产品当前无数据'
     label = chosen['label']
-    if chosen['kind'] == 'material':
-        # The original inventory source exposes a material label, not a
-        # native product ID. Keep this identity local to that source.
-        scoped = [
-            Dataset(dataset.frame.loc[dataset.frame['原料'].eq(chosen['name'])].copy(),
-                    dataset.source, dataset.financial, dataset.sheet_name, dataset.currency)
-            for dataset in datasets
-            if str(dataset.source).split(' · ', 1)[0] == 'inventory' and '原料' in dataset.frame
-        ]
-        return scoped, None, f'已选择分析主题：{label}'
     scoped = []
     product_data_found = False
     excluded_sources = []
@@ -276,7 +258,7 @@ def scope_datasets(datasets, request, subjects, can_price, *, stock_materials=Fa
             # External SKU identity is not a verified join to native products.
             excluded_sources.append(source)
             continue
-        product_col, identity_col = _product_columns(dataset.frame, source)
+        product_col, identity_col = _product_columns(dataset.frame)
         if source.startswith(_UNSCOPABLE_SUBJECT_SOURCES):
             # A product-scoped answer must not retain full-factory OEE/cash
             # frames: they cannot prove the selected product and would leak
@@ -284,13 +266,8 @@ def scope_datasets(datasets, request, subjects, can_price, *, stock_materials=Fa
             excluded_sources.append(source)
             continue
         if not product_col:
-            # The authorized WIP snapshot carries the native product ID only.
-            # It can be scoped to an ID-backed subject without a display name.
-            if source == 'wip-inventory' and getattr(request, 'include_current_stock', False) and identity_col:
-                product_col = identity_col
-            else:
-                excluded_sources.append(source)
-                continue
+            excluded_sources.append(source)
+            continue
         def matches(row):
             name = row.get(product_col)
             if pd.isna(name):
