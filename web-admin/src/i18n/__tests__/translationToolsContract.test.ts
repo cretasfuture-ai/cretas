@@ -79,7 +79,8 @@ describe('i18n maintenance tools', () => {
     const glossary = { 工单: { 'en-US': 'work order', disallowed: { 'en-US': ['job order', 'job ticket'] } } };
     const snapshot = (translation: string) => catalogStatus({
       manifest, glossary, modules: ['common', 'production'],
-      read: (path: string) => JSON.stringify({ label: path.includes('/zh-CN/') ? '工单' : translation }),
+      read: (path: string) => path.includes('/.source-hashes/') ? undefined
+        : JSON.stringify({ label: path.includes('/zh-CN/') ? '工单' : translation }),
     });
     const base = snapshot('Job order');
     expect(gateCatalogs(snapshot('Job ticket'), base)).toEqual([]);
