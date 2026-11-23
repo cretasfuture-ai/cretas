@@ -791,6 +791,29 @@ async def test_configured_period_guard_uses_question_language(configured_totals,
     _assert_period_guard(data, read, language)
 
 
+@pytest.mark.parametrize("can_view_cost", [False, True])
+async def test_configured_period_guard_respects_cost_access(configured_totals, monkeypatch, can_view_cost):
+    from smartbi.api import factory_production_gold
+    from .cost_scope import FULL, CostScope
+
+    app, _ = configured_totals
+    cost_read = AsyncMock()
+    access = AsyncMock(return_value=CostScope(FULL))
+    monkeypatch.setattr(factory_production_gold, "_can_view_cost", lambda _: can_view_cost)
+    monkeypatch.setattr(factory_production_gold.process_secret, "resolve_cost_scope", access)
+    monkeypatch.setattr(external_production, "load_external_cost", cost_read)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        data = await _localized_ask(client, "明天生产总成本", "zh-CN")
+    if can_view_cost:
+        access.assert_awaited_once()
+        _assert_period_guard(data, cost_read, "zh-CN")
+    else:
+        access.assert_not_awaited()
+        assert data["status"] == "unavailable"
+        assert "没有黑湖工单成本查看权限" in data["answer"]
+        cost_read.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("locale", ("zh-CN", "en-US", "it-IT"))
 @pytest.mark.parametrize("n", (4, 5, 6, 11))

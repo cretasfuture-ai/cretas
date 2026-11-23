@@ -466,10 +466,10 @@ async def answer(
             return respond(scope, period, message, "unavailable")
         return None
 
-    def ask_for_period(result_scope, existing=None):
+    def ask_for_period(result_scope):
         wording_locale = _question_locale(request.question, locale)
         localize = partial(blacklake_ask.localized_text, wording_locale)
-        prompt = existing if wording_locale == locale and existing and "YYYY-MM-DD" in existing else localize(
+        prompt = localize(
             "请换一种日期说法，例如上周、本月，或用 YYYY-MM-DD 写一个日期或日期范围",
             "Please rephrase the period using last week, this month, or a date or range in YYYY-MM-DD format",
             "Usa un periodo più preciso, ad esempio la settimana scorsa, questo mese o una data nel formato YYYY-MM-DD",
@@ -500,24 +500,15 @@ async def answer(
             scope, period, start, end = _period(request, scope, pending_period, period_question, tr,
                                                 production=metric == "production")
         except ValueError as exc:
-            if dated and period["periodType"] in (None, "all"):
-                return ask_for_period(scope, str(exc))
             scope["blacklakePendingQuestion"] = metric_question
             return respond(scope, period, f"{exc}{stop}", "clarification", period_error=str(exc),
                            subject_pending=require_subject)
-        if dated and period["periodType"] == "all" and start is None and end is None:
-            return ask_for_period(scope)
         if metric == "joint":
             message = tr("当前黑湖快照无法核实该联合关系。请分别查询黑湖产量、工单或成本。",
                          "The Blacklake snapshot cannot verify this relationship. Query production quantities, work orders or costs separately.",
                          "Lo snapshot di Blacklake non consente di verificare questa relazione. Consulta separatamente quantità prodotte, ordini di produzione o costi.")
             return respond(scope, period, message, "unavailable", subject_pending=require_subject)
-        if metric in {"production", "report", "yield"}:
-            data = await snapshots.load_external_production(factory_id, start, end, configured_source=True)
-            rows = data.rows if data else []
-            collected = data.collected_at if data else None
-            stale = bool(data and data.stale)
-        else:
+        if metric in {"cost", "orders"}:
             from smartbi.api.factory_production_gold import _can_view_cost, process_secret
             if not _can_view_cost(getattr(http_request.state, "role", None)):
                 message = tr("来源：黑湖。当前身份没有黑湖工单成本查看权限。",
@@ -530,6 +521,17 @@ async def answer(
                              "Source: Blacklake. Your cost access does not cover all work orders.",
                              "Fonte: Blacklake. L'accesso ai costi non copre tutti gli ordini di produzione.")
                 return respond(scope, period, message, "unavailable")
+
+        # The parser and access checks have already handled their own outcomes.
+        # Intercept only a read that would otherwise use the entire history.
+        if dated and period["periodType"] == "all" and start is None and end is None:
+            return ask_for_period(scope)
+        if metric in {"production", "report", "yield"}:
+            data = await snapshots.load_external_production(factory_id, start, end, configured_source=True)
+            rows = data.rows if data else []
+            collected = data.collected_at if data else None
+            stale = bool(data and data.stale)
+        else:
             data = await snapshots.load_external_cost(factory_id, start, end, configured_source=True)
             rows = data.work_orders if data else []
             collected = data.snapshots.get("project_cost") if data else None
