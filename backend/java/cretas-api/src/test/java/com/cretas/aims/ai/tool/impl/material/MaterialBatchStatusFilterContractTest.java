@@ -63,6 +63,9 @@ class MaterialBatchStatusFilterContractTest {
     private static final long OTHER_CREATOR = 8L;
     private static final String OTHER_MATERIAL = "MT-MBS-2";
     private static final LocalDate JANUARY_RECEIPT = LocalDate.of(2026, 1, 15);
+    private static final String UNRELATED_ID = "MBS-UNRELATED";
+    private static final String UNRELATED_BATCH_NUMBER = "783242702116";
+    private static final LocalDateTime UNRELATED_CREATED_AT = LocalDateTime.of(2026, 1, 1, 0, 0);
 
     /** 每个状态种几条; AVAILABLE 最多且最新, 撑满第一页。 */
     private static final Map<MaterialBatchStatus, Integer> SEEDED = Map.of(
@@ -80,35 +83,30 @@ class MaterialBatchStatusFilterContractTest {
     @BeforeEach
     void seed() {
         jdbcTemplate.execute("SET REFERENTIAL_INTEGRITY FALSE");
+        // 复现共享 H2 中其他工厂留下的长数字批号。
+        MaterialBatch unrelated = batch("F-MBS-UNRELATED", UNRELATED_ID, MaterialBatchStatus.USED_UP, CREATOR);
+        unrelated.setBatchNumber(UNRELATED_BATCH_NUMBER);
+        saveFixture(unrelated, UNRELATED_CREATED_AT);
         LocalDateTime base = LocalDateTime.now().minusDays(30);
         int seq = 0;
         // 非 AVAILABLE 的先建 (更旧), AVAILABLE 后建 (更新) —— 默认 createdAt DESC 的第一页全是 AVAILABLE
         for (MaterialBatchStatus status : List.of(MaterialBatchStatus.USED_UP, MaterialBatchStatus.EXPIRED,
                 MaterialBatchStatus.DEPLETED, MaterialBatchStatus.AVAILABLE)) {
             for (int i = 0; i < SEEDED.get(status); i++) {
-                repo.saveAndFlush(batch(F, "B" + (seq++), status, CREATOR));
+                saveFixture(batch(F, "B" + seq, status, CREATOR), base.plusMinutes(seq));
+                seq++;
             }
         }
         // 阴性对照: 别的工厂同状态的批次不得被带出来
-        repo.saveAndFlush(batch(OTHER_F, "X1", MaterialBatchStatus.USED_UP, CREATOR));
+        saveFixture(batch(OTHER_F, "X1", MaterialBatchStatus.USED_UP, CREATOR), base.plusMinutes(1));
         // 阴性对照: 同厂别人建的 USED_UP 批次, DataScope=SELF 时不得出现
-        repo.saveAndFlush(batch(F, "OTHERS-1", MaterialBatchStatus.USED_UP, OTHER_CREATOR));
+        saveFixture(batch(F, "OTHERS-1", MaterialBatchStatus.USED_UP, OTHER_CREATOR), base.plusMinutes(1));
         // 另一种原料的唯一一条批次, 建得很早 —— 默认排序下远在第 1 页之后 (原料类型筛选用)
         MaterialBatch otherMaterial = batch(F, "LATE-MT2", MaterialBatchStatus.SCRAPPED, CREATOR);
         otherMaterial.setMaterialTypeId(OTHER_MATERIAL);
-        repo.saveAndFlush(otherMaterial);
+        saveFixture(otherMaterial, base.plusMinutes(2));
         // 最早那条 (B0) 是 1 月入库的, 其余都是今天 (入库日期筛选用)
         jdbcTemplate.update("UPDATE material_batches SET inbound_date = ? WHERE id = ?", JANUARY_RECEIPT, "B0");
-        // createdAt 由 @PrePersist 写 now(); 改成递增的旧时间, 让排序确定
-        jdbcTemplate.update("UPDATE material_batches SET created_at = ? WHERE factory_id = ?",
-                base, OTHER_F);
-        List<MaterialBatch> all = repo.findAll();
-        for (MaterialBatch b : all) {
-            int n = Integer.parseInt(b.getBatchNumber().replaceAll("\\D", "").isEmpty()
-                    ? "0" : b.getBatchNumber().replaceAll("\\D", ""));
-            jdbcTemplate.update("UPDATE material_batches SET created_at = ? WHERE id = ?",
-                    base.plusMinutes(n), b.getId());
-        }
 
         MaterialBatchMapper mapper = mock(MaterialBatchMapper.class);
         when(mapper.toDTO(any(MaterialBatch.class))).thenAnswer(inv -> {
@@ -176,6 +174,10 @@ class MaterialBatchStatusFilterContractTest {
         assertThat(page.getContent()).extracting(MaterialBatchDTO::getStatus)
                 .containsOnly(MaterialBatchStatus.AVAILABLE);
         assertThat(page.getTotalElements()).isEqualTo(20L);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT created_at FROM material_batches WHERE id = ? AND batch_number = ?",
+                LocalDateTime.class, UNRELATED_ID, UNRELATED_BATCH_NUMBER))
+                .isEqualTo(UNRELATED_CREATED_AT);
     }
 
     @Test
@@ -292,6 +294,12 @@ class MaterialBatchStatusFilterContractTest {
     private static DataScopeContext scope(DataScope scope) {
         return DataScopeContext.builder().userId(CREATOR).factoryId(F).roleCode("warehouse_manager")
                 .scope(scope).column("created_by").build();
+    }
+
+    private void saveFixture(MaterialBatch batch, LocalDateTime createdAt) {
+        repo.saveAndFlush(batch);
+        // JPA 审计在插入时设置 createdAt，插入后只更新这条测试数据。
+        jdbcTemplate.update("UPDATE material_batches SET created_at = ? WHERE id = ?", createdAt, batch.getId());
     }
 
     private static MaterialBatch batch(String factoryId, String id, MaterialBatchStatus status, long createdBy) {
