@@ -21,6 +21,7 @@ import {
   type RecallBatchContext,
   type RecallFollowUp,
   type RecallShipmentSummary,
+  type RecallTraceMatch,
 } from '@/api/factoryRecall';
 
 interface BatchOption {
@@ -44,6 +45,8 @@ const recalls = ref<FactoryRecallSummary[]>([]);
 const selectedRecallId = ref('');
 const detail = ref<FactoryRecallDetail | null>(null);
 const recallClosed = computed(() => detail.value?.status === 'COMPLETED' || detail.value?.status === 'CLOSED');
+const operationBlockedReason = computed(() => preview.value?.operationBlockedReason
+  || (!preview.value?.trace ? '没查到成品追溯结果，请刷新后再试' : ''));
 const followUp = ref<RecallFollowUp | null>(null);
 const followUpLoading = ref(false);
 const followUpError = ref('');
@@ -119,6 +122,11 @@ function batchLabel(batch: BatchOption): string {
   return `${batch.batchNumber || `批次 #${batch.id}`}${batch.productName ? ` · ${batch.productName}` : ''}`;
 }
 
+function matchText(trace: RecallTraceMatch | null | undefined): string {
+  if (trace?.status === 'MATCHED') return `已匹配 ${trace.finishedBatches.length} 个成品批`;
+  return trace?.reason || '没查到成品追溯结果';
+}
+
 // E-3：批次页的扣留标签读召回事件自己的 eventCode（独立字段 + FROZEN 状态），
 // 不把召回单号塞进检验单号（inspectionNo）；标签与批次号之间留间隔。
 function holdRecalls(items: FactoryRecallSummary[]): FactoryRecallSummary[] {
@@ -178,7 +186,8 @@ async function loadBatchContext(batchId: string): Promise<void> {
     if (currentRequest !== requestSequence) return;
     preview.value = previewResult;
     recalls.value = recallResult;
-    const currentRecall = defaultRecall(recallResult);
+    const currentRecall = recallResult.find(item => String(item.id) === route.query.recallId)
+      || defaultRecall(recallResult);
     if (currentRecall) await selectRecall(currentRecall, currentRequest, batchId);
   } catch (error) {
     if (currentRequest === requestSequence) {
@@ -214,6 +223,7 @@ async function loadRecalls(): Promise<void> {
 
 async function selectBatch(batchId: string): Promise<void> {
   const query = { ...route.query };
+  delete query.recallId;
   if (batchId) query.batchId = batchId;
   else delete query.batchId;
   await router.replace({ query });
@@ -299,7 +309,7 @@ async function selectRecall(
 }
 
 async function startRecall(): Promise<void> {
-  if (!factoryId.value || !preview.value) return;
+  if (!factoryId.value || !preview.value || !canWrite.value || operationBlockedReason.value || actionLoading.value) return;
   if (!recallReason.value) {
     ElMessage.warning('请选择召回理由并补充必要说明');
     return;
@@ -337,7 +347,7 @@ function openAck(shipment: RecallShipmentSummary): void {
 }
 
 async function submitAck(): Promise<void> {
-  if (!factoryId.value || !detail.value || !ackShipment.value) return;
+  if (!factoryId.value || !detail.value || detail.value.operationBlockedReason || !ackShipment.value) return;
   if (!ackNote.value.trim()) {
     ElMessage.warning('请填写客户联系或回复凭据');
     return;
@@ -354,8 +364,8 @@ async function submitAck(): Promise<void> {
     if (!isCurrentRecallContext(context)
       || String(result.id) !== context.eventId
       || String(result.batchId) !== context.batchId) return;
-    detail.value = result;
-    preview.value = result;
+    detail.value = { ...result, trace: detail.value?.trace, operationBlockedReason: detail.value?.operationBlockedReason };
+    preview.value = detail.value;
     await loadRecallFollowUp(context.requestSequence, context.batchId, context.eventId);
     if (!isCurrentRecallContext(context)) return;
     ackDialogVisible.value = false;
@@ -378,7 +388,7 @@ function openReturn(shipment: RecallShipmentSummary): void {
 }
 
 async function submitReturn(): Promise<void> {
-  if (!factoryId.value || !detail.value || !returnShipment.value) return;
+  if (!factoryId.value || !detail.value || detail.value.operationBlockedReason || !returnShipment.value) return;
   const context = captureRecallContext();
   if (!context) return;
   const shipmentId = returnShipment.value.shipmentId;
@@ -413,7 +423,7 @@ async function submitReturn(): Promise<void> {
 }
 
 async function submitClose(): Promise<void> {
-  if (!factoryId.value || !detail.value || !detail.value.canClose || recallClosed.value) return;
+  if (!factoryId.value || !detail.value?.canClose || detail.value.operationBlockedReason || recallClosed.value) return;
   const context = captureRecallContext();
   if (!context) return;
   actionLoading.value = true;
@@ -422,11 +432,12 @@ async function submitClose(): Promise<void> {
     if (!isCurrentRecallContext(context)
       || String(result.id) !== context.eventId
       || String(result.batchId) !== context.batchId) return;
-    detail.value = result;
-    preview.value = result;
+    detail.value = { ...result, trace: detail.value?.trace, operationBlockedReason: detail.value?.operationBlockedReason };
+    preview.value = detail.value;
     await loadRecallFollowUp(context.requestSequence, context.batchId, context.eventId);
     if (!isCurrentRecallContext(context)) return;
-    recalls.value = recalls.value.map(item => String(item.id) === context.eventId ? { ...item, ...result } : item);
+    recalls.value = recalls.value.map(item => String(item.id) === context.eventId
+      ? { ...item, ...result, trace: detail.value?.trace } : item);
     closeNote.value = '';
     ElMessage.success('召回已结案');
   } catch (error) {
@@ -513,7 +524,7 @@ function canOpenAdjustment(status: string): boolean {
 }
 
 watch(
-  () => [route.query.batchId, factoryId.value],
+  () => [route.query.batchId, route.query.recallId, factoryId.value],
   async () => {
     const queryBatchId = validBatchId(route.query.batchId);
     selectedBatchId.value = queryBatchId;
@@ -558,7 +569,10 @@ onActivated(() => {
             <div class="page-title">批次召回</div>
             <div class="page-subtitle">按真实出货和退货凭据逐单处理，不自动发送客户消息</div>
           </div>
-          <el-button :icon="Refresh" :loading="loading" @click="selectedBatchId ? loadBatchContext(selectedBatchId) : loadRecalls()">刷新</el-button>
+          <div>
+            <el-button v-if="route.query.recallId" @click="selectBatch('')">返回召回列表</el-button>
+            <el-button :icon="Refresh" :loading="loading" @click="selectedBatchId ? loadBatchContext(selectedBatchId) : loadRecalls()">刷新</el-button>
+          </div>
         </div>
       </template>
 
@@ -588,7 +602,7 @@ onActivated(() => {
           <el-tag v-for="hold in holdRecalls(recalls)" :key="hold.eventCode" type="warning" size="small" class="hold-tag" data-testid="recall-hold-tag">
             扣留中 · {{ hold.eventCode }}
           </el-tag>
-          <span> · 剩余库存 {{ preview.remainingInventory }} {{ preview.unit }}</span>
+          <span> · {{ matchText(preview.trace) }}</span>
         </template>
         <template #default>
           <el-button link type="primary" @click="openTrace">查看批次追溯</el-button>
@@ -599,9 +613,46 @@ onActivated(() => {
 
       <ListEmptyExplain v-if="!route.query.batchId && !recalls.length && !loading" empty-title="还没有批次召回记录" empty-hint="发现已出库批次有质量或安全问题时，从批次追溯页选择批次发起召回；没有召回说明暂无此类事件。" />
 
+      <el-table v-if="!route.query.batchId && recalls.length" :data="recalls" stripe border>
+        <el-table-column prop="eventCode" label="事件编号" min-width="150" />
+        <el-table-column prop="batchNumber" label="生产批号" min-width="150" />
+        <el-table-column prop="productName" label="品名" min-width="130" />
+        <el-table-column label="成品匹配" min-width="210">
+          <template #default="{ row }">{{ matchText(row.trace) }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="100" align="center">
+          <template #default="{ row }">
+            <el-button v-if="row.batchId != null" link type="primary"
+              @click="router.replace({ query: { ...route.query, batchId: String(row.batchId), recallId: String(row.id) } })">
+              查看处理
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
       <div v-if="preview" class="recall-workspace">
+        <el-card shadow="never" data-testid="recall-trace">
+          <template #header><span class="section-title">成品库存与出货</span></template>
+          <p v-if="!preview.trace?.finishedBatches.length">剩余库存没查到 · 出货范围没查到</p>
+          <div v-for="batch in preview.trace?.finishedBatches" :key="batch.id" class="trace-row">
+            <strong>{{ batch.batchNumber }}{{ batch.productName ? ` · ${batch.productName}` : '' }}</strong>
+            <div v-if="batch.basis === 'CANDIDATE'" class="trace-candidate">{{ batch.reason }} · 库存和出货待核对</div>
+            <template v-else>
+              <div>剩余库存 {{ batch.remainingInventory == null ? '没查到' : `${batch.remainingInventory} ${batch.unit || ''}` }}</div>
+              <div>
+                <div v-if="!batch.shipments.length">没查到本成品批的出货记录</div>
+                <div v-for="(shipment, index) in batch.shipments" :key="`${shipment.shipmentId}-${index}`">
+                  {{ shipment.shipmentNumber }}{{ shipment.customerName ? ` · ${shipment.customerName}` : '' }}
+                  · 已发 {{ shipment.quantity }} {{ shipment.unit || '单位未登记' }}
+                </div>
+              </div>
+            </template>
+          </div>
+        </el-card>
+
         <el-card shadow="never" class="start-card">
           <template #header><span class="section-title">发起召回</span></template>
+          <el-alert v-if="operationBlockedReason" type="warning" :closable="false" :title="operationBlockedReason" class="blocker-alert" />
           <el-form inline @submit.prevent="startRecall">
             <el-form-item label="召回理由">
               <el-select v-model="reasonChoice" placeholder="请选择中文理由" style="width: 220px">
@@ -612,19 +663,22 @@ onActivated(() => {
               <el-input v-model="customReason" maxlength="200" show-word-limit placeholder="可补充批次异常原因" style="width: 300px" />
             </el-form-item>
             <el-form-item>
-              <el-button v-if="canWrite" type="primary" :loading="actionLoading" @click="startRecall">发起并隔离剩余成品</el-button>
+              <el-button v-if="canWrite" type="primary" :loading="actionLoading" :disabled="!!operationBlockedReason" @click="startRecall">发起并隔离剩余成品</el-button>
             </el-form-item>
           </el-form>
         </el-card>
 
         <el-card shadow="never" class="event-card">
           <template #header><span class="section-title">已有召回事件</span></template>
-          <el-table :data="recalls" stripe border empty-text="本批暂无召回事件，请先发起">
+          <el-table :data="recalls" stripe border empty-text="本批暂无召回事件">
             <el-table-column prop="eventCode" label="事件编号" min-width="150" />
             <el-table-column label="状态" width="110" align="center">
               <template #default="{ row }"><el-tag :type="statusType(row.status)" size="small">{{ statusText(row.status) }}</el-tag></template>
             </el-table-column>
             <el-table-column prop="reason" label="理由" min-width="220" show-overflow-tooltip />
+            <el-table-column label="成品匹配" min-width="210">
+              <template #default="{ row }">{{ matchText(row.trace) }}</template>
+            </el-table-column>
             <el-table-column label="操作" width="100" align="center">
               <template #default="{ row }"><el-button link type="primary" :disabled="actionLoading" @click="selectRecall(row)">查看处理</el-button></template>
             </el-table-column>
@@ -651,7 +705,8 @@ onActivated(() => {
             </template>
           </el-alert>
 
-          <div class="shipment-list">
+          <div v-if="detail.shipments.length" class="shipment-list">
+            <strong>已纳入召回处理的出货单</strong>
             <div v-for="shipment in detail.shipments" :key="shipment.shipmentId" class="shipment-row">
               <div class="shipment-main">
                 <div class="shipment-title">{{ shipment.shipmentNumber }} · {{ shipment.customerName }}</div>
@@ -667,8 +722,8 @@ onActivated(() => {
               </div>
               <div class="shipment-actions">
                 <el-tag v-if="shipment.acknowledged" type="success" size="small">已记录联系</el-tag>
-                <el-button v-else-if="canWrite" size="small" @click="openAck(shipment)">记录客户联系</el-button>
-                <el-button v-if="canWrite && shipment.remainingReturnQuantity > 0" type="primary" plain size="small" @click="openReturn(shipment)">登记实际退货</el-button>
+                <el-button v-else-if="canWrite" :disabled="!!detail.operationBlockedReason" size="small" @click="openAck(shipment)">记录客户联系</el-button>
+                <el-button v-if="canWrite && shipment.remainingReturnQuantity > 0" :disabled="!!detail.operationBlockedReason" type="primary" plain size="small" @click="openReturn(shipment)">登记实际退货</el-button>
               </div>
             </div>
           </div>
@@ -742,7 +797,7 @@ onActivated(() => {
 
           <div class="close-bar">
             <el-input v-model="closeNote" :disabled="recallClosed" maxlength="200" show-word-limit placeholder="结案备注（可选）" style="width: 320px" />
-            <el-button v-if="canWrite" type="primary" :disabled="!detail.canClose || recallClosed" :loading="actionLoading" @click="submitClose">{{ recallClosed ? '已结案' : '确认结案' }}</el-button>
+            <el-button v-if="canWrite" type="primary" :disabled="!detail.canClose || recallClosed || !!detail.operationBlockedReason" :loading="actionLoading" @click="submitClose">{{ recallClosed ? '已结案' : '确认结案' }}</el-button>
           </div>
         </el-card>
         <el-skeleton v-else-if="detailLoading" :rows="5" animated />
@@ -789,6 +844,9 @@ onActivated(() => {
 .recall-workspace { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
 .section-title { font-weight: 600; }
 .start-card :deep(.el-form) { margin-bottom: -18px; }
+.trace-row { display: grid; grid-template-columns: 1.1fr 0.65fr 1.25fr; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--el-border-color-lighter); overflow-wrap: anywhere; }
+.trace-row:last-child { border-bottom: 0; }
+.trace-candidate { grid-column: span 2; color: var(--el-text-color-secondary); }
 .shipment-list { margin-top: 20px; }
 .shipment-row { display: flex; justify-content: space-between; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .shipment-row:last-child { border-bottom: 0; }
@@ -812,6 +870,7 @@ onActivated(() => {
   .recall-page { padding: 12px; }
   .shipment-row, .follow-up-row, .close-bar { align-items: stretch; flex-direction: column; }
   .shipment-actions { justify-content: flex-start; }
+  .trace-row { display: flex; flex-direction: column; gap: 4px; }
   .batch-select { width: 100%; }
   .follow-up-summary { grid-template-columns: 1fr; }
 }

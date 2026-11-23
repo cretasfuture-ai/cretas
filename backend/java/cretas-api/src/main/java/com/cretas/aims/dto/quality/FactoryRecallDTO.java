@@ -77,6 +77,7 @@ public final class FactoryRecallDTO {
         private String status;
         private String reason;
         private LocalDateTime completedAt;
+        private TraceMatch trace;
     }
 
     @Data
@@ -97,7 +98,24 @@ public final class FactoryRecallDTO {
         private Boolean canClose;
         private List<Blocker> blockers;
         private List<ShipmentView> shipments;
+        private TraceMatch trace;
+        private String operationBlockedReason;
     }
+
+    public enum MatchStatus { MATCHED, PARTIAL, AMBIGUOUS, UNMATCHED }
+
+    public enum MatchBasis { LINEAGE, BATCH_NUMBER, UNIQUE_PLAN, CANDIDATE }
+
+    /** Read evidence. The original inventory and shipment fields retain the workflow's strict scope. */
+    public record TraceMatch(MatchStatus status, String reason, List<FinishedBatchTrace> finishedBatches,
+                             BigDecimal remainingInventory, String unit) { }
+
+    public record FinishedBatchTrace(String id, String batchNumber, String productName, MatchBasis basis,
+                                     String reason, BigDecimal remainingInventory, String unit,
+                                     List<TraceShipment> shipments) { }
+
+    public record TraceShipment(String shipmentId, String shipmentNumber, String customerName,
+                                BigDecimal quantity, String unit) { }
 
     @Data
     @Builder

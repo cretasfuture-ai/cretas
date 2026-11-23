@@ -34,6 +34,30 @@ export interface RecallBlocker {
   quantity?: number | null;
 }
 
+
+export interface RecallTraceMatch {
+  status: 'MATCHED' | 'PARTIAL' | 'AMBIGUOUS' | 'UNMATCHED';
+  reason: string | null;
+  remainingInventory: number | null;
+  unit: string | null;
+  finishedBatches: Array<{
+    id: string;
+    batchNumber: string;
+    productName: string | null;
+    basis: 'LINEAGE' | 'BATCH_NUMBER' | 'UNIQUE_PLAN' | 'CANDIDATE';
+    reason: string | null;
+    remainingInventory: number | null;
+    unit: string | null;
+    shipments: Array<{
+      shipmentId: string;
+      shipmentNumber: string;
+      customerName: string | null;
+      quantity: number;
+      unit: string | null;
+    }>;
+  }>;
+}
+
 export interface RecallBatchContext {
   batchId: number;
   batchNumber: string;
@@ -41,6 +65,8 @@ export interface RecallBatchContext {
   unit: string;
   remainingInventory: number;
   shipments: RecallShipmentSummary[];
+  trace?: RecallTraceMatch | null;
+  operationBlockedReason?: string | null;
 }
 
 export interface FactoryRecallDetail extends RecallBatchContext {
@@ -62,6 +88,7 @@ export interface FactoryRecallSummary {
   status: string;
   reason: string;
   completedAt?: string | null;
+  trace?: RecallTraceMatch | null;
 }
 
 export interface RecallBatchOption {

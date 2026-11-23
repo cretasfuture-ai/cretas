@@ -27,6 +27,8 @@ import com.cretas.aims.repository.inventory.FinishedGoodsAdjustmentLogRepository
 import com.cretas.aims.repository.inventory.ReturnOrderRepository;
 import com.cretas.aims.repository.inventory.SalesDeliveryRecordRepository;
 import com.cretas.aims.repository.inventory.SalesDeliveryItemRepository;
+import com.cretas.aims.repository.lineage.BatchLineageEdgeRepository;
+import com.cretas.aims.entity.lineage.BatchLineageEdge;
 import com.cretas.aims.repository.sales.SalesDeliveryItemBatchAllocationRepository;
 import com.cretas.aims.repository.DisposalRecordRepository;
 import com.cretas.aims.service.LinkArrayService;
@@ -83,6 +85,7 @@ class FactoryRecallServiceContractTest {
     @Mock private FinishedGoodsAdjustmentLogRepository finishedGoodsAdjustmentLogRepository;
     @Mock private DisposalRecordRepository disposalRecordRepository;
     @Mock private UnitContractService unitContractService;
+    @Mock private BatchLineageEdgeRepository lineage;
 
     private ProductionBatch batch;
     private FinishedGoodsBatch source;
@@ -98,6 +101,9 @@ class FactoryRecallServiceContractTest {
         ReflectionTestUtils.setField(service, "finishedGoodsAdjustmentLogRepository",
                 finishedGoodsAdjustmentLogRepository);
         ReflectionTestUtils.setField(service, "disposalRecordRepository", disposalRecordRepository);
+        ReflectionTestUtils.setField(service, "traceReader", new FactoryRecallTraceReader(
+                productionBatchRepository, finishedGoodsBatchRepository, lineage,
+                allocationRepository, salesDeliveryItemRepository));
         batch = new ProductionBatch();
         batch.setId(BATCH_ID);
         batch.setFactoryId(FACTORY);
@@ -165,12 +171,20 @@ class FactoryRecallServiceContractTest {
 
     @Test
     void previewUsesOnlyShippedSameBatchSkuAndNativeUnitEvidence() {
+        SalesDeliveryItem item = delivery.getItems().get(0);
+        item.setDeliveryRecord(delivery);
+        when(salesDeliveryItemRepository.findLegacyShippedLinesForRecall(eq(FACTORY), eq(source.getId()), any()))
+                .thenReturn(List.of(item));
+
         FactoryRecallDTO.RecallView view = service.preview(FACTORY, BATCH_ID);
 
         assertEquals("kg", view.getUnit());
         assertEquals(0, view.getShipments().get(0).getQuantity().compareTo(new BigDecimal("10")));
         assertEquals("delivery-1", view.getShipments().get(0).getShipmentId());
         assertEquals("kg", view.getShipments().get(0).getUnit());
+        assertEquals(FactoryRecallDTO.MatchStatus.MATCHED, view.getTrace().status());
+        assertEquals(FactoryRecallDTO.MatchBasis.BATCH_NUMBER, view.getTrace().finishedBatches().get(0).basis());
+        assertNull(view.getOperationBlockedReason());
         verify(salesDeliveryRecordRepository).findByFactoryIdAndDeliveryNumber(FACTORY, "SO-DEL-1");
     }
 
@@ -198,6 +212,147 @@ class FactoryRecallServiceContractTest {
         FactoryRecallDTO.RecallView view = service.preview(FACTORY, BATCH_ID);
 
         assertEquals(new BigDecimal("4"), view.getShipments().get(0).getQuantity());
+    }
+
+    @Test
+    void unmatchedPreviewReportsUnknownInventoryInsteadOfZeroAndBlocksCreate() {
+        when(finishedGoodsBatchRepository.findByFactoryIdAndBatchNumber(FACTORY, "PB-41"))
+                .thenReturn(Optional.empty());
+
+        FactoryRecallDTO.RecallView view = service.preview(FACTORY, BATCH_ID);
+
+        assertEquals(FactoryRecallDTO.MatchStatus.UNMATCHED, view.getTrace().status());
+        assertNull(view.getTrace().remainingInventory());
+        assertTrue(view.getTrace().finishedBatches().isEmpty());
+        assertTrue(view.getTrace().reason().contains("没查到"));
+        assertNotNull(view.getOperationBlockedReason());
+        assertEquals(BigDecimal.ZERO, view.getRemainingInventory(), "legacy workflow quantity stays compatible");
+        BusinessException blocked = assertThrows(BusinessException.class,
+                () -> service.create(FACTORY, BATCH_ID, "已查到但无法隔离", 9L));
+        assertEquals(409, blocked.getCode());
+        verify(recallEventRepository, never()).saveAndFlush(any());
+    }
+
+    @Test
+    void getAndListDistinguishUnmatchedGoodsFromAnEmptyStockAndKeepTenantScope() {
+        RecallEvent event = RecallEvent.builder().id(101L).factoryId(FACTORY)
+                .eventCode("RECALL-101").status("FROZEN").build();
+        BusinessLink link = new BusinessLink();
+        link.setOwnerType("RECALL_EVENT");
+        link.setOwnerId("101");
+        link.setTargetType("PRODUCTION_BATCH");
+        link.setTargetId(BATCH_ID.toString());
+        when(recallEventRepository.findById(101L)).thenReturn(Optional.of(event));
+        when(linkArrayService.getOutboundLinks(FACTORY, "RECALL_EVENT", "101")).thenReturn(List.of(link));
+        when(linkArrayService.getInboundLinks(FACTORY, "PRODUCTION_BATCH", "41")).thenReturn(List.of(link));
+        when(finishedGoodsBatchRepository.findByFactoryIdAndBatchNumber(FACTORY, "PB-41"))
+                .thenReturn(Optional.empty());
+
+        FactoryRecallDTO.RecallView detail = service.get(FACTORY, 101L);
+        FactoryRecallDTO.RecallSummary row = service.list(FACTORY, BATCH_ID).get(0);
+
+        assertEquals(FactoryRecallDTO.MatchStatus.UNMATCHED, detail.getTrace().status());
+        assertEquals(detail.getTrace(), row.getTrace());
+        assertNull(detail.getTrace().remainingInventory());
+        assertFalse(detail.getCanClose());
+        assertNotNull(detail.getOperationBlockedReason());
+        assertThrows(BusinessException.class, () -> service.get("OTHER-FACTORY", 101L));
+    }
+
+    @Test
+    void uniquePlanFindsFgNumberAndShowsRealZeroOnlyForConfirmedInventory() {
+        source.setBatchNumber("FG-PLAN-A");
+        source.setProductionPlanId("plan-a");
+        source.setShippedQuantity(source.getProducedQuantity());
+        batch.setProductionPlanId("plan-a");
+        when(finishedGoodsBatchRepository.findByFactoryIdAndBatchNumber(FACTORY, "PB-41"))
+                .thenReturn(Optional.empty());
+        when(finishedGoodsBatchRepository.findByFactoryIdAndProductionPlanIdAndDeletedAtIsNull(FACTORY, "plan-a"))
+                .thenReturn(List.of(source));
+        when(productionBatchRepository.findByFactoryIdAndProductionPlanId(FACTORY, "plan-a"))
+                .thenReturn(List.of(batch));
+
+        FactoryRecallDTO.RecallView view = service.preview(FACTORY, BATCH_ID);
+
+        assertEquals(FactoryRecallDTO.MatchStatus.MATCHED, view.getTrace().status());
+        assertEquals(FactoryRecallDTO.MatchBasis.UNIQUE_PLAN, view.getTrace().finishedBatches().get(0).basis());
+        assertEquals(BigDecimal.ZERO, view.getTrace().remainingInventory());
+        assertNotNull(view.getOperationBlockedReason());
+    }
+
+    @Test
+    void tracePreviewKeepsAllConfirmedGoodsAndKeepsSharedPlanCandidatesUnquantified() {
+        batch.setProductionPlanId("plan-a");
+        source.setProductionPlanId("plan-a");
+        ProductionBatch sibling = new ProductionBatch();
+        sibling.setId(42L);
+        sibling.setProductTypeId(batch.getProductTypeId());
+        FinishedGoodsBatch demo = finished("demo", "DEMO-41", "箱");
+        FinishedGoodsBatch candidate = finished("unknown", "FG-PLAN-A", "盒");
+        FinishedGoodsBatch extra = finished("extra", "FG-PROVEN-41", "盒");
+        when(finishedGoodsBatchRepository.findByFactoryIdAndProductionPlanIdAndDeletedAtIsNull(FACTORY, "plan-a"))
+                .thenReturn(List.of(source, demo, candidate, extra));
+        when(productionBatchRepository.findByFactoryIdAndProductionPlanId(FACTORY, "plan-a"))
+                .thenReturn(List.of(batch, sibling));
+        BatchLineageEdge demoEdge = productionEdge(demo, BATCH_ID);
+        BatchLineageEdge extraEdge = productionEdge(extra, BATCH_ID);
+        when(lineage.findByFactoryIdAndSourceIdAndSourceType(FACTORY, "41", "PRODUCTION_BATCH"))
+                .thenReturn(List.of(demoEdge, extraEdge));
+        when(finishedGoodsBatchRepository.findByFactoryIdAndIdIn(eq(FACTORY), any()))
+                .thenReturn(List.of(demo, extra));
+        when(lineage.findByFactoryIdAndTargetIdIn(eq(FACTORY), any())).thenReturn(List.of(demoEdge, extraEdge));
+
+        FactoryRecallDTO.RecallView view = service.preview(FACTORY, BATCH_ID);
+
+        assertEquals(FactoryRecallDTO.MatchStatus.PARTIAL, view.getTrace().status());
+        assertNull(view.getTrace().remainingInventory());
+        assertEquals(List.of("DEMO-41", "FG-PLAN-A", "FG-PROVEN-41", "PB-41"),
+                view.getTrace().finishedBatches().stream().map(FactoryRecallDTO.FinishedBatchTrace::batchNumber).toList());
+        assertEquals(FactoryRecallDTO.MatchBasis.LINEAGE, view.getTrace().finishedBatches().get(0).basis());
+        assertEquals(FactoryRecallDTO.MatchBasis.CANDIDATE, view.getTrace().finishedBatches().get(1).basis());
+        assertNull(view.getTrace().finishedBatches().get(1).remainingInventory());
+        assertNotNull(view.getOperationBlockedReason());
+    }
+
+    @Test
+    void mismatchedShipmentUnitRemainsVisibleButBlocksWorkflow() {
+        SalesDeliveryItem item = delivery.getItems().get(0);
+        item.setUnit("箱");
+        item.setDeliveryRecord(delivery);
+        when(salesDeliveryItemRepository.findLegacyShippedLinesForRecall(eq(FACTORY), eq(source.getId()), any()))
+                .thenReturn(List.of(item));
+
+        FactoryRecallDTO.RecallView view = service.preview(FACTORY, BATCH_ID);
+
+        assertTrue(view.getShipments().isEmpty(), "the original write scope still requires equal native units");
+        FactoryRecallDTO.TraceShipment shipment = view.getTrace().finishedBatches().get(0).shipments().get(0);
+        assertEquals("箱", shipment.unit());
+        assertEquals(new BigDecimal("10"), shipment.quantity());
+        assertNotNull(view.getOperationBlockedReason());
+    }
+
+    private FinishedGoodsBatch finished(String id, String number, String unit) {
+        FinishedGoodsBatch fg = new FinishedGoodsBatch();
+        fg.setId(id);
+        fg.setFactoryId(FACTORY);
+        fg.setProductTypeId(batch.getProductTypeId());
+        fg.setProductionPlanId(batch.getProductionPlanId());
+        fg.setBatchNumber(number);
+        fg.setUnit(unit);
+        fg.setProducedQuantity(BigDecimal.TEN);
+        fg.setShippedQuantity(BigDecimal.ONE);
+        return fg;
+    }
+
+    private BatchLineageEdge productionEdge(FinishedGoodsBatch fg, Long producerId) {
+        BatchLineageEdge edge = new BatchLineageEdge();
+        edge.setFactoryId(FACTORY);
+        edge.setEdgeType("PRODUCTION_TO_FINISHED");
+        edge.setSourceType("PRODUCTION_BATCH");
+        edge.setSourceId(producerId.toString());
+        edge.setTargetType("FINISHED_BATCH");
+        edge.setTargetId(fg.getId());
+        return edge;
     }
 
     @Test
