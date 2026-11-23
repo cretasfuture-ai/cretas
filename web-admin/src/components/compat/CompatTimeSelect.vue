@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { i18n } from '@/i18n';
 import { elementSize } from './nuxtValues';
+const { t } = i18n.global;
 const props = withDefaults(defineProps<{
   modelValue?: string; start?: string; end?: string; step?: string; minTime?: string; maxTime?: string;
   clearable?: boolean; disabled?: boolean; placeholder?: string; size?: string;
@@ -32,6 +34,6 @@ function clear() { update(''); emit('clear'); }
     <USelect class="grow" :model-value="modelValue || undefined" :items="choices" :disabled="disabled" :placeholder="placeholder"
       :size="elementSize(size)" @update:model-value="update" />
     <UButton v-if="clearable && modelValue" type="button" :disabled="disabled" color="neutral" variant="ghost" size="xs"
-      aria-label="清除时间" icon="i-lucide-x" @click="clear" />
+      :aria-label="t('common.action.clearTime')" icon="i-lucide-x" @click="clear" />
   </div>
 </template>

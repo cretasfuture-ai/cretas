@@ -1,6 +1,8 @@
-import { defineComponent, h, type Component } from 'vue';
+import { defineComponent, h, nextTick, type Component } from 'vue';
 import { flushPromises, mount } from '@vue/test-utils';
 import { expect, it } from 'vitest';
+import { i18n } from '@/i18n';
+import { explicitLocale, setExplicitLocale } from '@/i18n/preferences';
 import * as compat from './index';
 
 const Icon = defineComponent(() => () => h('svg', { 'aria-label': '图标' }));
@@ -31,10 +33,46 @@ const globals = { stubs: {
   UAccordion: surface(options('default') + options('body'), ['items','modelValue','type'], ['update:modelValue']),
   UStepper: surface(options('indicator') + options('title') + options('description'), ['items','modelValue','orientation']),
   UDropdownMenu: surface('<div><slot/></div>' + options('item-label', 'items.flat()'), ['items','open','content'], ['update:open']),
-  USelectMenu: surface(options('item-label', 'items.flat()'), ['items','modelValue'], ['update:modelValue']),
+  USelectMenu: surface(options('item-label', 'items.flat()') + '<slot name="empty"/>', ['items','modelValue'], ['update:modelValue']),
 } };
 const mountCompat = (component: Component, options: Parameters<typeof mount>[1] = {}) =>
   mount(component, { global: globals, ...options });
+
+it('兼容组件在已挂载时随语言切换更新默认文案', async () => {
+  const previousLocale = explicitLocale.value;
+  setExplicitLocale('zh-CN');
+  try {
+    const wrapper = mount(defineComponent(() => () => h('main', [
+      h(compat.CompatBreadcrumb),
+      h(compat.CompatInput, { modelValue: 'text', clearable: true, showPassword: true }),
+      h(compat.CompatInput, { modelValue: 'text', type: 'textarea', clearable: true }),
+      h(compat.CompatInputNumber, { modelValue: 1, clearable: true }),
+      h(compat.CompatPageHeader),
+      h(compat.CompatSelect, { loading: true }),
+      h(compat.CompatTag, { closable: true }),
+      h(compat.CompatTimeSelect, { modelValue: '09:00' }),
+    ])), { global: { ...globals, plugins: [i18n] } });
+
+    const labels = () => wrapper.findAll('[aria-label]').map(node => node.attributes('aria-label'));
+    expect(labels()).toEqual(['面包屑', '显示密码', '清空', '清空', '清空', '关闭', '清除时间']);
+    expect(wrapper.get('header button').text()).toBe('返回');
+    expect(wrapper.getComponent(compat.CompatSelect).text()).toBe('加载中');
+    await wrapper.get('[aria-label="显示密码"]').trigger('click');
+    expect(wrapper.get('[aria-label="隐藏密码"]').exists()).toBe(true);
+
+    setExplicitLocale('it-IT');
+    await nextTick();
+    expect(labels()).toEqual([
+      'Percorso di navigazione', 'Nascondi password', 'Svuota', 'Svuota', 'Svuota', 'Chiudi', 'Cancella orario',
+    ]);
+    expect(wrapper.get('header button').text()).toBe('Indietro');
+    expect(wrapper.getComponent(compat.CompatSelect).text()).toBe('Caricamento');
+    await wrapper.get('[aria-label="Nascondi password"]').trigger('click');
+    expect(wrapper.get('[aria-label="Mostra password"]').exists()).toBe(true);
+  } finally {
+    setExplicitLocale(previousLocale);
+  }
+});
 
 it('输入框保留数值展示、图标、更新、清除及密码切换', async () => {
   const wrapper = mountCompat(compat.CompatInput, { props: { modelValue: '密文', showPassword: true, clearable: true, prefixIcon: Icon } });

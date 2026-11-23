@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { i18n } from '@/i18n';
+const { t } = i18n.global;
 const props = withDefaults(defineProps<{
   modelValue?: number | null; min?: number; max?: number; step?: number; precision?: number;
   controls?: boolean; controlsPosition?: 'right' | ''; stepStrictly?: boolean; disabled?: boolean; readonly?: boolean;
@@ -37,6 +39,6 @@ defineExpose({ focus, blur });
       :disabled="disabled" :readonly="readonly" disable-wheel-change @update:model-value="update" />
     <slot name="suffix" />
     <UButton v-if="clearable && modelValue != null && !disabled && !readonly" type="button" variant="ghost" color="neutral"
-      size="xs" aria-label="清空" icon="i-lucide-x" @click="update(undefined); focus()" />
+      size="xs" :aria-label="t('common.action.clear')" icon="i-lucide-x" @click="update(undefined); focus()" />
   </div>
 </template>

@@ -1,8 +1,10 @@
 <script setup lang="ts" generic="T extends string | number | boolean | (string | number | boolean)[] | null | undefined">
 import { computed, ref, useSlots, type VNode } from 'vue';
+import { i18n } from '@/i18n';
 import { slotNodes } from './vnode';
 import CompatOption from './CompatOption';
 import { CompatOptionGroup, CompatSlot } from './declarations';
+const { t } = i18n.global;
 
 type Value = string | number | boolean;
 type Model = Value | Value[] | null | undefined;
@@ -67,7 +69,7 @@ function clear() { update(props.multiple ? [] : undefined); emit('clear'); }
       :highlight-on-hover="defaultFirstOption" :ignore-filter="Boolean(filterMethod)"
       @create="create" @update:search-term="filterMethod?.($event)" @update:open="emit('visible-change', $event)" @update:model-value="update">
       <template v-if="loading || $slots.empty" #empty>
-        <slot v-if="loading" name="loading">{{ loadingText ?? '加载中' }}</slot>
+        <slot v-if="loading" name="loading">{{ loadingText ?? t('common.status.loading') }}</slot>
         <slot v-else name="empty" />
       </template>
       <template #item-label="{ item }">

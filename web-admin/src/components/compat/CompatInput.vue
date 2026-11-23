@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useAttrs, type Component, type StyleValue } from 'vue';
+import { i18n } from '@/i18n';
+const { t } = i18n.global;
 defineOptions({ inheritAttrs: false });
 const props = defineProps<{
   modelValue?: string | number | null; type?: string; clearable?: boolean; disabled?: boolean;
@@ -33,7 +35,7 @@ defineExpose({ focus, blur, select });
       class="w-full" :model-value="modelValue ?? ''" :size="size" :maxlength="Number(maxlength) || undefined"
       :disabled="disabled" :readonly="readonly" @update:model-value="update" @change="change" />
     <UButton v-if="type === 'textarea' && clearable && String(modelValue ?? '') && !readonly && !disabled" type="button"
-      size="xs" variant="ghost" color="neutral" aria-label="清空" class="self-end" icon="i-lucide-x" @click="clear" />
+      size="xs" variant="ghost" color="neutral" :aria-label="t('common.action.clear')" class="self-end" icon="i-lucide-x" @click="clear" />
     <div v-if="type !== 'textarea'" class="flex items-stretch">
       <slot name="prepend" />
       <UInput v-bind="{ ...attrs, class: undefined, style: undefined }" class="w-full" :size="size"
@@ -45,9 +47,9 @@ defineExpose({ focus, blur, select });
         <template v-if="suffixIcon || $slots.suffix || showPassword || clearable" #trailing>
           <slot name="suffix"><UIcon v-if="typeof suffixIcon === 'string'" :name="suffixIcon" /><component :is="suffixIcon" v-else-if="suffixIcon" /></slot>
           <UButton v-if="showPassword && !disabled" type="button" size="xs" variant="ghost" color="neutral"
-            :aria-label="revealed ? '隐藏密码' : '显示密码'" :icon="revealed ? 'i-lucide-eye-off' : 'i-lucide-eye'" @click="revealed = !revealed" />
+            :aria-label="revealed ? t('common.login.hidePassword') : t('common.login.showPassword')" :icon="revealed ? 'i-lucide-eye-off' : 'i-lucide-eye'" @click="revealed = !revealed" />
           <UButton v-if="clearable && String(modelValue ?? '') && !readonly && !disabled" type="button"
-            size="xs" variant="ghost" color="neutral" aria-label="清空" icon="i-lucide-x" @click="clear" />
+            size="xs" variant="ghost" color="neutral" :aria-label="t('common.action.clear')" icon="i-lucide-x" @click="clear" />
         </template>
       </UInput>
       <slot name="append" />
