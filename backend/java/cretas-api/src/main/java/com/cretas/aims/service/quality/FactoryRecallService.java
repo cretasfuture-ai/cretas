@@ -677,7 +677,8 @@ public class FactoryRecallService {
      */
     private boolean returnedQuantityProven(FinishedGoodsBatch returnedBatch, BigDecimal returnedQuantity,
                                            String factoryId) {
-        BigDecimal physical = physicalQuantity(returnedBatch);
+        // 抽样消耗也是这批退回货的已知去向: 证明「收到过多少」要加回来
+        BigDecimal physical = physicalQuantity(returnedBatch).add(sampledQuantity(returnedBatch));
         if (returnedQuantity.compareTo(physical) == 0
                 && FinishedGoodsBatch.Status.DEFECTIVE.equals(returnedBatch.getStatus())) return true;
         if (returnedQuantity.compareTo(physical) < 0) return false;
@@ -875,6 +876,10 @@ public class FactoryRecallService {
         return physicalQuantity(batch);
     }
 
+    BigDecimal followUpSampledQuantity(FinishedGoodsBatch batch) {
+        return sampledQuantity(batch);
+    }
+
     BigDecimal followUpScrappedQuantity(String factoryId, FinishedGoodsBatch batch) {
         return scrappedReturnQuantity(factoryId, batch.getId(), batch.getProducedQuantity());
     }
@@ -988,11 +993,11 @@ public class FactoryRecallService {
     }
 
     private BigDecimal physicalQuantity(FinishedGoodsBatch source) {
-        BigDecimal produced = source.getProducedQuantity() == null
-                ? BigDecimal.ZERO : source.getProducedQuantity();
-        BigDecimal shipped = source.getShippedQuantity() == null
-                ? BigDecimal.ZERO : source.getShippedQuantity();
-        return produced.subtract(shipped);
+        return source.physicalBalance();
+    }
+
+    private static BigDecimal sampledQuantity(FinishedGoodsBatch source) {
+        return source.getSampleConsumedQuantity() == null ? BigDecimal.ZERO : source.getSampleConsumedQuantity();
     }
 
     private boolean originalStockUnavailable(FinishedGoodsBatch source) {

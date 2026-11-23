@@ -90,5 +90,6 @@
   "common.nav.favoriteItem": "Favorite: {title}",
   "common.nav.removeFavorite": "Remove from favorites: {title}",
   "common.navigation.breadcrumb": "Breadcrumb",
-  "common.status.loading": "Loading"
+  "common.status.loading": "Loading",
+  "common.inventory.sampleConsumption": "Sample consumption"
 }

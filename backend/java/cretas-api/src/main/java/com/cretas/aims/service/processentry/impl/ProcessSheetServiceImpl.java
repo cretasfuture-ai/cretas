@@ -130,6 +130,10 @@ public class ProcessSheetServiceImpl implements ProcessSheetService {
     @Autowired(required = false)
     private WarehouseResolver warehouseResolver;
 
+    /** required=false 仅为手工构造的单测; 没注入 = 没有抽样消耗。 */
+    @Autowired(required = false)
+    private com.cretas.aims.repository.quality.QcSampleStockMovementRepository sampleMovementRepository;
+
     /**
      * Canonical unit and tenant alias contract. Optional only so focused unit tests can keep
      * constructing this service without a Spring context; built-in aliases still apply there.
@@ -3266,7 +3270,9 @@ public class ProcessSheetServiceImpl implements ProcessSheetService {
                     .map(c -> nz(c.getQuantity()))
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
 
-            BigDecimal remaining = produced.subtract(used);
+            BigDecimal remaining = produced.subtract(used).subtract(
+                    com.cretas.aims.service.quality.sample.QcSampleNet.ofMaterial(
+                            sampleMovementRepository, factoryId, wip.getId()));
             String status = remaining.signum() <= 0 ? "DEPLETED" : "ACTIVE";
             ProcessSheetRowRequest storedRequest = parsePayloadQuiet(row.getRowPayload());
             String storedOutputUnit = storedRequest == null
@@ -3565,7 +3571,9 @@ public class ProcessSheetServiceImpl implements ProcessSheetService {
                     .stream()
                     .map(c -> nz(c.getQuantity()))
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
-            BigDecimal remaining = produced.subtract(used);
+            BigDecimal remaining = produced.subtract(used).subtract(wip == null ? BigDecimal.ZERO
+                    : com.cretas.aims.service.quality.sample.QcSampleNet.ofMaterial(
+                            sampleMovementRepository, factoryId, wip.getId()));
             String status = wip == null && req.isFinished()
                     ? "COMPLETED"
                     : (remaining.signum() <= 0 ? "DEPLETED" : "ACTIVE");

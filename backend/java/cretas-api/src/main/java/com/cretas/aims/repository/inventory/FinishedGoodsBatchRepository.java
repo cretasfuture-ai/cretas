@@ -39,7 +39,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED " +
             "     OR (b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED " +
             "         AND b.status <> 'AVAILABLE')) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.createdAt DESC, b.id DESC")
     List<FinishedGoodsBatch> findDisposalEligibleByFactoryId(@Param("factoryId") String factoryId,
             @Param("statuses") Collection<String> statuses);
@@ -92,12 +92,12 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * ①c 成品作投料来源 — 该工厂全部 <b>可投料</b> 成品批次 (AVAILABLE 且可用量 &gt; 0), 供逐道录入 FG 投料下拉。
      *
      * <p>返回全 productType (调用方按产品族过滤); 按到期日 FEFO 排序 (先到期先用, 与销售出库一致)。
-     * 可用量 = producedQuantity − shippedQuantity − reservedQuantity。
+     * 可用量 = producedQuantity − shippedQuantity − sampleConsumedQuantity − reservedQuantity。
      */
     @Query("SELECT b FROM FinishedGoodsBatch b WHERE b.factoryId = :factoryId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findAvailableForFeedByFactory(@Param("factoryId") String factoryId);
 
@@ -105,7 +105,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
     @Query("SELECT b FROM FinishedGoodsBatch b WHERE b.factoryId = :factoryId " +
             "AND b.productTypeId = :productTypeId AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findAvailableBatches(
             @Param("factoryId") String factoryId,
@@ -120,7 +120,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.warehouseId = :warehouseId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findAvailableBatchesByWarehouse(
             @Param("factoryId") String factoryId,
@@ -139,7 +139,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED " +
             "AND b.ownerCustomerId = :customerId " +
             "AND b.sourceSalesOrderId = :salesOrderId " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findAvailableCustomerOwnedBatchesByWarehouse(
             @Param("factoryId") String factoryId,
@@ -152,7 +152,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
            "WHERE f.factoryId = :factoryId AND f.productTypeId = :productTypeId " +
            "AND f.status = 'AVAILABLE' AND f.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED " +
            "AND f.ownerCustomerId = :customerId AND f.sourceSalesOrderId = :salesOrderId " +
-           "AND (f.producedQuantity - f.shippedQuantity - f.reservedQuantity) > 0 " +
+           "AND (f.producedQuantity - f.shippedQuantity - f.sampleConsumedQuantity - f.reservedQuantity) > 0 " +
            "AND (w.code IS NULL OR w.code <> :excludedWarehouseCode) " +
            "ORDER BY f.expireDate ASC NULLS LAST, f.productionDate ASC, f.id ASC")
     List<FinishedGoodsBatch> findAvailableCustomerOwnedBatchesFefoAllWarehousesExcluding(
@@ -171,7 +171,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
            "WHERE f.factoryId = :factoryId AND f.productTypeId = :productTypeId " +
            "AND f.status = 'AVAILABLE' AND f.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED " +
            "AND f.ownerCustomerId = :customerId AND f.sourceSalesOrderId IS NULL " +
-           "AND (f.producedQuantity - f.shippedQuantity - f.reservedQuantity) > 0 " +
+           "AND (f.producedQuantity - f.shippedQuantity - f.sampleConsumedQuantity - f.reservedQuantity) > 0 " +
            "AND (w.code IS NULL OR w.code <> :excludedWarehouseCode) " +
            "ORDER BY f.expireDate ASC NULLS LAST, f.productionDate ASC, f.id ASC")
     List<FinishedGoodsBatch> findAvailableUnassignedCustomerOwnedBatchesAllWarehousesExcluding(
@@ -182,7 +182,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
 
     /**
      * R6 #6 (2026-06-22): 发货可出库批次 (FEFO) —— 过滤条件用<b>物理未发量</b>
-     * {@code (producedQuantity - shippedQuantity) > 0}, <b>不</b>减 reservedQuantity。
+     * {@code (producedQuantity - shippedQuantity - sampleConsumedQuantity) > 0}, <b>不</b>减 reservedQuantity。
      *
      * <p>区别于 {@link #findAvailableBatchesByWarehouse} (后者减 reserved, 用于"还能预占/可卖给新订单"语义):
      * 发货时本 SO 自己预留的批次即使 {@code available=0} (被预留耗尽) 也应能发出 —— 发货会把 reserved 转 shipped。
@@ -193,7 +193,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.warehouseId = :warehouseId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findShippableBatchesByWarehouse(
             @Param("factoryId") String factoryId,
@@ -207,7 +207,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED " +
             "AND b.ownerCustomerId = :customerId " +
             "AND b.sourceSalesOrderId = :salesOrderId " +
-            "AND (b.producedQuantity - b.shippedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findShippableCustomerOwnedBatchesByWarehouse(
             @Param("factoryId") String factoryId,
@@ -220,7 +220,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
            "WHERE f.factoryId = :factoryId AND f.productTypeId = :productTypeId " +
            "AND f.status = 'AVAILABLE' AND f.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED " +
            "AND f.ownerCustomerId = :customerId AND f.sourceSalesOrderId = :salesOrderId " +
-           "AND (f.producedQuantity - f.shippedQuantity) > 0 " +
+           "AND (f.producedQuantity - f.shippedQuantity - f.sampleConsumedQuantity) > 0 " +
            "AND (w.code IS NULL OR w.code <> :excludedWarehouseCode) " +
            "ORDER BY f.expireDate ASC NULLS LAST, f.productionDate ASC, f.id ASC")
     List<FinishedGoodsBatch> findShippableCustomerOwnedBatchesAllWarehousesExcluding(
@@ -237,7 +237,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
            "AND f.warehouseId = :warehouseId AND f.status = 'AVAILABLE' " +
            "AND f.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED " +
            "AND f.ownerCustomerId = :customerId AND f.sourceSalesOrderId IS NULL " +
-           "AND (f.producedQuantity - f.shippedQuantity) > 0 " +
+           "AND (f.producedQuantity - f.shippedQuantity - f.sampleConsumedQuantity) > 0 " +
            "ORDER BY f.expireDate ASC NULLS LAST, f.productionDate ASC, f.id ASC")
     List<FinishedGoodsBatch> findShippablePrestockedBatchesByWarehouse(
             @Param("factoryId") String factoryId,
@@ -252,7 +252,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
            "AND f.status = 'AVAILABLE' " +
            "AND f.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED " +
            "AND f.ownerCustomerId = :customerId AND f.sourceSalesOrderId IS NULL " +
-           "AND (f.producedQuantity - f.shippedQuantity) > 0 " +
+           "AND (f.producedQuantity - f.shippedQuantity - f.sampleConsumedQuantity) > 0 " +
            "AND (w.code IS NULL OR w.code <> :excludedWarehouseCode) " +
            "ORDER BY f.expireDate ASC NULLS LAST, f.productionDate ASC, f.id ASC")
     List<FinishedGoodsBatch> findShippablePrestockedBatchesAllWarehousesExcluding(
@@ -266,7 +266,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
     @Query("SELECT b FROM FinishedGoodsBatch b WHERE b.factoryId = :factoryId " +
             "AND b.productTypeId = :productTypeId AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.productionDate ASC NULLS LAST")
     List<FinishedGoodsBatch> findAvailableBatchesFifo(
             @Param("factoryId") String factoryId,
@@ -280,7 +280,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.warehouseId = :warehouseId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.productionDate ASC NULLS LAST")
     List<FinishedGoodsBatch> findAvailableBatchesFifoByWarehouse(
             @Param("factoryId") String factoryId,
@@ -298,7 +298,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * <p>排除 WH-RD: 试制批次 (is_trial) 不混入可售库存 (SP10 §RD-1, 与
      * {@link #sumSaleableQuantityByProductTypeAndUnitExcludeRd} 口径一致)。
      *
-     * <p>可用量 = producedQuantity − shippedQuantity − reservedQuantity (与单仓推荐口径一致)。
+     * <p>可用量 = producedQuantity − shippedQuantity − sampleConsumedQuantity − reservedQuantity (与单仓推荐口径一致)。
      * FEFO 排序 (先到期先出), 跨仓统一排序。
      */
     @Query("SELECT b FROM FinishedGoodsBatch b, com.cretas.aims.entity.factory.FactoryWarehouse w " +
@@ -307,7 +307,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.productTypeId = :productTypeId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findAvailableBatchesFefoAllWarehousesExcluding(
             @Param("factoryId") String factoryId,
@@ -321,7 +321,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * {@link #findAvailableBatchesFefoAllWarehousesExcluding} (推荐) 同仓范围, 保证
      * 「推荐能选 → 分配能过 → 发货能扣」三段一致, 不再出现推荐列出却扣减失败。
      *
-     * <p>过滤用<b>物理未发量</b> {@code (producedQuantity - shippedQuantity) > 0} (不减 reserved),
+     * <p>过滤用<b>物理未发量</b> {@code (producedQuantity - shippedQuantity - sampleConsumedQuantity) > 0} (不减 reserved),
      * 与 {@link #findShippableBatchesByWarehouse} 一致 (R6 #6: 让被本 SO 预留耗尽的批次也能发出)。
      */
     @Query("SELECT b FROM FinishedGoodsBatch b, com.cretas.aims.entity.factory.FactoryWarehouse w " +
@@ -330,7 +330,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.productTypeId = :productTypeId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findShippableBatchesAllWarehousesExcluding(
             @Param("factoryId") String factoryId,
@@ -349,18 +349,18 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.productTypeId = :productTypeId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0")
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
     List<String> findWarehouseCodesWithAvailableStock(
             @Param("factoryId") String factoryId,
             @Param("productTypeId") String productTypeId,
             @Param("excludeWarehouseCode") String excludeWarehouseCode);
 
     /** 汇总指定产品类型的可用成品库存总量（用于销售订单库存检查） */
-    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.reservedQuantity), 0) " +
+    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity), 0) " +
             "FROM FinishedGoodsBatch b WHERE b.factoryId = :factoryId " +
             "AND b.productTypeId = :productTypeId AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0")
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
     BigDecimal sumAvailableQuantityByProductType(
             @Param("factoryId") String factoryId,
             @Param("productTypeId") String productTypeId);
@@ -369,12 +369,12 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * P4 防御: 仅汇总指定单位的可用成品库存 (备货看板用; 防止 kg/盒 混单位加和).
      * 在 P4 换算完成后, 只有 unit='盒' 的行参与备货看板成品列计算.
      */
-    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.reservedQuantity), 0) " +
+    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity), 0) " +
             "FROM FinishedGoodsBatch b WHERE b.factoryId = :factoryId " +
             "AND b.productTypeId = :productTypeId AND b.status = 'AVAILABLE' " +
             "AND b.unit = :unit " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0")
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
     BigDecimal sumAvailableQuantityByProductTypeAndUnit(
             @Param("factoryId") String factoryId,
             @Param("productTypeId") String productTypeId,
@@ -384,13 +384,13 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * 按 warehouse 过滤的可用成品库存汇总。D1 双仓流转 (PR #309 A1=A, 2026-05-10 spec)。
      * 用途：销售订单库存检查 (WH-LOG)、调拨单库存检查 (source warehouse)。
      */
-    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.reservedQuantity), 0) " +
+    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity), 0) " +
             "FROM FinishedGoodsBatch b WHERE b.factoryId = :factoryId " +
             "AND b.productTypeId = :productTypeId " +
             "AND b.warehouseId = :warehouseId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0")
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
     BigDecimal sumAvailableQuantityByProductTypeAndWarehouse(
             @Param("factoryId") String factoryId,
             @Param("productTypeId") String productTypeId,
@@ -406,7 +406,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.productionPlanId = :planId " +
             "AND b.warehouseId = :warehouseId " +
             "AND b.status = 'AVAILABLE' " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.productTypeId ASC, b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findAvailableByPlanAndWarehouse(
             @Param("factoryId") String factoryId,
@@ -427,11 +427,11 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * @see com.cretas.aims.service.orchestration.InventoryMatchingService
      * @since 2026-05-10 PR #309 A5=C feature flag introduction
      */
-    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.reservedQuantity), 0) " +
+    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity), 0) " +
             "FROM FinishedGoodsBatch b WHERE b.productTypeId = :productTypeId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0")
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
     BigDecimal sumAvailableQuantityByProductTypeAllFactories(
             @Param("productTypeId") String productTypeId);
 
@@ -447,7 +447,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
     @Query("SELECT b FROM FinishedGoodsBatch b WHERE b.productTypeId = :productTypeId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findAvailableBatchesAllFactories(
             @Param("productTypeId") String productTypeId);
@@ -465,13 +465,13 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * @see com.cretas.aims.service.orchestration.InventoryMatchingService
      * @since 2026-05-11 PR #316 D5 (sales from WH-LOG)
      */
-    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.reservedQuantity), 0) " +
+    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity), 0) " +
             "FROM FinishedGoodsBatch b, com.cretas.aims.entity.factory.FactoryWarehouse w " +
             "WHERE b.warehouseId = w.id AND w.code = :warehouseCode " +
             "AND b.productTypeId = :productTypeId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0")
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
     BigDecimal sumAvailableQuantityByProductTypeAllFactoriesAndWarehouseCode(
             @Param("productTypeId") String productTypeId,
             @Param("warehouseCode") String warehouseCode);
@@ -503,7 +503,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.productTypeId = :productTypeId " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0 " +
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0 " +
             "ORDER BY b.expireDate ASC NULLS LAST, b.productionDate ASC")
     List<FinishedGoodsBatch> findAvailableBatchesAllFactoriesByWarehouseCode(
             @Param("productTypeId") String productTypeId,
@@ -592,7 +592,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * @param unit           库存单位，传 {@code "盒"}
      * @since T134 (2026-06-08, feat/restock-wh-log-split)
      */
-    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.reservedQuantity), 0) " +
+    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity), 0) " +
             "FROM FinishedGoodsBatch b, com.cretas.aims.entity.factory.FactoryWarehouse w " +
             "WHERE b.warehouseId = w.id AND w.factoryId = :factoryId AND w.code = :warehouseCode " +
             "AND b.factoryId = :factoryId " +
@@ -600,7 +600,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.unit = :unit " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0")
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
     BigDecimal sumShippableQuantityByProductTypeAndWarehouseCodeAndUnit(
             @Param("factoryId") String factoryId,
             @Param("productTypeId") String productTypeId,
@@ -622,7 +622,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
      * @param rdWarehouseCode 研发库 code（传 {@link com.cretas.aims.entity.factory.WarehouseCodes#WH_RD}），用于 JOIN 排除
      * @since SP10 §RD-1 (V20261023_01)
      */
-    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.reservedQuantity), 0) " +
+    @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity), 0) " +
             "FROM FinishedGoodsBatch b, com.cretas.aims.entity.factory.FactoryWarehouse w " +
             "WHERE b.warehouseId = w.id AND w.factoryId = :factoryId AND w.code <> :rdWarehouseCode " +
             "AND b.factoryId = :factoryId " +
@@ -630,7 +630,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             "AND b.unit = :unit " +
             "AND b.status = 'AVAILABLE' " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
-            "AND (b.producedQuantity - b.shippedQuantity - b.reservedQuantity) > 0")
+            "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
     BigDecimal sumSaleableQuantityByProductTypeAndUnitExcludeRd(
             @Param("factoryId") String factoryId,
             @Param("productTypeId") String productTypeId,
@@ -677,6 +677,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
                    fg.batch_number AS "batchNumber",
                    fg.produced_quantity AS "producedQuantity",
                    fg.shipped_quantity AS "shippedQuantity",
+                   fg.sample_consumed_quantity AS "sampleConsumedQuantity",
                    fg.reserved_quantity AS "reservedQuantity",
                    fg.unit AS "finishedUnit",
                    fg.packaging_unit AS "finishedPackagingUnit",

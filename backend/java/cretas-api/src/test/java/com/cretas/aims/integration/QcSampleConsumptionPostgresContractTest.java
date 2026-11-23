@@ -1,0 +1,844 @@
+package com.cretas.aims.integration;
+
+import com.cretas.aims.config.datasource.PrimaryDataSourceConfig;
+import com.cretas.aims.controller.QcSampleConsumptionController;
+import com.cretas.aims.dto.quality.QcSampleConsumptionDTO.Candidate;
+import com.cretas.aims.dto.quality.QcSampleConsumptionDTO.Portion;
+import com.cretas.aims.dto.quality.QcSampleConsumptionDTO.RegisterRequest;
+import com.cretas.aims.dto.quality.QcSampleConsumptionDTO.View;
+import com.cretas.aims.entity.DisposalRecord;
+import com.cretas.aims.entity.quality.QcReleaseRecord;
+import com.cretas.aims.entity.quality.QcSampleConsumption.Disposition;
+import com.cretas.aims.entity.quality.QcSampleConsumption.SampleType;
+import com.cretas.aims.entity.quality.QcSampleConsumption.Status;
+import com.cretas.aims.entity.quality.QcSampleConsumption.StockPortion;
+import com.cretas.aims.entity.quality.QcSampleConsumption.StockType;
+import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.exception.GlobalExceptionHandler;
+import com.cretas.aims.repository.UserModuleAccessRepository;
+import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
+import com.cretas.aims.repository.quality.QcSampleStockMovementRepository;
+import com.cretas.aims.security.AuthenticatedActor;
+import com.cretas.aims.security.AuthenticatedActorType;
+import com.cretas.aims.service.DisposalRecordService;
+import com.cretas.aims.service.PermissionService;
+import com.cretas.aims.service.finance.AccountingPeriodService;
+import com.cretas.aims.service.finance.DisposalCostAccountingService;
+import com.cretas.aims.service.voucher.VoucherService;
+import com.cretas.aims.service.processsecret.ProcessSecretAggregateExclusions;
+import com.cretas.aims.service.quality.release.QcReleaseService;
+import com.cretas.aims.service.quality.release.SemiQcHoldLots;
+import com.cretas.aims.service.quality.sample.QcSampleConsumptionService;
+import com.cretas.aims.service.unit.impl.UnitContractServiceImpl;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.zaxxer.hikari.HikariDataSource;
+import jakarta.persistence.EntityManagerFactory;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.hibernate.Session;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.postgresql.core.BaseConnection;
+import org.postgresql.core.TransactionState;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
+import org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.annotation.ComponentScan;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.MediaType;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.orm.jpa.EntityManagerHolder;
+import org.springframework.orm.jpa.support.OpenEntityManagerInViewInterceptor;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.web.servlet.HandlerInterceptor;
+
+import javax.sql.DataSource;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.when;
+
+/**
+ * 消耗性抽样扣库存: 真 PostgreSQL + 真 Hibernate + 真事务 + 生产的 {@link PrimaryDataSourceConfig}
+ * (Hikari autoCommit=false)。表结构由 Hibernate 建, 本次新增的列和两张表删掉后用真迁移文件重建。
+ *
+ * <p>没有替身的部分: 三本库存账、登记 / 流水、配置、锁、约束、报损审批、质检放行判退、单位契约。
+ * 替身只有与本题无关的边界: 工艺保密排除、岗位授权、凭证与会计期间 (另断言一张凭证都没落库)。
+ */
+@SpringBootTest(classes = QcSampleConsumptionPostgresContractTest.Runtime.class,
+        webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+        "spring.flyway.enabled=false", "spring.sql.init.mode=never",
+        "spring.jpa.hibernate.ddl-auto=create", "spring.jpa.show-sql=false",
+        "spring.datasource.hikari.data-source-properties.stringtype=unspecified",
+        "spring.datasource.hikari.maximum-pool-size=8"
+})
+@EnabledIfEnvironmentVariable(named = "CRETAS_WORKFLOW_PG_VERIFY", matches = "true")
+class QcSampleConsumptionPostgresContractTest {
+
+    private static final String FACTORY = "IT-QC-SAMPLE";
+    private static final String OTHER = "IT-QC-SAMPLE-OTHER";
+    private static final long OPERATOR = 9101L;
+    private static final long BATCH = 501L;
+    private static final long OTHER_BATCH = 502L;
+    private static final long STAGE = 11L;
+    private static final String SCHEMA = "qc_sample_" + UUID.randomUUID().toString().replace("-", "");
+    private static final ObjectMapper JSON = new ObjectMapper().registerModule(new JavaTimeModule());
+    /** 独立连接 (autocommit), 只用于准备数据和读回核对。 */
+    private static JdbcTemplate outside;
+    private static boolean schemaReady;
+
+    @Configuration(proxyBeanMethods = false)
+    @ImportAutoConfiguration(HibernateJpaAutoConfiguration.class)
+    @ComponentScan("com.cretas.aims.service.quality.sample")
+    @Import({PrimaryDataSourceConfig.class, QcSampleConsumptionController.class, GlobalExceptionHandler.class,
+            UnitContractServiceImpl.class, DisposalRecordService.class, DisposalCostAccountingService.class,
+            QcReleaseService.class, SemiQcHoldLots.class})
+    static class Runtime {
+    }
+
+    @DynamicPropertySource
+    static void database(DynamicPropertyRegistry registry) {
+        String url = DisposablePostgresTargetGuard.requireSafeUrl(System.getenv("CRETAS_WORKFLOW_PG_URL"))
+                + "?currentSchema=" + SCHEMA;
+        String user = System.getenv("CRETAS_WORKFLOW_PG_USER");
+        String password = System.getenv().getOrDefault("CRETAS_WORKFLOW_PG_PASSWORD", "");
+        outside = new JdbcTemplate(new DriverManagerDataSource(url, user, password));
+        outside.execute("CREATE SCHEMA " + SCHEMA);
+        registry.add("spring.datasource.url", () -> url);
+        registry.add("spring.datasource.username", () -> user);
+        registry.add("spring.datasource.password", () -> password);
+        registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
+        registry.add("spring.jpa.properties.hibernate.dialect", () -> "org.hibernate.dialect.PostgreSQLDialect");
+    }
+
+    @AfterAll
+    static void dropSchema() {
+        outside.execute("DROP SCHEMA " + SCHEMA + " CASCADE");
+    }
+
+    @Autowired private DataSource dataSource;
+    @Autowired private EntityManagerFactory entityManagerFactory;
+    @Autowired private UserModuleAccessRepository moduleAccess;
+    @Autowired private QcSampleConsumptionService service;
+    @Autowired private QcSampleConsumptionController controller;
+    @Autowired private GlobalExceptionHandler exceptionHandler;
+    @Autowired private DisposalRecordService disposals;
+    @Autowired private QcReleaseService releases;
+    @Autowired private FinishedGoodsBatchRepository finishedGoods;
+    @Autowired private QcSampleStockMovementRepository movements;
+    @MockBean private ProcessSecretAggregateExclusions aggregateExclusions;
+    @MockBean private PermissionService permissionService;
+    @MockBean private VoucherService voucherService;
+    @MockBean private AccountingPeriodService accountingPeriodService;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        if (!schemaReady) {
+            outside.execute("DO $$ DECLARE r record; BEGIN "
+                    + "FOR r IN SELECT conrelid::regclass AS t, conname FROM pg_constraint "
+                    + "WHERE contype = 'f' AND connamespace = '" + SCHEMA + "'::regnamespace LOOP "
+                    + "EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', r.t, r.conname); END LOOP; END $$");
+            outside.execute("DROP TABLE qc_sample_stock_movements, qc_sample_consumptions; "
+                    + "ALTER TABLE finished_goods_batches DROP COLUMN sample_consumed_quantity");
+            String migration = new ClassPathResource("db/flyway/V20261123_01__qc_sample_consumption.sql")
+                    .getContentAsString(StandardCharsets.UTF_8);
+            outside.execute(migration);
+            outside.execute(migration);   // 可重放
+            schemaReady = true;
+        }
+        outside.execute("TRUNCATE qc_sample_stock_movements, qc_sample_consumptions, finished_goods_batches, "
+                + "material_batches, semi_finished_inventory, semi_finished_inventory_transactions, semi_qc_hold_lots, "
+                + "qc_release_records, processing_stage_records, production_batches, material_consumptions, "
+                + "factory_settings, disposal_records, material_batch_adjustments, finished_goods_adjustment_log, "
+                + "batch_lineage_edges, production_reports, user_module_access RESTART IDENTITY");
+        when(aggregateExclusions.forCurrentCaller(anyString(), anyString()))
+                .thenReturn(ProcessSecretAggregateExclusions.Scope.EMPTY);
+        when(permissionService.roleHasConfiguredPermission(any(), any(), any())).thenReturn(true);
+        productionBatch(BATCH, FACTORY, "PLAN-1");
+        productionBatch(OTHER_BATCH, OTHER, "PLAN-2");
+        stage(STAGE, FACTORY, BATCH, "WEIGHT_CHECK");
+        stage(12L, FACTORY, BATCH, "METAL_DETECTION");
+        stage(21L, OTHER, OTHER_BATCH, "WEIGHT_CHECK");
+        consuming(FACTORY, "WEIGHT_CHECK");
+    }
+
+    // ------------------------------------------------------------------ 默认不扣
+
+    @Test
+    void offByDefaultChangesNothingAndLeavesResponsesAsBefore() throws Exception {
+        goods("FG-1", FACTORY, "10", "kg");
+        outside.update("DELETE FROM factory_settings");
+        String before = JSON.writeValueAsString(finishedGoods.findById("FG-1").orElseThrow());
+
+        assertThat(service.consumingTypes(FACTORY)).isEmpty();
+        assertRejected("QC_SAMPLE_NOT_CONSUMING", () -> register("r-off", StockType.FINISHED_GOODS, "FG-1", "2", "kg"));
+        outside.update("INSERT INTO factory_settings (factory_id, production_settings, working_hours, created_at, updated_at) "
+                + "VALUES (?, '{\"qcSampleConsumptionByType\":{\"WEIGHT_CHECK\":false}}', 8, now(), now())", FACTORY);
+        assertRejected("QC_SAMPLE_NOT_CONSUMING", () -> register("r-off2", StockType.FINISHED_GOODS, "FG-1", "2", "kg"));
+
+        assertThat(count("qc_sample_consumptions")).isZero();
+        assertThat(count("qc_sample_stock_movements")).isZero();
+        assertThat(JSON.writeValueAsString(finishedGoods.findById("FG-1").orElseThrow())).isEqualTo(before)
+                .doesNotContain("sampleConsumed");
+        // 阳性对照: 同一条登记在打开配置后能成功, 上面的「没发生」才有意义
+        consuming(FACTORY, "WEIGHT_CHECK");
+        register("r-on", StockType.FINISHED_GOODS, "FG-1", "2", "kg");
+        assertThat(count("qc_sample_consumptions")).isEqualTo(1);
+    }
+
+    @Test
+    void anotherFactorysPolicyDoesNotLeak() {
+        goods("FG-O", OTHER, "10", "kg");
+        edge(OTHER, OTHER_BATCH, "FG-O");
+        assertThat(service.consumingTypes(OTHER)).isEmpty();
+        assertRejected("QC_SAMPLE_NOT_CONSUMING", () -> service.register(OTHER, request("o-1", SampleType.WEIGHT_CHECK, "21",
+                StockType.FINISHED_GOODS, "FG-O", null, null, "1", "kg", null), OPERATOR));
+        assertRejected("QC_SAMPLE_NOT_CONSUMING", () -> service.register(FACTORY, request("o-2", SampleType.METAL_DETECTION,
+                "12", StockType.FINISHED_GOODS, "FG-O", null, null, "1", "kg", null), OPERATOR));
+    }
+
+    // ------------------------------------------------------------------ 三本账: 扣减 + 冲销
+
+    @Test
+    void materialStockIsDeductedOnceAndGivenBackWithoutLedgerLossOrVoucher() {
+        material("RAW-1", FACTORY, "RAW", "10", "kg", "AVAILABLE");
+        consumption(FACTORY, BATCH, "RAW-1", "3");
+        outside.update("UPDATE material_batches SET used_quantity = 3 WHERE id = 'RAW-1'");
+
+        View c = register("m-1", StockType.MATERIAL_BATCH, "RAW-1", "250", "g");
+        assertThat(decimal("SELECT used_quantity FROM material_batches WHERE id='RAW-1'")).isEqualByComparingTo("3");
+        View deducted = service.confirm(FACTORY, c.id(), Disposition.DESTROYED, OPERATOR);
+
+        assertThat(deducted.status()).isEqualTo(Status.DEDUCTED);
+        assertThat(decimal("SELECT used_quantity FROM material_batches WHERE id='RAW-1'")).isEqualByComparingTo("3.25");
+        assertThat(service.confirm(FACTORY, c.id(), Disposition.DESTROYED, OPERATOR).status()).isEqualTo(Status.DEDUCTED);
+        assertThat(movementRows()).containsExactly("QC_SAMPLE_CONSUMPTION|-0.25|7|6.75|null");
+        assertThat(count("material_batch_adjustments")).isZero();
+
+        assertThat(service.reverse(FACTORY, c.id(), "样品退回", OPERATOR).status()).isEqualTo(Status.REVERSED);
+        service.reverse(FACTORY, c.id(), "样品退回", OPERATOR);
+        assertThat(decimal("SELECT used_quantity FROM material_batches WHERE id='RAW-1'")).isEqualByComparingTo("3");
+        assertThat(movementRows()).containsExactly("QC_SAMPLE_CONSUMPTION|-0.25|7|6.75|null",
+                "QC_SAMPLE_CONSUMPTION_REVERSAL|0.25|6.75|7|" + id("QC_SAMPLE_CONSUMPTION"));
+        assertThat(movements.netConsumed(FACTORY, StockType.MATERIAL_BATCH, "RAW-1")).isEqualByComparingTo("0");
+        assertThat(count("vouchers")).isZero();
+        // 冲销之后可以重新登记 (填错数量的更正路径)
+        assertThat(register("m-2", StockType.MATERIAL_BATCH, "RAW-1", "1", "kg").status()).isEqualTo(Status.REGISTERED);
+    }
+
+    @Test
+    void sampleFromPendingLotLeavesReleasedStockAloneWhenTheRestIsRejected() {
+        long row = semi("SEMI-1", "10", "5");
+        long lot = holdLot(row, "5");
+
+        View c = service.register(FACTORY, request("s-1", SampleType.WEIGHT_CHECK, String.valueOf(STAGE),
+                StockType.SEMI_FINISHED, String.valueOf(row), StockPortion.PENDING_LOT, lot, "2", "kg",
+                Disposition.SENT_OUT), OPERATOR);
+
+        assertThat(c.status()).isEqualTo(Status.DEDUCTED);
+        assertThat(semiState(row)).isEqualTo("10.00|0.00|-2.00|8.00|PENDING|3.00");
+        assertThat(decimal("SELECT quantity_open FROM semi_qc_hold_lots WHERE id=" + lot)).isEqualByComparingTo("3");
+
+        QcReleaseRecord rejected = releases.decide(FACTORY, new QcReleaseService.DecisionCommand(
+                QcReleaseRecord.TargetType.SEMI_FINISHED, String.valueOf(row), "REJECTED", "超标"), OPERATOR, "质检");
+        // 待检 5 取走 2, 判退只能转出剩下的 3; 已放行的 5 一点不少
+        assertThat(rejected.getQuantity()).isEqualByComparingTo("3");
+        assertThat(semiState(row)).isEqualTo("10.00|3.00|-2.00|5.00|null|null");
+        assertThat(outside.queryForList("SELECT source_type || '|' || trim_scale(quantity) FROM "
+                + "semi_finished_inventory_transactions ORDER BY id", String.class))
+                .containsExactly("QC_SAMPLE_CONSUMPTION|-2", "QC_REJECT|-3");
+
+        // 退样: 回到待检, 不因为退样变成可领
+        service.reverse(FACTORY, c.id(), "样品退回", OPERATOR);
+        assertThat(semiState(row)).isEqualTo("10.00|3.00|0.00|7.00|PENDING|2.00");
+        assertThat(decimal("SELECT quantity_open FROM semi_qc_hold_lots WHERE id=" + lot)).isEqualByComparingTo("2");
+        assertThat(count("vouchers")).isZero();
+    }
+
+    @Test
+    void releasedSemiStockIsDeductedAndGivenBack() {
+        long row = semi("SEMI-2", "10", null);
+        View c = service.register(FACTORY, request("s-2", SampleType.WEIGHT_CHECK, String.valueOf(STAGE),
+                StockType.SEMI_FINISHED, String.valueOf(row), StockPortion.RELEASED, null, "10", "kg",
+                Disposition.DESTROYED), OPERATOR);
+        assertThat(semiState(row)).isEqualTo("10.00|0.00|-10.00|0.00|null|null");
+        assertThat(text("SELECT status FROM semi_finished_inventory WHERE id=" + row)).isEqualTo("DEPLETED");
+        service.reverse(FACTORY, c.id(), "样品退回", OPERATOR);
+        assertThat(semiState(row)).isEqualTo("10.00|0.00|0.00|10.00|null|null");
+        assertThat(text("SELECT status FROM semi_finished_inventory WHERE id=" + row)).isEqualTo("AVAILABLE");
+    }
+
+    @Test
+    void finishedGoodsKeepProducedQuantityAndEveryAvailabilityQuerySeesTheNet() {
+        goods("FG-1", FACTORY, "10", "kg");
+        View c = deductGoods("f-1", "FG-1", "2");
+
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|2.0000|AVAILABLE");
+        assertThat(finishedGoods.findById("FG-1").orElseThrow().getAvailableQuantity()).isEqualByComparingTo("8");
+        assertThat(finishedGoods.findAvailableBatches(FACTORY, "P1")).hasSize(1);
+        outside.update("UPDATE finished_goods_batches SET shipped_quantity = 8 WHERE id='FG-1'");
+        assertThat(finishedGoods.findAvailableBatches(FACTORY, "P1")).isEmpty();
+        assertThat(finishedGoods.findDisposalEligibleByFactoryId(FACTORY, List.of("AVAILABLE"))).isEmpty();
+        outside.update("UPDATE finished_goods_batches SET shipped_quantity = 0 WHERE id='FG-1'");
+
+        service.reverse(FACTORY, c.id(), "样品退回", OPERATOR);
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|0.0000|AVAILABLE");
+        assertThat(count("finished_goods_adjustment_log")).isZero();
+        assertThat(count("vouchers")).isZero();
+    }
+
+    @Test
+    void materialBalanceListsTheNetPerProductionBatch() {
+        goods("FG-1", FACTORY, "10", "kg");
+        View c = deductGoods("f-1", "FG-1", "2");
+        assertThat(movements.netByProductionBatch(FACTORY, List.of(BATCH))).singleElement().satisfies(net -> {
+            assertThat(net.getQuantity()).isEqualByComparingTo("2");
+            assertThat(net.getUnit()).isEqualTo("kg");
+            assertThat(net.getStockType()).isEqualTo(StockType.FINISHED_GOODS);
+        });
+        assertThat(movements.netByProductionBatch(OTHER, List.of(BATCH))).isEmpty();
+        service.reverse(FACTORY, c.id(), "样品退回", OPERATOR);
+        assertThat(movements.netByProductionBatch(FACTORY, List.of(BATCH))).isEmpty();
+    }
+
+    // ------------------------------------------------------------------ 并发与约束
+
+    @Test
+    void concurrentSubmitsOfTheSameSampleDeductOnce() throws Exception {
+        goods("FG-1", FACTORY, "10", "kg");
+        List<Object> results = together(
+                () -> deductGoods("same", "FG-1", "2"), () -> deductGoods("same", "FG-1", "2"));
+        assertThat(results).allSatisfy(r -> assertThat(r).isInstanceOfSatisfying(View.class,
+                v -> assertThat(v.status()).isEqualTo(Status.DEDUCTED)));
+        assertThat(count("qc_sample_consumptions")).isEqualTo(1);
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|2.0000|AVAILABLE");
+
+        View registered = register("again", StockType.FINISHED_GOODS, "FG-1", "3", "kg", 12L, SampleType.METAL_DETECTION);
+        results = together(() -> service.confirm(FACTORY, registered.id(), Disposition.DESTROYED, OPERATOR),
+                () -> service.confirm(FACTORY, registered.id(), Disposition.DESTROYED, OPERATOR));
+        assertThat(results).allSatisfy(r -> assertThat(r).isInstanceOf(View.class));
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|5.0000|AVAILABLE");
+        assertThat(count("qc_sample_stock_movements")).isEqualTo(2);
+    }
+
+    @Test
+    void concurrentSamplesOfOneBatchNeverTakeMoreThanItHolds() throws Exception {
+        material("RAW-1", FACTORY, "RAW", "10", "kg", "AVAILABLE");
+        consumption(FACTORY, BATCH, "RAW-1", "1");
+        consuming(FACTORY, "WEIGHT_CHECK", "METAL_DETECTION");
+        View a = register("c-1", StockType.MATERIAL_BATCH, "RAW-1", "6", "kg");
+        View b = register("c-2", StockType.MATERIAL_BATCH, "RAW-1", "6", "kg", 12L, SampleType.METAL_DETECTION);
+        List<Object> results = together(() -> service.confirm(FACTORY, a.id(), Disposition.DESTROYED, OPERATOR),
+                () -> service.confirm(FACTORY, b.id(), Disposition.DESTROYED, OPERATOR));
+        assertThat(results.stream().filter(View.class::isInstance)).hasSize(1);
+        assertThat(results.stream().filter(BusinessException.class::isInstance)).singleElement()
+                .satisfies(e -> assertThat(((BusinessException) e).getErrorCode()).isEqualTo("QC_SAMPLE_STOCK_INSUFFICIENT"));
+        assertThat(decimal("SELECT used_quantity FROM material_batches WHERE id='RAW-1'")).isEqualByComparingTo("6");
+    }
+
+    @Test
+    void databaseRefusesASecondDeductionASecondReversalAndASecondActiveRegistration() {
+        goods("FG-1", FACTORY, "10", "kg");
+        View c = deductGoods("u-1", "FG-1", "2");
+        String columns = "factory_id, consumption_id, movement_type, stock_type, stock_id, quantity, unit, "
+                + "balance_before, balance_after, reversal_of_id, operator_id, occurred_at";
+        String copy = "INSERT INTO qc_sample_stock_movements (" + columns + ") SELECT " + columns
+                + " FROM qc_sample_stock_movements WHERE consumption_id = " + c.id() + " AND movement_type = ";
+        assertThatThrownBy(() -> outside.update(copy + "'QC_SAMPLE_CONSUMPTION'"))
+                .isInstanceOf(DataIntegrityViolationException.class).hasMessageContaining("ux_qc_sample_movement");
+        String record = "factory_id, sample_type, source_record_id, stock_type, stock_id, stock_batch_number, quantity, "
+                + "unit, stock_quantity, stock_unit, consumes_stock, status, disposition, registered_by, registered_at";
+        String again = "INSERT INTO qc_sample_consumptions (request_id, " + record + ") SELECT 'other', " + record
+                + " FROM qc_sample_consumptions WHERE id = " + c.id();
+        assertThatThrownBy(() -> outside.update(again))
+                .isInstanceOf(DataIntegrityViolationException.class).hasMessageContaining("ux_qc_sample_active");
+        // 软删不放出扣减键
+        outside.update("UPDATE qc_sample_consumptions SET deleted_at = now()");
+        assertThatThrownBy(() -> outside.update(again))
+                .isInstanceOf(DataIntegrityViolationException.class).hasMessageContaining("ux_qc_sample_active");
+        outside.update("UPDATE qc_sample_consumptions SET deleted_at = NULL");
+        service.reverse(FACTORY, c.id(), "样品退回", OPERATOR);
+        assertThatThrownBy(() -> outside.update(copy + "'QC_SAMPLE_CONSUMPTION_REVERSAL'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        // 余额对不上的流水库里就进不去
+        assertThatThrownBy(() -> outside.update("UPDATE qc_sample_stock_movements SET balance_after = balance_after + 1"))
+                .isInstanceOf(DataIntegrityViolationException.class).hasMessageContaining("ck_qc_sample_move_balance");
+    }
+
+    // ------------------------------------------------------------------ 拒绝
+
+    @Test
+    void refusesWhatItCannotProve() {
+        goods("FG-1", FACTORY, "10", "kg");
+        goods("FG-OTHER", OTHER, "10", "kg");
+        edge(FACTORY, BATCH, "FG-OTHER");   // 血缘脏数据指到别厂的批次
+        goods("FG-FAR", FACTORY, "10", "kg", "PLAN-9");
+        goods("FG-BOX", FACTORY, "10", "盒");
+
+        assertRejected("QC_SAMPLE_STOCK_INSUFFICIENT", () -> register("x1", StockType.FINISHED_GOODS, "FG-1", "10.0001", "kg"));
+        assertRejected("QC_SAMPLE_UNIT_UNCONVERTIBLE", () -> register("x2", StockType.FINISHED_GOODS, "FG-BOX", "1", "kg"));
+        assertRejected("QC_SAMPLE_UNIT_UNCONVERTIBLE", () -> register("x3", StockType.FINISHED_GOODS, "FG-1", "0.05", "g"));
+        assertRejected("QC_SAMPLE_STOCK_NOT_FOUND", () -> register("x4", StockType.FINISHED_GOODS, "NOPE", "1", "kg"));
+        assertRejected("QC_SAMPLE_STOCK_NOT_FOUND", () -> register("x5", StockType.FINISHED_GOODS, "FG-OTHER", "1", "kg"));
+        assertRejected("QC_SAMPLE_SOURCE_UNRELATED", () -> register("x6", StockType.FINISHED_GOODS, "FG-FAR", "1", "kg"));
+        assertRejected("QC_SAMPLE_SOURCE_NOT_FOUND", () -> register("x7", StockType.FINISHED_GOODS, "FG-1", "1", "kg",
+                21L, SampleType.WEIGHT_CHECK));   // 别厂的检验记录
+        long row = semi("SEMI-1", "10", "5");
+        assertRejected("QC_SAMPLE_PORTION_REQUIRED",
+                () -> register("x8", StockType.SEMI_FINISHED, String.valueOf(row), "1", "kg"));
+        outside.update("UPDATE finished_goods_batches SET status='DEFECTIVE' WHERE id='FG-1'");
+        assertRejected("QC_SAMPLE_STOCK_STATUS", () -> register("x9", StockType.FINISHED_GOODS, "FG-1", "1", "kg"));
+
+        assertThat(count("qc_sample_consumptions")).isZero();
+        assertThat(decimal("SELECT sum(sample_consumed_quantity) FROM finished_goods_batches")).isEqualByComparingTo("0");
+        assertRejected("QC_SAMPLE_NOT_FOUND", () -> service.confirm(OTHER, 1L, Disposition.DESTROYED, OPERATOR));
+    }
+
+    @Test
+    void anotherFactoryCannotConfirmOrReverse() {
+        goods("FG-1", FACTORY, "10", "kg");
+        View c = deductGoods("f-1", "FG-1", "2");
+        assertRejected("QC_SAMPLE_NOT_FOUND", () -> service.reverse(OTHER, c.id(), "x", OPERATOR));
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|2.0000|AVAILABLE");
+        assertThat(movements.netConsumed(OTHER, StockType.FINISHED_GOODS, "FG-1")).isEqualByComparingTo("0");
+    }
+
+    @Test
+    void unsettledWipDrawsAreNotSampledTwice() {
+        // 在制批次: 下道领了 8 (只有消耗记录, 没进已用量), 账面还是 10
+        material("WIP-1", FACTORY, "PRODUCTION_BATCH", "10", "kg", "AVAILABLE");
+        consumption(FACTORY, 777L, "WIP-1", "8");
+        assertRejected("QC_SAMPLE_STOCK_INSUFFICIENT", () -> register("w-1", StockType.MATERIAL_BATCH, "WIP-1", "3", "kg"));
+        View c = register("w-2", StockType.MATERIAL_BATCH, "WIP-1", "2", "kg");
+        service.confirm(FACTORY, c.id(), Disposition.DESTROYED, OPERATOR);
+        consuming(FACTORY, "WEIGHT_CHECK", "METAL_DETECTION");
+        assertRejected("QC_SAMPLE_STOCK_INSUFFICIENT", () -> register("w-3", StockType.MATERIAL_BATCH, "WIP-1", "1", "kg",
+                12L, SampleType.METAL_DETECTION));
+    }
+
+    @Test
+    void retainedSamplesAlreadyExcludedByTheReportAreNotDeductedAgain() {
+        goods("FG-1", FACTORY, "10", "kg");
+        outside.update("INSERT INTO production_reports (id, factory_id, batch_id, report_type, report_date, worker_id, "
+                + "sample_retain_quantity, created_at, updated_at) VALUES (1, ?, ?, 'YIELD', current_date, 1, 2, now(), now())",
+                FACTORY, BATCH);
+        View c = register("k-1", StockType.FINISHED_GOODS, "FG-1", "1", "kg");
+        assertRejected("QC_SAMPLE_ALREADY_RETAINED_IN_REPORT",
+                () -> service.confirm(FACTORY, c.id(), Disposition.RETAINED_OUT, OPERATOR));
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|0.0000|AVAILABLE");
+        assertThat(service.confirm(FACTORY, c.id(), Disposition.DESTROYED, OPERATOR).status()).isEqualTo(Status.DEDUCTED);
+    }
+
+    // ------------------------------------------------------------------ 配置快照
+
+    @Test
+    void changingThePolicyDoesNotTouchWhatIsAlreadyRegistered() {
+        goods("FG-1", FACTORY, "10", "kg");
+        View c = register("p-1", StockType.FINISHED_GOODS, "FG-1", "2", "kg");
+        consuming(FACTORY);   // 改成不消耗
+        assertRejected("QC_SAMPLE_NOT_CONSUMING", () -> register("p-2", StockType.FINISHED_GOODS, "FG-1", "1", "kg"));
+        assertThat(service.confirm(FACTORY, c.id(), Disposition.DESTROYED, OPERATOR).status()).isEqualTo(Status.DEDUCTED);
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|2.0000|AVAILABLE");
+        // 登记时快照是「不消耗」的, 之后打开配置也不扣
+        goods("FG-2", FACTORY, "10", "kg");
+        consuming(FACTORY, "WEIGHT_CHECK");
+        View frozen = register("p-3", StockType.FINISHED_GOODS, "FG-2", "2", "kg");
+        outside.update("UPDATE qc_sample_consumptions SET consumes_stock = false WHERE id = ?", frozen.id());
+        assertRejected("QC_SAMPLE_STATE", () -> service.confirm(FACTORY, frozen.id(), Disposition.DESTROYED, OPERATOR));
+        assertThat(goodsState("FG-2")).isEqualTo("10.0000|0.0000|0.0000|AVAILABLE");
+    }
+
+    // ------------------------------------------------------------------ 不双扣: 报损
+
+    @Test
+    void wholeBatchScrapAfterSamplingIsReturnedForChangeAndNeverExceedsThePhysicalStock() {
+        goods("FG-1", FACTORY, "10", "kg");
+        Long disposal = disposal("FG-1", null, "10");
+        deductGoods("d-1", "FG-1", "2");
+
+        BusinessException returned = catchThrowableOfType(
+                () -> disposals.approveDisposal(FACTORY, disposal, 7, "财务", "finance_manager"), BusinessException.class);
+        assertThat(returned.getErrorCode()).isEqualTo("DISPOSAL_RETURNED_FOR_CHANGE");
+        assertThat(returned.getMessage()).contains("剩余实物 8kg").contains("已抽样消耗 2kg");
+        assertThat(text("SELECT approval_status FROM disposal_records WHERE id=" + disposal)).isEqualTo("RETURNED");
+        assertThat(text("SELECT reject_reason FROM disposal_records WHERE id=" + disposal)).contains("剩余实物 8kg");
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|2.0000|AVAILABLE");   // ⛔ 没有自动按剩余扣
+        assertThat(count("finished_goods_adjustment_log")).isZero();
+        assertThatThrownBy(() -> disposals.approveDisposal(FACTORY, disposal, 7, "财务", "finance_manager"))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("RETURNED");
+
+        DisposalRecord change = new DisposalRecord();
+        change.setDisposalQuantity(new BigDecimal("9"));
+        assertThatThrownBy(() -> disposals.updateDisposalRecord(FACTORY, disposal, change)).isInstanceOf(BusinessException.class);
+        assertThat(text("SELECT approval_status FROM disposal_records WHERE id=" + disposal)).isEqualTo("RETURNED");
+        change.setDisposalQuantity(new BigDecimal("8"));
+        assertThat(disposals.updateDisposalRecord(FACTORY, disposal, change).getStatus()).isEqualTo("PENDING");
+        disposals.approveDisposal(FACTORY, disposal, 7, "财务", "finance_manager");
+
+        // 抽样 2 + 报损 8 = 产出 10, 一点不多
+        assertThat(goodsState("FG-1")).isEqualTo("2.0000|0.0000|2.0000|DEPLETED");
+        assertThat(finishedGoods.findById("FG-1").orElseThrow().physicalBalance()).isEqualByComparingTo("0");
+    }
+
+    @Test
+    void scrapOfAnUnsampledBatchKeepsItsOldRefusal() {
+        goods("FG-1", FACTORY, "10", "kg");
+        Long disposal = disposal("FG-1", null, "10");
+        outside.update("UPDATE finished_goods_batches SET shipped_quantity = 2 WHERE id='FG-1'");
+        BusinessException refused = catchThrowableOfType(
+                () -> disposals.approveDisposal(FACTORY, disposal, 7, "财务", "finance_manager"), BusinessException.class);
+        assertThat(refused.getErrorCode()).isNull();
+        assertThat(refused.getMessage()).isEqualTo("报损数量 10.00 超过成品批次可用库存 8.0000, 无法报损");
+        assertThat(text("SELECT approval_status FROM disposal_records WHERE id=" + disposal)).isEqualTo("PENDING");
+    }
+
+    @Test
+    void materialScrapAfterSamplingIsReturnedToo() {
+        material("RAW-1", FACTORY, "RAW", "10", "kg", "AVAILABLE");
+        consumption(FACTORY, BATCH, "RAW-1", "1");
+        Long disposal = disposal(null, "RAW-1", "10");
+        View c = register("m-1", StockType.MATERIAL_BATCH, "RAW-1", "2", "kg");
+        service.confirm(FACTORY, c.id(), Disposition.DESTROYED, OPERATOR);
+        assertThatThrownBy(() -> disposals.approveDisposal(FACTORY, disposal, 7, "财务", "finance_manager"))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        e -> assertThat(e.getErrorCode()).isEqualTo("DISPOSAL_RETURNED_FOR_CHANGE"));
+        assertThat(decimal("SELECT used_quantity FROM material_batches WHERE id='RAW-1'")).isEqualByComparingTo("2");
+        assertThat(text("SELECT approval_status FROM disposal_records WHERE id=" + disposal)).isEqualTo("RETURNED");
+    }
+
+    @Test
+    void returnedSampleIsNotWashedBackIntoAnIsolatedOrScrappedBatch() {
+        goods("FG-1", FACTORY, "10", "kg");
+        View c = deductGoods("b-1", "FG-1", "2");
+        outside.update("UPDATE finished_goods_batches SET status='DEFECTIVE' WHERE id='FG-1'");
+        assertRejected("QC_SAMPLE_RETURN_BLOCKED", () -> service.reverse(FACTORY, c.id(), "样品退回", OPERATOR));
+        Long disposal = disposal("FG-1", null, "8");
+        disposals.approveDisposal(FACTORY, disposal, 7, "财务", "finance_manager");
+        assertRejected("QC_SAMPLE_RETURN_BLOCKED", () -> service.reverse(FACTORY, c.id(), "样品退回", OPERATOR));
+        assertThat(goodsState("FG-1")).isEqualTo("2.0000|0.0000|2.0000|DEPLETED");
+    }
+
+    // ------------------------------------------------------------------ 线上形态的真实入口
+
+    /** OSIV 会话 + autoCommit=false + 拦截器已在同一连接上查过库 (连接处于 PG 事务中), 走真实 controller。 */
+    @Test
+    void worksThroughTheControllerUnderTheProductionRequestShape() throws Exception {
+        goods("FG-1", FACTORY, "10", "kg");
+        assertThat(((HikariDataSource) dataSource).isAutoCommit()).isFalse();
+        AtomicReference<TransactionState> connection = new AtomicReference<>();
+        AtomicReference<Boolean> springTransaction = new AtomicReference<>();
+        OpenEntityManagerInViewInterceptor osiv = new OpenEntityManagerInViewInterceptor();
+        osiv.setEntityManagerFactory(entityManagerFactory);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+                .setControllerAdvice(exceptionHandler)
+                .setMessageConverters(new MappingJackson2HttpMessageConverter(JSON))
+                .addInterceptors(new org.springframework.web.servlet.handler.WebRequestHandlerInterceptorAdapter(osiv),
+                        new HandlerInterceptor() {
+                            @Override
+                            public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+                                request.setAttribute(AuthenticatedActor.REQUEST_ATTRIBUTE, new AuthenticatedActor(
+                                        AuthenticatedActorType.FACTORY_USER, OPERATOR, FACTORY, "quality_inspector"));
+                                moduleAccess.findActive(FACTORY, "1", "quality_inspection");   // 同 ModuleEnabledInterceptor
+                                finishedGoods.findById("FG-1");   // 会话里已有旧对象, 锁内必须读到新值
+                                springTransaction.set(TransactionSynchronizationManager.isActualTransactionActive());
+                                connection.set(((EntityManagerHolder) TransactionSynchronizationManager
+                                        .getResource(entityManagerFactory)).getEntityManager().unwrap(Session.class)
+                                        .doReturningWork(c -> c.unwrap(BaseConnection.class).getTransactionState()));
+                                return true;
+                            }
+                        })
+                .build();
+        String base = "/api/mobile/" + FACTORY + "/quality/sample-consumptions";
+
+        JsonNode candidates = call(mvc, MockMvcRequestBuilders.get(base + "/candidates")
+                .param("sampleType", "WEIGHT_CHECK").param("sourceRecordId", String.valueOf(STAGE)), 200);
+        assertThat(connection.get()).isEqualTo(TransactionState.OPEN);
+        assertThat(springTransaction.get()).isFalse();
+        assertThat(candidates.at("/data/consuming").asBoolean()).isTrue();
+        assertThat(candidates.at("/data/candidates/0/stockId").asText()).isEqualTo("FG-1");
+
+        Map<String, Object> body = Map.of("requestId", "web-1", "sampleType", "WEIGHT_CHECK",
+                "sourceRecordId", String.valueOf(STAGE), "stockType", "FINISHED_GOODS", "stockId", "FG-1",
+                "quantity", 2, "unit", "kg", "disposition", "SENT_OUT");
+        JsonNode created = call(mvc, post(base, body), 200);
+        assertThat(created.at("/data/status").asText()).isEqualTo("DEDUCTED");
+        long id = created.at("/data/id").asLong();
+        assertThat(call(mvc, post(base, body), 200).at("/data/id").asLong()).isEqualTo(id);   // 网络重试
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|2.0000|AVAILABLE");
+
+        assertThat(call(mvc, post(base, with(body, "requestId", "web-2")), 409).at("/errorCode").asText())
+                .isEqualTo("QC_SAMPLE_DUPLICATE");
+        JsonNode list = call(mvc, MockMvcRequestBuilders.get(base).param("batchNumber", "fg-1"), 200);
+        assertThat(list.at("/data/totalElements").asLong()).isEqualTo(1);
+        assertThat(call(mvc, MockMvcRequestBuilders.get(base + "/policy"), 200).at("/data/consumingTypes/0").asText())
+                .isEqualTo("WEIGHT_CHECK");
+        assertThat(call(mvc, post(base + "/" + id + "/reverse", Map.of("reason", "样品退回")), 200)
+                .at("/data/status").asText()).isEqualTo("REVERSED");
+        assertThat(goodsState("FG-1")).isEqualTo("10.0000|0.0000|0.0000|AVAILABLE");
+        // 路径是别厂: 拦下
+        call(mvc, post("/api/mobile/" + OTHER + "/quality/sample-consumptions", body), 403);
+    }
+
+    @Test
+    void candidatesListOnlyProvableSourcesWithTheirFreeQuantity() {
+        goods("FG-1", FACTORY, "10", "kg");
+        goods("FG-FAR", FACTORY, "10", "kg", "PLAN-9");
+        material("RAW-1", FACTORY, "RAW", "10", "kg", "AVAILABLE");
+        consumption(FACTORY, BATCH, "RAW-1", "4");
+        outside.update("UPDATE material_batches SET used_quantity = 4, reserved_quantity = 1 WHERE id='RAW-1'");
+        long row = semi("SEMI-1", "10", "5");
+        long lot = holdLot(row, "3");
+
+        List<Candidate> found = service.candidates(FACTORY, SampleType.WEIGHT_CHECK, String.valueOf(STAGE)).candidates();
+        assertThat(found).extracting(Candidate::stockId).containsExactly("RAW-1", String.valueOf(row), "FG-1");
+        assertThat(found).extracting(c -> c.available().stripTrailingZeros().toPlainString()).containsExactly("5", "10", "10");
+        assertThat(found.get(1).portions()).extracting(Portion::stockPortion, Portion::holdLotId,
+                        p -> p.available().stripTrailingZeros().toPlainString())
+                .containsExactly(org.assertj.core.groups.Tuple.tuple(StockPortion.RELEASED, null, "5"),
+                        org.assertj.core.groups.Tuple.tuple(StockPortion.PENDING_LOT, lot, "3"),
+                        org.assertj.core.groups.Tuple.tuple(StockPortion.PENDING_UNLOTTED, null, "2"));
+    }
+
+    // ------------------------------------------------------------------ 夹具
+
+    private View register(String requestId, StockType type, String stockId, String quantity, String unit) {
+        return register(requestId, type, stockId, quantity, unit, STAGE, SampleType.WEIGHT_CHECK);
+    }
+
+    private View register(String requestId, StockType type, String stockId, String quantity, String unit,
+                          long stage, SampleType sampleType) {
+        if (sampleType == SampleType.METAL_DETECTION) {
+            consuming(FACTORY, "WEIGHT_CHECK", "METAL_DETECTION");
+        }
+        return service.register(FACTORY, request(requestId, sampleType, String.valueOf(stage), type, stockId, null, null,
+                quantity, unit, null), OPERATOR);
+    }
+
+    private View deductGoods(String requestId, String stockId, String quantity) {
+        return service.register(FACTORY, request(requestId, SampleType.WEIGHT_CHECK, String.valueOf(STAGE),
+                StockType.FINISHED_GOODS, stockId, null, null, quantity, "kg", Disposition.DESTROYED), OPERATOR);
+    }
+
+    private static RegisterRequest request(String requestId, SampleType sampleType, String record, StockType type,
+                                           String stockId, StockPortion portion, Long lot, String quantity, String unit,
+                                           Disposition disposition) {
+        return new RegisterRequest(requestId, sampleType, record, type, stockId, portion, lot, new BigDecimal(quantity),
+                unit, disposition);
+    }
+
+    private static void assertRejected(String code, org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {
+        assertThatThrownBy(call).isInstanceOfSatisfying(BusinessException.class, e -> {
+            assertThat(e.getErrorCode()).isEqualTo(code);
+            assertThat(e.getActionHint()).isNotBlank();
+        });
+    }
+
+    private static List<Object> together(java.util.concurrent.Callable<?> first, java.util.concurrent.Callable<?> second)
+            throws Exception {
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<Object>> futures = new ArrayList<>();
+            for (java.util.concurrent.Callable<?> call : List.of(first, second)) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    try {
+                        return call.call();
+                    } catch (RuntimeException e) {
+                        return e;
+                    }
+                }));
+            }
+            start.countDown();
+            List<Object> results = new ArrayList<>();
+            for (Future<Object> future : futures) {
+                results.add(future.get(60, TimeUnit.SECONDS));
+            }
+            return results;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static void consuming(String factory, String... types) {
+        StringBuilder json = new StringBuilder("{\"qcSampleConsumptionByType\":{");
+        for (int i = 0; i < types.length; i++) {
+            json.append(i > 0 ? "," : "").append('"').append(types[i]).append("\":true");
+        }
+        outside.update("DELETE FROM factory_settings WHERE factory_id = ?", factory);
+        outside.update("INSERT INTO factory_settings (factory_id, production_settings, working_hours, created_at, updated_at) "
+                + "VALUES (?, ?, 8, now(), now())", factory, json.append("}}").toString());
+    }
+
+    private static void productionBatch(long id, String factory, String plan) {
+        insert("production_batches", Map.of("id", id, "factory_id", factory, "batch_number", "LOT-" + id,
+                "product_type_id", "P1", "product_name", "酱鸭", "production_plan_id", plan, "status", "COMPLETED",
+                "quantity", 10, "unit", "kg"));
+    }
+
+    private static void stage(long id, String factory, long batch, String type) {
+        insert("processing_stage_records", Map.of("id", id, "factory_id", factory, "production_batch_id", batch,
+                "stage_type", type));
+    }
+
+    private static void goods(String id, String factory, String produced, String unit) {
+        goods(id, factory, produced, unit, "PLAN-1");
+    }
+
+    private static void goods(String id, String factory, String produced, String unit, String plan) {
+        insert("finished_goods_batches", Map.of("id", id, "factory_id", factory, "batch_number", id,
+                "product_type_id", "P1", "product_name", "酱鸭", "produced_quantity", new BigDecimal(produced),
+                "unit", unit, "production_plan_id", plan, "status", "AVAILABLE", "warehouse_id", "WH-1",
+                "unit_cost", BigDecimal.ZERO));
+    }
+
+    private static void edge(String factory, long batch, String goods) {
+        insert("batch_lineage_edges", Map.of("factory_id", factory, "edge_type", "PRODUCTION_TO_FINISHED",
+                "source_type", "PRODUCTION_BATCH", "source_id", String.valueOf(batch), "target_type", "FINISHED_BATCH",
+                "target_id", goods));
+    }
+
+    private static void material(String id, String factory, String sourceDocType, String quantity, String unit, String status) {
+        boolean wip = "PRODUCTION_BATCH".equals(sourceDocType);
+        insert("material_batches", Map.of("id", id, "factory_id", factory, "batch_number", id,
+                wip ? "product_type_id" : "material_type_id", wip ? "P1" : "M1",
+                "receipt_quantity", new BigDecimal(quantity), "quantity_unit", unit, "status", status,
+                "source_doc_type", sourceDocType, "source_doc_id", String.valueOf(BATCH), "unit_price", 1));
+    }
+
+    private static void consumption(String factory, long batch, String material, String quantity) {
+        insert("material_consumptions", Map.of("factory_id", factory, "production_batch_id", batch, "batch_id", material,
+                "quantity", new BigDecimal(quantity), "material_type_id", "M1", "consumption_time",
+                java.sql.Timestamp.valueOf(java.time.LocalDateTime.now())));
+    }
+
+    private static long semi(String number, String produced, String pending) {
+        insert("semi_finished_inventory", Map.of("factory_id", FACTORY, "batch_id", BATCH, "intermediate_batch_no", number,
+                "product_type_id", "P1", "produced_quantity", new BigDecimal(produced), "consumed_quantity", BigDecimal.ZERO,
+                "available_quantity", new BigDecimal(produced), "adjustment_quantity", BigDecimal.ZERO, "unit", "kg",
+                "status", "AVAILABLE"));
+        long id = outside.queryForObject("SELECT id FROM semi_finished_inventory WHERE intermediate_batch_no = ?", Long.class, number);
+        if (pending != null) {
+            outside.update("UPDATE semi_finished_inventory SET inspection_status='PENDING', inspection_pending_quantity=? WHERE id=?",
+                    new BigDecimal(pending), id);
+        }
+        return id;
+    }
+
+    private static long holdLot(long semi, String open) {
+        insert("semi_qc_hold_lots", Map.of("factory_id", FACTORY, "semi_finished_id", semi, "production_batch_id", BATCH,
+                "quantity_held", new BigDecimal(open), "quantity_open", new BigDecimal(open)));
+        return outside.queryForObject("SELECT max(id) FROM semi_qc_hold_lots", Long.class);
+    }
+
+    private static Long disposal(String goods, String material, String quantity) {
+        insert("disposal_records", goods != null
+                ? Map.of("factory_id", FACTORY, "finished_goods_batch_id", goods, "disposal_quantity", new BigDecimal(quantity),
+                        "disposal_type", "SCRAP", "is_approved", false, "approval_status", "PENDING")
+                : Map.of("factory_id", FACTORY, "material_batch_id", material, "disposal_quantity", new BigDecimal(quantity),
+                        "disposal_type", "SCRAP", "is_approved", false, "approval_status", "PENDING"));
+        return outside.queryForObject("SELECT max(id) FROM disposal_records", Long.class);
+    }
+
+    /** 其余 NOT NULL 且没有默认值的列按类型补中性值: 夹具只写与断言有关的列。 */
+    private static void insert(String table, Map<String, Object> values) {
+        Map<String, Object> row = new java.util.LinkedHashMap<>(values);
+        for (Map<String, Object> column : outside.queryForList("SELECT column_name, data_type FROM information_schema.columns "
+                + "WHERE table_schema = ? AND table_name = ? AND is_nullable = 'NO' AND column_default IS NULL "
+                + "AND is_identity = 'NO'", SCHEMA, table)) {
+            row.computeIfAbsent((String) column.get("column_name"), name -> switch ((String) column.get("data_type")) {
+                case "numeric", "bigint", "integer", "double precision", "real", "smallint" -> 0;
+                case "boolean" -> false;
+                case "date" -> java.sql.Date.valueOf(java.time.LocalDate.now());
+                case "timestamp without time zone", "timestamp with time zone" ->
+                        java.sql.Timestamp.valueOf(java.time.LocalDateTime.now());
+                default -> name.equals("id") ? UUID.randomUUID().toString() : "X";
+            });
+        }
+        outside.update("INSERT INTO " + table + " (" + String.join(", ", row.keySet()) + ") VALUES ("
+                + String.join(", ", java.util.Collections.nCopies(row.size(), "?")) + ")", row.values().toArray());
+    }
+
+    private static List<String> movementRows() {
+        return outside.queryForList("SELECT movement_type || '|' || trim_scale(quantity) || '|' || trim_scale(balance_before) "
+                + "|| '|' || trim_scale(balance_after) || '|' || COALESCE(reversal_of_id::text, 'null') "
+                + "FROM qc_sample_stock_movements ORDER BY id", String.class);
+    }
+
+    private static Long id(String movementType) {
+        return outside.queryForObject("SELECT id FROM qc_sample_stock_movements WHERE movement_type = ?", Long.class, movementType);
+    }
+
+    private static String semiState(long id) {
+        return text("SELECT produced_quantity || '|' || consumed_quantity || '|' || adjustment_quantity || '|' || "
+                + "available_quantity || '|' || COALESCE(inspection_status, 'null') || '|' || "
+                + "COALESCE(inspection_pending_quantity::text, 'null') FROM semi_finished_inventory WHERE id=" + id);
+    }
+
+    private static String goodsState(String id) {
+        return text("SELECT produced_quantity || '|' || shipped_quantity || '|' || sample_consumed_quantity || '|' || status "
+                + "FROM finished_goods_batches WHERE id='" + id + "'");
+    }
+
+    private static String text(String sql) {
+        return outside.queryForObject(sql, String.class);
+    }
+
+    private static BigDecimal decimal(String sql) {
+        return outside.queryForObject(sql, BigDecimal.class);
+    }
+
+    private static long count(String table) {
+        return outside.queryForObject("SELECT count(*) FROM " + table, Long.class);
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder post(
+            String url, Map<String, Object> body) throws Exception {
+        return MockMvcRequestBuilders.post(url).contentType(MediaType.APPLICATION_JSON).content(JSON.writeValueAsString(body));
+    }
+
+    private static Map<String, Object> with(Map<String, Object> body, String key, Object value) {
+        Map<String, Object> copy = new java.util.HashMap<>(body);
+        copy.put(key, value);
+        return copy;
+    }
+
+    private static JsonNode call(MockMvc mvc, org.springframework.test.web.servlet.RequestBuilder request, int status)
+            throws Exception {
+        var response = mvc.perform(request).andReturn().getResponse();
+        String content = response.getContentAsString(StandardCharsets.UTF_8);
+        assertThat(response.getStatus()).as(content).isEqualTo(status);
+        return JSON.readTree(content);
+    }
+}
