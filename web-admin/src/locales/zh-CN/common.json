@@ -1,4 +1,5 @@
 {
+  "common.dashboard.amountsHidden": "当前权限下不显示金额",
   "common.dashboard.blacklake.collectedAt": "采集于",
   "common.dashboard.blacklake.costLink": "成本分析",
   "common.dashboard.blacklake.emptyOrders": "暂无工单记录",
@@ -95,5 +96,6 @@
   "common.nav.favoriteItem": "常用：{title}",
   "common.nav.removeFavorite": "从常用移除：{title}",
   "common.navigation.breadcrumb": "面包屑",
-  "common.status.loading": "加载中"
+  "common.status.loading": "加载中",
+  "common.user.passwordBlank": "密码不能全为空白字符"
 }
