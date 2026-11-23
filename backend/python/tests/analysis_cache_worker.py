@@ -10,13 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 
-DASHBOARD_INTERNAL_SECRET = "synthetic-dashboard-worker-secret"
-
-
 def serve(channel, url, redis_keys, signing_key):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "smartbi"))
     os.environ["SMARTBI_ANALYSIS_REDIS_URL"] = url
-    os.environ["INTERNAL_API_SECRET"] = DASHBOARD_INTERNAL_SECRET
     os.environ.pop("CHART_INSIGHT_DETERMINISTIC_FIRST", None)
     asyncio.run(_serve(channel, redis_keys, signing_key))
 

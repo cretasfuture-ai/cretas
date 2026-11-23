@@ -11,7 +11,7 @@ import pytest
 from common import smartbi_analysis_cache as storage
 from common.ai_output_language import valid_output
 from tests.analysis_cache_fixtures import MemoryCache, analysis_cache  # noqa: F401
-from tests.analysis_cache_worker import DASHBOARD_INTERNAL_SECRET, serve
+from tests.analysis_cache_worker import serve
 from tests.test_chart_insight_answer_cache import FACTORY, OTHER_FACTORY, PATH, SECRET, headers, payload
 
 
@@ -121,7 +121,7 @@ def request(worker_handle, method, path, body=None, *, data=100, generation="初
     channel, pid = worker_handle
     if auth is None and path.startswith("/api/smartbi/insights/custom"):
         # Exercise the dashboard's Java-relayed, streaming price-visible path.
-        auth = {"X-Internal-Secret": DASHBOARD_INTERNAL_SECRET, "X-Factory-Id": FACTORY,
+        auth = {"X-Internal-Secret": SECRET, "X-Factory-Id": FACTORY,
                 "X-User-Role": "finance_manager", "X-User-Id": "42", "X-SmartBI-Price-View": "true"}
     channel.send((method, path, auth if auth is not None else headers(), body, data, generation))
     assert channel.poll(45), f"{pid} timed out on {path}"
@@ -443,7 +443,7 @@ async def test_review_2055_internal_dashboard_without_role_uses_its_own_locale_c
         for case in ("dashboard-json", "dashboard-sse"):
             method, path, _, _ = CASES[case]
             for factory, role in ((FACTORY, "finance_manager"), (FACTORY, None), (OTHER_FACTORY, None)):
-                auth = {"X-Internal-Secret": DASHBOARD_INTERNAL_SECRET, "X-Factory-Id": factory,
+                auth = {"X-Internal-Secret": SECRET, "X-Factory-Id": factory,
                         "Accept-Language": "it-IT", "X-SmartBI-Price-View": "true"}
                 if role:
                     auth.update({"X-User-Role": role, "X-User-Id": "42"})
