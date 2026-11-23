@@ -1,6 +1,5 @@
 package com.cretas.aims.service.calibration.impl;
 
-import com.cretas.aims.config.BusinessQueryPhrases;
 import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.entity.calibration.ToolCallCache;
 import com.cretas.aims.entity.calibration.ToolCallRecord;
@@ -75,9 +74,7 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
         String input = rawInput instanceof String text ? text : null;
         return switch (toolName) {
             case "customer_search" -> true; // Every lookup must reapply the current actor's customer scope.
-            case "material_batch_query" -> BusinessQueryPhrases.mentionsMaterialArchive(input)
-                    || BusinessQueryPhrases.materialBatchName(input).isPresent()
-                    || BusinessQueryPhrases.mentionsNamedMaterialBatch(input);
+            case "material_batch_query" -> input != null && !input.isBlank(); // Spoken names use the current catalog.
             case "order_list" -> TimeRangeFilter.mentionsOrderTime(input);
             default -> false;
         };

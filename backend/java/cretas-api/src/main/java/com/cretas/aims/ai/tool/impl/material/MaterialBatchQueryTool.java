@@ -1,8 +1,9 @@
 package com.cretas.aims.ai.tool.impl.material;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.ai.tool.NamedReadQuery;
 import com.cretas.aims.ai.tool.SameNameMatches;
-import com.cretas.aims.config.BusinessQueryPhrases;
+import com.cretas.aims.config.NamedReadPhrases;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.common.PageRequest;
 import com.cretas.aims.dto.common.PageResponse;
@@ -171,8 +172,8 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         return Collections.emptyList();
     }
 
-    private FactoryEntityResolver.Resolution resolveMaterialName(String factoryId, String name) {
-        return entityResolver.resolve(factoryId, EntityKind.MATERIAL, name);
+    public boolean matchesArchiveTarget(String factoryId, String name) {
+        return !entityResolver.materialReadCatalog(factoryId).resolveExact(name).matches().isEmpty();
     }
 
     @Override
@@ -181,14 +182,19 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
 
         String input = context.get("request") instanceof IntentExecuteRequest request
                 ? request.getUserInput() : getString(params, "originalUserInput", getString(params, "userInput"));
-        if (BusinessQueryPhrases.mentionsMaterialArchive(input)) {
-            Optional<String> archiveName = BusinessQueryPhrases.materialArchiveName(input).filter(name -> !name.isBlank());
-            if (archiveName.isEmpty()) {
+        FactoryEntityResolver.Resolution named = null;
+        if (input != null && !input.isBlank()) {
+            var query = NamedReadQuery.resolve(input, NamedReadPhrases.Domain.MATERIAL,
+                    entityResolver.materialReadCatalog(factoryId));
+            if (query.targets().size() > 1) {
                 return SameNameMatches.archiveNameRequired("物料");
             }
-            var resolution = resolveMaterialName(factoryId, archiveName.get());
-            var matches = resolution.matches().stream().map(candidate -> SameNameMatches.matchOf(candidate, null)).toList();
-            return SameNameMatches.archiveResult("物料", resolution, matches);
+            if (!query.targets().isEmpty()) {
+                named = query.targets().get(0);
+                if (query.archive()) {
+                    return SameNameMatches.archiveResult("物料", named, matchesOf(named));
+                }
+            }
         }
 
         // 解析分页参数
@@ -199,37 +205,25 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         String batchNumber = getString(params, "batchNumber");
         String materialTypeId = getString(params, "materialTypeId");
         String status = getString(params, "status");
-        boolean statusOnly = status != null && BusinessQueryPhrases.materialBatchTarget(input)
-                .map(target -> MaterialBatchStatusPhrase.normalizeParam(target.replaceFirst("状态$", "").strip()))
-                .filter(status::equals).isPresent();
-        Optional<String> spokenMaterial = statusOnly ? Optional.empty() : BusinessQueryPhrases.materialBatchName(input);
-        if (!statusOnly && spokenMaterial.isEmpty() && BusinessQueryPhrases.mentionsNamedMaterialBatch(input)) {
-            return SameNameMatches.archiveNameRequired("物料");
+        // Structured tool calls may still supply a materialName without an accompanying chat utterance.
+        if (input == null || input.isBlank()) {
+            String requestedName = getString(params, "materialName");
+            if (requestedName != null && !requestedName.isBlank()) {
+                named = entityResolver.resolve(factoryId, EntityKind.MATERIAL, requestedName);
+            }
         }
-        String materialName = spokenMaterial.orElse(getString(params, "materialName"));
-        // 说了原料名: 解析成本厂原料类型再筛。唯一命中 → 按它筛; 多个 / 只有包含候选 → 列出来让人选;
-        // 一个都没有 → 说没有这种原料。⛔ 都不退回「不筛」(那就是把全部批次当成这一种原料的库存报出去)
-        if (materialName != null && !materialName.isBlank()) {
-            FactoryEntityResolver.Resolution resolution = resolveMaterialName(factoryId, materialName);
-            if (resolution.status() == FactoryEntityResolver.Status.UNIQUE) {
-                materialTypeId = resolution.matches().get(0).id();
+        String materialName = named == null ? null : named.query();
+        if (named != null) {
+            if (named.status() == FactoryEntityResolver.Status.UNIQUE) {
+                materialTypeId = named.unique().orElseThrow().id();
             } else {
-                Map<String, Object> result = new HashMap<>();
-                if (resolution.status() == com.cretas.aims.service.entity.FactoryEntityResolver.Status.MULTIPLE) {
-                    List<com.cretas.aims.ai.tool.SameNameMatches.Match> rows = new ArrayList<>();
-                    for (FactoryEntityResolver.Candidate c : resolution.matches()) {
-                        rows.add(com.cretas.aims.ai.tool.SameNameMatches.matchOf(c, null));
-                    }
-                    com.cretas.aims.ai.tool.SameNameMatches.annotate(result, "原料", resolution, rows);
-                } else if (!com.cretas.aims.ai.tool.SameNameMatches.annotateSuggestions(result, "原料", resolution)) {
-                    com.cretas.aims.ai.tool.SameNameMatches.annotate(result, "原料", resolution.query(), 0, List.of());
+                Map<String, Object> result = new LinkedHashMap<>();
+                if (!SameNameMatches.annotateSuggestions(result, "原料", named)) {
+                    SameNameMatches.annotate(result, "原料", named, matchesOf(named));
                 }
-                Map<String, Object> data = new LinkedHashMap<>();
-                data.put("materialName", resolution.query());
-                data.put("matchCount", resolution.matches().size());
-                data.put("suggestionCount", resolution.suggestions().size());
-                result.put("data", data);
-                result.put("message", com.cretas.aims.ai.tool.SameNameMatches.reply(result));
+                result.put("data", Map.of("materialName", named.query(), "matchCount", named.matches().size(),
+                        "suggestionCount", named.suggestions().size()));
+                result.put("message", SameNameMatches.reply(result));
                 return result;
             }
         }
@@ -298,6 +292,10 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
                 pageResponse.getTotalElements(), page);
 
         return result;
+    }
+
+    private static List<SameNameMatches.Match> matchesOf(FactoryEntityResolver.Resolution resolution) {
+        return resolution.matches().stream().map(candidate -> SameNameMatches.matchOf(candidate, null)).toList();
     }
 
     /**

@@ -353,20 +353,34 @@ class DateFilterChatEntryContractTest {
     }
 
     @Test
-    void unparsedArchiveTargetsAskForOneNameBeforeAnyLookup() throws Exception {
+    void twoCatalogTargetsAskForOneNameBeforeReadingAnyBatchOrArchive() throws Exception {
         var customers = mock(com.cretas.aims.service.CustomerService.class);
         var batches = mock(MaterialBatchService.class);
         var customerTool = withMapper(new CustomerSearchTool());
         var materialTool = withMapper(new MaterialBatchQueryTool());
         ReflectionTestUtils.setField(customerTool, "customerService", customers);
         ReflectionTestUtils.setField(materialTool, "materialBatchService", batches);
+        var directory = mock(com.cretas.aims.repository.FactoryEntityDirectoryRepository.class);
+        var resolver = new com.cretas.aims.service.entity.FactoryEntityResolver(directory,
+                mock(com.cretas.aims.repository.intent.FlywheelMasterDataRepository.class));
+        ReflectionTestUtils.setField(customerTool, "entityResolver", resolver);
+        ReflectionTestUtils.setField(materialTool, "entityResolver", resolver);
+        when(customers.searchCustomersInActorScope(F, null)).thenReturn(List.of(
+                com.cretas.aims.dto.customer.CustomerDTO.builder().id("C1").name("华联").build(),
+                com.cretas.aims.dto.customer.CustomerDTO.builder().id("C2").name("联华").build()));
+        when(directory.findMaterialRows(F)).thenReturn(List.of(
+                new Object[]{"M1", "鲜牛腱", "RM-01", "肉类", "kg", true},
+                new Object[]{"M2", "食品盒", "RM-02", "包装", "个", true}));
 
         var customer = run(customerTool, "CUSTOMER_SEARCH", "CRM", "查询客户华联，联华的档案", true, ROLE);
         var material = run(materialTool, "MATERIAL_BATCH_QUERY", "MATERIAL", "查一下物料鲜牛腱，食品盒的档案", true, ROLE);
 
         assertThat(customer.getMessage()).contains("客户名称");
         assertThat(material.getMessage()).contains("物料名称");
-        verifyNoInteractions(customers, batches);
+        verify(customers).searchCustomersInActorScope(F, null);
+        verifyNoMoreInteractions(customers);
+        verify(directory).findMaterialRows(F);
+        verifyNoInteractions(batches);
     }
 
     @ParameterizedTest
@@ -411,7 +425,8 @@ class DateFilterChatEntryContractTest {
         var actor = "UNAUTHENTICATED".equals(scope) ? null
                 : new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, actorId, factory, ROLE);
         try (var ignored = AuthenticatedActor.trustedAsyncScope(actor)) {
-            for (String input : List.of("查询客户蓝桉公司的档案", "查询客户蓝桉的档案", "搜索客户蓝桉")) {
+            for (String input : List.of("查询客户蓝桉公司的档案", "查询客户“蓝桉”的档案",
+                    "搜索客户名为蓝桉公司", "列出本厂所有客户")) {
                 var response = run(tool, "CUSTOMER_SEARCH", "CRM", input, true, ROLE);
                 String data = mapper.writeValueAsString(response.getResultData());
                 String text = response.getMessage() + " " + response.getFormattedText();
@@ -423,6 +438,7 @@ class DateFilterChatEntryContractTest {
                 } else {
                     assertThat(data).as(input).contains("BOTH".equals(expected) ? "OWN" : expected);
                     if (input.contains("档案")) assertThat(text).as(input).contains("BOTH".equals(expected) ? "OWN" : expected);
+                    if (input.contains("“蓝桉”")) assertThat(text).contains("没有名称正好是", "你是不是要找");
                     if (!"BOTH".equals(expected)) {
                         assertThat(text + data).as(input).doesNotContain("OWN".equals(expected) ? "COLLEAGUE" : "OWN");
                     } else {
@@ -434,8 +450,8 @@ class DateFilterChatEntryContractTest {
         if ("DENIED".equals(expected)) {
             verifyNoInteractions(repository, directory);
         } else if ("SELF".equals(scope)) {
-            verify(repository).searchByFiltersPagedAndCreatedBy(
-                    eq(F), eq("蓝桉"), isNull(), isNull(), isNull(), eq(actorId), any());
+            verify(repository, org.mockito.Mockito.times(4)).searchByFiltersPagedAndCreatedBy(
+                    eq(F), isNull(), isNull(), isNull(), isNull(), eq(actorId), any());
             verify(repository, never()).searchByName(anyString(), anyString());
         }
     }
@@ -452,7 +468,7 @@ class DateFilterChatEntryContractTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"查一下青禾的客户档案", "请问客户青禾的资料", "查一下青禾、蓝桉的客户档案"})
+    @ValueSource(strings = {"查一下青禾的客户档案", "请问客户“青禾”的资料", "查一下叫青禾的客户档案"})
     void namedCustomerWithoutAUsableMatchNeverRunsTheLegacyBlankSearch(String input) throws Exception {
         var customers = mock(com.cretas.aims.service.CustomerService.class);
         var directory = mock(com.cretas.aims.repository.FactoryEntityDirectoryRepository.class);
@@ -463,15 +479,10 @@ class DateFilterChatEntryContractTest {
 
         var response = run(tool, "CUSTOMER_SEARCH", "CRM", input, true, ROLE);
 
-        if (input.contains("、")) {
-            assertThat(response.getMessage()).contains("客户名称");
-            verifyNoInteractions(customers, directory);
-        } else {
-            assertThat(response.getMessage()).contains("青禾", "没有找到");
-            verify(customers).searchCustomersInActorScope(F, null);
-            verifyNoMoreInteractions(customers);
-            verifyNoInteractions(directory);
-        }
+        assertThat(response.getMessage()).contains("青禾", "没有找到");
+        verify(customers).searchCustomersInActorScope(F, null);
+        verifyNoMoreInteractions(customers);
+        verifyNoInteractions(directory);
     }
 
     @ParameterizedTest(name = "识别分支={0}")
@@ -766,6 +777,9 @@ class DateFilterChatEntryContractTest {
                 .thenReturn(PageResponse.of(List.of(), 1, 20, 0L));
         MaterialBatchQueryTool tool = withMapper(new MaterialBatchQueryTool());
         ReflectionTestUtils.setField(tool, "materialBatchService", service);
+        ReflectionTestUtils.setField(tool, "entityResolver", new com.cretas.aims.service.entity.FactoryEntityResolver(
+                mock(com.cretas.aims.repository.FactoryEntityDirectoryRepository.class),
+                mock(com.cretas.aims.repository.intent.FlywheelMasterDataRepository.class)));
 
         var response = run(tool, "MATERIAL_BATCH_QUERY", "MATERIAL",
                 "最近 7 天入库的批次", true, "factory_super_admin");

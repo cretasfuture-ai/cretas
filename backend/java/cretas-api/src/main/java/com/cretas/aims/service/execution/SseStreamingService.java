@@ -1,5 +1,10 @@
 package com.cretas.aims.service.execution;
 
+import com.cretas.aims.ai.tool.impl.crm.CustomerSearchTool;
+import com.cretas.aims.ai.tool.impl.material.MaterialBatchQueryTool;
+import com.cretas.aims.ai.tool.ToolRbacEnforcer;
+import com.cretas.aims.config.NamedReadPhrases;
+
 import com.cretas.aims.i18n.AiOutputLanguage;
 import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.utils.SecurityUtils;
@@ -101,6 +106,9 @@ public class SseStreamingService {
     private final ObjectMapper objectMapper;
     private final ToolRegistry toolRegistry;
     private final ToolDispatchService toolDispatchService;
+
+    @Autowired
+    private ToolRbacEnforcer toolRbacEnforcer;
     private final DynamicToolSelectionService dynamicToolSelectionService;
     private final DashScopeClient dashScopeClient;
 
@@ -687,6 +695,12 @@ public class SseStreamingService {
                 return;
             }
 
+            // A clearly delimited archive request can still answer after the normal recognizer abstains.
+            if (trustedFactoryActor && !factoryPackConstrained && negation == QueryPreprocessorService.NegationKind.NONE
+                    && !matchResult.hasMatch() && matchResult.getMatchMethod() == IntentMatchResult.MatchMethod.NONE) {
+                matchResult = namedArchiveAfterAbstention(factoryId, userInput, matchResult);
+            }
+
             // 5. 处理识别结果
             if (!matchResult.hasMatch()) {
                 if (factoryPackConstrained) {
@@ -916,6 +930,43 @@ public class SseStreamingService {
         }
     }
 
+    private Optional<String> namedArchiveIntent(String factoryId, NamedReadPhrases.Domain domain, String name,
+                                                Long userId, String userRole) {
+        String toolName = domain == NamedReadPhrases.Domain.MATERIAL ? "material_batch_query" : "customer_search";
+        var tool = toolRegistry.getExecutor(toolName).orElse(null);
+        if (tool == null || tool.getAccessMode() != ToolExecutor.AccessMode.READ || toolRbacEnforcer == null
+                || !toolRbacEnforcer.check(tool, TrustedExecutionContext.merge(null, factoryId, userId, userRole)).isAllowed()) {
+            return Optional.empty();
+        }
+        if (tool instanceof MaterialBatchQueryTool material && material.matchesArchiveTarget(factoryId, name)) {
+            return Optional.of("MATERIAL_BATCH_QUERY");
+        }
+        if (tool instanceof CustomerSearchTool customer && customer.matchesArchiveTarget(factoryId, name)) {
+            return Optional.of("CUSTOMER_SEARCH");
+        }
+        return Optional.empty();
+    }
+
+    private IntentMatchResult namedArchiveAfterAbstention(String factoryId, String input, IntentMatchResult original) {
+        for (var domain : NamedReadPhrases.Domain.values()) {
+            if (NamedReadPhrases.archiveTarget(input, domain).filter(NamedReadPhrases.ArchiveTarget::canReportMissing).isEmpty()) {
+                continue;
+            }
+            boolean material = domain == NamedReadPhrases.Domain.MATERIAL;
+            var configured = resolveStreamingIntentByCode(factoryId, material ? "MATERIAL_BATCH_QUERY" : "CUSTOMER_SEARCH")
+                    .filter(intent -> (material ? "material_batch_query" : "customer_search").equals(intent.getToolName()));
+            if (configured.isPresent()) {
+                var match = original.toBuilder().bestMatch(configured.get())
+                        .confidence(0.96).matchMethod(IntentMatchResult.MatchMethod.REGEX)
+                        .requiresConfirmation(false).build();
+                com.cretas.aims.service.intent.flywheel.IntentFlywheelTurnContext.noteRecognition(match);
+                return match;
+            }
+            break;
+        }
+        return original;
+    }
+
     /**
      * 短语快捷通道 (两入口唯一一份; 编排器那一份随识别分支删了, PR-3)。置信度 0.96。
      * 否定说法 (别查库存了 / 不要报工) 一律不抢: 调用方 (管线 1.4) 按本轮否定判定不调这里, 交给识别层否决闸。
@@ -928,6 +979,18 @@ public class SseStreamingService {
         try {
             // 否定说法 (别查库存了 / 不要报工) 由调用方 (管线 1.4) 按本轮唯一一次判定挡掉, 这里不再判第二遍
             Optional<String> completeQuery = com.cretas.aims.config.BusinessQueryPhrases.intentCode(userInput);
+            if (completeQuery.isEmpty()) {
+                for (var domain : NamedReadPhrases.Domain.values()) {
+                    var archive = NamedReadPhrases.archiveTarget(userInput, domain);
+                    if (archive.isEmpty()) continue;
+                    var shortcut = NamedReadPhrases.shortcutTarget(userInput, domain);
+                    var actor = AuthenticatedActor.fromCurrentExecution().orElse(null);
+                    if (shortcut.isEmpty() || actor == null || !hasBoundFactoryActor(factoryId, actor.id())) return null;
+                    completeQuery = namedArchiveIntent(factoryId, domain, shortcut.get().name(), actor.id(), actor.role());
+                    if (completeQuery.isEmpty()) return null;
+                    break;
+                }
+            }
             if (completeQuery.isEmpty()
                     && com.cretas.aims.config.BusinessQueryPhrases.costProductName(userInput).isPresent()) {
                 var costTool = toolRegistry.getExecutor("report_cost_query").orElse(null);

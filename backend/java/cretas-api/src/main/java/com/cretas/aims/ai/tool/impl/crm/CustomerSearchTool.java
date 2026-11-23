@@ -1,8 +1,9 @@
 package com.cretas.aims.ai.tool.impl.crm;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.ai.tool.NamedReadQuery;
 import com.cretas.aims.ai.tool.SameNameMatches;
-import com.cretas.aims.config.BusinessQueryPhrases;
+import com.cretas.aims.config.NamedReadPhrases;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.customer.CustomerDTO;
 import com.cretas.aims.service.entity.FactoryEntityResolver;
@@ -76,37 +77,42 @@ public class CustomerSearchTool extends AbstractBusinessTool {
         return Collections.emptyList();
     }
 
+    public boolean matchesArchiveTarget(String factoryId, String name) {
+        return !entityResolver.customerReadCatalog(customerService.searchCustomersInActorScope(factoryId, null))
+                .resolveExact(name).matches().isEmpty();
+    }
+
     @Override
     protected Map<String, Object> doExecute(String factoryId, Map<String, Object> params, Map<String, Object> context) throws Exception {
         log.info("执行客户搜索 - 工厂ID: {}, 参数: {}", factoryId, params);
 
         String input = context.get("request") instanceof IntentExecuteRequest request
                 ? request.getUserInput() : getString(params, "originalUserInput", getString(params, "userInput"));
-        Optional<String> archiveName = BusinessQueryPhrases.customerArchiveName(input).filter(name -> !name.isBlank());
-        if (archiveName.isPresent() || BusinessQueryPhrases.mentionsCustomerArchive(input)) {
-            if (archiveName.isEmpty()) {
+        int limit = Math.clamp(getInteger(params, "limit", 20), 1, 100);
+        String keyword = "";
+        List<CustomerDTO> customers;
+        if (input == null || input.isBlank()) {
+            keyword = getString(params, "keyword", "").strip();
+            customers = customerService.searchCustomersInActorScope(factoryId, keyword.isBlank() ? null : keyword);
+        } else {
+            customers = customerService.searchCustomersInActorScope(factoryId, null);
+            var query = NamedReadQuery.resolve(input, NamedReadPhrases.Domain.CUSTOMER,
+                    entityResolver.customerReadCatalog(customers));
+            if (query.targets().size() > 1) {
                 return SameNameMatches.archiveNameRequired("客户");
             }
-            var resolution = entityResolver.resolveScopedCustomers(archiveName.get(),
-                    customerService.searchCustomersInActorScope(factoryId, null));
-            var matches = resolution.matches().stream().map(candidate -> {
-                String code = candidate.fields().get("customerCode");
-                String label = code == null || code.isBlank() ? "客户ID " + candidate.id() : "客户编码 " + code;
-                if (!candidate.active()) {
-                    label += "，已停用";
+            if (!query.targets().isEmpty()) {
+                var named = query.targets().get(0);
+                if (query.archive() || named.status() != FactoryEntityResolver.Status.UNIQUE) {
+                    var matches = named.matches().stream().map(candidate -> SameNameMatches.matchOf(candidate, null)).toList();
+                    return SameNameMatches.archiveResult("客户", named, matches);
                 }
-                return new SameNameMatches.Match(candidate.id(), candidate.name(), label, null);
-            }).toList();
-            return SameNameMatches.archiveResult("客户", resolution, matches);
+                String customerId = named.unique().orElseThrow().id();
+                customers = customers.stream().filter(customer -> customerId.equals(customer.getId())).toList();
+                keyword = named.query();
+            }
         }
-
-        String keyword = BusinessQueryPhrases.customerSearchName(input).orElse(getString(params, "keyword", "")).strip();
-        if (keyword.isBlank() && input != null && !input.isBlank() && !BusinessQueryPhrases.isCustomerListQuestion(input)) {
-            return SameNameMatches.archiveNameRequired("客户");
-        }
-        int limit = Math.clamp(getInteger(params, "limit", 20), 1, 100);
-        List<CustomerDTO> customers = customerService.searchCustomersInActorScope(factoryId, keyword.isBlank() ? null : keyword)
-                .stream().limit(limit).toList();
+        customers = customers.stream().limit(limit).toList();
 
         log.info("客户搜索完成 - 找到: {} 条记录", customers.size());
         return Map.of("customers", customers, "count", customers.size(), "keyword", keyword);
