@@ -8,7 +8,7 @@ import { scanLocaleLiterals } from '../../../scripts/i18n/locale-literals.mjs';
 // @ts-expect-error Node CLI module is outside the browser TypeScript project.
 import { catalogStatus, gateCatalogs } from '../../../scripts/i18n/status.mjs';
 // @ts-expect-error Node CLI module is outside the browser TypeScript project.
-import { readManifest, sourceHash, validateTranslation } from '../../../scripts/i18n/catalogs.mjs';
+import { readGlossary, readManifest, sourceHash, validateTranslation } from '../../../scripts/i18n/catalogs.mjs';
 
 const cli = resolve('scripts/i18n/cli.mjs');
 
@@ -66,6 +66,32 @@ describe('i18n maintenance tools', () => {
     expect(validateTranslation('打开工单', 'Open work order', glossary, 'en-US')).toEqual({});
     expect(validateTranslation('打开工单', 'Open job order', glossary, 'en-US').terminology)
       .toEqual(['工单：禁用译法 job order', '工单：应使用 work order']);
+  });
+
+  it('accepts Italian grammatical variants while keeping terminology and disallowed checks', () => {
+    const glossary = readGlossary();
+    for (const translation of [
+      'Registrare la produzione', 'Gli operatori registrano la produzione',
+      'Usare la registrazione effettiva della produzione',
+    ]) {
+      expect(validateTranslation('报工', translation, glossary, 'it-IT')).toEqual({});
+    }
+    expect(validateTranslation('实际产出', 'Quantità effettivamente prodotte', glossary, 'it-IT')).toEqual({});
+    expect(validateTranslation('报工', 'Registrazione', glossary, 'it-IT').terminology)
+      .toEqual(['报工：应使用 registrazione della produzione']);
+    expect(validateTranslation('工序报工', 'Registrare la produzione per fase di produzione (passo di produzione)', glossary, 'it-IT').terminology)
+      .toEqual(['工序：禁用译法 passo di produzione']);
+  });
+
+  it('limits Italian alternatives for production routing and per-step reporting to the source phrase', () => {
+    const glossary = readGlossary();
+    expect(validateTranslation('预览工序路线', 'Visualizzare l’anteprima del ciclo di produzione', glossary, 'it-IT')).toEqual({});
+    expect(validateTranslation('免工序报工', 'Registrazione della produzione senza dettaglio per fase', glossary, 'it-IT')).toEqual({});
+    expect(validateTranslation('逐道工序报工', 'Registrazione della produzione per fase', glossary, 'it-IT')).toEqual({});
+    expect(validateTranslation('工序', 'Ciclo di produzione', glossary, 'it-IT').terminology)
+      .toEqual(['工序：应使用 fase di produzione']);
+    expect(validateTranslation('工序路线', 'Ciclo di produzione (passo di produzione)', glossary, 'it-IT').terminology)
+      .toEqual(['工序：禁用译法 passo di produzione']);
   });
 
   it('imports the flat translation-line format and aggregates every rejected message without writing it', () => {
