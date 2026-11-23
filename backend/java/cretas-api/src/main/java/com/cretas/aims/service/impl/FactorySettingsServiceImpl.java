@@ -3,12 +3,14 @@ package com.cretas.aims.service.impl;
 import com.cretas.aims.dto.FactorySettingsDTO;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.FactorySettings;
+import com.cretas.aims.i18n.SupportedLocale;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.exception.ResourceNotFoundException;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.FactorySettingsRepository;
 import com.cretas.aims.service.FactorySettingsService;
 import com.cretas.aims.service.finance.ShippedRevenueBasisSettings;
+import com.cretas.aims.service.inventory.TradeCaliberSettings;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -179,8 +181,7 @@ public class FactorySettingsServiceImpl implements FactorySettingsService {
     public FactorySettingsDTO.ProductionSettings updateProductionSettings(String factoryId,
                                                                           FactorySettingsDTO.ProductionSettings prodSettings) {
         FactorySettings settings = getSettingsEntity(factoryId);
-        settings.setProductionSettings(ShippedRevenueBasisSettings
-                .preserveOnUpdate(factoryId, settings.getProductionSettings(), toJsonString(prodSettings)));
+        mergeProductionSettings(settings, prodSettings);
         settingsRepository.save(settings);
 
         log.info("更新生产设置成功: factoryId={}", factoryId);
@@ -191,6 +192,12 @@ public class FactorySettingsServiceImpl implements FactorySettingsService {
     public FactorySettingsDTO.InventorySettings getInventorySettings(String factoryId) {
         FactorySettings settings = getSettingsEntity(factoryId);
         return parseJsonField(settings.getInventorySettings(), FactorySettingsDTO.InventorySettings.class);
+    }
+
+    private void mergeProductionSettings(FactorySettings settings, FactorySettingsDTO.ProductionSettings incoming) {
+        String previous = settings.getProductionSettings();
+        String updated = ShippedRevenueBasisSettings.preserveOnUpdate(settings.getFactoryId(), previous, toJsonString(incoming));
+        settings.setProductionSettings(TradeCaliberSettings.preserveOnUpdate(previous, updated));
     }
 
     @Override
@@ -279,8 +286,8 @@ public class FactorySettingsServiceImpl implements FactorySettingsService {
                                       String dateFormat, String currency) {
         FactorySettings settings = getSettingsEntity(factoryId);
 
-        if (StringUtils.hasText(language)) {
-            settings.setLanguage(language);
+        if (language != null) {
+            settings.setLanguage(SupportedLocale.requireSupported(language));
         }
         if (StringUtils.hasText(timezone)) {
             settings.setTimezone(timezone);
@@ -301,7 +308,7 @@ public class FactorySettingsServiceImpl implements FactorySettingsService {
         FactorySettings settings = getSettingsEntity(factoryId);
 
         Map<String, String> display = new HashMap<>();
-        display.put("language", settings.getLanguage());
+        display.put("language", SupportedLocale.factoryDefault(settings.getLanguage()));
         display.put("timezone", settings.getTimezone());
         display.put("dateFormat", settings.getDateFormat());
         display.put("currency", settings.getCurrency());
@@ -351,7 +358,7 @@ public class FactorySettingsServiceImpl implements FactorySettingsService {
         settings.setAiSettings(null);
         settings.setNotificationSettings(null);
         settings.setWorkTimeSettings(null);
-        settings.setProductionSettings(null);
+        settings.setProductionSettings(TradeCaliberSettings.preserveOnUpdate(settings.getProductionSettings(), null));
         settings.setInventorySettings(null);
         settings.setDataRetentionSettings(null);
 
@@ -449,7 +456,7 @@ public class FactorySettingsServiceImpl implements FactorySettingsService {
                 .dataRetentionSettings(parseJsonField(settings.getDataRetentionSettings(),
                         FactorySettingsDTO.DataRetentionSettings.class))
                 // 显示设置
-                .language(settings.getLanguage())
+                .language(SupportedLocale.factoryDefault(settings.getLanguage()))
                 .timezone(settings.getTimezone())
                 .dateFormat(settings.getDateFormat())
                 .currency(settings.getCurrency())
@@ -523,9 +530,7 @@ public class FactorySettingsServiceImpl implements FactorySettingsService {
 
         // 更新生产设置
         if (dto.getProductionSettings() != null) {
-            settings.setProductionSettings(ShippedRevenueBasisSettings
-                    .preserveOnUpdate(settings.getFactoryId(), settings.getProductionSettings(),
-                            toJsonString(dto.getProductionSettings())));
+            mergeProductionSettings(settings, dto.getProductionSettings());
         }
 
         // 更新库存设置
@@ -540,7 +545,7 @@ public class FactorySettingsServiceImpl implements FactorySettingsService {
 
         // 更新显示设置
         if (dto.getLanguage() != null) {
-            settings.setLanguage(dto.getLanguage());
+            settings.setLanguage(SupportedLocale.requireSupported(dto.getLanguage()));
         }
         if (dto.getTimezone() != null) {
             settings.setTimezone(dto.getTimezone());

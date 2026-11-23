@@ -44,7 +44,13 @@ from services.insight_dimensions import (
 )
 from services.insight_generator import InsightGenerator
 from smartbi.services.insights.llm_client import StreamCompletion
+from smartbi.services.insights.answer_language import (
+    AnswerLanguageError, MESSAGES, business_names, collect_plain_answer, localize_answer, require_language,
+)
+from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, request_ai_locale
+from common.locale import CONTENT_LANGUAGE
 from common.smartbi_analysis_cache import analysis_result, cached_response, fingerprint, request_scope, result_key
+from common.llm_router import is_complete_finish_reason, text_with_finish_reason
 
 # Cache
 from common.insight_cache import get_insight_cache
@@ -61,6 +67,7 @@ from smartbi.services.llm_guard import (
 )
 
 logger = logging.getLogger(__name__)
+_INCOMPLETE_ANALYSIS_NOTICE = "AI 分析未完整生成，请重试。"
 router = APIRouter(tags=["Chat"])
 
 
@@ -229,6 +236,9 @@ async def _capture_qa_distillation(
         )
         business_type = _derive_business_type(factory_id)
         input_text = _build_qa_input_text(query, data_context)
+        locale = request_ai_locale(http_request)
+        if locale != DEFAULT_AI_LOCALE:
+            input_text = f"Language: {locale}\n{input_text}"
         quality = 4 if _qa_lint_has_data_context(data_context) else 3
         pool = await get_pg_pool()
         await persist_distillation_sample(
@@ -240,7 +250,8 @@ async def _capture_qa_distillation(
             business_type=business_type,
             factory_id=factory_id,
             quality=quality,
-            metadata={"has_data_context": data_context is not None and len((data_context or "")) >= 20},
+            metadata={"has_data_context": data_context is not None and len((data_context or "")) >= 20,
+                      "locale": locale},
         )
     except Exception as e:  # belt-and-suspenders; helper already swallows
         logger.debug(f"[distill] qa capture skipped (non-blocking): {e}")
@@ -1190,6 +1201,29 @@ async def root_cause(
 
 @router.post("/general-analysis", response_model=GeneralAnalysisResponse)
 async def general_analysis(request: GeneralAnalysisRequest, http_request: Request) -> GeneralAnalysisResponse:
+    locale = request_ai_locale(http_request)
+    result = await _general_analysis(request, http_request, locale)
+    if locale == DEFAULT_AI_LOCALE:
+        return result
+    if not result.success:
+        return GeneralAnalysisResponse(success=False, error=MESSAGES[locale]["unavailable"])
+    scope = _analysis_stream_scope(http_request)
+    render = InsightGenerator()._call_llm_stream_text
+    names = business_names(request.data)
+    try:
+        result.answer = await localize_answer(result.answer, locale, scope, render, names=names)
+        result.aiAnalysis = result.answer
+        for insight in result.insights:
+            for field in ("text", "description", "executive_summary", "recommendation"):
+                if isinstance(insight.get(field), str):
+                    insight[field] = await localize_answer(insight[field], locale, scope, render, names=names)
+    except Exception:
+        logger.exception("[general_analysis] localized response unavailable")
+        return GeneralAnalysisResponse(success=False, error=MESSAGES[locale]["unavailable"])
+    return result
+
+
+async def _general_analysis(request: GeneralAnalysisRequest, http_request: Request, locale: str) -> GeneralAnalysisResponse:
     """
     Perform general analysis based on query.
 
@@ -1227,7 +1261,8 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
     # No-capture signal: no cache key at all, so every cache read / write below is a no-op.
     no_capture = _no_capture_requested(http_request)
     cache_scope = None if no_capture else request_scope(http_request)
-    use_legacy_cache = not no_capture and not getattr(http_request.state, "auth_method", None)
+    use_legacy_cache = (locale == DEFAULT_AI_LOCALE and not no_capture
+                        and not getattr(http_request.state, "auth_method", None))
     cache_key = _make_chat_cache_key(
         "general_analysis",
         factory_id=trusted_factory_id,
@@ -1318,20 +1353,41 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
                 # Use LLM to analyze the text directly
                 try:
                     insight_gen = InsightGenerator()
+                    completed = False
+
                     async def generate_text():
-                        return {"answer": await insight_gen.generate_text_analysis(query)}
+                        nonlocal completed
+                        if locale == DEFAULT_AI_LOCALE:
+                            answer, reason = await text_with_finish_reason(insight_gen.generate_text_analysis(query))
+                            completed = is_complete_finish_reason(reason)
+                            return {"answer": answer}
+                        text = await collect_plain_answer(
+                            insight_gen._call_llm_stream_text, query, output_prompt(
+                                "Answer the question from the supplied facts. State when a fact is missing.", locale
+                            ), max_tokens=1500,
+                        )
+                        completed = True
+                        return {"answer": require_language(text, locale, names=business_names(request.data))}
 
                     key = result_key(cache_scope, "chat-general-text",
                                      (analysis_context, validated_upload_id,
                                       request.enable_thinking, request.thinking_budget),
                                      prompt_version="chat-general-text-v1", model_version="insights-routing-v1",
                                      question=query)
-                    generated = await cached_response(key, generate_text,
-                                                      cacheable=lambda value: bool((value["answer"] or "").strip()))
+                    generated = await cached_response(
+                        key, generate_text,
+                        cacheable=lambda value: completed and bool((value["answer"] or "").strip()),
+                    )
                     llm_result = generated["answer"]
-                    answer = llm_result if llm_result else "分析完成，暂无更多见解。"
+                    incomplete = not (completed or generated["cacheHit"])
+                    answer = (llm_result or "").strip()
+                    if incomplete:
+                        answer = f"{answer}\n\n{_INCOMPLETE_ANALYSIS_NOTICE}".strip()
+                    elif not answer:
+                        answer = "分析完成，暂无更多见解。"
                     response = GeneralAnalysisResponse(
                         success=True,
+                        warning=_INCOMPLETE_ANALYSIS_NOTICE if incomplete else None,
                         answer=answer,
                         aiAnalysis=answer,
                         sessionId=request.session_id,
@@ -1342,18 +1398,21 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
                         cacheHit=generated["cacheHit"],
                         cacheToken=generated.get("cacheToken"),
                     )
-                    _chat_cache_set(cache_key, response.dict())
+                    if not incomplete:
+                        _chat_cache_set(cache_key, response.dict())
                     # Distillation capture (training corpus): freshly-generated
                     # LLM answer (text-only, no-data branch). Cache-hit returns
                     # above this point so this is always a fresh teacher pair.
                     # No structured data available → data_context=None → quality=3.
-                    if llm_result and not generated["cacheHit"]:
+                    if llm_result and completed:
                         await _capture_qa_distillation(
                             query, answer, http_request,
                             data_context=None,
                         )
                     return response
                 except Exception as e:
+                    if locale != DEFAULT_AI_LOCALE:
+                        return GeneralAnalysisResponse(success=False, error=MESSAGES[locale]["unavailable"])
                     from common.llm_client import EgressRedactionError, egress_refusal_message
                     if isinstance(e, EgressRedactionError):
                         # 外发被拦 (没有工厂 / 脱敏失败): 明说没发出, 不落到「暂无可分析的数据」(复审 H3)
@@ -1407,7 +1466,10 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
             data,
             analysis_context=analysis_ctx,
             **({"cache_scope": cache_scope} if cache_scope is not None else {}),
+            **({"locale": locale} if locale != DEFAULT_AI_LOCALE else {}),
         )
+        if locale != DEFAULT_AI_LOCALE and not insights_result.get("success"):
+            return GeneralAnalysisResponse(success=False, error=MESSAGES[locale]["unavailable"])
 
         # Format response — prefer executive_summary from first insight over generic "summary"
         answer = insights_result.get("summary", "数据分析完成。")
@@ -1632,8 +1694,8 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
             cacheToken=insights_result.get("cacheToken"),
         )
 
-        # Cache successful result
-        _chat_cache_set(cache_key, response.dict())
+        if insights_result.get("method") == "llm":
+            _chat_cache_set(cache_key, response.dict())
 
         # Distillation capture (training corpus): freshly-generated LLM answer
         # (with-data insights branch). Cache-hit returns near the top of this
@@ -1641,7 +1703,7 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
         # Build data_context summary so the corpus pair is self-contained:
         # future model learns to answer FROM data, not hallucinate numbers.
         _qa_data_ctx = _build_qa_data_context(data, insights_result)
-        if not response.cacheHit:
+        if not response.cacheHit and insights_result.get("method") == "llm":
             await _capture_qa_distillation(query, answer, http_request, data_context=_qa_data_ctx)
 
         return response
@@ -1673,8 +1735,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
     trusted_factory_id = _require_trusted_factory_id(http_request)
     trusted_role, _, trusted_session_user_id, _ = _trusted_chat_identity(http_request)
     no_capture = _no_capture_requested(http_request)
+    locale = request_ai_locale(http_request)
     cache_scope = None if no_capture else request_scope(http_request)
-    use_legacy_cache = not no_capture and not getattr(http_request.state, "auth_method", None)
+    use_legacy_cache = (locale == DEFAULT_AI_LOCALE and not no_capture
+                        and not getattr(http_request.state, "auth_method", None))
     validated_upload_id = await _require_owned_upload_id(
         request.sheet_id,
         trusted_factory_id,
@@ -1787,7 +1851,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         pool_syn = await _get_pool_syn()
                         if pool_syn:
                             window = await _resolve_window(pool_syn, factory_id_hdr, None, None, question=user_q)
-                            engine = ComprehensiveSynthesisEngine(pool_syn)
+                            engine = ComprehensiveSynthesisEngine(pool_syn, locale=locale)
                             # P2 multi-turn memory (2026-07-09): pass the
                             # already-looked-up (Phase 0, top of this handler)
                             # bounded turns_history so a follow-up like "展开
@@ -2705,6 +2769,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             None, query, max_tokens=1500, temperature=0.2,
                             scope=cache_scope, cache_fields=cache_fields,
                             data_version=validated_upload_id,
+                            locale=locale,
                         ):
                             full_text += chunk
                             yield _sse_event("chunk", chunk)
@@ -2720,12 +2785,15 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         # non-stream call site). Cache-serve / degraded paths return
                         # earlier, so reaching here means a complete fresh teacher
                         # pair. Guarded on non-empty full_text. Fire-and-forget.
-                        if full_text and not cache_fields.get("cacheHit"):
+                        if full_text and not cache_fields.get("cacheHit") and not cache_fields.get("incomplete"):
                             await _capture_qa_distillation(
                                 request.effective_query, full_text, http_request
                             )
                         return
                     except Exception as e:
+                        if locale != DEFAULT_AI_LOCALE:
+                            yield _sse_event("error", MESSAGES[locale]["unavailable"])
+                            return
                         from common.llm_client import EgressRedactionError, egress_refusal_message
                         if isinstance(e, EgressRedactionError):
                             # 外发被拦: 明说没发出 (复审 H3)
@@ -3053,7 +3121,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
                     async def _rl_llm(_p: str, _s: str) -> str:
                         async def generate():
-                            return {"answer": await insight_gen._call_llm(_p, _s, max_tokens=700)}
+                            answer, reason = await text_with_finish_reason(insight_gen._call_llm(_p, _s, max_tokens=700))
+                            return {"answer": answer if is_complete_finish_reason(reason) else ""}
 
                         key = result_key(cache_scope, "chat-row-grounded",
                                          (_p, _s, upload_id, row_data_version),
@@ -3282,6 +3351,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _llm_truncated = False
             completion = StreamCompletion()
             _silent_timeout = False
+            if locale != DEFAULT_AI_LOCALE:
+                system_role = output_prompt(system_role, locale)
 
             # Apr 28 2026: max_tokens 400 → 380. Initial reduction to 320
             # truncated real answers mid-sentence (verified prod test cut
@@ -3314,6 +3385,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 full_text += chunk
                 yield _sse_event("chunk", chunk)
 
+            if locale != DEFAULT_AI_LOCALE and (
+                _llm_truncated or not completion.completed
+            ):
+                raise AnswerLanguageError
+            require_language(full_text, locale, names=business_names(data))
+
             # v5 safety net (Apr 26 2026): detect silent 0-chunk LLM completion
             # — happens when call_chain_stream silently returns due to all
             # providers exhausting their CB threshold mid-iteration without
@@ -3328,7 +3405,14 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     f"have silently exhausted. Treating as silent timeout."
                 )
 
-            if _llm_truncated:
+            provider_incomplete = not completion.completed and not _llm_truncated
+            if provider_incomplete:
+                _llm_truncated = True
+                note = "\n\n" + _INCOMPLETE_ANALYSIS_NOTICE
+                full_text += note
+                yield _sse_event("chunk", note)
+
+            if _llm_truncated and not provider_incomplete:
                 # G2 (Apr 26 2026): try LLM-answer cache fallback BEFORE
                 # serving the timeout message. If the same query has a cached
                 # answer from a prior successful run, replace the truncated/
@@ -3567,6 +3651,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     logger.warning(f"[stream] {_guard_warning}")
             except Exception as guard_err:
                 logger.warning(f"[stream] numeric guard check failed: {guard_err}")
+                if locale != DEFAULT_AI_LOCALE:
+                    raise AnswerLanguageError from guard_err
 
             # A9: 建议里的金额必须在 LLM 拿到的数据里找得到, 否则改写 (答案已流出, 靠 done 覆盖)。
             _answer_replaced = False
@@ -3580,6 +3666,15 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     _answer_replaced = True
             except Exception as _mc_err:
                 logger.warning(f"[stream] money-claim check failed (non-fatal): {_mc_err}")
+                if locale != DEFAULT_AI_LOCALE:
+                    raise AnswerLanguageError from _mc_err
+
+            # A translated stream only publishes verified text, including to the
+            # conversation history and training-sample sink.
+            if locale != DEFAULT_AI_LOCALE:
+                if _guard_warning:
+                    raise AnswerLanguageError
+                require_language(full_text, locale, names=business_names(data))
 
             # v4 B2-B (Apr 26 2026): write LLM answer to cache BEFORE done
             # event — async generator gets cancelled by client right after
@@ -3609,7 +3704,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             # Apr 26 2026 v2 conversation memory: write back parent context
             # BEFORE done event for the same reason as cache write above.
-            if _session_can_persist and full_text:
+            if _session_can_persist and full_text and not _llm_truncated:
                 try:
                     from smartbi.services.chat_session_service import ChatSessionService
                     from smartbi.config import get_pg_pool as _get_pool_writeback
@@ -3664,6 +3759,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 "log_id": _log_id,
                 "warning": _guard_warning,
                 "answer_replaced": _answer_replaced,
+                **({"incomplete": True} if _llm_truncated else {}),
             }
             if full_text.strip() and completion.completed and not _llm_truncated and not _guard_warning:
                 await cached.store({key: value for key, value in final.items() if key != "log_id"})
@@ -3674,14 +3770,22 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             logger.error(f"[stream] General analysis stream failed: {e}", exc_info=True)
             yield _sse_event("error", _stream_failure_message(e))
 
+    return _analysis_stream_response(http_request, event_stream(), business_names(request.data))
+
+
+def _analysis_stream_response(http_request, events, names=()):
+    locale = request_ai_locale(http_request)
+    if locale != DEFAULT_AI_LOCALE:
+        events = _localized_chat_events(events, locale, _analysis_stream_scope(http_request), names)
     return StreamingResponse(
-        event_stream(),
+        events,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
             "Content-Encoding": "identity",  # Bypass GZip middleware buffering
+            CONTENT_LANGUAGE: locale,
         }
     )
 
@@ -3690,6 +3794,42 @@ def _sse_event(event: str, data) -> str:
     """Format a single SSE event. JSON-encodes data for consistent frontend parsing."""
     payload = _json.dumps(data, ensure_ascii=False, default=str)
     return f"event: {event}\ndata: {payload}\n\n"
+
+
+async def _localized_chat_events(events, locale, scope, names):
+    """Hold answer tokens until the full text passes its language and numeric checks."""
+    sent_progress = False
+    try:
+        async for raw in events:
+            event_line, data_line = raw.splitlines()[:2]
+            kind = event_line.removeprefix("event: ")
+            if kind == "chunk":
+                continue
+            if kind == "status":
+                if not sent_progress:
+                    yield _sse_event("status", MESSAGES[locale]["progress"])
+                    sent_progress = True
+                continue
+            if kind == "error":
+                raise AnswerLanguageError
+            if kind != "done":
+                yield raw
+                continue
+            payload = _json.loads(data_line.removeprefix("data: "))
+            if not payload.get("success") or payload.get("warning"):
+                raise AnswerLanguageError
+            text = await localize_answer(
+                payload.get("answer", ""), locale, scope, InsightGenerator()._call_llm_stream_text, names=names
+            )
+            if text:
+                payload["answer"] = text
+                yield _sse_event("chunk", text)
+            yield _sse_event("done", payload)
+    except Exception:
+        logger.exception("[chat] localized stream unavailable")
+        yield _sse_event("error", MESSAGES[locale]["unavailable"])
+    finally:
+        await events.aclose()
 
 
 async def _stream_llm_response(
@@ -3701,6 +3841,7 @@ async def _stream_llm_response(
     scope=None,
     cache_fields=None,
     data_version=None,
+    locale=DEFAULT_AI_LOCALE,
 ) -> AsyncGenerator[str, None]:
     """
     Shared helper: calls InsightGenerator._call_llm_stream_text and yields SSE-formatted strings.
@@ -3718,14 +3859,27 @@ async def _stream_llm_response(
             insight_gen = InsightGenerator()
             chunks = []
             completion = StreamCompletion()
+            if locale != DEFAULT_AI_LOCALE:
+                system_prompt = output_prompt(system_prompt, locale)
             async for chunk in insight_gen._call_llm_stream_text(
                 user_prompt, system_prompt, max_tokens=max_tokens, temperature=temperature, completion=completion,
             ):
                 chunks.append(chunk)
-                yield chunk
+                if locale == DEFAULT_AI_LOCALE:
+                    yield chunk
             text = "".join(chunks)
+            if locale != DEFAULT_AI_LOCALE:
+                if not completion.completed:
+                    raise AnswerLanguageError
+                require_language(text, locale)
             if text.strip() and completion.completed:
                 await cached.store({"text": text})
+            if not completion.completed:
+                if cache_fields is not None:
+                    cache_fields["incomplete"] = True
+                yield "\n\n" + _INCOMPLETE_ANALYSIS_NOTICE
+            if locale != DEFAULT_AI_LOCALE:
+                yield text
         if cache_fields is not None:
             cache_fields.update(cached.response_fields)
 
@@ -3867,6 +4021,7 @@ async def drill_down_stream(request: DrillDownRequest, http_request: Request):
             async for chunk in _stream_llm_response(
                 system_prompt, user_prompt, max_tokens=1200, scope=_analysis_stream_scope(http_request),
                 cache_fields=cache_fields, data_version=("drill-down", data, request.sheet_id, v2_user),
+                locale=request_ai_locale(http_request),
             ):
                 if await http_request.is_disconnected():
                     logger.info("[drill-down-stream] Client disconnected, stopping")
@@ -3895,16 +4050,7 @@ async def drill_down_stream(request: DrillDownRequest, http_request: Request):
             logger.error(f"[drill-down-stream] Failed: {e}", exc_info=True)
             yield _sse_event("error", _stream_failure_message(e))
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-            "Content-Encoding": "identity",
-        }
-    )
+    return _analysis_stream_response(http_request, event_stream(), business_names(request.data))
 
 
 @router.post("/root-cause-stream")
@@ -4004,6 +4150,7 @@ KPI统计: {stats_text}
             async for chunk in _stream_llm_response(
                 system_prompt, user_prompt, max_tokens=1200, scope=_analysis_stream_scope(http_request),
                 cache_fields=cache_fields, data_version=("root-cause", data, request.sheet_id, v2_user),
+                locale=request_ai_locale(http_request),
             ):
                 if await http_request.is_disconnected():
                     logger.info("[root-cause-stream] Client disconnected, stopping")
@@ -4031,16 +4178,7 @@ KPI统计: {stats_text}
             logger.error(f"[root-cause-stream] Failed: {e}", exc_info=True)
             yield _sse_event("error", _stream_failure_message(e))
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-            "Content-Encoding": "identity",
-        }
-    )
+    return _analysis_stream_response(http_request, event_stream(), business_names(request.data))
 
 
 @router.post("/benchmark-stream")
@@ -4111,6 +4249,7 @@ async def benchmark_stream(request: BenchmarkRequest, http_request: Request):
             async for chunk in _stream_llm_response(
                 system_prompt, user_prompt, max_tokens=1200, scope=_analysis_stream_scope(http_request),
                 cache_fields=cache_fields, data_version=("benchmark", request.metrics, request.sheet_id, v2_user),
+                locale=request_ai_locale(http_request),
             ):
                 if await http_request.is_disconnected():
                     logger.info("[benchmark-stream] Client disconnected, stopping")
@@ -4138,16 +4277,7 @@ async def benchmark_stream(request: BenchmarkRequest, http_request: Request):
             logger.error(f"[benchmark-stream] Failed: {e}", exc_info=True)
             yield _sse_event("error", _stream_failure_message(e))
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-            "Content-Encoding": "identity",
-        }
-    )
+    return _analysis_stream_response(http_request, event_stream())
 
 
 @router.post("/multi-dimension-stream")
@@ -4234,6 +4364,7 @@ async def multi_dimension_analysis_stream(request: MultiDimensionRequest, http_r
             async for chunk in _stream_llm_response(
                 system_prompt, user_prompt, scope=_analysis_stream_scope(http_request),
                 cache_fields=cache_fields, data_version=("multi-dimension", request.data, request.sheet_id),
+                locale=request_ai_locale(http_request),
             ):
                 if await http_request.is_disconnected():
                     logger.info("[multi-dimension-stream] Client disconnected, stopping")
@@ -4253,16 +4384,7 @@ async def multi_dimension_analysis_stream(request: MultiDimensionRequest, http_r
             logger.error(f"[multi-dimension-stream] Failed: {e}", exc_info=True)
             yield _sse_event("error", _stream_failure_message(e))
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-            "Content-Encoding": "identity",
-        }
-    )
+    return _analysis_stream_response(http_request, event_stream(), business_names(request.data))
 
 
 def _prefer_question_chart(query: Optional[str], df, charts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
