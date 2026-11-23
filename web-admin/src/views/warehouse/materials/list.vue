@@ -1261,7 +1261,7 @@ async function handleGenerateLabel(row: TableRow) {
             />
           </CompatSelect>
           <div v-if="selectedMaterialUnit && editingId === null" class="field-hint">
-            {{ t('warehouse.materials_list.text_3dd17eac2c88') }}{{ selectedMaterialUnit }}{{ t('warehouse.materials_list.text_59acdc369f8b') }}
+            {{ t('warehouse.materials_list.message_c85bc474faab', { value1: selectedMaterialUnit }) }}
           </div>
         </CompatFormItem>
         <CompatFormItem :label="t('warehouse.materials_list.label_e9722902ed67')">

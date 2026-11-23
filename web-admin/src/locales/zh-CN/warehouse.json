@@ -781,5 +781,10 @@
   "warehouse.storage_locations_index.label_e63280c7ebcc": "原料",
   "warehouse.storage_locations_index.label_55bf161cae0a": "成品",
   "warehouse.storage_locations_index.label_1837b3d86062": "包材",
-  "warehouse.storage_locations_index.label_316327cd8735": "辅材"
+  "warehouse.storage_locations_index.label_316327cd8735": "辅材",
+  "warehouse.storage_locations_index.message_cf9481c8e836": "还没画在{value1}的区域",
+  "warehouse.storage_locations_index.message_3448cf4eb58f": "图上位于「{value1}」，归属仍为「{value2}」。请按现场实际位置核对。",
+  "warehouse.storage_locations_index.message_c759cf74b72d": "{value1} 个区域 · {value2} 个位置",
+  "warehouse.materials_list.message_c85bc474faab": "已自动锁定为原料主数据单位「{value1}」，如有特殊情况可手动修改",
+  "warehouse.material_types_list.message_1fb51558e458": "未配置包装换算：收货按 {value1} 直接记账，不做包装折算。"
 }

@@ -796,7 +796,7 @@ onUnmounted(() => {
 <template>
   <main v-loading="loading" class="storage-workspace">
     <header class="workspace-header">
-      <div><h1>{{ t('warehouse.storage_locations_index.text_8cceacb74c3c') }}</h1><span class="muted">{{ layout.zones.length }} {{ t('warehouse.storage_locations_index.text_24abae289b75') }} {{ layout.locations.length }} {{ t('warehouse.storage_locations_index.text_6329b40c5030') }}</span></div>
+      <div><h1>{{ t('warehouse.storage_locations_index.text_8cceacb74c3c') }}</h1><span class="muted">{{ t('warehouse.storage_locations_index.message_c759cf74b72d', { value1: layout.zones.length, value2: layout.locations.length }) }}</span></div>
       <CompatButton :icon="Box" @click="router.push('/warehouse/stocktakes')">{{ t('warehouse.storage_locations_index.action_c960f5010844') }}</CompatButton>
     </header>
 
@@ -918,7 +918,7 @@ onUnmounted(() => {
             </button>
           </div>
           <div v-if="canEditLayout && activeFloor && unplacedZones.length" class="unplaced-zones">
-            <h3>{{ t('warehouse.storage_locations_index.text_1d8ad05a6e90') }}{{ displayFloorName(activeFloor.name) }}{{ t('warehouse.storage_locations_index.text_6c7249638787') }}</h3>
+            <h3>{{ t('warehouse.storage_locations_index.message_cf9481c8e836', { value1: displayFloorName(activeFloor.name) }) }}</h3>
             <div class="chip-row">
               <button
                 v-for="zone in unplacedZones" :key="zone.id" type="button" class="place-zone-chip"
@@ -931,7 +931,7 @@ onUnmounted(() => {
           <template v-if="activeRack">
             <div class="section-heading"><h2>{{ displayRackName(activeRack.name) }}</h2><CompatButton v-if="canEditLayout" data-activity-action="storage.delete-rack" link :icon="Delete" :aria-label="t('warehouse.storage_locations_index.message_d744d0a49097', { value1: String(displayRackName(activeRack.name)) })" :title="t('warehouse.storage_locations_index.message_d744d0a49097', { value1: String(displayRackName(activeRack.name)) })" @click="removeRack(activeRack)" /></div>
             <span class="muted">{{ layout.zones.find(z => z.id === activeRack!.zoneId)?.name || t('warehouse.storage_locations_index.text_d1401d1ed5c2') }} · {{ activeRack.levels }} {{ t('warehouse.storage_locations_index.text_b6fd20c013e9') }}</span>
-            <p v-if="activeRackWarning" class="rack-warning-detail">{{ t('warehouse.storage_locations_index.text_40783bc9dc5f') }}{{ activeRackWarning.otherZone.name }}{{ t('warehouse.storage_locations_index.text_9a47dff65766') }}{{ layout.zones.find(z => z.id === activeRack!.zoneId)?.name || t('warehouse.storage_locations_index.text_d1401d1ed5c2') }}{{ t('warehouse.storage_locations_index.text_17b508cbdf41') }}</p>
+            <p v-if="activeRackWarning" class="rack-warning-detail">{{ t('warehouse.storage_locations_index.message_3448cf4eb58f', { value1: activeRackWarning.otherZone.name, value2: layout.zones.find(z => z.id === activeRack!.zoneId)?.name || t('warehouse.storage_locations_index.text_d1401d1ed5c2') }) }}</p>
             <div class="shelf-stack">
               <div v-for="level in Array.from({ length: activeRack.levels }, (_, index) => activeRack!.levels - index)" :key="level" class="shelf-level">
                 <span class="level-number">{{ level }}F</span>

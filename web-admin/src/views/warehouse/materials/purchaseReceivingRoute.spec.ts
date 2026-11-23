@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { sourceWithChinese } from '@/i18n-pilot/sourceForTests';
+import { sourceWithInterpolatedChinese } from '@/i18n/__tests__/sourceWithInterpolatedChinese';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -9,8 +9,8 @@ function source(path: string): string {
 
 describe('统一仓储待收货入口', () => {
   const detail = source('src/views/procurement/orders/detail.vue');
-  const materials = sourceWithChinese(source('src/views/warehouse/materials/list.vue'));
-  const panel = sourceWithChinese(source('src/views/warehouse/materials/PendingPurchaseReceivingPanel.vue'));
+  const materials = sourceWithInterpolatedChinese(source('src/views/warehouse/materials/list.vue'));
+  const panel = sourceWithInterpolatedChinese(source('src/views/warehouse/materials/PendingPurchaseReceivingPanel.vue'));
   const dropZone = source('src/components/attachment/AttachmentDropZone.vue');
   const receiveApi = source('src/api/purchaseReceive.ts');
   const deepE2e = source('scripts/rn-closed-loop-deep-e2e.mjs');

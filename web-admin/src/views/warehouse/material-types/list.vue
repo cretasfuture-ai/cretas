@@ -1843,7 +1843,7 @@ function handleSizeChange(size: number) {
               {{ t('warehouse.material_types_list.text_68e9c3d5e56a') }}<strong>{{ t('warehouse.material_types_list.text_f9d2eb12de77') }}</strong>{{ t('warehouse.material_types_list.text_4ca5fd4a5782') }}{{ displayUnit(form.unit) }}{{ t('warehouse.material_types_list.text_ad830c699136') }}
             </div>
             <div v-if="!packagingRules.length" class="packaging-rule-empty">
-              {{ t('warehouse.material_types_list.text_dc444bb21cea') }} {{ displayUnit(form.unit) }} {{ t('warehouse.material_types_list.text_7c91db51d562') }}
+              {{ t('warehouse.material_types_list.message_1fb51558e458', { value1: displayUnit(form.unit) }) }}
             </div>
             <div
               v-for="(rule, index) in packagingRules"
