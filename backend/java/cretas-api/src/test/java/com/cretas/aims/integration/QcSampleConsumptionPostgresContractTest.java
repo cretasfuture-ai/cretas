@@ -125,7 +125,8 @@ class QcSampleConsumptionPostgresContractTest {
     @ComponentScan("com.cretas.aims.service.quality.sample")
     @Import({PrimaryDataSourceConfig.class, QcSampleConsumptionController.class, GlobalExceptionHandler.class,
             UnitContractServiceImpl.class, DisposalRecordService.class, DisposalCostAccountingService.class,
-            QcReleaseService.class, SemiQcHoldLots.class})
+            QcReleaseService.class, SemiQcHoldLots.class,
+            com.cretas.aims.service.inventory.impl.InventoryLedgerServiceImpl.class})
     static class Runtime {
     }
 
@@ -159,6 +160,10 @@ class QcSampleConsumptionPostgresContractTest {
     @Autowired private QcReleaseService releases;
     @Autowired private FinishedGoodsBatchRepository finishedGoods;
     @Autowired private QcSampleStockMovementRepository movements;
+    @Autowired private com.cretas.aims.service.inventory.InventoryLedgerService ledger;
+    @Autowired private com.cretas.aims.repository.MaterialConsumptionRepository consumptions;
+    @Autowired private com.cretas.aims.repository.MaterialBatchRepository materialBatches;
+    @Autowired private com.cretas.aims.repository.SemiFinishedInventoryTransactionRepository semiTransactions;
     @MockBean private ProcessSecretAggregateExclusions aggregateExclusions;
     @MockBean private PermissionService permissionService;
     @MockBean private VoucherService voucherService;
@@ -183,7 +188,7 @@ class QcSampleConsumptionPostgresContractTest {
                 + "material_batches, semi_finished_inventory, semi_finished_inventory_transactions, semi_qc_hold_lots, "
                 + "qc_release_records, processing_stage_records, production_batches, material_consumptions, "
                 + "factory_settings, disposal_records, material_batch_adjustments, finished_goods_adjustment_log, "
-                + "batch_lineage_edges, production_reports, user_module_access RESTART IDENTITY");
+                + "batch_lineage_edges, production_reports, user_module_access, raw_material_types RESTART IDENTITY");
         when(aggregateExclusions.forCurrentCaller(anyString(), anyString()))
                 .thenReturn(ProcessSecretAggregateExclusions.Scope.EMPTY);
         when(permissionService.roleHasConfiguredPermission(any(), any(), any())).thenReturn(true);
@@ -548,6 +553,66 @@ class QcSampleConsumptionPostgresContractTest {
         disposals.approveDisposal(FACTORY, disposal, 7, "财务", "finance_manager");
         assertRejected("QC_SAMPLE_RETURN_BLOCKED", () -> service.reverse(FACTORY, c.id(), "样品退回", OPERATOR));
         assertThat(goodsState("FG-1")).isEqualTo("2.0000|0.0000|2.0000|DEPLETED");
+    }
+
+    // ------------------------------------------------------------------ 其它读数
+
+    /** 进销存: 抽样单列、只减期末数量; 不算盘亏, 金额列没有变化。 */
+    @Test
+    void inventoryLedgerListsSamplesSeparatelyAndLeavesAmountsAlone() {
+        insert("raw_material_types", cols("id", "M1", "factory_id", FACTORY, "code", "M1", "name", "鸭", "unit", "kg",
+                "tax_treatment", "TAXABLE"));
+        material("RAW-1", FACTORY, "RAW", "10", "kg", "AVAILABLE");
+        consumption(FACTORY, BATCH, "RAW-1", "1");
+        java.time.LocalDate today = java.time.LocalDate.now();
+        var before = ledger.getLedger(FACTORY, today.minusDays(1), today, "M1").get(0);
+        assertThat(before.getSampleConsumptionQty()).isNull();
+
+        View c = register("l-1", StockType.MATERIAL_BATCH, "RAW-1", "2", "kg");
+        service.confirm(FACTORY, c.id(), Disposition.DESTROYED, OPERATOR);
+        var after = ledger.getLedger(FACTORY, today.minusDays(1), today, "M1").get(0);
+        assertThat(after.getSampleConsumptionQty()).isEqualByComparingTo("2");
+        assertThat(after.getClosingQty()).isEqualByComparingTo(before.getClosingQty().subtract(new BigDecimal("2")));
+        assertThat(after.getStocktakeLossQty()).isEqualByComparingTo("0");
+        assertThat(after.getClosingAmount()).isEqualTo(before.getClosingAmount());
+        assertThat(after.getOutboundAmount()).isEqualTo(before.getOutboundAmount());
+        service.reverse(FACTORY, c.id(), "样品退回", OPERATOR);
+        assertThat(ledger.getLedger(FACTORY, today.minusDays(1), today, "M1").get(0).getSampleConsumptionQty()).isNull();
+    }
+
+    /** 结单转半成品: 抽样 2 在已用量里、下道领 8 只有消耗记录 ⇒ 剩 0, 不会再把抽走的 2 转进半成品库。 */
+    @Test
+    void settlementStockingDoesNotTurnSampledWipIntoSemiStock() {
+        material("WIP-1", FACTORY, "PRODUCTION_BATCH", "10", "kg", "AVAILABLE");
+        View c = register("w-1", StockType.MATERIAL_BATCH, "WIP-1", "2", "kg");
+        service.confirm(FACTORY, c.id(), Disposition.DESTROYED, OPERATOR);
+        consumption(FACTORY, 777L, "WIP-1", "8");
+        var stocking = new com.cretas.aims.service.production.SettlementSemiStockingService(
+                null, materialBatches, consumptions, null, null, null);
+        org.springframework.test.util.ReflectionTestUtils.setField(stocking, "sampleMovementRepository", movements);
+        assertThat((BigDecimal) org.springframework.test.util.ReflectionTestUtils.invokeMethod(stocking,
+                "leftoverInStorageUnit", FACTORY, materialBatches.findById("WIP-1").orElseThrow())).isEqualByComparingTo("0");
+    }
+
+    /** 撤回产出前要看得到没冲销的抽样; 盘点把净调整凑成 0 也看得到。 */
+    @Test
+    void outstandingSamplesBlockWithdrawingTheOutput() {
+        long row = semi("SEMI-1", "10", null);
+        View c = service.register(FACTORY, request("r-1", SampleType.WEIGHT_CHECK, String.valueOf(STAGE),
+                StockType.SEMI_FINISHED, String.valueOf(row), StockPortion.RELEASED, null, "2", "kg",
+                Disposition.DESTROYED), OPERATOR);
+        outside.update("UPDATE semi_finished_inventory SET adjustment_quantity = 0 WHERE id = ?", row);
+        assertThat(semiTransactions.sumBySourceType(FACTORY, row, "QC_SAMPLE_CONSUMPTION")).isEqualByComparingTo("-2");
+        assertThat(semiTransactions.sumBySourceType(OTHER, row, "QC_SAMPLE_CONSUMPTION")).isEqualByComparingTo("0");
+        outside.update("UPDATE semi_finished_inventory SET adjustment_quantity = -2 WHERE id = ?", row);
+        service.reverse(FACTORY, c.id(), "样品退回", OPERATOR);
+        assertThat(semiTransactions.sumBySourceType(FACTORY, row, "QC_SAMPLE_CONSUMPTION")).isEqualByComparingTo("0");
+
+        goods("FG-1", FACTORY, "10", "kg");
+        deductGoods("r-2", "FG-1", "2");
+        assertRejected("QC_SAMPLE_OUTSTANDING", () -> org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.cretas.aims.service.reversal.impl.ReportReversalServiceImpl.class, "refuseIfShipped", BATCH,
+                List.of(finishedGoods.findById("FG-1").orElseThrow())));
     }
 
     // ------------------------------------------------------------------ 线上形态的真实入口

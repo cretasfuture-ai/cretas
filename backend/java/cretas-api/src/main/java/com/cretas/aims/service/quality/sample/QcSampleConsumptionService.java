@@ -186,7 +186,7 @@ public class QcSampleConsumptionService {
         if (disposition == Disposition.RETAINED_OUT) {
             assertNotRetainedInReport(factoryId, c.getProductionBatchId(), locked);
         }
-        if (!Objects.equals(c.getStockUnit(), locked.unit())) {
+        if (!sameUnit(factoryId, c.getStockUnit(), locked.unit())) {
             throw new BusinessException(409, "批次 " + locked.batchNumber() + " 的单位在登记后变了，不能按原登记扣减")
                     .withCode(CODE_UNIT)
                     .withHint("请取消这条登记，按现在的单位重新登记");
@@ -283,7 +283,7 @@ public class QcSampleConsumptionService {
 
     private BigDecimal convert(String factoryId, RegisterRequest request, QcSampleStock.Locked locked) {
         String unit = request.unit().trim();
-        BigDecimal converted = unitContractService.areEquivalent(factoryId, unit, locked.unit()) ? request.quantity()
+        BigDecimal converted = sameUnit(factoryId, unit, locked.unit()) ? request.quantity()
                 : FgQuantityUnitConverter.convert(request.quantity(), unit, locked.unit(), null);
         if (converted == null) {
             throw new BusinessException(409, "实取单位「" + unit + "」和批次单位「" + locked.unit() + "」不能可靠换算")
@@ -299,6 +299,16 @@ public class QcSampleConsumptionService {
                     .withHintTarget("quantity");
         }
         return converted.setScale(locked.scale(), RoundingMode.UNNECESSARY);
+    }
+
+    /** 同一个单位 (登记过的别名按单位契约; 没登记的自由文本按字面)。 */
+    private boolean sameUnit(String factoryId, String first, String second) {
+        if (first == null || second == null) {
+            return false;
+        }
+        BigDecimal one = FgQuantityUnitConverter.convert(BigDecimal.ONE, first.trim(), second.trim(), null);
+        return unitContractService.areEquivalent(factoryId, first, second)
+                || (one != null && one.compareTo(BigDecimal.ONE) == 0);
     }
 
     /** 报工里已经登记过留样的产出: 那部分没进库存, 再扣就是扣两次。 */
@@ -339,10 +349,10 @@ public class QcSampleConsumptionService {
                 .occurredAt(now);
     }
 
-    private static void assertSameRequest(QcSampleConsumption c, RegisterRequest r) {
+    private void assertSameRequest(QcSampleConsumption c, RegisterRequest r) {
         boolean same = c.getSampleType() == r.sampleType() && c.getSourceRecordId().equals(r.sourceRecordId())
                 && c.getStockType() == r.stockType() && c.getStockId().equals(r.stockId())
-                && c.getQuantity().compareTo(r.quantity()) == 0 && c.getUnit().equals(r.unit().trim())
+                && c.getQuantity().compareTo(r.quantity()) == 0 && sameUnit(c.getFactoryId(), c.getUnit(), r.unit())
                 && (c.getStockType() != StockType.SEMI_FINISHED || (c.getStockPortion() == r.stockPortion()
                         && (c.getStockPortion() != StockPortion.PENDING_LOT || Objects.equals(c.getHoldLotId(), r.holdLotId()))));
         if (!same) {
