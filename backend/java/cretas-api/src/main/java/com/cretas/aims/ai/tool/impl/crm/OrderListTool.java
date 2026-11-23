@@ -127,9 +127,7 @@ public class OrderListTool extends AbstractBusinessTool {
         // 汇总要看完整窗口内的订单 (不分页), 其余仍按页
         int querySize = byCustomer ? 100 : size;
         int queryPage = byCustomer ? 1 : page;
-        PageResponse<SalesOrder> orders = from != null && from.isAfter(today)
-                ? PageResponse.of(List.of(), queryPage, querySize, 0L)
-                : query(factoryId, status, from, to, queryPage, querySize);
+        PageResponse<SalesOrder> orders = query(factoryId, status, from, to, queryPage, querySize);
         String windowNotice = null;
         if (defaultWindow && orders.getTotalElements() == 0 && from != null && to != null) {
             // 默认「最近 N 天」没有订单: 不回「没有记录」, 找最近一次有订单的日期, 给出以它结尾的同长度一段

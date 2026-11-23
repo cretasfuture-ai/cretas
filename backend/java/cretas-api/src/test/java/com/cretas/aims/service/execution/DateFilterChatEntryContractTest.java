@@ -95,6 +95,8 @@ import com.cretas.aims.service.yield.balance.MaterialBalanceCalculator;
 import com.cretas.aims.service.yield.balance.MaterialBalanceService;
 import com.cretas.aims.service.yield.balance.MaterialBalanceThresholdProvider;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -150,7 +152,8 @@ class DateFilterChatEntryContractTest {
     private static final String ROLE = "factory_super_admin";
     private static final LocalDate LOSS_TODAY = LocalDate.of(2026, 11, 19);
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
     private ToolDispatchService dispatch;
     private ToolRegistry registry;
     private QueryPreprocessorServiceImpl preprocessor;
@@ -248,22 +251,70 @@ class DateFilterChatEntryContractTest {
         verifyNoInteractions(sales);
     }
 
-    @Test
-    void aFutureOrderDateReturnsZeroWithoutLookingUpOlderOrders() throws Exception {
-        SalesService sales = salesReturning();
-        var older = new SalesOrder();
-        older.setOrderDate(LocalDate.now().minusMonths(6));
-        older.setOrderNumber("OLDER-ORDER");
-        when(sales.getSalesOrders(F, 1, 100)).thenReturn(PageResponse.of(List.of(older), 1, 100, 1L));
-        LocalDate future = LocalDate.now().plusYears(2);
-        when(sales.getSalesOrdersFiltered(F, null, future, future, 1, 20))
-                .thenReturn(PageResponse.of(List.of(older), 1, 20, 1L));
-        var response = run(withMapper(new OrderListTool(sales)), "ORDER_LIST", "CRM",
-                "查询" + future + "的销售订单", true, ROLE);
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void aFutureOrderDateQueriesOnlyItsExactWindow(boolean spoken, boolean hasDraft) throws Exception {
+        LocalDate today = LocalDate.now();
+        LocalDate future = today.plusDays(1);
+        var older = draftOrder(today.minusMonths(6), "OLDER-ORDER");
+        var draft = draftOrder(future, "FUTURE-DRAFT");
+        var sales = salesWithOrders(hasDraft ? List.of(older, draft) : List.of(older));
+        var tool = withMapper(new OrderListTool(sales));
+        String result;
+        if (spoken) {
+            var response = run(tool, "ORDER_LIST", "CRM", "查询明天的销售订单", true, ROLE);
+            assertThat(response.getMessage()).contains(hasDraft ? "1" : "0").doesNotContain("没说时间");
+            result = mapper.writeValueAsString(response.getResultData());
+            assertThat(result).contains(future.toString());
+        } else {
+            var call = new com.cretas.aims.ai.dto.ToolCall();
+            var function = new com.cretas.aims.ai.dto.ToolCall.FunctionCall();
+            function.setName(tool.getToolName());
+            function.setArguments(mapper.writeValueAsString(Map.of("startDate", future.toString(), "endDate", future.toString())));
+            call.setFunction(function);
+            result = tool.execute(call, Map.of("factoryId", F, "userId", 42L));
+            assertThat(mapper.readTree(result).at("/data/total").asLong(-1)).isEqualTo(hasDraft ? 1 : 0);
+        }
+        assertThat(result).doesNotContain("OLDER-ORDER", "windowNotice");
+        if (hasDraft) assertThat(result).contains("FUTURE-DRAFT");
+        else assertThat(result).doesNotContain("FUTURE-DRAFT");
+        verify(sales).getSalesOrdersFiltered(F, null, future, future, 1, 20);
+        verifyNoMoreInteractions(sales);
+    }
 
-        assertThat(response.getMessage()).contains("0").doesNotContain("没说时间", "OLDER-ORDER");
-        assertThat(mapper.writeValueAsString(response.getResultData())).contains(future.toString()).doesNotContain("OLDER-ORDER");
-        verifyNoInteractions(sales);
+    @Test
+    void aCalendarDayWithoutTheDaySuffixDoesNotIncludeOtherDaysInTheMonth() throws Exception {
+        LocalDate requested = LocalDate.of(LocalDate.now().getYear(), 11, 8);
+        var sales = salesWithOrders(List.of(draftOrder(requested, "REQUESTED-DRAFT"),
+                draftOrder(requested.plusDays(17), "OTHER-DRAFT")));
+        var response = run(withMapper(new OrderListTool(sales)), "ORDER_LIST", "CRM",
+                "查询11月8的销售订单", true, ROLE);
+
+        assertThat(mapper.writeValueAsString(response.getResultData())).contains("REQUESTED-DRAFT")
+                .doesNotContain("OTHER-DRAFT");
+        verify(sales).getSalesOrdersFiltered(F, null, requested, requested, 1, 20);
+        verifyNoMoreInteractions(sales);
+    }
+
+    private static SalesOrder draftOrder(LocalDate day, String orderNumber) {
+        var order = new SalesOrder();
+        order.setOrderDate(day);
+        order.setOrderNumber(orderNumber);
+        order.setStatus(SalesOrderStatus.DRAFT);
+        return order;
+    }
+
+    private SalesService salesWithOrders(List<SalesOrder> orders) {
+        var sales = mock(SalesService.class);
+        when(sales.getSalesOrdersFiltered(eq(F), isNull(), any(), any(), anyInt(), anyInt())).thenAnswer(call -> {
+            LocalDate from = call.getArgument(2);
+            LocalDate to = call.getArgument(3);
+            var matches = orders.stream()
+                    .filter(order -> !order.getOrderDate().isBefore(from) && !order.getOrderDate().isAfter(to))
+                    .toList();
+            return PageResponse.of(matches, call.getArgument(4), call.getArgument(5), (long) matches.size());
+        });
+        return sales;
     }
 
     @Test

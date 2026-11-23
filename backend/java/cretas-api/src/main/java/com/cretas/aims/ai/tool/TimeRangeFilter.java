@@ -63,8 +63,9 @@ public final class TimeRangeFilter {
             "[0-9０-９]|[今昨明周月年季天日号刚]|最近|近期|早上|上午|下午|晚上|前天|后天|当月|本月");
 
     private static final String YEAR_PREFIX = "(?:\\d{4}\\h*年|今年|本年|去年|明年)\\h*";
+    private static final String CHINESE_DAY_SUFFIX = "(?:\\h*[日号]|(?=\\h*(?:的|[，,。？?；;]|$)))";
     private static final String CALENDAR_DAY = "(?:\\d{4}-\\d{1,2}-\\d{1,2}|\\d{4}/\\d{1,2}/\\d{1,2}|"
-            + "(?:" + YEAR_PREFIX + ")?\\d{1,2}\\h*月\\h*\\d{1,2}\\h*[日号])";
+            + "(?:" + YEAR_PREFIX + ")?\\d{1,2}\\h*月\\h*\\d{1,2}" + CHINESE_DAY_SUFFIX + ")";
     private static final String JOIN = "(?:至(?!今)|到|[~—–-])";
     private static final Pattern CALENDAR_RANGE = Pattern.compile(
             "(?<![\\d/-])(" + CALENDAR_DAY + ")\\h*" + JOIN + "\\h*("
@@ -72,11 +73,12 @@ public final class TimeRangeFilter {
     private static final Pattern SINGLE_CALENDAR_DAY = Pattern.compile("(?<![\\d/-])" + CALENDAR_DAY + "(?![\\d/-])");
     private static final Pattern CALENDAR_MONTH = Pattern.compile(
             "(?<![\\d/-])(\\d{4})(?:\\h*年\\h*(\\d{1,2})\\h*月(?:份)?+|[-/](\\d{1,2}))"
-                    + "(?![\\d/-]|\\h*[0-9一二两三四五六七八九十廿]+\\h*[日号])");
+                    + "(?![\\d/-]|\\h*(?:\\d|[一二两三四五六七八九十廿]+\\h*[日号]))");
     private static final Pattern RANGE_AFTER = Pattern.compile("^\\h*(?:" + JOIN + "|以来|至今|之前|以前|以后|之后|起|[、和与]\\h*\\d)");
     private static final Pattern RANGE_BEFORE = Pattern.compile("(?:" + JOIN + ")\\h*$");
     private static final Pattern CHINESE_DAY = Pattern.compile(
-            "(?:(\\d{4})年|(今年|本年|去年|明年))?(\\d{1,2})月(\\d{1,2})[日号]");
+            "(?:(\\d{4})年|(今年|本年|去年|明年))?(\\d{1,2})月(\\d{1,2})[日号]?");
+    private static final Pattern MONTH_WITH_UNPARSED_DAY = Pattern.compile("\\d{1,2}\\h*月\\h*\\d");
     private static final Pattern ORDER_TIME_HINT = Pattern.compile(
             "[0-9一二两三四五六七八九十廿]+\\h*(?:年|月|日|号|天|周|季|个工作日)|(?<![A-Za-z0-9/_-])\\d{4}[-/]"
                     + "|(?:上|本|这|下|前|后)(?:一|个)?(?:季|星期|礼拜|周|年度)|今年|去年|前年|明年|本年|跨年"
@@ -165,6 +167,9 @@ public final class TimeRangeFilter {
         var explicit = explicitCalendarRange(input, today);
         if (explicit != null) return explicit;
         String text = Normalizer.normalize(input, Normalizer.Form.NFKC);
+        if (MONTH_WITH_UNPARSED_DAY.matcher(text).find()) {
+            throw new DateTimeParseException("无法解析订单日期", text, 0);
+        }
         var relative = RELATIVE_TIME.extractAndReplace(text, today.atTime(LocalTime.NOON));
         String remainder = NORMALIZED_TIME_SPAN.matcher(relative.getProcessedText()).replaceAll("");
         if (relative.getExtractedRanges().size() != 1 || mentionsOrderTime(remainder)) {

@@ -4,6 +4,7 @@ import com.cretas.aims.ai.client.F006BossQuestionClient;
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolRbacEnforcer;
+import com.cretas.aims.ai.tool.impl.crm.CustomerSearchTool;
 import com.cretas.aims.ai.tool.impl.factorycatalog.ProductSalesRankingTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialBatchQueryTool;
 import com.cretas.aims.config.ColloquialMappings;
@@ -13,6 +14,7 @@ import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.common.PageRequest;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.conversation.ConversationContext;
+import com.cretas.aims.dto.customer.CustomerDTO;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.dto.material.MaterialBatchListFilter;
 import com.cretas.aims.repository.FactoryEntityDirectoryRepository;
@@ -20,6 +22,7 @@ import com.cretas.aims.repository.intent.FlywheelMasterDataRepository;
 import com.cretas.aims.repository.inventory.SalesOrderItemRepository.SalesRankingRow;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
+import com.cretas.aims.service.CustomerService;
 import com.cretas.aims.service.MaterialBatchService;
 import com.cretas.aims.service.entity.FactoryEntityResolver;
 import com.cretas.aims.service.impl.QueryPreprocessorServiceImpl;
@@ -35,6 +38,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.List;
@@ -49,6 +53,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -76,7 +81,9 @@ class IntentRetest1124EntryContractTest {
         var response = h.send(request("查一下物料" + name + "的档案"));
 
         verify(directory).findMaterialRows(FACTORY);
+        verifyShortcutSkippedRecognition(h);
         verifyNoInteractions(batchService);
+        assertThat(tool.getAccessMode()).isEqualTo(ToolExecutor.AccessMode.READ);
         assertThat(response.getIntentCode()).isEqualTo("MATERIAL_BATCH_QUERY");
         assertThat(response.getMessage()).contains(name).doesNotContain("食品盒", "请搜索物料编码");
         if ("鲜牛腱".equals(name)) {
@@ -115,7 +122,7 @@ class IntentRetest1124EntryContractTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"查一下青豆的物料档案", "请问物料青豆的档案是什么", "查询青豆物料的库存",
-            "现在青豆还有多少库存", "查询青豆、玉米物料的库存"})
+            "现在青豆还有多少库存", "查询青豆、玉米物料的库存", "查询青豆库存", "查询青豆、玉米库存"})
     void namedMaterialQueriesNeverReadUnfilteredBatches(String input) throws Exception {
         var h = harness();
         var directory = mock(FactoryEntityDirectoryRepository.class);
@@ -149,9 +156,12 @@ class IntentRetest1124EntryContractTest {
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource(value = {
-            "查询物料的库存|", "查询过期的原料批次|EXPIRED"
+            "查询物料的库存|||", "查询过期的原料批次|EXPIRED||", "查询所有仓库的物料库存|||",
+            "查看本厂所有物料批次|||", "查询本厂各个仓库内的原料库存|||", "查询全部库存|||",
+            "查询过期库存|EXPIRED||", "查询2024年11月的库存||2024-11-01|2024-11-30"
     }, delimiter = '|')
-    void inventoryAndStatusQueriesWithoutAMaterialNameKeepTheirFilters(String input, String status) throws Exception {
+    void inventoryAndStatusQueriesWithoutAMaterialNameKeepTheirFilters(
+            String input, String status, LocalDate from, LocalDate to) throws Exception {
         var h = harness();
         var directory = mock(FactoryEntityDirectoryRepository.class);
         var batches = mock(MaterialBatchService.class);
@@ -170,22 +180,23 @@ class IntentRetest1124EntryContractTest {
 
         assertThat(response.getStatus()).isEqualTo("SUCCESS");
         var request = org.mockito.ArgumentCaptor.forClass(PageRequest.class);
-        verify(batches).getMaterialBatchList(eq(FACTORY), request.capture(), eq(new MaterialBatchListFilter(null, null, null)));
+        verify(batches).getMaterialBatchList(eq(FACTORY), request.capture(), eq(new MaterialBatchListFilter(null, from, to)));
         assertThat(request.getValue().getStatus()).isEqualTo(status);
         verifyNoInteractions(directory);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"物料青豆更新档案", "客户青禾新增资料", "查询物料青豆的报废风险档案",
-            "查询客户青禾的应收风险资料", "查询物料青豆以及查看花生的档案"})
+            "查询客户青禾的应收风险资料", "查询物料青豆以及查看花生的档案",
+            "物料板栗更正档案", "客户海桐补填资料", "查询物料板栗的卫生检测档案",
+            "查询客户海桐的履约评价资料", "物料板栗的档案", "查询物料板栗档案",
+            "查询物料板栗的档案和客户海桐的档案"})
     void writeOtherDomainAndCompoundQuestionsReachNormalRecognition(String input) throws Exception {
         var h = harness();
-        var material = mock(MaterialBatchQueryTool.class);
-        when(material.getToolName()).thenReturn("material_batch_query");
-        var customer = mock(com.cretas.aims.ai.tool.impl.crm.CustomerSearchTool.class);
-        when(customer.getToolName()).thenReturn("customer_search");
-        h.intent("MATERIAL_BATCH_QUERY", "物料批次查询", material.getToolName(), ToolExecutor.AccessMode.READ);
-        h.intent("CUSTOMER_SEARCH", "客户查询", customer.getToolName(), ToolExecutor.AccessMode.READ);
+        var material = new MaterialBatchQueryTool();
+        var customer = new CustomerSearchTool();
+        register(h, "MATERIAL_BATCH_QUERY", "物料批次查询", material);
+        register(h, "CUSTOMER_SEARCH", "客户查询", customer);
         h.recognizerAnswers(IntentMatchResult.builder().userInput(input).confidence(0.0)
                 .matchMethod(IntentMatchResult.MatchMethod.NONE).questionType(QuestionType.OPERATIONAL_COMMAND).build());
 
@@ -196,6 +207,8 @@ class IntentRetest1124EntryContractTest {
         verify(h.toolRegistry, org.mockito.Mockito.never()).getExecutor("material_batch_query");
         verify(h.toolRegistry, org.mockito.Mockito.never()).getExecutor("customer_search");
         assertThat(response.getIntentCode()).isNotIn("MATERIAL_BATCH_QUERY", "CUSTOMER_SEARCH");
+        assertThat(material.getAccessMode()).isEqualTo(ToolExecutor.AccessMode.READ);
+        assertThat(customer.getAccessMode()).isEqualTo(ToolExecutor.AccessMode.READ);
     }
 
     @Test
@@ -213,6 +226,36 @@ class IntentRetest1124EntryContractTest {
 
         assertThat(response.getMessage()).contains("研发以及试验用-42", "TEST-42");
         verify(directory).findMaterialRows(FACTORY);
+        verifyShortcutSkippedRecognition(h);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"查看客户海桐的档案", "请问海桐的客户资料", "查询名叫海桐的客户档案，有同名的请全部列出来"})
+    void anExplicitSingleCustomerArchiveUsesTheReadTool(String input) throws Exception {
+        var h = harness();
+        var customers = mock(CustomerService.class);
+        when(customers.searchCustomersInActorScope(FACTORY, null))
+                .thenReturn(List.of(CustomerDTO.builder().id("C-1").name("海桐").customerCode("ARCHIVE-01")
+                        .isActive(true).build()));
+        var tool = new CustomerSearchTool();
+        ReflectionTestUtils.setField(tool, "customerService", customers);
+        ReflectionTestUtils.setField(tool, "entityResolver",
+                new FactoryEntityResolver(mock(FactoryEntityDirectoryRepository.class), mock(FlywheelMasterDataRepository.class)));
+        register(h, "CUSTOMER_SEARCH", "客户查询", tool);
+
+        var response = h.send(request(input));
+
+        assertThat(tool.getAccessMode()).isEqualTo(ToolExecutor.AccessMode.READ);
+        assertThat(response.getIntentCode()).isEqualTo("CUSTOMER_SEARCH");
+        assertThat(response.getMessage()).contains("海桐", "ARCHIVE-01");
+        verify(customers).searchCustomersInActorScope(FACTORY, null);
+        verifyShortcutSkippedRecognition(h);
+    }
+
+    private static void verifyShortcutSkippedRecognition(StreamTurnCollectorEntryParityContractTest.Harness h)
+            throws Exception {
+        verify(h.recognizer, never()).recognizeIntentWithConfidence(any(), eq(FACTORY), eq(3), any(), any(),
+                any(), any(), any(), any());
     }
 
     @Test
