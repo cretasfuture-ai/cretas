@@ -5,6 +5,8 @@ import com.cretas.aims.ai.grounding.FactoryNumberProvenance.NumberToken;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -17,7 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 数字出处闸的规则表。每条「不算数 / 算有出处」的规则都配一条能让它红的对照:
  * 只证明「不报」的断言, 在一个什么都不报的闸上也是绿的。
  */
-class FactoryNumberProvenanceTest {
+class FactoryNumberProvenanceContractTest {
 
     private final FactoryNumberProvenance gate = new FactoryNumberProvenance();
 
@@ -56,6 +58,69 @@ class FactoryNumberProvenanceTest {
                 .isEqualTo(Decision.PASS);
         assertThat(gate.enforceWithUnits("workdesk", "Peso totale: 38 kg.", "it-IT", null,
                 Map.of("value", 38, "valueUnit", "euro")).audit().unsourced()).hasSize(1);
+    }
+
+    @Test
+    void sameValuePriceAndHourlyRateAreValidMoneySources() {
+        var shipment = Map.of("quantity", 20, "unit", "kg", "unitPrice", 20);
+        assertUnitsPass("发货 20 kg，单价 20 元。每公斤 20 元。", "zh-CN", shipment);
+        assertUnitsPass("The unit price is 20 yuan. The quantity is 20 kg for the order.",
+                "en-US", shipment);
+        assertUnitsPass("时薪 25 元。", "zh-CN", Map.of("netWeight", 25, "standardHourlyRate", 25));
+        assertUnitsPass("售价 30 元。", "zh-CN", Map.of("netWeight", 30, "salePrice", 30));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"receiptQuantity", "currentQuantity", "receiptQty"})
+    void quantityUnitSupportsQuantityAndRejectsCurrency(String field) {
+        var quantity = Map.of(field, 50, "quantityUnit", "kg");
+        assertUnitsPass("收货 50 kg。", "zh-CN", List.of(quantity, Map.of("totalAmount", 50)));
+        assertUnitConflict("金额 50 元。", "50", quantity);
+    }
+
+    @Test
+    void ambiguousQuantityRateAndMarginDoNotCauseUnitConflicts() {
+        assertUnitsPass("数量 50 kg。", "zh-CN", Map.of("quantity", 50, "totalAmount", 50));
+        assertUnitsPass("数量 50 kg。", "zh-CN",
+                Map.of("quantity", 50, "quantityUnit", "箱", "totalAmount", 50));
+        assertUnitsPass("毛利 30 元。", "zh-CN", Map.of("grossMargin", 30, "netWeight", 30));
+        assertUnitsPass("费率 30 元。", "zh-CN", Map.of("laborRate", 30, "netWeight", 30));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unit", "usageUnit", "usageAmountUnit"})
+    void additiveUsageAmountCanHaveAWeightUnit(String field) {
+        assertUnitsPass("添加剂使用量 38 kg。", "zh-CN", Map.of("usageAmount", 38, field, "kg"));
+    }
+
+    @Test
+    void shipmentQuantityUnitDoesNotInvalidateTheSeparateTotalAmount() {
+        var shipment = Map.of("quantity", 20, "unit", "kg", "unitPrice", 2, "totalAmount", 40);
+        assertUnitsPass("出货 20 kg，金额 40 元。", "zh-CN", shipment);
+        assertUnitConflict("重量 40 kg。", "40", shipment);
+    }
+
+    @Test
+    void structuredWeightDisplayDoesNotDisguiseAUnitConflict() {
+        assertUnitConflict("金额 38 元。", "38", Map.of("netWeight", "38 kg"));
+        assertUnitConflict("金额 38 元。", "38", Map.of("netWeight", 38, "netWeightDisplay", "38 kg"));
+        assertUnitsPass("金额 38 元。", "zh-CN",
+                Map.of("netWeight", 38, "netWeightDisplay", "38 kg", "totalAmount", 38));
+        assertUnitsPass("金额 38 元。", "zh-CN",
+                Map.of("netWeight", 38, "notes", "复核重量 38 kg 后再核对金额。"));
+    }
+
+    private void assertUnitsPass(String answer, String language, Object source) {
+        var result = gate.enforceWithUnits("workdesk", answer, language, null, source);
+        assertThat(result.decision()).as(answer).isEqualTo(Decision.PASS);
+        assertThat(result.audit().counted()).isPositive();
+        assertThat(result.text()).isEqualTo(answer);
+    }
+
+    private void assertUnitConflict(String answer, String number, Object source) {
+        assertThat(gate.audit(answer, source).unsourced()).isEmpty();
+        var result = gate.enforceWithUnits("workdesk", answer, "zh-CN", null, source);
+        assertThat(result.audit().unsourced()).extracting(v -> v.token().raw()).containsExactly(number);
     }
 
     @Test

@@ -482,15 +482,18 @@ public class FactoryNumberProvenance {
         if (o instanceof CharSequence cs) {
             String text = cs.toString();
             for (NumberToken t : extract(text)) {
-                // A scalar string such as "38.00" can be typed by its field.
-                // A number embedded in prose has no reliable field dimension.
-                Object numericField = units != null && field != null && text.strip().equals(t.raw()) ? field : null;
-                addSource(t.value(), pool, units, numericField, row);
+                pool.add(t.value());
+                if (units != null) units.recordText(t.value(), t, text, field, row);
                 if (t.multiplier().compareTo(BigDecimal.ONE) != 0) {
-                    addSource(t.mantissa(), pool, units, numericField, row);
+                    pool.add(t.mantissa());
+                    if (units != null) units.recordText(t.mantissa(), t, text, field, row);
                 }
                 // 源里写「85%」, 正文写「0.85」: 同一个比率
-                if (t.percent()) addSource(t.value().divide(HUNDRED), pool, units, numericField, row);
+                if (t.percent()) {
+                    BigDecimal ratio = t.value().divide(HUNDRED);
+                    pool.add(ratio);
+                    if (units != null) units.recordText(ratio, t, text, field, row);
+                }
             }
             return;
         }

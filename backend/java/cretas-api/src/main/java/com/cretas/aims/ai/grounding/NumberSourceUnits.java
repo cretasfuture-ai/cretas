@@ -63,6 +63,30 @@ final class NumberSourceUnits {
         if (kinds != null) kinds.add(fieldKind(field, row));
     }
 
+    void recordText(BigDecimal value, NumberToken token, String text, Object field, Map<?, ?> row) {
+        EnumSet<Kind> kinds = exact.get(value);
+        if (kinds == null) return;
+        if (text.strip().equals(token.raw())) {
+            kinds.add(fieldKind(field, row));
+            return;
+        }
+        // A scalar such as "38 kg" can confirm its structured field's dimension.
+        // Prose, or a display whose field disagrees with the text, stays ambiguous.
+        Kind kind = Kind.UNKNOWN;
+        if (!token.percent() && field instanceof String name && text.substring(0, token.start()).isBlank()) {
+            if (name.endsWith("Display")) name = name.substring(0, name.length() - "Display".length());
+            Kind named = fieldKind(name, row);
+            if (named == Kind.WEIGHT || named == Kind.MONEY) {
+                Matcher suffix = SUFFIX.matcher(text).region(token.end(), text.length());
+                if (suffix.lookingAt() && text.substring(suffix.end()).isBlank()
+                        && unitKind(suffix.group().strip()) == named) {
+                    kind = named;
+                }
+            }
+        }
+        kinds.add(kind);
+    }
+
     void recordLength(BigDecimal length) {
         EnumSet<Kind> kinds = exact.get(length);
         if (kinds != null) kinds.add(Kind.OTHER);
@@ -83,32 +107,50 @@ final class NumberSourceUnits {
     private static Kind fieldKind(Object field, Map<?, ?> row) {
         if (!(field instanceof String name)) return Kind.UNKNOWN;
         String key = name.toLowerCase(Locale.ROOT).replace("_", "");
-        // Explicit field units may qualify a neutral field. A generic row unit
-        // applies only to fields that describe the measured value or quantity.
+        if (key.endsWith("margin") || key.endsWith("rate") && !key.endsWith("hourlyrate")) return Kind.UNKNOWN;
         Kind named = kindByName(key);
-        Kind explicit = unitKind(row.get(name + "Unit"));
-        if (explicit == Kind.UNKNOWN) explicit = unitKind(row.get(name + "_unit"));
-        if (explicit != Kind.UNKNOWN) {
+        Object fieldUnit = row.get(name + "Unit");
+        if (!hasUnit(fieldUnit)) fieldUnit = row.get(name + "_unit");
+        boolean amount = key.endsWith("amount");
+        if (amount && !hasUnit(fieldUnit)) {
+            String stem = name.substring(0, name.length() - "amount".length());
+            fieldUnit = stem.endsWith("_") ? row.get(stem + "unit") : row.get(stem + "Unit");
+            if (!hasUnit(fieldUnit) && key.equals("excessamount") && row.containsKey("usageAmount")) {
+                fieldUnit = row.get("usageUnit");
+            }
+        }
+        if (hasUnit(fieldUnit)) {
+            Kind explicit = unitKind(fieldUnit);
             return named == Kind.UNKNOWN || named == Kind.OTHER || named == explicit ? explicit : Kind.UNKNOWN;
         }
-        if (named == Kind.WEIGHT || named == Kind.MONEY) return named;
-        if (key.endsWith("quantity") || key.endsWith("qty")
-                || key.equals("value") || key.equals("measurement") || key.equals("reading")) {
-            Kind rowUnit = unitKind(row.get("unit"));
-            if (rowUnit != Kind.UNKNOWN) return rowUnit;
+        if (key.endsWith("quantity") || key.endsWith("qty")) {
+            Object quantityUnit = row.get("quantityUnit");
+            return unitKind(hasUnit(quantityUnit) ? quantityUnit : row.get("unit"));
+        }
+        Object rowUnit = row.get("unit");
+        if (amount && hasUnit(rowUnit) && !(key.equals("totalamount") && row.containsKey("quantity"))) {
+            // Shipment rows use 'unit' for quantity and have a separate monetary totalAmount.
+            Kind unit = unitKind(rowUnit);
+            if (unit != Kind.MONEY) return Kind.UNKNOWN;
+        }
+        if (key.equals("value") || key.equals("measurement") || key.equals("reading")) {
+            return unitKind(rowUnit);
         }
         return named;
+    }
+
+    private static boolean hasUnit(Object unit) {
+        return unit instanceof String value && !value.isBlank();
     }
 
     private static Kind kindByName(String key) {
         if (key.endsWith("weight") || key.endsWith("weightkg") || key.endsWith("weightton")
                 || key.endsWith("weighttons")) return Kind.WEIGHT;
-        if (key.endsWith("unitcost") || key.endsWith("unitprice")) return Kind.OTHER;
+        if (key.endsWith("price") || key.endsWith("hourlyrate")) return Kind.MONEY;
         if (key.endsWith("amount") || key.endsWith("amountyuan") || key.endsWith("amountrmb")
                 || key.endsWith("revenue") || key.endsWith("profit") || key.endsWith("cost")) return Kind.MONEY;
-        if (key.endsWith("count") || key.endsWith("quantity") || key.endsWith("qty")
-                || key.endsWith("rate") || key.endsWith("ratio") || key.endsWith("percent")
-                || key.endsWith("percentage") || key.endsWith("margin")) return Kind.OTHER;
+        if (key.endsWith("count") || key.endsWith("ratio") || key.endsWith("percent")
+                || key.endsWith("percentage")) return Kind.OTHER;
         return Kind.UNKNOWN;
     }
 
