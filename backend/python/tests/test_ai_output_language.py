@@ -328,10 +328,7 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
 
 
 def test_italian_total_correction_uses_decimal_comma_without_grouping():
-    import pandas as pd
-
     from smartbi.services import row_level_qa as rowqa
-    from tests.test_weimei_retest_r3b import FILM_PLAN, FILM_Q, film_rows
 
     result = rowqa.ExecResult(columns=["Peso kg"], rows=[[1234.25]], total_rows=1, matched_rows=1,
                               totals={"Peso kg": 1234.25}, asks_total=True)
@@ -339,11 +336,43 @@ def test_italian_total_correction_uses_decimal_comma_without_grouping():
     assert changed and "Totale della fonte (Peso kg) = 1234,25." in rendered
     assert "1,234" not in rendered
 
-    frame = pd.DataFrame(film_rows())
-    result = rowqa.execute_plan(frame, rowqa.validate_plan(FILM_PLAN, frame), FILM_Q)
-    result.totals["总用量"] = 1234.25
-    revised, changed = rowqa.reconcile_answer_with_totals("全月一共用了 52 卷。", result, locale="it-IT")
-    assert changed and revised == "全月一共用了 1234,25 卷。"
+@pytest.mark.parametrize("locale,total,claim,expected", [
+    ("it-IT", 1234.25, "1234,25", "1234,25"),
+    ("it-IT", 1234.25, "1.234,25", "1.234,25"),
+    ("it-IT", 1234.25, "999,5", "1234,25"),
+    ("it-IT", 1234, "1,234", "1234"),
+    ("en-US", 1234.25, "999.5", "1234.25"),
+])
+async def test_upload_total_correction_uses_the_stream_locale(entry, monkeypatch, locale, total, claim, expected):
+    from tests.analysis_cache_fixtures import text_with_stop
+    from tests.test_weimei_retest_r3b import FILM_FIELDS, FILM_PLAN, FILM_Q
+    from tests.test_weimei_retest_r4 import FakeConn, _Pool
+
+    client, calls, _, _ = entry
+    rows = [{"日期": "2026-10-01", "周": "2026-W40", "卷膜编码": "A", "用量(卷)": total - 100},
+            {"日期": "2026-10-02", "周": "2026-W40", "卷膜编码": "B", "用量(卷)": 100}]
+    line = "Il totale è di {} rotoli." if locale == "it-IT" else "The total was {} rolls."
+
+    async def pool():
+        return _Pool(FakeConn({5321: (rows, FILM_FIELDS)}, []))
+
+    async def stream(self, user, system, *, completion, **kwargs):
+        assert f"({locale})" in system
+        calls.append(user)
+        yield line.format(claim)
+        completion.completed = True
+
+    monkeypatch.setattr("smartbi.config.get_pg_pool", pool)
+    monkeypatch.setattr("smartbi.services.template_rag.cosine_topk", AsyncMock(return_value=[]))
+    monkeypatch.setattr(chat, "text_with_finish_reason", text_with_stop)
+    monkeypatch.setattr(chat, "can_view_insight_prices", AsyncMock(return_value=True))
+    monkeypatch.setattr(chat.InsightGenerator, "_call_llm", AsyncMock(return_value=json.dumps(FILM_PLAN)))
+    monkeypatch.setattr(chat.InsightGenerator, "_call_llm_stream_text", stream)
+    response = await client.post("/api/chat/general-analysis-stream", json={"query": FILM_Q, "sheet_id": "5321"},
+                                 headers={**headers(FACTORY), "Accept-Language": locale})
+    events = _events(response)
+    assert len(calls) == 1 and "error" not in events, response.text
+    assert events["chunk"] == events["done"]["answer"] == line.format(expected)
 
 
 @pytest.mark.parametrize(("locale", "valid", "invented", "wrong_terminology"), [
