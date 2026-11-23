@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from common.ai_output_language import request_ai_locale
 from smartbi.services import external_production as snapshots
-from . import blacklake_ask, blacklake_cost, blacklake_production, conversation, engine, relative_period
+from . import blacklake_ask, blacklake_cost, blacklake_production, conversation, engine, native_period, relative_period
 from .sources import dates
 
 
@@ -43,6 +43,55 @@ _FOREIGN_PERIOD_PREFIX = re.compile(
 _FOREIGN_DATE_PREFIX = re.compile(r"^(?:on the date|as of|in data|on|al) ", re.I)
 _FOREIGN_ISO_RANGE = re.compile(r"\d{4}-\d{2}-\d{2}(?:\s+(?:to|al)\s+\d{4}-\d{2}-\d{2})?")
 _FOREIGN_MONTHS = {"本月", "上月"}
+_PERIOD_WORDS = re.compile(
+    r"(?:今天|昨天|昨日|明天|前天|后天|当日|当天|本日|上日|下日|当月|当年|本年|今年|去年|前年|明年|"
+    r"(?:上|下|本|这)(?:个)?(?:周|星期|礼拜|月)|周[一二三四五六日天末]|日期|期间|月份|年度|季度|"
+    r"[\d一二两三四五六七八九十百]+\s*(?:天|周|个?月|年|日|号))"
+    r"|\b(?:today|yesterday|tomorrow|days?|weeks?|months?|years?|quarters?|dates?|periods?|fortnights?|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"oggi|ieri|domani|giorn[io]|settiman[ae]|mes[ei]|ann[io]|trimestr[ei]|dat[ae]|period[io]|"
+    r"ultim[oaie]|scors[oaie]|prossim[oaie]|lunedì|martedì|mercoledì|giovedì|venerdì|sabato|domenica|q[1-4])\b", re.I,
+)
+_MONTH_NAME = re.compile(
+    r"(?<!\w)(?!may\b)" + blacklake_ask._RANGE_MONTH
+    + r"|\b(?:in|for|during|from|since|before|after|through|this|last|next) may\b|\bmay(?=\s*[.,?!]|\s*$)", re.I,
+)
+_ITALIAN_QUESTION = re.compile(
+    r"\b(?:produzione|quant[aoe]|mostra(?:mi|re)?|puoi|favore|nostr[oaie]|totale|vendite|fatturato|"
+    r"oggi|ieri|domani|giorn[io]|settiman[ae]|mes[ei]|ann[io]|trimestr[ei]|ultim[oaie]|scors[oaie])\b", re.I,
+)
+_ENGLISH_QUESTION = re.compile(
+    r"\b(?:what|how|show|please|production|output|sales|today|yesterday|tomorrow|days?|weeks?|months?|years?)\b", re.I,
+)
+
+
+def _has_period_reference(question: str) -> bool:
+    return bool(_PERIOD_WORDS.search(question) or _MONTH_NAME.search(question)
+                or blacklake_ask.has_written_date(question))
+
+
+def _question_locale(question: str, fallback: str) -> str:
+    if re.search(r"[\u3400-\u9fff]", question):
+        return "zh-CN"
+    if _ITALIAN_QUESTION.search(question):
+        return "it-IT"
+    if _ENGLISH_QUESTION.search(question):
+        return "en-US"
+    return fallback
+
+
+def _generic_period_is_bounded(question: str, scope: dict) -> bool:
+    """Check the period used by business asks that have no Blacklake metric rule."""
+    if scope["period_type"] != "all":
+        return True
+    window, error = native_period.resolve(question, scope)
+    if error:
+        return False
+    resolved, error = conversation.resolve_period(native_period.strip(question), window)
+    if error:
+        return False
+    resolved, error = native_period.finish(question, window, resolved)
+    return not error and (resolved["period_type"] != "all" or native_period.window_of(resolved) is not None)
 
 
 @dataclass
@@ -375,7 +424,9 @@ async def answer(
     if not metric and reuse_question and not conversation.is_cancel(request.question):
         metric_question = scope.get("blacklakePendingQuestion", "")
         metric = _metric(metric_question)
-    if not metric and not (was_blacklake or source_pending):
+    dated = _has_period_reference(request.question)
+    guard_fallback = dated and not metric and not _generic_period_is_bounded(request.question, scope)
+    if not metric and not (was_blacklake or source_pending or guard_fallback):
         return None
     from fastapi import HTTPException
     from smartbi_compat._rbac_role import ANALYTICS_READ_ROLES
@@ -412,11 +463,28 @@ async def answer(
             return respond(scope, period, message, "unavailable")
         return None
 
+    def ask_for_period(result_scope, existing=None):
+        wording_locale = _question_locale(request.question, locale)
+        localize = partial(blacklake_ask.localized_text, wording_locale)
+        prompt = existing if wording_locale == locale and existing and "YYYY-MM-DD" in existing else localize(
+            "请换一种日期说法，例如上周、本月，或用 YYYY-MM-DD 写一个日期或日期范围",
+            "Please rephrase the period using last week, this month, or a date or range in YYYY-MM-DD format",
+            "Usa un periodo più preciso, ad esempio la settimana scorsa, questo mese o una data nel formato YYYY-MM-DD",
+        )
+        unresolved = _period_metadata(result_scope, localize("日期待确认", "Dates to confirm", "Date da confermare"))
+        unresolved["periodType"] = None
+        result_scope["blacklakePendingQuestion"] = metric_question or request.question
+        return respond(result_scope, unresolved, prompt + localize("。", ".", "."), "clarification",
+                       source_label=localize(snapshots.SOURCE_LABEL, "Blacklake", "Blacklake"),
+                       period_error=prompt, subject_pending=require_subject)
+
     try:
         scope = {**scope, "configuredExternalSource": "blacklake"}
         if not was_blacklake and scope.pop("analysis_subject", None):
             require_subject = True
         if not metric:
+            if guard_fallback:
+                return ask_for_period(scope)
             message = tr("本次对话沿用黑湖生产范围，可查询产量、工单或成本。查看其他业务数据请新开分析。",
                          "This conversation covers Blacklake production quantities, work orders and costs. Start a new analysis for other business data.",
                          "Questa conversazione riguarda quantità prodotte, ordini di produzione e costi di Blacklake. Avvia una nuova analisi per gli altri dati aziendali.")
@@ -429,9 +497,13 @@ async def answer(
             scope, period, start, end = _period(request, scope, pending_period, period_question, tr,
                                                 production=metric == "production")
         except ValueError as exc:
+            if dated and period["periodType"] in (None, "all"):
+                return ask_for_period(scope, str(exc))
             scope["blacklakePendingQuestion"] = metric_question
             return respond(scope, period, f"{exc}{stop}", "clarification", period_error=str(exc),
                            subject_pending=require_subject)
+        if dated and period["periodType"] == "all" and start is None and end is None:
+            return ask_for_period(scope)
         if metric == "joint":
             message = tr("当前黑湖快照无法核实该联合关系。请分别查询黑湖产量、工单或成本。",
                          "The Blacklake snapshot cannot verify this relationship. Query production quantities, work orders or costs separately.",

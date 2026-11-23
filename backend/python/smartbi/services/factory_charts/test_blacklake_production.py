@@ -721,6 +721,72 @@ async def test_configured_production_unresolved_date_can_be_corrected(configured
         read.assert_awaited_once_with(FACTORY, date(2025, 12, 30), date(2026, 1, 2))
 
 
+_DATE_PARAPHRASES = {
+    "en-US": (
+        "What was our production on {}?", "Show me our production on {}.",
+        "What was the production total on {}?", "Please show production on {}.",
+        "How much production did we have on {}?", "Show production on {}, please.",
+    ),
+    "it-IT": (
+        "Qual è stata la nostra produzione del {}?", "Puoi mostrare la produzione del {}?",
+        "Quanta produzione abbiamo avuto il {}?", "Mostra la produzione del {}, per favore.",
+        "Mostrami la produzione del {}.", "Per favore mostra la produzione il {}.",
+    ),
+}
+
+
+def _assert_period_guard(data, read, locale):
+    assert data["status"] == "clarification"
+    assert data["period"]["periodType"] is None
+    assert not data["facts"] and not data["recommendations"] and not data["selectedIds"]
+    assert "YYYY-MM-DD" in data["answer"]
+    assert not re.search(r"\d", data["answer"].replace("7 days", "days").replace("7 giorni", "giorni"))
+    if locale == "zh-CN":
+        assert "请" in data["answer"]
+    else:
+        assert not _HAN.search(data["answer"])
+        expected = "Please" if locale == "en-US" else "Usa"
+        assert expected in data["answer"]
+    read.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("locale", "question", "day"), [
+    (locale, template.format(day), day)
+    for locale, templates in _DATE_PARAPHRASES.items()
+    for template in templates
+    for day in ("2026-11-18", "2026-11-24")
+])
+async def test_configured_period_guard_paraphrases(configured_totals, locale, question, day):
+    app, read = configured_totals
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        data = await _localized_ask(client, question, locale)
+    assert data["period"]["periodType"] != "all", (question, data["answer"])
+    if data["status"] == "clarification":
+        _assert_period_guard(data, read, locale)
+    else:
+        assert data["status"] == "answered"
+        assert data["period"]["startDate"] == data["period"]["endDate"] == day
+        read.assert_awaited_once_with(FACTORY, date.fromisoformat(day), date.fromisoformat(day))
+
+
+@pytest.mark.parametrize(("question", "language"), [
+    ("Please show me our production in November.", "en-US"),
+    ("What was our production last May?", "en-US"),
+    ("How much did we make last week?", "en-US"),
+    ("How much did we make in 2026?", "en-US"),
+    ("Quanta produzione abbiamo avuto nel mese scorso?", "it-IT"),
+    ("Puoi mostrare il totale degli ultimi giorni?", "it-IT"),
+    ("请给我过去四季度的销售概况。", "zh-CN"),
+    ("明天产量多少？", "zh-CN"),
+])
+async def test_configured_period_guard_uses_question_language(configured_totals, question, language):
+    app, read = configured_totals
+    other = "en-US" if language != "en-US" else "it-IT"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        data = await _localized_ask(client, question, other)
+    _assert_period_guard(data, read, language)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("locale", ("zh-CN", "en-US", "it-IT"))
 @pytest.mark.parametrize("n", (4, 5, 6, 11))
