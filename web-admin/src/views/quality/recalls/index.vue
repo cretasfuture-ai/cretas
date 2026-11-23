@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ListEmptyExplain from '@/components/common/ListEmptyExplain.vue';
+import { useI18n } from 'vue-i18n';
 import { computed, onActivated, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
@@ -41,12 +42,12 @@ const canWrite = computed(() => permissionStore.canWrite('quality'));
 const batchOptions = ref<BatchOption[]>([]);
 const selectedBatchId = ref('');
 const preview = ref<RecallBatchContext | null>(null);
+const startBlockedReason = ref<string | null>(null);
 const recalls = ref<FactoryRecallSummary[]>([]);
 const selectedRecallId = ref('');
 const detail = ref<FactoryRecallDetail | null>(null);
 const recallClosed = computed(() => detail.value?.status === 'COMPLETED' || detail.value?.status === 'CLOSED');
-const operationBlockedReason = computed(() => preview.value?.operationBlockedReason
-  || (!preview.value?.trace ? '没查到成品追溯结果，请刷新后再试' : ''));
+const { t } = useI18n();
 const followUp = ref<RecallFollowUp | null>(null);
 const followUpLoading = ref(false);
 const followUpError = ref('');
@@ -123,8 +124,8 @@ function batchLabel(batch: BatchOption): string {
 }
 
 function matchText(trace: RecallTraceMatch | null | undefined): string {
-  if (trace?.status === 'MATCHED') return `已匹配 ${trace.finishedBatches.length} 个成品批`;
-  return trace?.reason || '没查到成品追溯结果';
+  if (trace?.status === 'MATCHED') return t('quality.recall.matched', { count: trace.finishedBatches.length });
+  return trace?.reason || t('quality.recall.traceUnavailable');
 }
 
 // E-3：批次页的扣留标签读召回事件自己的 eventCode（独立字段 + FROZEN 状态），
@@ -165,6 +166,7 @@ async function loadBatchContext(batchId: string): Promise<void> {
   ackShipment.value = null;
   returnShipment.value = null;
   preview.value = null;
+  startBlockedReason.value = null;
   recalls.value = [];
   detail.value = null;
   followUp.value = null;
@@ -185,6 +187,7 @@ async function loadBatchContext(batchId: string): Promise<void> {
     ]);
     if (currentRequest !== requestSequence) return;
     preview.value = previewResult;
+    startBlockedReason.value = previewResult.operationBlockedReason ?? null;
     recalls.value = recallResult;
     const currentRecall = recallResult.find(item => String(item.id) === route.query.recallId)
       || defaultRecall(recallResult);
@@ -309,7 +312,7 @@ async function selectRecall(
 }
 
 async function startRecall(): Promise<void> {
-  if (!factoryId.value || !preview.value || !canWrite.value || operationBlockedReason.value || actionLoading.value) return;
+  if (!factoryId.value || !preview.value || !canWrite.value || startBlockedReason.value || loading.value || actionLoading.value) return;
   if (!recallReason.value) {
     ElMessage.warning('请选择召回理由并补充必要说明');
     return;
@@ -347,7 +350,7 @@ function openAck(shipment: RecallShipmentSummary): void {
 }
 
 async function submitAck(): Promise<void> {
-  if (!factoryId.value || !detail.value || detail.value.operationBlockedReason || !ackShipment.value) return;
+  if (!factoryId.value || !detail.value || !ackShipment.value) return;
   if (!ackNote.value.trim()) {
     ElMessage.warning('请填写客户联系或回复凭据');
     return;
@@ -364,7 +367,7 @@ async function submitAck(): Promise<void> {
     if (!isCurrentRecallContext(context)
       || String(result.id) !== context.eventId
       || String(result.batchId) !== context.batchId) return;
-    detail.value = { ...result, trace: detail.value?.trace, operationBlockedReason: detail.value?.operationBlockedReason };
+    detail.value = { ...result, trace: detail.value?.trace, traceWarning: detail.value?.traceWarning };
     preview.value = detail.value;
     await loadRecallFollowUp(context.requestSequence, context.batchId, context.eventId);
     if (!isCurrentRecallContext(context)) return;
@@ -388,7 +391,7 @@ function openReturn(shipment: RecallShipmentSummary): void {
 }
 
 async function submitReturn(): Promise<void> {
-  if (!factoryId.value || !detail.value || detail.value.operationBlockedReason || !returnShipment.value) return;
+  if (!factoryId.value || !detail.value || !returnShipment.value) return;
   const context = captureRecallContext();
   if (!context) return;
   const shipmentId = returnShipment.value.shipmentId;
@@ -423,7 +426,7 @@ async function submitReturn(): Promise<void> {
 }
 
 async function submitClose(): Promise<void> {
-  if (!factoryId.value || !detail.value?.canClose || detail.value.operationBlockedReason || recallClosed.value) return;
+  if (!factoryId.value || !detail.value?.canClose || recallClosed.value) return;
   const context = captureRecallContext();
   if (!context) return;
   actionLoading.value = true;
@@ -432,7 +435,7 @@ async function submitClose(): Promise<void> {
     if (!isCurrentRecallContext(context)
       || String(result.id) !== context.eventId
       || String(result.batchId) !== context.batchId) return;
-    detail.value = { ...result, trace: detail.value?.trace, operationBlockedReason: detail.value?.operationBlockedReason };
+    detail.value = { ...result, trace: detail.value?.trace, traceWarning: detail.value?.traceWarning };
     preview.value = detail.value;
     await loadRecallFollowUp(context.requestSequence, context.batchId, context.eventId);
     if (!isCurrentRecallContext(context)) return;
@@ -570,7 +573,7 @@ onActivated(() => {
             <div class="page-subtitle">按真实出货和退货凭据逐单处理，不自动发送客户消息</div>
           </div>
           <div>
-            <el-button v-if="route.query.recallId" @click="selectBatch('')">返回召回列表</el-button>
+            <el-button v-if="route.query.recallId" @click="selectBatch('')">{{ t('quality.recall.back') }}</el-button>
             <el-button :icon="Refresh" :loading="loading" @click="selectedBatchId ? loadBatchContext(selectedBatchId) : loadRecalls()">刷新</el-button>
           </div>
         </div>
@@ -614,17 +617,17 @@ onActivated(() => {
       <ListEmptyExplain v-if="!route.query.batchId && !recalls.length && !loading" empty-title="还没有批次召回记录" empty-hint="发现已出库批次有质量或安全问题时，从批次追溯页选择批次发起召回；没有召回说明暂无此类事件。" />
 
       <el-table v-if="!route.query.batchId && recalls.length" :data="recalls" stripe border>
-        <el-table-column prop="eventCode" label="事件编号" min-width="150" />
-        <el-table-column prop="batchNumber" label="生产批号" min-width="150" />
-        <el-table-column prop="productName" label="品名" min-width="130" />
-        <el-table-column label="成品匹配" min-width="210">
+        <el-table-column prop="eventCode" :label="t('quality.recall.eventCode')" min-width="150" />
+        <el-table-column prop="batchNumber" :label="t('quality.recall.productionBatch')" min-width="150" />
+        <el-table-column prop="productName" :label="t('quality.recall.product')" min-width="130" />
+        <el-table-column :label="t('quality.recall.match')" min-width="210">
           <template #default="{ row }">{{ matchText(row.trace) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="100" align="center">
+        <el-table-column :label="t('quality.recall.actions')" width="100" align="center">
           <template #default="{ row }">
             <el-button v-if="row.batchId != null" link type="primary"
               @click="router.replace({ query: { ...route.query, batchId: String(row.batchId), recallId: String(row.id) } })">
-              查看处理
+              {{ t('quality.recall.open') }}
             </el-button>
           </template>
         </el-table-column>
@@ -632,18 +635,25 @@ onActivated(() => {
 
       <div v-if="preview" class="recall-workspace">
         <el-card shadow="never" data-testid="recall-trace">
-          <template #header><span class="section-title">成品库存与出货</span></template>
-          <p v-if="!preview.trace?.finishedBatches.length">剩余库存没查到 · 出货范围没查到</p>
+          <template #header><span class="section-title">{{ t('quality.recall.traceTitle') }}</span></template>
+          <el-alert v-if="preview.traceWarning" data-testid="recall-trace-warning" type="warning" :closable="false" :title="preview.traceWarning" />
+          <p v-if="!preview.trace?.finishedBatches.length">{{ t('quality.recall.noTrace') }}</p>
           <div v-for="batch in preview.trace?.finishedBatches" :key="batch.id" class="trace-row">
             <strong>{{ batch.batchNumber }}{{ batch.productName ? ` · ${batch.productName}` : '' }}</strong>
-            <div v-if="batch.basis === 'CANDIDATE'" class="trace-candidate">{{ batch.reason }} · 库存和出货待核对</div>
+            <div v-if="batch.basis === 'CANDIDATE'" class="trace-candidate">{{ batch.reason }} · {{ t('quality.recall.pendingEvidence') }}</div>
             <template v-else>
-              <div>剩余库存 {{ batch.remainingInventory == null ? '没查到' : `${batch.remainingInventory} ${batch.unit || ''}` }}</div>
               <div>
-                <div v-if="!batch.shipments.length">没查到本成品批的出货记录</div>
+                <div v-if="batch.basis === 'SHARED_LINEAGE'">{{ batch.reason }}</div>
+                {{ t('quality.recall.inventory', { value: batch.remainingInventory == null
+                  ? t('quality.recall.unknown') : `${batch.remainingInventory} ${batch.unit || ''}` }) }}
+              </div>
+              <div>
+                <div v-if="batch.shipmentCoverage === 'INCOMPLETE'" class="trace-candidate">{{ batch.shipmentReason }}</div>
+                <div v-else-if="!batch.shipments.length">{{ t('quality.recall.noShipments') }}</div>
                 <div v-for="(shipment, index) in batch.shipments" :key="`${shipment.shipmentId}-${index}`">
                   {{ shipment.shipmentNumber }}{{ shipment.customerName ? ` · ${shipment.customerName}` : '' }}
-                  · 已发 {{ shipment.quantity }} {{ shipment.unit || '单位未登记' }}
+                  · {{ t('quality.recall.shipped', { quantity: shipment.quantity, unit: shipment.unit || t('quality.recall.noUnit') }) }}
+                  <template v-if="shipment.status === 'RETURNED'"> · {{ t('quality.recall.returned') }}</template>
                 </div>
               </div>
             </template>
@@ -652,7 +662,7 @@ onActivated(() => {
 
         <el-card shadow="never" class="start-card">
           <template #header><span class="section-title">发起召回</span></template>
-          <el-alert v-if="operationBlockedReason" type="warning" :closable="false" :title="operationBlockedReason" class="blocker-alert" />
+          <el-alert v-if="startBlockedReason" type="warning" :closable="false" :title="startBlockedReason" class="blocker-alert" />
           <el-form inline @submit.prevent="startRecall">
             <el-form-item label="召回理由">
               <el-select v-model="reasonChoice" placeholder="请选择中文理由" style="width: 220px">
@@ -663,20 +673,20 @@ onActivated(() => {
               <el-input v-model="customReason" maxlength="200" show-word-limit placeholder="可补充批次异常原因" style="width: 300px" />
             </el-form-item>
             <el-form-item>
-              <el-button v-if="canWrite" type="primary" :loading="actionLoading" :disabled="!!operationBlockedReason" @click="startRecall">发起并隔离剩余成品</el-button>
+              <el-button v-if="canWrite" type="primary" :loading="actionLoading" :disabled="!!startBlockedReason || loading" @click="startRecall">{{ t('quality.recall.start') }}</el-button>
             </el-form-item>
           </el-form>
         </el-card>
 
         <el-card shadow="never" class="event-card">
           <template #header><span class="section-title">已有召回事件</span></template>
-          <el-table :data="recalls" stripe border empty-text="本批暂无召回事件">
+          <el-table :data="recalls" stripe border :empty-text="t('quality.recall.noEvents')">
             <el-table-column prop="eventCode" label="事件编号" min-width="150" />
             <el-table-column label="状态" width="110" align="center">
               <template #default="{ row }"><el-tag :type="statusType(row.status)" size="small">{{ statusText(row.status) }}</el-tag></template>
             </el-table-column>
             <el-table-column prop="reason" label="理由" min-width="220" show-overflow-tooltip />
-            <el-table-column label="成品匹配" min-width="210">
+            <el-table-column :label="t('quality.recall.match')" min-width="210">
               <template #default="{ row }">{{ matchText(row.trace) }}</template>
             </el-table-column>
             <el-table-column label="操作" width="100" align="center">
@@ -706,7 +716,7 @@ onActivated(() => {
           </el-alert>
 
           <div v-if="detail.shipments.length" class="shipment-list">
-            <strong>已纳入召回处理的出货单</strong>
+            <strong>{{ t('quality.recall.workflowShipments') }}</strong>
             <div v-for="shipment in detail.shipments" :key="shipment.shipmentId" class="shipment-row">
               <div class="shipment-main">
                 <div class="shipment-title">{{ shipment.shipmentNumber }} · {{ shipment.customerName }}</div>
@@ -722,8 +732,8 @@ onActivated(() => {
               </div>
               <div class="shipment-actions">
                 <el-tag v-if="shipment.acknowledged" type="success" size="small">已记录联系</el-tag>
-                <el-button v-else-if="canWrite" :disabled="!!detail.operationBlockedReason" size="small" @click="openAck(shipment)">记录客户联系</el-button>
-                <el-button v-if="canWrite && shipment.remainingReturnQuantity > 0" :disabled="!!detail.operationBlockedReason" type="primary" plain size="small" @click="openReturn(shipment)">登记实际退货</el-button>
+                <el-button v-else-if="canWrite" size="small" @click="openAck(shipment)">记录客户联系</el-button>
+                <el-button v-if="canWrite && shipment.remainingReturnQuantity > 0" type="primary" plain size="small" @click="openReturn(shipment)">登记实际退货</el-button>
               </div>
             </div>
           </div>
@@ -797,7 +807,7 @@ onActivated(() => {
 
           <div class="close-bar">
             <el-input v-model="closeNote" :disabled="recallClosed" maxlength="200" show-word-limit placeholder="结案备注（可选）" style="width: 320px" />
-            <el-button v-if="canWrite" type="primary" :disabled="!detail.canClose || recallClosed || !!detail.operationBlockedReason" :loading="actionLoading" @click="submitClose">{{ recallClosed ? '已结案' : '确认结案' }}</el-button>
+            <el-button v-if="canWrite" type="primary" :disabled="!detail.canClose || recallClosed" :loading="actionLoading" @click="submitClose">{{ recallClosed ? '已结案' : '确认结案' }}</el-button>
           </div>
         </el-card>
         <el-skeleton v-else-if="detailLoading" :rows="5" animated />

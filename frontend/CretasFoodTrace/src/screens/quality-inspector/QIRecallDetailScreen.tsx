@@ -87,7 +87,7 @@ export default function QIRecallDetailScreen() {
   };
 
   const onAck = (s: RecallShipmentSummary) => {
-    if (!factoryId || !detail || detail.operationBlockedReason) return;
+    if (!factoryId || !detail) return;
     appPrompt(
       `记录客户联系 — ${s.customerName}`,
       `出货单 ${s.shipmentNumber}，${s.quantity} ${s.unit}。写下怎么联系的、客户怎么说。`,
@@ -97,7 +97,7 @@ export default function QIRecallDetailScreen() {
   };
 
   const onReturn = (s: RecallShipmentSummary) => {
-    if (!factoryId || !detail || detail.operationBlockedReason) return;
+    if (!factoryId || !detail) return;
     const qty = Number(returnQty.trim());
     appAlert(
       `登记退货 — ${s.customerName}`,
@@ -119,7 +119,7 @@ export default function QIRecallDetailScreen() {
   };
 
   const onClose = () => {
-    if (!factoryId || !detail || detail.operationBlockedReason || !detail.canClose) return;
+    if (!factoryId || !detail || !detail.canClose) return;
     appPrompt(
       `召回结案 — ${detail.batchNumber}`,
       '结案后不能再登记这次召回的客户联系和退货。请写一句结案说明。',
@@ -179,7 +179,7 @@ export default function QIRecallDetailScreen() {
               出货 {s.quantity} {s.unit} · 已退 {s.returnedQuantity} · 退货在途 {s.pendingReturnQuantity} · 还能退 {s.remainingReturnQuantity}
             </Text>
 
-            {canWrite && !closed && !detail.operationBlockedReason && (
+            {canWrite && !closed && (
               <View style={[shared.row, { marginTop: 12, gap: 10, flexWrap: 'wrap' }]}>
                 {!s.acknowledged && (
                   <Button mode="outlined" disabled={busy} onPress={() => onAck(s)} style={styles.smallBtn} testID={`qi-recall-ack-${s.shipmentId}`}>
@@ -200,7 +200,7 @@ export default function QIRecallDetailScreen() {
               </View>
             )}
 
-            {returnFor === s.shipmentId && !detail.operationBlockedReason && (
+            {returnFor === s.shipmentId && (
               <View style={styles.returnBox} testID={`qi-recall-return-box-${s.shipmentId}`}>
                 <Text style={styles.limitText}>出货 {s.quantity}，已退 {s.returnedQuantity + s.pendingReturnQuantity}，还能退 {s.remainingReturnQuantity} {s.unit}</Text>
                 <TextInput
@@ -248,7 +248,7 @@ export default function QIRecallDetailScreen() {
               buttonColor={QI_COLORS.primary}
               style={shared.primaryButton}
               contentStyle={shared.primaryButtonContent}
-              disabled={!detail.canClose || !!detail.operationBlockedReason || busy}
+              disabled={!detail.canClose || busy}
               onPress={onClose}
               testID="qi-recall-close"
             >

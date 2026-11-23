@@ -44,16 +44,19 @@ export interface RecallTraceMatch {
     id: string;
     batchNumber: string;
     productName: string | null;
-    basis: 'LINEAGE' | 'BATCH_NUMBER' | 'UNIQUE_PLAN' | 'CANDIDATE';
+    basis: 'LINEAGE' | 'BATCH_NUMBER' | 'UNIQUE_PLAN' | 'SHARED_LINEAGE' | 'CANDIDATE';
     reason: string | null;
     remainingInventory: number | null;
     unit: string | null;
+    shipmentCoverage?: 'COMPLETE' | 'INCOMPLETE' | 'NOT_CHECKED';
+    shipmentReason?: string | null;
     shipments: Array<{
       shipmentId: string;
       shipmentNumber: string;
       customerName: string | null;
       quantity: number;
       unit: string | null;
+      status?: string;
     }>;
   }>;
 }
@@ -67,6 +70,7 @@ export interface RecallBatchContext {
   shipments: RecallShipmentSummary[];
   trace?: RecallTraceMatch | null;
   operationBlockedReason?: string | null;
+  traceWarning?: string | null;
 }
 
 export interface FactoryRecallDetail extends RecallBatchContext {

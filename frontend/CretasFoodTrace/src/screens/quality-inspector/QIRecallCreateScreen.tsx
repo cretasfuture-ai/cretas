@@ -86,7 +86,7 @@ export default function QIRecallCreateScreen() {
   }, [batches, keyword]);
 
   const finalReason = reason === '其他' ? extra.trim() : [reason, extra.trim()].filter(Boolean).join('：');
-  const canSubmit = canWrite && !!preview?.trace && !preview.operationBlockedReason
+  const canSubmit = canWrite && !!preview && !preview.operationBlockedReason
     && finalReason.length > 0 && !submitting;
 
   const doCreate = async () => {
@@ -208,7 +208,7 @@ export default function QIRecallCreateScreen() {
               >
                 发起召回并隔离剩余成品
               </Button>
-              {!preview.operationBlockedReason && preview.trace && !finalReason && (
+              {!preview.operationBlockedReason && !finalReason && (
                 <Text style={[shared.note, { textAlign: 'center', marginTop: 8 }]}>选好原因后才能发起</Text>
               )}
             </>

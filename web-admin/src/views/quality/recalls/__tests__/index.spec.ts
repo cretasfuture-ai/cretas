@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, shallowMount } from '@vue/test-utils';
 import { reactive } from 'vue';
 import RecallPage from '../index.vue';
+import { i18n, loadLocaleModule } from '@/i18n';
 import {
   acknowledgeFactoryRecallShipment,
   closeFactoryRecall,
@@ -105,7 +106,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await loadLocaleModule('quality');
   routeState.query = { batchId: '7' };
   vi.resetAllMocks();
   vi.mocked(previewFactoryRecall).mockResolvedValue(preview);
@@ -120,6 +122,7 @@ beforeEach(() => {
 async function openPage() {
   const wrapper = shallowMount(RecallPage, {
     global: {
+      plugins: [i18n],
       renderStubDefaultSlot: true,
       stubs: {
         'el-button': { props: { disabled: Boolean }, template: '<button :disabled="disabled"><slot /></button>' },
@@ -153,11 +156,11 @@ describe('quality recalls page', () => {
     wrapper.unmount();
   });
 
-  it('shows split finished lots in detail with their original units and blocks unsupported operations', async () => {
+  it('shows split finished lots, flags incomplete shipments and leaves supported operations available', async () => {
     vi.mocked(getFactoryRecall).mockResolvedValue({
       ...detail,
       canClose: true,
-      operationBlockedReason: '已查到成品批，现有召回流程仅支持与生产批同号的单个成品批',
+      traceWarning: '成品追溯范围与现有召回操作支持的同号成品范围不同',
       trace: {
         ...matchedTrace,
         remainingInventory: null,
@@ -166,7 +169,8 @@ describe('quality recalls page', () => {
           matchedTrace.finishedBatches[0]!,
           {
             ...matchedTrace.finishedBatches[0]!, id: 'fg-2', batchNumber: 'FG-PLAN-007',
-            basis: 'LINEAGE', remainingInventory: 11, unit: '盒',
+            basis: 'SHARED_LINEAGE', reason: '以下为整批数据', remainingInventory: 11, unit: '盒',
+            shipmentCoverage: 'INCOMPLETE', shipmentReason: '出货范围不全',
             shipments: [{ shipmentId: 'ship-2', shipmentNumber: 'DLV-002', customerName: null, quantity: 3, unit: '箱' }],
           },
         ],
@@ -178,7 +182,14 @@ describe('quality recalls page', () => {
     expect(trace.text()).toContain('FG-PLAN-007');
     expect(trace.text()).toContain('剩余库存 11 盒');
     expect(trace.text()).toContain('已发 3 箱');
-    expect(wrapper.findAll('button').find(item => item.text() === '确认结案')?.attributes()).toHaveProperty('disabled');
+    expect(trace.text()).toContain('以下为整批数据');
+    expect(trace.text()).toContain('出货范围不全');
+    expect(trace.get('[data-testid="recall-trace-warning"]').attributes('title')).toContain('范围不同');
+    for (const label of ['发起并隔离剩余成品', '确认结案', '记录客户联系', '登记实际退货']) {
+      const button = wrapper.findAll('button').find(item => item.text() === label);
+      expect(button).toBeDefined();
+      expect(button?.attributes()).not.toHaveProperty('disabled');
+    }
     wrapper.unmount();
   });
 

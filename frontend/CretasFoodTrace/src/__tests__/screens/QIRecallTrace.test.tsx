@@ -29,13 +29,15 @@ describe('QI recall read evidence', () => {
   it('shows confirmed zero, each native unit, and the unresolved candidate', () => {
     render(<QIRecallTrace context={{
       ...preview,
-      operationBlockedReason: '暂不能执行召回操作',
+      traceWarning: '可按现有流程处理，成品追溯范围待核对',
       trace: {
         status: 'PARTIAL', reason: '部分成品批待核对', remainingInventory: null, unit: null,
         finishedBatches: [
           {
-            id: 'fg-1', batchNumber: 'FG-007', productName: null, basis: 'LINEAGE', reason: null,
+            id: 'fg-1', batchNumber: 'FG-007', productName: null,
+            basis: 'SHARED_LINEAGE', reason: '以下为整批数据',
             remainingInventory: 0, unit: '盒',
+            shipmentCoverage: 'INCOMPLETE', shipmentReason: '出货范围不全',
             shipments: [{ shipmentId: 's-7', shipmentNumber: 'SO-007', customerName: null, quantity: 3, unit: '箱' }],
           },
           {
@@ -51,6 +53,8 @@ describe('QI recall read evidence', () => {
     expect(screen.getByText('SO-007 · 已发 3 箱')).toBeOnTheScreen();
     expect(screen.getByText('FG-008')).toBeOnTheScreen();
     expect(screen.getByText('同计划有多个候选。库存和出货待核对。')).toBeOnTheScreen();
-    expect(screen.getByText('暂不能执行召回操作')).toBeOnTheScreen();
+    expect(screen.getByText('以下为整批数据')).toBeOnTheScreen();
+    expect(screen.getByText('出货范围不全')).toBeOnTheScreen();
+    expect(screen.getByText('可按现有流程处理，成品追溯范围待核对')).toBeOnTheScreen();
   });
 });

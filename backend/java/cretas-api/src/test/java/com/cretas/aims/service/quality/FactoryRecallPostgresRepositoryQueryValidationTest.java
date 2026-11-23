@@ -10,6 +10,7 @@ import com.cretas.aims.entity.inventory.SalesDeliveryRecord;
 import com.cretas.aims.entity.lineage.BatchLineageEdge;
 import com.cretas.aims.entity.sales.SalesDeliveryItemBatchAllocation;
 import com.cretas.aims.integration.DisposablePostgresTargetGuard;
+import com.cretas.aims.repository.ProductionBatchRepository;
 import com.cretas.aims.service.LinkArrayService;
 import com.cretas.aims.service.TraceabilityService;
 import com.cretas.aims.service.inventory.ReturnOrderService;
@@ -38,6 +39,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.sql.DriverManager;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,6 +53,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create",
         "spring.sql.init.mode=never", "spring.jpa.database-platform=org.hibernate.dialect.PostgreSQLDialect",
         "spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.PostgreSQLDialect",
+        "spring.jpa.show-sql=false",
         "spring.datasource.driver-class-name=org.postgresql.Driver",
         "spring.datasource.hikari.data-source-properties.stringtype=unspecified",
         "management.endpoint.health.validate-group-membership=false"
@@ -75,6 +79,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
     @Autowired private FactoryRecallController controller;
     @Autowired private EntityManager em;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private ProductionBatchRepository productionBatches;
 
     @BeforeAll
     static void createSchema() throws Exception {
@@ -107,6 +112,21 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                 + "EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', r.t, r.conname); END LOOP; END $$");
         ProductionBatch batch = production("PB-42");
         ProductionBatch unrelated = production("PB-43");
+        ProductionBatch single = production("PB-SINGLE");
+        single.setProductionPlanId("PLAN-SINGLE");
+        ProductionBatch foreignProducer = production("PB-FOREIGN");
+        foreignProducer.setFactoryId(OTHER);
+        foreignProducer.setProductionPlanId("PLAN-SINGLE");
+        finished("fg-single", "FG-SINGLE", FACTORY, "kg").setProductionPlanId("PLAN-SINGLE");
+        ProductionBatch historical = production("PB-HISTORY");
+        historical.setProductionPlanId("PLAN-HISTORY");
+        ProductionBatch deletedProducer = production("PB-HISTORY-DELETED");
+        deletedProducer.setProductionPlanId("PLAN-HISTORY");
+        deletedProducer.setDeletedAt(LocalDateTime.now());
+        ProductionBatch wip = production("PB-HISTORY-WIP");
+        wip.setProductionPlanId("PLAN-HISTORY");
+        wip.setBatchType("CLERK_WIP");
+        finished("fg-history", "FG-HISTORY", FACTORY, "kg").setProductionPlanId("PLAN-HISTORY");
         finished("fg-a", "DEMO-OLD-42", FACTORY, "kg");
         finished("fg-b", "FG-PLAN-42", FACTORY, "盒");
         finished("fg-cross", "FOREIGN-42", OTHER, "盒");
@@ -124,6 +144,12 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         em.flush();
         em.clear();
 
+        var producers = productionBatches.findRecallProducerIdentities(FACTORY, "PLAN-HISTORY", List.of("FG-HISTORY"));
+        assertThat(producers).extracting(ProductionBatchRepository.RecallProducer::getBatchNumber)
+                .containsExactlyInAnyOrder("PB-HISTORY", "PB-HISTORY-DELETED", "PB-HISTORY-WIP");
+        assertThat(producers).filteredOn(ProductionBatchRepository.RecallProducer::getEligible)
+                .extracting(ProductionBatchRepository.RecallProducer::getBatchNumber).containsExactly("PB-HISTORY");
+
         var mvc = MockMvcBuilders.standaloneSetup(controller).build();
         mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
                         .param("batchId", batch.getId().toString()))
@@ -140,6 +166,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                 .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipments[0].unit").value("箱"))
                 .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipments[1].shipmentNumber").value("SO-2"))
                 .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipments[1].quantity").value(3))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipmentCoverage").value("INCOMPLETE"))
                 .andExpect(jsonPath("$.data.operationBlockedReason").isNotEmpty());
         mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
                         .param("batchId", unrelated.getId().toString()))
@@ -148,6 +175,14 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                 .andExpect(jsonPath("$.data.trace.reason").value("有生产血缘，但没查到可用的本厂成品批"))
                 .andExpect(jsonPath("$.data.trace.remainingInventory").doesNotExist())
                 .andExpect(jsonPath("$.data.trace.finishedBatches").isEmpty());
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
+                        .param("batchId", single.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].basis").value("UNIQUE_PLAN"));
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
+                        .param("batchId", historical.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].basis").value("CANDIDATE"));
     }
 
     private ProductionBatch production(String number) {
@@ -163,7 +198,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         return batch;
     }
 
-    private void finished(String id, String number, String factory, String unit) {
+    private FinishedGoodsBatch finished(String id, String number, String factory, String unit) {
         FinishedGoodsBatch fg = new FinishedGoodsBatch();
         fg.setId(id);
         fg.setFactoryId(factory);
@@ -175,6 +210,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         fg.setStatus(FinishedGoodsBatch.Status.AVAILABLE);
         fg.setUnit(unit);
         em.persist(fg);
+        return fg;
     }
 
     private void edge(String factory, ProductionBatch batch, String fgId) {
