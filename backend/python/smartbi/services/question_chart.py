@@ -140,11 +140,16 @@ _OPPOSITE_METRICS = tuple(tuple(re.compile(pattern, re.I) for pattern in pair) f
     (r"计划量|计划产|计划数|计划\s*(?:与|和|对比|[（(])|^计划$|\b(?:plan|planned|pianificat[oaie])\b",
      r"实[际产](?:量|产|数|完成)|实际\s*(?:差|对比|多少|量|[（(]|$)|\b(?:actual|effettiv[oaie])\b"),
 ))
-_RATE_COLUMN = re.compile(r"率|[%％]|占比|比例|\b(?:rate|ratio|percent(?:age)?|margin|percentuale|tasso)\b", re.I)
+_RATE_COLUMN = re.compile(r"率|%|占比|比例|\b(?:rate|ratio|yield|percent(?:age)?|pct|margin|resa|quota|percentuale|tasso)\b", re.I)
 
 
 def is_rate_column(name: str) -> bool:
-    return bool(_RATE_COLUMN.search(re.split(r"[（(]", name.replace("_", " "), maxsplit=1)[0]) or "%" in name)
+    from unicodedata import normalize
+
+    name = normalize("NFKC", name)
+    base = name.split("(", 1)[0].replace("_", " ")
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", base)
+    return "%" in name or bool(_RATE_COLUMN.search(words))
 
 
 def build_general_axis_chart(builder, kind: str, data: list, frame, label: Optional[str],
@@ -243,13 +248,13 @@ def guard_requested_chart_metrics(query: str, charts: List[Dict[str, Any]]) -> t
     return (matching, False) if len(covered) == len(requested) else ([], True)
 
 
-def relevant_measure_columns(query: str, numeric_cols: List[str]) -> List[str]:
+def relevant_measure_columns(query: str, numeric_cols: List[str], *, upload_grounding: bool = True) -> List[str]:
     """问题点名的指标对应哪几列 (保持列原顺序); 一列都对不上返回 [] (调用方保持原来的默认选列)。
 
     问「哪天产量最高」就该是 良品kg, 而不是永远取表里前 3 个数值列 (人数/出勤率/批次数)。
     """
     q = query or ""
-    requested = requested_metric_patterns(q)
+    requested = requested_metric_patterns(q) if upload_grounding else []
     opposed = _opposing_patterns(requested)
     picked: List[str] = []
     for col in numeric_cols:
@@ -310,7 +315,8 @@ def is_unrelated_to_measures(query: str, matched_measures: bool, measure_count: 
     return not any(w in q for w in _OVERVIEW_WORDS)
 
 
-def top5_chart_relevant(query: str, measures: List[str], primary_measure: Optional[str]) -> bool:
+def top5_chart_relevant(query: str, measures: List[str], primary_measure: Optional[str], *,
+                        upload_grounding: bool = True) -> bool:
     """库里聚合的「Top 5 维度 (按 primary_measure)」图该不该配给这个问题。
 
     1. 问题明确点名了指标: 有 primary_measure 才出, 点名的是别的指标就不出 (金额类默认口径不再抢占);
@@ -319,11 +325,11 @@ def top5_chart_relevant(query: str, measures: List[str], primary_measure: Option
     """
     if not primary_measure:
         return False
-    if is_rate_column(primary_measure):
+    if upload_grounding and is_rate_column(primary_measure):
         return False  # Top-N is based on sums, which do not represent rates.
-    if requested := requested_metric_patterns(query):
+    if upload_grounding and (requested := requested_metric_patterns(query)):
         return any(metric_matches(metric, primary_measure) for metric in requested)
-    asked = relevant_measure_columns(query or "", list(measures or []))
+    asked = relevant_measure_columns(query or "", list(measures or []), upload_grounding=upload_grounding)
     if asked:
         return primary_measure in asked
     if len(measures or []) <= 1 or any(w in primary_measure for w in _MONEY_DEFAULT_WORDS):

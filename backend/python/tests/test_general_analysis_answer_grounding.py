@@ -241,24 +241,200 @@ async def test_old_answer_cache_misses_and_new_results_are_reused_per_factory_an
 
 
 def test_non_stream_http_answer_and_insights_are_verified(monkeypatch):
+    rows = [{"日期": "2024-11-05", "温度℃": 31}, {"日期": "2024-11-06", "温度℃": 43.2}]
+    body = post_upload(monkeypatch, "温度有无异常？", rows, "温度范围 31–43.2℃，全部正常。", [{"text": "温度正常。"}])
+    assert "31–43.2℃" in body["answer"] and "阈值" in body["answer"]
+    assert "正常" not in body["answer"] and "正常" not in body["insights"][0]["text"]
+
+
+def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False):
     import smartbi.api.chat as chat
     from tests.test_chat_general_analysis_no_capture import INTERNAL, ROUTE, _client
+    from tests.test_weimei_retest_r4 import FakeConn, _Pool
 
     async def granted(_request):
         return True
 
     async def insights(*args, **kwargs):
-        return {"summary": "温度范围 31–43.2℃，全部正常。", "insights": [{"text": "温度正常。"}]}
+        return {"summary": answer, "insights": list(items)}
+
+    async def pool():
+        return _Pool(FakeConn({71: (rows, fields(rows))}, ()))
 
     monkeypatch.setenv("INTERNAL_API_SECRET", INTERNAL["X-Internal-Secret"])
     monkeypatch.setattr(chat, "can_view_insight_prices", granted)
     monkeypatch.setattr(chat.InsightGenerator, "generate_insights", insights)
-    response = _client().post(ROUTE, headers=INTERNAL, json={
-        "query": "温度有无异常？", "allow_tenant_data_fallback": False,
-        "data": [{"日期": "2024-11-05", "温度℃": 31}, {"日期": "2024-11-06", "温度℃": 43.2}],
-    })
+    monkeypatch.setattr("smartbi.config.get_pg_pool", pool)
+    source = {"data": rows, "allow_tenant_data_fallback": False} if inline else {"sheet_id": "71"}
+    response = _client().post(ROUTE, headers=INTERNAL, json={"query": query, **source})
     assert response.status_code == 200
     body = response.json()
     assert body["success"] and body["answer"] == body["aiAnalysis"]
-    assert "31–43.2℃" in body["answer"] and "阈值" in body["answer"]
-    assert "正常" not in body["answer"] and "正常" not in body["insights"][0]["text"]
+    return body
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("failure_point", ["general_analysis_grounding.reconcile_free_answer",
+                                           "question_chart.guard_requested_chart_metrics"])
+async def test_review_postprocessor_failure_returns_original(monkeypatch, caplog, stream, failure_point):
+    def fail(*args, **kwargs):
+        raise ValueError("review injected failure")
+
+    monkeypatch.setattr(f"smartbi.services.{failure_point}", fail)
+    rows = [{"温度℃": 43}]
+    answer = "温度为 43℃，无异常。"
+    result = (await run(monkeypatch, "温度是否正常？", rows, answer))[0] if stream else post_upload(
+        monkeypatch, "温度是否正常？", rows, answer)
+    assert result["answer"] == answer and "review injected failure" in caplog.text
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_review_duplicate_threshold_columns(monkeypatch, stream):
+    import pandas as pd
+    from smartbi.services import general_analysis_grounding as grounding
+
+    original = grounding.reconcile_free_answer
+
+    def duplicate(answer, frame, locale, **kwargs):
+        return original(answer, pd.concat([frame, frame[["温度标准"]]], axis=1), locale, **kwargs)
+
+    monkeypatch.setattr(grounding, "reconcile_free_answer", duplicate)
+    rows = [{"温度℃": 43, "温度标准": "未知"}]
+    answer = "最高 43℃，温度未超标。"
+    result = (await run(monkeypatch, "温度是否正常？", rows, answer))[0] if stream else post_upload(
+        monkeypatch, "温度是否正常？", rows, answer)
+    assert "43℃" in result["answer"] and "未超标" not in result["answer"] and "阈值" in result["answer"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_review_inline_data_is_unchanged(monkeypatch, stream):
+    rows = [{"温度℃": 43}]
+    answer = "温度为 43℃，无异常。\n- 建议立即复核。"
+    query = "温度是否正常？"
+    if stream:
+        _, done, prompts, _ = await ask(monkeypatch, query, {}, answer=answer,
+                                      request_options={"data": rows, "allow_tenant_data_fallback": False})
+        assert prompts and not done["answer_corrected"]
+    else:
+        done = post_upload(monkeypatch, query, rows, answer, inline=True)
+    assert done["answer"] == answer
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(("answer", "expected"), [
+    ("共有 5 趟。甲车间共 3 趟，占 60%。乙车间 2 趟，占 2/5。", "共有 5 趟。甲车间共 3 趟，占 60%。乙车间 2 趟，占 2/5。"),
+    ("甲车间 3 趟，甲车间另有 99 趟。甲车间占总数 0.99。乙车间占总数 99/100。",
+     "甲车间 3 趟，甲车间共 3 趟。甲车间占总数 0.60。乙车间占总数 2/5。"),
+    ("| 车间 | 趟次 | 占比 |\n|---|---|---|\n| 甲 | 99 | 99% |\n- 乙：99", "| 甲 | 3 | 60% |\n- 乙：2"),
+    ("丙车间 99 趟，占 99%。", "丙车间 99 趟，占 99%。"),
+])
+async def test_review_group_claim_formats(monkeypatch, stream, answer, expected):
+    rows = [{"车间": group} for group in ("甲", "甲", "甲", "乙", "乙")]
+    query = "各车间多少趟，各占总数多少？"
+    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
+    if "99" in answer and "99" not in expected:
+        assert expected in result["answer"] and "99" not in result["answer"] and "程序核对" in result["answer"]
+    else:
+        assert result["answer"] == expected
+
+
+@pytest.mark.parametrize("field", ["yieldRate", "resa", "quota", "湿度（％）", "Humidity (％)", "passPct"])
+async def test_review_multilingual_ratio_axis(monkeypatch, field):
+    rows = [{"日期": "2024-11-05", "Weight kg": 300000, field: 0.97},
+            {"日期": "2024-11-06", "Weight kg": 150000, field: 0.91}]
+    done, _ = await run(monkeypatch, "数据概览", rows, "生产数据汇总。")
+    option = done["charts"][-1]["option"]
+    assert option["yAxis"][1]["name"] == "%"
+    assert option["series"][1]["data"] == [97, 91] and option["series"][1]["yAxisIndex"] == 1
+
+
+async def test_review_synthesis_fallback_with_upload_keeps_original(monkeypatch, caplog):
+    from smartbi.agent import synthesis_router
+    from smartbi.api import synthesis
+
+    def matches(query):
+        return True
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("synthesis fixture unavailable")
+
+    monkeypatch.setattr(synthesis_router, "match_comprehensive_synthesis", matches)
+    monkeypatch.setattr(synthesis, "_resolve_window", unavailable)
+    answer = "温度为 43℃，无异常。\n- 建议立即复核。"
+    done, _ = await run(monkeypatch, "综合分析温度是否正常？", [{"温度℃": 43}], answer)
+    assert "synthesis fixture unavailable" in caplog.text
+    assert done["answer"] == answer and not done["answer_corrected"]
+
+
+@pytest.mark.parametrize(("locale", "query", "observation", "judgments", "note"), [
+    ("zh-CN", "温湿度是否正常？", "温度最高 43℃。", "温度没有问题。湿度在可接受范围。", "范围与极值"),
+    ("en-US", "Is temperature normal?", "The temperature reached 43 °C.", "Temperature has no issues. Humidity is acceptable.", "range and extremes"),
+    ("it-IT", "La temperatura è nella norma?", "La temperatura raggiunge 43 °C.",
+     "La temperatura non presenta problemi. L'umidità è accettabile.", "l'intervallo e gli estremi"),
+])
+async def test_review_judgment_synonyms_and_unusable_thresholds(monkeypatch, locale, query, observation, judgments, note):
+    from tests import test_weimei_retest_r4 as fixture
+
+    monkeypatch.setattr(fixture._Request, "headers", {"Accept-Language": locale}, raising=False)
+    rows = [{"温度℃": 43, "湿度%": 80, "温度标准": "未知", "湿度标准": ""}]
+    done, _ = await run(monkeypatch, query, rows, f"{observation}\n{judgments}")
+    assert observation in done["answer"] and judgments.split("。")[0].split(".")[0] not in done["answer"]
+    assert "可接受" not in done["answer"] and "acceptable" not in done["answer"] and "accettabile" not in done["answer"]
+    assert note in done["answer"]
+
+
+async def test_review_source_field_status_and_question_quotes_are_literal(monkeypatch):
+    rows = [{"异常原因": "故障", "状态": "正常"}, {"异常原因": "复核", "状态": "达标"}]
+    answer = "异常原因是故障。状态列取值为『正常』或『达标』。列『异常原因』有 2 条记录。问题引用了『异常』。"
+    done, _ = await run(monkeypatch, "是否有『正常』状态？请列出『异常』原因。", rows, answer)
+    assert done["answer"] == answer and not done["answer_corrected"]
+
+
+async def test_review_assessment_gets_scope_note_even_with_unrecognized_wording(monkeypatch):
+    done, _ = await run(monkeypatch, "温度有无异常？", [{"温度℃": 43}], "温度最高 43℃，波动不大。")
+    assert done["answer"].startswith("温度最高 43℃，波动不大。") and "范围与极值" in done["answer"]
+
+
+async def test_review_query_range_keeps_source_based_judgment(monkeypatch):
+    answer = "肉温超出3到5度的有 8 趟。甲班组的肉温超标 3 趟。"
+    done, _ = await run(monkeypatch, "肉温有无超出3–5℃的？", [{"肉温超出3到5度趟次": 8}], answer)
+    assert done["answer"] == answer and not done["answer_corrected"]
+
+
+async def test_review_quoted_verdict_needs_a_literal_source_or_question_quote(monkeypatch):
+    done, _ = await run(monkeypatch, "温度是否正常？", [{"温度℃": 43}], "温度最高 43℃，温度为「正常」。")
+    assert done["answer"].startswith("温度最高 43℃。") and "「正常」" not in done["answer"]
+
+
+async def test_review_user_temperature_range_does_not_license_humidity_judgment(monkeypatch):
+    done, _ = await run(monkeypatch, "温度有无超出3–5℃，湿度是否正常？", [{"温度℃": 7, "湿度%": 80}],
+                        "温度为7℃，已超标。湿度为80%，正常。")
+    assert done["answer"].startswith("温度为7℃，已超标。湿度为80%。") and "范围与极值" in done["answer"]
+
+
+@pytest.mark.parametrize("has_claim", [False, True])
+async def test_review_group_aggregation_runs_only_once_if_needed(monkeypatch, has_claim):
+    from smartbi.services import general_analysis_grounding as service
+
+    calls = []
+    original = service._row_counts
+
+    def record(series):
+        calls.append(len(series))
+        return original(series)
+
+    monkeypatch.setattr(service, "_row_counts", record)
+    rows = [{"车间": key} for key in ("甲", "乙") for _ in range(25000)]
+    answer = "甲车间共 9 趟，占 99%。乙车间共 1 趟，占 1%。" if has_claim else "源表有 50,000 条记录。"
+    done, _ = await run(monkeypatch, "各车间各有多少趟？", rows, answer)
+    assert calls == ([50000] if has_claim else [])
+    if has_claim:
+        assert done["answer"].startswith("甲车间共 25000 趟，占 50%。乙车间共 25000 趟，占 50%。")
+    else:
+        assert done["answer"] == answer
+
+
+async def test_review_standalone_advice_keeps_complete_text_and_markdown(monkeypatch):
+    answer = "## 建议\n\n- 建议立即复核，**实施时间为 14 天试点**。\n- **下周**汇总数据。"
+    done, _ = await run(monkeypatch, "请给建议", [{"生产人数": 52}], answer)
+    assert done["answer"] == "## 建议\n\n- 建议按实际安排复核。\n- 按实际安排汇总数据。"

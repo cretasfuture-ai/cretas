@@ -697,6 +697,7 @@ class ExecResult:
     total_columns: Dict[str, str] = field(default_factory=dict)
     metric_functions: Dict[str, str] = field(default_factory=dict)
     breakdown_values: Optional[tuple[str, Any, list]] = None
+    verification_scope: Optional[tuple[pd.DataFrame, dict]] = field(default=None, repr=False, compare=False)
     all_group_labels: Optional[list] = None
     asks_total: bool = False
     hash_cols: set = field(default_factory=set)      # 整列带「#」转义前缀的编码列: 展示时去掉一个 #
@@ -934,6 +935,8 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         vals = [_metric_value(work, m) for m in metrics]
         res = ExecResult([m["name"] for m in metrics], [vals], total, matched, fdesc, notes,
                          mode="aggregate", metric_functions={m["name"]: m["func"] for m in metrics})
+        if len(metrics) == 1 and metrics[0]["func"] in ("count", "sum") and vals[0] is not None:
+            res.verification_scope = (work, metrics[0])
         res.pct_cols = {m["name"] for m in metrics if m["func"] == "ratio"}
         return res
 
