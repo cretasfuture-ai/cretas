@@ -2,14 +2,15 @@
 /** 审批退回的报损申请: 显示退回原因 (含剩余实物), 改数量后重新提交。不自动按剩余数量处理。 */
 import { computed, ref } from 'vue';
 import { put } from '@/api/request';
-import { i18n } from '@/i18n';
+import { useT } from '@/i18n-pilot/useT';
 
 const props = defineProps<{
   factoryId: string;
   disposal: { id: number | string; disposalQuantity?: unknown; rejectReason?: unknown; quantityUnit?: unknown };
 }>();
 const emit = defineEmits<{ done: [] }>();
-const label = (key: string) => i18n.global.t(`quality.disposals.${key}`);
+const { t } = useT();   // 财务路由下也用这一页, 由 useT 按 key 装目录
+const label = (key: string) => t(`quality.disposals.${key}`);
 
 const open = ref(false);
 const quantity = ref<number | null>(null);

@@ -6,6 +6,7 @@ import {
   type SampleConsumption, type SampleDisposition, type SampleStatus, type SampleType,
 } from '@/api/sampleConsumptions';
 import { localeNumber } from '@/i18n/format';
+import { useT } from '@/i18n-pilot/useT';
 import { useAuthStore } from '@/store/modules/auth';
 import { usePermissionStore } from '@/store/modules/permission';
 import { ApiError } from '@/types/api';
@@ -181,7 +182,8 @@ async function submitClose() {
   const target = closing.value;
   const id = factoryId.value;
   if (!target || !id) return;
-  const text = reason.value === 'other' ? reasonText.value.trim() : label(`reason.${reason.value}`);
+  // 原因要落库: 固定中文, 不随界面语言变
+  const text = reason.value === 'other' ? reasonText.value.trim() : useT().zh(`quality.sampleConsumption.reason.${reason.value}`);
   if (text && await run(() => closeSample(id, target.row.id, target.action, text))) closing.value = null;
 }
 

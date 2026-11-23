@@ -20,8 +20,9 @@ import {
 import { disposalAvailableQuantity, isEligibleFinishedGoods } from './eligibleFinishedGoods';
 import DisposalVoucherLinks from './DisposalVoucherLinks.vue';
 import DisposalResubmit from './DisposalResubmit.vue';
-import { i18n } from '@/i18n';
+import { useT } from '@/i18n-pilot/useT';
 
+const { t } = useT();
 const authStore = useAuthStore();
 const permissionStore = usePermissionStore();
 const route = useRoute();
@@ -561,7 +562,7 @@ function getStatusText(status: string) {
     PENDING: '待审批',
     APPROVED: '已批准',
     REJECTED: '已拒绝',
-    RETURNED: i18n.global.t('quality.disposals.returned'),
+    RETURNED: t('quality.disposals.returned'),
     COMPLETED: '已完成'
   };
   return map[status?.toUpperCase()] || status;
@@ -684,7 +685,7 @@ function getDisposalReason(row: TableRow): string {
         />
         <el-select v-model="searchForm.status" placeholder="全部状态" clearable style="width: 150px">
           <el-option label="待审批" value="PENDING" />
-          <el-option :label="i18n.global.t('quality.disposals.returned')" value="RETURNED" />
+          <el-option :label="t('quality.disposals.returned')" value="RETURNED" />
           <el-option label="已批准" value="APPROVED" />
           <el-option label="已拒绝" value="REJECTED" />
           <el-option label="已完成" value="COMPLETED" />
