@@ -103,14 +103,14 @@ _PRODUCT_ID_NAMES = {
 }
 
 
-def _product_columns(frame):
+def _product_columns(frame, source):
     """Return product name and identity columns without treating names as IDs."""
     # Trusted relationship frames may carry both the raw product label and a
     # display-safe ``产品（单位）`` dimension.  Prefer the exact raw label so
     # the catalogue remains subject-selectable instead of treating the
     # normalized aliases as an ambiguous duplicate.
     product_name = (next((column for column in frame.columns if str(column).strip() == '产品'), None)
-                    if frame.attrs.get('commerce_trusted') is True else None)
+                    if frame.attrs.get('commerce_trusted') is True or source == 'finished-goods-inventory' else None)
     product_name = product_name or columns(frame).get('product')
     identity = None
     for column in frame.columns:
@@ -153,7 +153,7 @@ def _catalog_entries(datasets, can_price):
         if getattr(dataset, 'financial', False) and not can_price:
             continue
         blacklake_sku = _blacklake_sku_source(source)
-        name_col, id_col = _product_columns(dataset.frame)
+        name_col, id_col = _product_columns(dataset.frame, source)
         if not name_col or name_col not in dataset.frame:
             continue
         for _, row in dataset.frame.iterrows():
@@ -258,7 +258,7 @@ def scope_datasets(datasets, request, subjects, can_price):
             # External SKU identity is not a verified join to native products.
             excluded_sources.append(source)
             continue
-        product_col, identity_col = _product_columns(dataset.frame)
+        product_col, identity_col = _product_columns(dataset.frame, source)
         if source.startswith(_UNSCOPABLE_SUBJECT_SOURCES):
             # A product-scoped answer must not retain full-factory OEE/cash
             # frames: they cannot prove the selected product and would leak
@@ -266,8 +266,13 @@ def scope_datasets(datasets, request, subjects, can_price):
             excluded_sources.append(source)
             continue
         if not product_col:
-            excluded_sources.append(source)
-            continue
+            # The authorized WIP snapshot carries the native product ID only.
+            # It can be scoped to an ID-backed subject without a display name.
+            if source == 'wip-inventory' and getattr(request, 'include_current_stock', False) and identity_col:
+                product_col = identity_col
+            else:
+                excluded_sources.append(source)
+                continue
         def matches(row):
             name = row.get(product_col)
             if pd.isna(name):

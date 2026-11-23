@@ -28,6 +28,87 @@ MESSAGES = {
     },
 }
 
+FACTORY_ANALYSIS_MESSAGES = {
+    "zh-CN": {
+        "quality": "再看质量指标",
+        "dimension": "换一个分析维度",
+        "charts": "查看更多图表",
+        "product": "请指定一个明确的产品名称或SKU",
+        "continue_product": "如需继续，请指定一个明确的产品名称或SKU",
+        "cancel": "取消本轮分析",
+        "period": "请明确年份或月份区间",
+        "period_example": "例如：2025年或2026年8月至10月",
+        "different_period": "换一个时间范围再问",
+        "retry_catalog": "请稍后重试，或先从图表目录选择分析主题",
+        "ask_again": "请重新提问",
+        "one_dimension": "请稍后重试或改为单一维度分析",
+        "joint": "请重新提问所需的联合关系",
+        "current_balance": "现在库存多少",
+        "flow_missing": "当前没有可核验的库存流水。",
+        "flow_scope": "仅统计 {start} 至 {end} 期间可核验的记录（上海时区）。",
+        "receipts": "已确认采购收货量",
+        "shipments": "可核验的成品发货量",
+        "issues": "可核验的半成品领用量",
+        "product_balance": "产品：{product}",
+        "product_missing": "没有「{product}」的当前库存记录。",
+    },
+    "en-US": {
+        "quality": "Show quality metrics",
+        "dimension": "Analyze a different dimension",
+        "charts": "Show more charts",
+        "product": "Specify a product name or SKU",
+        "continue_product": "To continue, specify a product name or SKU",
+        "cancel": "Cancel this analysis",
+        "period": "Specify a year or a range of months",
+        "period_example": "For example, 2025 or August to October 2026",
+        "different_period": "Ask about a different period",
+        "retry_catalog": "Try again later or choose a topic from the chart catalog",
+        "ask_again": "Ask again",
+        "one_dimension": "Try again later or ask about one dimension",
+        "joint": "Ask again about the relationship you want to analyze",
+        "current_balance": "How much stock is available now?",
+        "flow_missing": "There are no verifiable stock movement records available for this question.",
+        "flow_scope": "Only verified records from {start} to {end} are counted (Shanghai time).",
+        "receipts": "Confirmed purchase receipts",
+        "shipments": "Verified finished goods shipments",
+        "issues": "Verified work-in-progress issues",
+        "product_balance": "Product: {product}",
+        "product_missing": "There are no current stock records for “{product}”.",
+    },
+    "it-IT": {
+        "quality": "Mostra gli indicatori di qualità",
+        "dimension": "Analizza un'altra dimensione",
+        "charts": "Mostra altri grafici",
+        "product": "Specifica un nome di prodotto o uno SKU",
+        "continue_product": "Per continuare, specifica un nome di prodotto o uno SKU",
+        "cancel": "Annulla questa analisi",
+        "period": "Specifica un anno o un intervallo di mesi",
+        "period_example": "Ad esempio, il 2025 o da agosto a ottobre 2026",
+        "different_period": "Chiedi informazioni su un altro periodo",
+        "retry_catalog": "Riprova più tardi o scegli un argomento dal catalogo dei grafici",
+        "ask_again": "Ripeti la domanda",
+        "one_dimension": "Riprova più tardi o chiedi un'analisi su una sola dimensione",
+        "joint": "Ripeti la domanda sulla relazione che vuoi analizzare",
+        "current_balance": "Quante giacenze ci sono ora?",
+        "flow_missing": "Non sono disponibili movimenti di magazzino verificabili per questa domanda.",
+        "flow_scope": "Sono conteggiati solo i movimenti verificati dal {start} al {end} (ora di Shanghai).",
+        "receipts": "Quantità confermate in entrata da acquisti",
+        "shipments": "Quantità verificate spedite di prodotti finiti",
+        "issues": "Quantità verificate prelevate di semilavorati",
+        "product_balance": "Prodotto: {product}",
+        "product_missing": "Non ci sono registrazioni di giacenza attuale per «{product}».",
+    },
+}
+
+
+def factory_analysis_message(locale: str, key: str, **values) -> str:
+    return FACTORY_ANALYSIS_MESSAGES[locale][key].format(**values)
+
+
+def factory_analysis_prompts(locale: str, *keys: str) -> list[str]:
+    return [factory_analysis_message(locale, key) for key in keys]
+
+
 _ARABIC_LITERALS = re.compile(r"[-+−]?\d+(?:[.,:/-]\d+)*%?")
 _FIXED_ANSWERS = {
     "数据分析完成。": "complete",
