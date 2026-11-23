@@ -10,6 +10,7 @@ import com.cretas.aims.config.RequireRoleInterceptor;
 import com.cretas.aims.config.WebLoginSessionFilter;
 import com.cretas.aims.config.WebMvcConfig;
 import com.cretas.aims.controller.MobileController;
+import com.cretas.aims.controller.UserController;
 import com.cretas.aims.entity.PlatformAdmin;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.Whitelist;
@@ -32,12 +33,14 @@ import com.cretas.aims.repository.bom.BomRecipeItemRepository;
 import com.cretas.aims.repository.bom.BomRecipeRepository;
 import com.cretas.aims.repository.bom.BomVersionRepository;
 import com.cretas.aims.repository.factory.FactoryMaterialRequisitionRepository;
+import com.cretas.aims.repository.inventory.PurchaseOrderRepository;
 import com.cretas.aims.service.PermissionService;
 import com.cretas.aims.service.UserModuleAccessService;
 import com.cretas.aims.service.config.FactoryConfigService;
 import com.cretas.aims.service.impl.InMemoryTempTokenServiceImpl;
 import com.cretas.aims.service.impl.MobileServiceImpl;
 import com.cretas.aims.service.impl.TokenBlacklistServiceImpl;
+import com.cretas.aims.service.impl.UserServiceImpl;
 import com.cretas.aims.service.mobile.MobileBusinessService;
 import com.cretas.aims.service.mobile.MobileDeviceService;
 import com.cretas.aims.service.mobile.WebLoginSessionService;
@@ -45,6 +48,7 @@ import com.cretas.aims.service.mobile.impl.MobileAuthServiceImpl;
 import com.cretas.aims.service.mobile.impl.MobilePasswordServiceImpl;
 import com.cretas.aims.service.processsecret.ProcessSecretAccessService;
 import com.cretas.aims.utils.CookieAuthHelper;
+import com.cretas.aims.utils.ExcelUtil;
 import com.cretas.aims.utils.JwtUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -126,7 +130,9 @@ abstract class AccountSecurityTomcatSupport {
             MobileAuthServiceImpl.class,
             MobilePasswordServiceImpl.class,
             MobileServiceImpl.class,
-            MobileController.class
+            MobileController.class,
+            UserServiceImpl.class,
+            UserController.class
     })
     static class Harness {
         @Bean PasswordEncoder passwordEncoder() {
@@ -156,6 +162,8 @@ abstract class AccountSecurityTomcatSupport {
     @MockBean ProductionPlanRepository productionPlanRepository;
     @MockBean FactoryMaterialRequisitionRepository factoryMaterialRequisitionRepository;
     @MockBean PlatformDataAccessLogWriter platformDataAccessLogWriter;
+    @MockBean ExcelUtil excelUtil;
+    @MockBean PurchaseOrderRepository purchaseOrderRepository;
     @MockBean EquipmentAlertRepository equipmentAlertRepository;
 
     @Autowired JwtUtil jwtUtil;
@@ -215,6 +223,12 @@ abstract class AccountSecurityTomcatSupport {
             users.put(saved.getId(), saved);
             return saved;
         });
+        when(permissionService.hasAnyPermission(any(), any(String[].class))).thenReturn(true);
+        when(permissionService.hasAllPermissions(any(), any(String[].class))).thenReturn(true);
+        when(factoryConfigService.isModuleEnabled(anyString(), anyString())).thenReturn(true);
+        when(userModuleAccessService.canAccessModule(any(), anyString())).thenReturn(true);
+        when(dataScopeResolver.resolve(anyLong())).thenReturn(com.cretas.aims.security.DataScopeContext.builder()
+                .factoryId("F001").scope(com.cretas.aims.entity.enums.DataScope.ALL).build());
         when(platformAdminRepository.findById(anyLong()))
                 .thenAnswer(call -> Optional.ofNullable(admins.get(call.<Long>getArgument(0))));
         when(platformAdminRepository.findByUsername(anyString()))

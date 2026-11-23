@@ -70,7 +70,7 @@ public class MobileAuthServiceImpl implements MobileAuthService {
 
     /**
      * 手机号自助注册开关, 代码默认关闭。短信未接通, 注册入口无法确认申请人就是手机号的主人;
-     * 现网取值见 application-pg-prod.properties。
+     * 取值见 application.properties。
      */
     @Value("${cretas.auth.phone-registration-enabled:false}")
     private boolean phoneRegistrationEnabled;
@@ -510,8 +510,10 @@ public class MobileAuthServiceImpl implements MobileAuthService {
 
     private void requirePhoneRegistrationEnabled() {
         if (!phoneRegistrationEnabled) {
-            throw new BusinessException(403, "手机号自助注册未开放")
-                    .withHint("请联系工厂管理员开通账号").withHintTarget("phoneNumber");
+            throw new BusinessException(403, "手机号自助注册已关闭，账号由工厂管理员直接创建；"
+                    + "已收到邀请但还没注册的，请联系管理员建好账号后用账号密码登录")
+                    .withCode("PHONE_REGISTRATION_CLOSED")
+                    .withHint("请联系工厂管理员创建账号").withHintTarget("phoneNumber");
         }
     }
 
