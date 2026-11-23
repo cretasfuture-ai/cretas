@@ -26,7 +26,9 @@ class ChatBusinessDataPickContractTest {
             "哪条产线不良率最高，为什么？",
             "哪款产品毛利最低，什么原因？",
             "哪一批原料质检不合格，为什么？",
-            "哪天出货最多，什么原因？"})
+            "哪天出货最多，什么原因？",
+            "应收哪张单逾期最久，什么原因？",
+            "哪个产品的生产成本最高，为什么？"})
     void namedRecordQuestionWithWhyIsABusinessQuestion(String input) {
         assertThat(ChatBusinessFactGuard.isBusinessQuestion(input)).isTrue();
     }
@@ -52,7 +54,10 @@ class ChatBusinessDataPickContractTest {
             "怎么判断应收先催哪几张单？",
             "哪些订单需要注意什么？",
             "为什么要做质检？",
-            "质检要注意什么？"})
+            "质检要注意什么？",
+            "生产成本分哪几类，为什么这样分类？",
+            "生产成本通常分哪几类，分类依据是什么？",
+            "生产成本分哪些费用类别，什么原因？"})
     void conceptAndHowToQuestionsRemainConsultation(String input) {
         assertThat(ChatBusinessFactGuard.isBusinessQuestion(input)).isFalse();
     }
