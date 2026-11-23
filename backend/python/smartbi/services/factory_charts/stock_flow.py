@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from .metrics import number
-from .native_period import _stock_sentence, _unit_totals
+from .native_period import _stock_sentence, _unit_totals, has_token
 
 
 @dataclass(frozen=True)
@@ -14,50 +14,74 @@ class Movement:
     date: str
     quantity: str
     unit: str
-    forms: str
 
 
-# Complete, supported question forms. Each intent uses one independently
-# verified source; joint datasets and cumulative balances never supply counts.
+# Each direction uses one verified event source. Joint datasets and cumulative
+# balances cannot supply event counts.
 _MOVEMENTS = {
-    "receipts": Movement(
-        "purchase", "日期", "入库数量", "单位",
-        r"(?:采购|物料|库存)?(?:收货|入库)(?:了)?(?:多少(?:库存|物料)?|量)|收到(?:了)?多少(?:库存|物料)"
-        r"|how much (?:stock|inventory) (?:was|has been) received|how much (?:stock|inventory) came in|(?:goods|stock) receipts"
-        r"|quant[eo] (?:giacenze sono state ricevute|scorte sono state ricevute|inventario è stato ricevuto)"
-        r"|entrate di (?:magazzino|giacenze|scorte)",
+    "receipts": Movement("purchase", "日期", "入库数量", "单位"),
+    "shipments": Movement("finished-goods-shipment", "发货日期", "数量", "数量单位"),
+    "issues": Movement("wip-flow", "日期", "流量", "单位"),
+}
+_OBJECT = re.compile(
+    r"库存|物料|原料|成品|货物|\b(?:stock|inventory|goods|giacenz[ae]|scort[ae]|inventario|magazzino|merc[ei])\b"
+)
+_DIRECTIONS = {
+    "receipts": re.compile(
+        r"收货|入库|收到|进货|(?:收|入|进)(?=了|过|多少)"
+        r"|\b(?:receiv(?:e[ds]?|ing)|receipts?|inbound|came in|ricev\w+|ricezion\w+|entrat[ae])\b"
     ),
-    "shipments": Movement(
-        "finished-goods-shipment", "发货日期", "数量", "数量单位",
-        r"(?:成品|库存)?(?:发货|出库)(?:了)?(?:多少(?:库存|成品)?|量)|发出(?:了)?多少(?:库存|成品)"
-        r"|how much (?:stock|inventory) (?:was|has been) (?:shipped|dispatched|delivered)|(?:goods|stock) shipments"
-        r"|quant[eo] (?:giacenze sono state spedite|scorte sono state spedite|inventario è stato scaricato)"
-        r"|uscite di (?:magazzino|giacenze|scorte)",
+    "shipments": re.compile(
+        r"出库|出货|发货|发出|(?:出|发)(?=了|过|多少)"
+        r"|\b(?:ship(?:s|ped|ping|ments?)?|dispatch(?:es|ed|ing)?|deliver(?:s|ed|ing|ies|y)?|outbound"
+        r"|spedi\w+|scaric\w+|uscit[ae])\b"
     ),
-    "issues": Movement(
-        "wip-flow", "日期", "流量", "单位",
-        r"(?:半成品|库存)?(?:领用|领料)(?:了)?(?:多少(?:库存|半成品)?|量)"
-        r"|how much (?:stock|inventory) was issued|goods issue(?: quantity)?"
-        r"|quant[eo] (?:giacenze sono state prelevate|scorte sono state prelevate|inventario è stato prelevato)"
-        r"|prelievi di (?:magazzino|giacenze|scorte)",
+    "issues": re.compile(r"领用|领料|\b(?:issu(?:e[ds]?|ing)|prelev\w+|preliev\w+)\b"),
+    "unavailable": re.compile(
+        r"退料|调拨|盘点|\b(?:return(?:s|ed|ing)?|transfer(?:s|red|ring)?|stocktak(?:e|ing)"
+        r"|stock count(?:ed)?|counted|res[ei]|trasfer\w+|moviment\w+|inventariazion\w+|contat[oaie])\b"
     ),
 }
-_WITHOUT_SOURCE = re.compile(
-    r"(?:库存|物料)?(?:退料|调拨|盘点)(?:了)?(?:多少(?:库存|物料)?|量)"
-    r"|物料(?:领用|领料)(?:了)?(?:多少(?:物料)?|量)|(?:领用|领料)(?:了)?多少物料"
-    r"|how much (?:stock|inventory) (?:was|has been) (?:returned|transferred|counted)"
-    r"|(?:stock|inventory) (?:returns|transfers|stocktake)"
-    r"|quant[eo] (?:giacenze sono state|scorte sono state) (?:rese|trasferite|movimentate|contate)"
-    r"|(?:resi|trasferimenti|inventariazione) di (?:magazzino|giacenze|scorte)"
+# These Chinese action compounds already name the object or stock operation.
+_IMPLICIT_OBJECT = re.compile(r"收货|入库|出库|出货|发货|进货|领用|领料|退料|调拨|盘点")
+_OTHER_METRIC = re.compile(
+    r"金额|多少钱|价格|单价|售价|总价|成本|货值|收入|营收|利润|销售额|采购额"
+    r"|支付|支出|付款|货款|回款|花费|花了|付了|产量|产出量|良品|不良|报工|工序"
+    r"|比率|占比|对比|趋势|余额|剩余|还剩|结余"
+    r"|\b(?:costs?|prices?|values?|revenues?|money|paid|pay(?:ments?)?|spend|spent|turnover"
+    r"|production|output|rate|trend|compare|usd|eur|rmb"
+    r"|available|remaining|on hand|(?:stock|inventory) left|(?:sales|purchase) amount"
+    r"|cost(?:[aio]|ano|are)|prezz[oi]|valor[ei]|import[oi]|fatturato|spes[aeo]|pag(?:at[oaie]|amento|are)"
+    r"|produzion[ei]|tasso|andamento|confront\w*"
+    r"|disponibil[ei]|rimast[oaie]|restan[oa]|residu[oaie])\b"
+)
+_DATED = re.compile(
+    r"今天|今日|昨天|昨日|前天|明天|每天|每日|逐日|上周|本周|这周"
+    r"|(?:周|星期)[一二三四五六日天末]|近来|近期|上月|本月|当月|这个月"
+    r"|去年|今年|前年|本季度|上个季度|(?<!\d)\d{1,4}\s*(?:年|月|日|号)"
+    r"|\b\d{1,4}[-–—/.]\d{1,2}(?:[-/.]\d{1,4})?\b|\b(?:19|20)\d{2}\b"
+    r"|\b(?:today(?:'s)?|yesterday|tomorrow|oggi|ieri|domani|stamattina|stasera|this (?:morning|afternoon|evening)|"
+    r"(?:(?:last|past|this|next|ultim[ioae]|scors[oa]|quest[oa])\s+(?:\d+\s+)?"
+    r"(?:days?|weeks?|months?|quarters?|years?|giorn[io]|settiman[ae]|mes[ei]|ann[io]))|"
+    r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+    r"|lunedì|martedì|mercoledì|giovedì|venerdì|sabato|domenica)"
+    r"|(?:january|february|march|april|june|july|august|september|october|november|december"
+    r"|gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre))\b"
+    r"|\b(?:in|since|during|last|this)\s+may\b|\bmay\s+\d{1,2}\b"
 )
 
 
-def recognize(question):
+def recognize(question: str) -> str | None:
     sentence = _stock_sentence(question)
-    if _WITHOUT_SOURCE.fullmatch(sentence):
+    if (not (_OBJECT.search(sentence) or _IMPLICIT_OBJECT.search(sentence))
+            or _OTHER_METRIC.search(sentence) or has_token(sentence) or _DATED.search(sentence)):
+        return None
+    kinds = [kind for kind, verbs in _DIRECTIONS.items() if verbs.search(sentence)]
+    if len(kinds) > 1:
         return "unavailable"
-    return next((key for key, movement in _MOVEMENTS.items()
-                 if re.fullmatch(movement.forms, sentence)), None)
+    if kinds == ["issues"] and re.search(r"物料|原料|\b(?:raw materials?|materie prime)\b", sentence):
+        return "unavailable"
+    return kinds[0] if kinds else None
 
 
 def verified_reading(kind, datasets, start=None, end=None):

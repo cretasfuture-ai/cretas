@@ -143,15 +143,19 @@ def _blacklake_sku_source(source):
     return source in (SOURCE_KEY, COST_SOURCE_KEY)
 
 
-def _catalog_entries(datasets, can_price):
+def _catalog_entries(datasets, can_price, *, stock_materials=False):
     entries = {}
     names_to_ids = {}
+    material_names = set()
     for dataset in datasets:
         source = str(dataset.source).split(' · ', 1)[0].lower()
         if source.startswith(_UNSCOPABLE_SUBJECT_SOURCES):
             continue
         if getattr(dataset, 'financial', False) and not can_price:
             continue
+        if stock_materials and source == 'inventory' and '原料' in dataset.frame:
+            material_names.update(name for name in dataset.frame['原料'].dropna()
+                                  if isinstance(name, str) and name.strip() and name != '未关联物料')
         blacklake_sku = _blacklake_sku_source(source)
         name_col, id_col = _product_columns(dataset.frame, source)
         if not name_col or name_col not in dataset.frame:
@@ -196,6 +200,10 @@ def _catalog_entries(datasets, can_price):
             entries.pop(sid, None)
     # Name-only records may join an ID-backed subject only when that name has
     # exactly one canonical identity in the authorized catalogue.
+    for name in material_names:
+        sid = _subject_id('material', name)
+        entries[sid] = {'id': sid, 'label': name, 'name': name, 'kind': 'material', 'value': name}
+        names_to_ids.setdefault(name, set()).add(sid)
     return entries, names_to_ids
 
 
@@ -222,9 +230,9 @@ def _analysis_metadata(candidate):
     return candidate
 
 
-def analysis_subjects(datasets, can_price):
-    """Build the guided product catalogue from already-authorized data only."""
-    found, names_to_ids = _catalog_entries(datasets, can_price)
+def analysis_subjects(datasets, can_price, *, stock_materials=False):
+    """Build the guided subject catalogue from already-authorized data only."""
+    found, names_to_ids = _catalog_entries(datasets, can_price, stock_materials=stock_materials)
     labels = {}
     for name, ids in names_to_ids.items():
         if len(ids) > 1:
@@ -236,19 +244,29 @@ def analysis_subjects(datasets, can_price):
                    for sid, entry in found.items()), key=lambda item: (item['label'], item['id']))
 
 
-def scope_datasets(datasets, request, subjects, can_price):
+def scope_datasets(datasets, request, subjects, can_price, *, stock_materials=False):
     """Apply an opaque subject to product-bearing frames before build()."""
     if not getattr(request, 'guided', False):
         return list(datasets), None, '全厂范围'
     if not getattr(request, 'analysis_subject', None):
         return list(datasets), None, '全厂范围'
     requested = str(request.analysis_subject)
-    entries, names_to_ids = _catalog_entries(datasets, can_price)
+    entries, names_to_ids = _catalog_entries(datasets, can_price, stock_materials=stock_materials)
     chosen = entries.get(requested)
     if not chosen:
         return [], {'id': 'analysis.subject', 'title': '分析主题',
                     'missing': ['所选分析主题不在当前授权数据目录中']}, '所选产品当前无数据'
     label = chosen['label']
+    if chosen['kind'] == 'material':
+        # The original inventory source exposes a material label, not a
+        # native product ID. Keep this identity local to that source.
+        scoped = [
+            Dataset(dataset.frame.loc[dataset.frame['原料'].eq(chosen['name'])].copy(),
+                    dataset.source, dataset.financial, dataset.sheet_name, dataset.currency)
+            for dataset in datasets
+            if str(dataset.source).split(' · ', 1)[0] == 'inventory' and '原料' in dataset.frame
+        ]
+        return scoped, None, f'已选择分析主题：{label}'
     scoped = []
     product_data_found = False
     excluded_sources = []

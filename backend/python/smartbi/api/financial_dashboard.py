@@ -259,9 +259,13 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     # before chart generation so a missing subject cannot silently become a
     # full-factory answer.
     stock_read_at = native_period.read_at() if request.include_current_stock else None
-    subjects = engine.analysis_subjects(datasets, can_price)
+    stock_subject_options = {}
+    if request.include_current_stock and (
+            request.analysis_subject or (stock_ask and native_period.named_stock_product(stock_ask.question))):
+        stock_subject_options['stock_materials'] = True
+    subjects = engine.analysis_subjects(datasets, can_price, **stock_subject_options)
     scoped_datasets, subject_gap, scope_label = engine.scope_datasets(
-        datasets, request, subjects, can_price)
+        datasets, request, subjects, can_price, **stock_subject_options)
     if flow_kind:
         # The native flow answer has its own verified quantities. Neither
         # chart planning nor its rules receive a balance/joint-chart catalog.
@@ -492,6 +496,12 @@ def _configured_blacklake_response(request, factory_id, context, result):
     )
 
 
+def _native_stock_flow_kind(question: str) -> str | None:
+    if conversation.is_joint_intent(question) or blacklake_ask.recognize(question):
+        return None
+    return stock_flow.recognize(question)
+
+
 @router.post('/factory-analysis')
 async def factory_analysis(request: FactoryAnalysisRequest, http_request: Request):
     """Grounded free-question chart planning for the authenticated factory."""
@@ -565,7 +575,7 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
     # catalogue once for that window instead of fetching all-history and then again.
     base_scope = scope
     if source == 'business':
-        http_request.state.native_stock_flow = stock_flow.recognize(request.question)
+        http_request.state.native_stock_flow = _native_stock_flow_kind(request.question)
     discovery_question = native_period.stock_discovery_question(request.question) if source == 'business' else request.question
     early_scope, early_error = native_period.resolve(discovery_question, scope, source=source)
     if not early_error:
@@ -595,7 +605,7 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
         natural_scope, natural_error = native_period.finish(period_question, window_scope, natural_scope, source)
     named_product = native_period.named_stock_product(request.question) if source == 'business' else None
     if not (native_period.stock_question(request.question) or
-            (named_product and _current_product_in_scope({'analysis_subject': resolved_subject}, subjects, named_product))):
+            _current_product_in_scope(resolved_subject, subjects, named_product)):
         natural_scope.pop(native_period.STOCK_KEY, None)
     hard_explicit = (request.period_type in {'year', 'month_range'} or
                      (request.period_type is None and any(value is not None for value in (request.year, request.start_month, request.end_month))))
@@ -677,7 +687,7 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
             return _configured_blacklake_response(request, factory_id, context, result)
     locale = request_ai_locale(http_request)
     if context.source == 'business':
-        http_request.state.native_stock_flow = stock_flow.recognize(request.question)
+        http_request.state.native_stock_flow = _native_stock_flow_kind(request.question)
     had_stock = context.source == 'business' and bool(base_scope.get(native_period.STOCK_KEY))
     allow_stock = native_period.stock_question(request.question)
     if had_stock and not allow_stock:
@@ -686,7 +696,8 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
         http_request.state.native_stock_question = request
     discovery_scope = base_scope
     if context.source == 'business' and (had_stock or native_period.stock_topic(request.question)) and not scope_error:
-        early_scope, early_error = native_period.resolve(request.question, explicit_scope, source=context.source)
+        discovery_question = native_period.stock_discovery_question(request.question)
+        early_scope, early_error = native_period.resolve(discovery_question, explicit_scope, source=context.source)
         if not early_error:
             discovery_scope = early_scope
     base_request = _recommendation_request(context.source, context.upload_id, factory_id, discovery_scope,
@@ -704,10 +715,8 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
         year=request.year, period_type=request.period_type,
         start_month=request.start_month, end_month=request.end_month)
     named_product = native_period.named_stock_product(request.question) if context.source == 'business' else None
-    if not allow_stock and not (turn_subject and named_product):
+    if not allow_stock and not _current_product_in_scope(turn_subject, subjects, named_product):
         scope.pop(native_period.STOCK_KEY, None)
-    if named_product and not turn_subject:
-        scope['analysis_subject'] = None
     # Resolve against the current authorized product catalogue, never a stale
     # context copy.  An unresolved turn cannot fall back to factory scope.
     _, subject_error = conversation.resolve_subject(request.question, subjects, request.analysis_subject)
@@ -716,7 +725,7 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
                                     unresolved_period=True, period_error=period_error)
         return await _render_factory_analysis_turn(request, http_request, factory_id, context,
                                                     recommendation_data, [], None, period_error=period_error, scope=scope)
-    if subject_error and not named_product:
+    if subject_error:
         scope_error = subject_error
         if conversation.is_cancel(request.question):
             conversation.touch_context(context, request.question, [], unresolved_product=False)
@@ -742,8 +751,7 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
         return await _render_factory_analysis_turn(request, http_request, factory_id, context,
                                                     recommendation_data, [], None,
                                                     period_error=context.period_error, scope=scope)
-    if (context.unresolved_product and not scope.get('analysis_subject')
-            and not named_product):
+    if context.unresolved_product and not scope.get('analysis_subject'):
         if conversation.is_cancel(request.question):
             conversation.touch_context(context, request.question, [], unresolved_product=False)
             return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
@@ -769,9 +777,10 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
                                                 period_error=None, scope=scope)
 
 
-def _current_product_in_scope(scope, subjects, product):
-    return any(item['id'] == scope.get('analysis_subject') and product in (item['label'], item.get('sku'))
-               for item in subjects)
+def _current_product_in_scope(subject_id, subjects, product):
+    return bool(product and subject_id and any(
+        item['id'] == subject_id and product in (item['label'], item.get('sku')) for item in subjects
+    ))
 
 
 def _stock_analysis_text(data, question, window, locale, product=None):
@@ -829,7 +838,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     locale = request_ai_locale(http_request)
     stock_topic = context.source == 'business' and native_period.stock_topic(request.question)
     product = native_period.named_stock_product(request.question) if stock_topic else None
-    named_balance = bool(product and _current_product_in_scope(effective_scope, subjects, product))
+    named_balance = _current_product_in_scope(effective_scope.get('analysis_subject'), subjects, product)
     if getattr(http_request.state, 'native_stock_flow', None) and not (period_error or subject_error):
         reading = recommendation_data.get('inventoryFlow')
         facts = []
@@ -938,15 +947,6 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 context_id=context.context_id, subjects=subjects, follow_up_questions=[],
                 planner_mode={'mode': 'rule'},
             )
-    if product and not effective_scope.get('analysis_subject') and (
-            not subject_error or '不在当前工厂授权数据目录中' in subject_error):
-        answer = factory_analysis_message(locale, 'product_missing', product=product)
-        conversation.touch_context(context, request.question, [], unresolved_product=True, scope=scope)
-        return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
-                                  question=request.question, status='unavailable', answer=answer,
-                                  selected_ids=[], recommendations=[], catalog=[], facts=[],
-                                  limitations=[answer], context_id=context.context_id, subjects=subjects,
-                                  follow_up_questions=[])
     if subject_error:
         conversation.touch_context(context, request.question, [], unresolved_product=True,
                                    unresolved_period=False, period_error=None, scope=scope)

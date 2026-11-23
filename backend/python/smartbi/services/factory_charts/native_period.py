@@ -67,6 +67,10 @@ _ZH_BALANCE = re.compile(
 _ZH_NAMED_BALANCE = re.compile(
     r"((?:请问\s*)?(?:今天|现在|目前|当前)\s*)(.+?)(\s*(?:库存|在库)(?:还有多少|有多少|多少|余量|余额)[？?。！!]*)"
 )
+_NAMED_BALANCE_OTHER = re.compile(
+    r"产量|产出量|采购|销售|质量|营收|利润|成本|金额|以及|(?:^|\s)[和与](?=\s|$)|[和与]$"
+    r"|\b(?:production|output|purchase|sales|cost|and|e)\b", re.I,
+)
 _EN_STOCK = r"(?:stock|inventory)"
 _EN_TIME = r"(?:(?:today(?:'s)?|now|currently) )?"
 _EN_BALANCE = re.compile(
@@ -117,20 +121,20 @@ def stock_question(question: str) -> bool:
 
 
 def named_stock_product(question: str) -> str | None:
-    """Extract the product slot from a supported Chinese balance question."""
+    """Find the name slot of a single-metric Chinese balance question."""
     if stock_question(question):
         return None
     match = _ZH_NAMED_BALANCE.fullmatch(question.strip())
     if not match:
         return None
     product = match[2].strip()
-    if not product or _HISTORY_STOCK.fullmatch(product):
+    if not product or _HISTORY_STOCK.fullmatch(product) or _NAMED_BALANCE_OTHER.search(product):
         return None
     return product
 
 
 def stock_discovery_question(question: str) -> str:
-    """Allow a snapshot read for discovery; product authorization is checked afterwards."""
+    """Read eligible snapshot rows for name discovery before resolving the subject."""
     if named_stock_product(question):
         match = _ZH_NAMED_BALANCE.fullmatch(question.strip())
         return match[1] + match[3]

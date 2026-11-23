@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from . import blacklake_production, native_period, sources
+from . import blacklake_production, native_period, sources, stock_flow
 from .engine import Dataset
 from .test_detail_api import app_for, clean_details  # noqa: F401
 from .test_native_relative_period import analysis_cache, ask, harness  # noqa: F401
@@ -31,6 +31,11 @@ def _blacklake_report():
     ("en-US", "How much inventory was returned?", "There are no verifiable stock movement records",
      "How much stock is available now?"),
     ("it-IT", "Quante giacenze sono state trasferite?", "Non sono disponibili movimenti di magazzino verificabili",
+     "Quante giacenze ci sono ora?"),
+    ("zh-CN", "库存已经出库了多少", "当前没有可核验的库存流水。", "现在库存多少"),
+    ("en-US", "How much inventory did we receive?", "There are no verifiable stock movement records",
+     "How much stock is available now?"),
+    ("it-IT", "Quante giacenze abbiamo spedito?", "Non sono disponibili movimenti di magazzino verificabili",
      "Quante giacenze ci sono ora?"),
 ])
 @pytest.mark.parametrize("provider_available", [True, False])
@@ -71,6 +76,10 @@ async def test_missing_flow_does_not_enter_snapshot_planner_or_rule_fallback(
     ("it-IT", "Quante giacenze sono state spedite?", "finished-goods-shipment", "发货日期", "数量", "数量单位",
      "Quantità verificate spedite di prodotti finiti"),
     ("zh-CN", "领用多少", "wip-flow", "日期", "流量", "单位", "可核验的半成品领用量"),
+    ("zh-CN", "库存已经出库了多少", "finished-goods-shipment", "发货日期", "数量", "数量单位", "可核验的成品发货量"),
+    ("en-US", "How much inventory did we receive?", "purchase", "日期", "入库数量", "单位", "Confirmed purchase receipts"),
+    ("it-IT", "Quante giacenze abbiamo spedito?", "finished-goods-shipment", "发货日期", "数量", "数量单位",
+     "Quantità verificate spedite di prodotti finiti"),
 ])
 async def test_flow_counts_only_verified_movement_rows(
     locale, question, source, day, quantity, unit, expected, monkeypatch, harness,
@@ -170,11 +179,130 @@ async def test_named_current_balance_matches_today_and_scoped_recommendations(mo
     assert {(row["value"], row["unit"]) for row in readings["balances"]} == expected
 
 
-@pytest.mark.parametrize("name", ["演示产品B", "未建档饼干"])
-async def test_named_product_without_stock_has_no_balance_or_zero(name):
+async def test_named_product_without_stock_has_no_balance_or_zero():
+    name = "演示产品B"
     first = await ask("今天演示产品A库存多少")
     for result in (await ask(f"今天{name}库存多少"),
                    await ask(f"现在{name}库存多少", contextId=first["contextId"])):
         assert result["status"] == "unavailable" and result["facts"] == []
         assert f"没有「{name}」的当前库存记录。" in result["answer"]
         assert "0袋" not in result["answer"] and "123袋" not in result["answer"]
+
+
+@pytest.mark.parametrize("question", ["今天产量和成品库存多少", "今天采购和库存多少", "今天未建档饼干库存多少"])
+async def test_catalogue_does_not_turn_mixed_or_unknown_questions_into_balance_lookups(question, harness):
+    ordinary = await ask("今天产量多少")
+    first = await ask(question)
+    second = await ask(question, contextId=ordinary["contextId"])
+    for result in (first, second):
+        assert result["status"] == "answered" and result["analysisSubject"] is None
+        assert result["period"] == ordinary["period"]
+        assert result["facts"] == ordinary["facts"]
+        assert "1,000袋" in result["answer"] and "的当前库存记录" not in result["answer"]
+    assert len(harness["plan_versions"]) == 3
+
+
+async def test_material_balance_uses_only_the_authorized_named_material(harness):
+    today = await ask("今天盐库存多少")
+    now = await ask("现在盐库存多少", contextId=today["contextId"])
+    assert today["status"] == now["status"] == "answered"
+    assert today["analysisSubject"] == now["analysisSubject"] and today["analysisSubject"]
+    assert today["facts"] == now["facts"]
+    assert [(fact["value"], fact["unit"]) for fact in today["facts"]] == [("9,000", "kg")]
+    assert harness["plan_versions"] == []
+
+
+@pytest.mark.parametrize("name", ["和牛肉丸", "与众不同饼干"])
+async def test_catalogued_product_name_can_contain_a_character_used_as_a_conjunction(name, monkeypatch, harness):
+    load = sources.load
+
+    async def rename(*args, **kwargs):
+        datasets, errors, gaps = await load(*args, **kwargs)
+        for dataset in datasets:
+            if "产品" in dataset.frame:
+                dataset.frame["产品"] = dataset.frame["产品"].replace("演示产品A", name)
+        return datasets, errors, gaps
+
+    monkeypatch.setattr(sources, "load", rename)
+    result = await ask(f"今天{name}库存多少")
+    assert result["status"] == "answered" and name in result["answer"]
+    assert any(fact["value"] == "123" and fact["unit"] == "袋" for fact in result["facts"])
+    assert harness["plan_versions"] == []
+
+
+@pytest.mark.parametrize("locale,question,kind", [
+    ("zh-CN", "今天库存多少", "balance"),
+    ("zh-CN", "现在成品库存多少", "balance"),
+    ("en-US", "How much inventory do we have today?", "balance"),
+    ("en-US", "How much stock is available now?", "balance"),
+    ("it-IT", "Quante giacenze ci sono oggi?", "balance"),
+    ("zh-CN", "今天产量多少", "production"),
+    ("zh-CN", "各产品产量多少", "production"),
+    ("en-US", "What is the total production output?", "production"),
+    ("en-US", "Show production output by product", "production"),
+    ("it-IT", "Qual è la quantità totale prodotta?", "production"),
+    ("zh-CN", "采购入库多少钱", "purchase"),
+    ("zh-CN", "采购入库支付了多少", "purchase"),
+    ("en-US", "What was the value of inventory we received from suppliers?", "purchase"),
+    ("en-US", "How much did we spend on stock received?", "purchase"),
+    ("it-IT", "Qual è l'importo delle scorte ricevute da fornitori?", "purchase"),
+    ("zh-CN", "销售发货多少钱", "sales"),
+    ("zh-CN", "销售发货收入是多少", "sales"),
+    ("en-US", "What was the sales value of goods we shipped?", "sales"),
+    ("en-US", "Show the revenue from inventory dispatched for sales", "sales"),
+    ("it-IT", "Quanto costa la merce spedita ai clienti?", "sales"),
+])
+async def test_balance_production_and_monetary_asks_keep_their_original_routes(
+    locale, question, kind, harness, monkeypatch, analysis_cache,
+):
+    load = sources.load
+
+    async def with_money(*args, **kwargs):
+        datasets, errors, gaps = await load(*args, **kwargs)
+        purchases = pd.DataFrame([
+            {"日期": day, "原料": "盐", "供应商": supplier, "单位": "kg", "入库数量": 5, "入库金额": amount}
+            for day, supplier, amount in [("2026-11-22", "甲", 400), ("2026-11-23", "乙", 500)]
+        ])
+        sales = pd.DataFrame([
+            {"日期": day, "客户": buyer, "销售金额": amount}
+            for day, buyer, amount in [("2026-11-22", "甲", 1500), ("2026-11-23", "乙", 1700)]
+        ])
+        return [*datasets, Dataset(purchases, "purchase · confirmed receipts", currency="CNY"),
+                Dataset(sales, "sales · confirmed orders", currency="CNY")], errors, gaps
+
+    async def provider(_slot, payload, **kwargs):
+        body = json.loads(payload["messages"][1]["content"])
+        if isinstance(body, list):
+            result = {"rankings": [{"id": row["id"], "reason_code": row["allowed_reason_codes"][0]} for row in body]}
+        else:
+            candidate = next(row for row in body["catalog"] if row["sourceKey"] == kind
+                             and (kind != "purchase" or row["familyId"] == "purchase.suppliers"))
+            result = {"selected_ids": [candidate["id"]]}
+        return {"choices": [{"message": {"content": json.dumps(result)}}]}
+
+    monkeypatch.setattr(sources, "load", with_money)
+    monkeypatch.setattr("common.llm_router.call_chain", provider)
+    result = await ask(question, locale=locale)
+    assert result["status"] == "answered" and result["facts"]
+    if kind == "balance":
+        assert any(fact["value"] == "123" and fact["unit"] == "袋" for fact in result["facts"])
+        assert not harness["plan_versions"]
+    else:
+        assert harness["plan_versions"]
+        assert result["recommendations"] and all(
+            row["source"].startswith(kind + " · ") for row in result["recommendations"])
+        if kind in {"purchase", "sales"}:
+            assert any(fact["value"] == {"purchase": "900", "sales": "3,200"}[kind] for fact in result["facts"])
+
+
+@pytest.mark.parametrize("question", [
+    "物料入库单价多少",
+    "发货后还剩多少库存",
+    "How much inventory is available after we shipped?",
+    "Quante giacenze sono rimaste dopo le spedizioni?",
+    "How much inventory did we receive on November 15?",
+    "Quante giacenze abbiamo spedito il 15 novembre?",
+    "11月15日库存已经出库了多少",
+])
+async def test_movement_words_do_not_override_the_metric_or_a_date(question):
+    assert stock_flow.recognize(question) is None
