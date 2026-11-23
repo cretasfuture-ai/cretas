@@ -1809,7 +1809,7 @@ class ComprehensiveSynthesisEngine:
             )
 
         try:
-            snapshot = await read_production(factory_id, window, source)
+            snapshot = await read_production(factory_id, window, source, question)
         except Exception:
             logger.warning("Factory synthesis production source unavailable for %s", factory_id, exc_info=True)
             return response(localized(
@@ -1818,11 +1818,19 @@ class ComprehensiveSynthesisEngine:
                 "Registrazioni di produzione non disponibili. Riprova o scegli un periodo più breve.",
             ), source=RESULT_SOURCE_DEGRADED)
 
+        production_source = "blacklake-production" if snapshot.blacklake else "native-production"
+        if snapshot.product_requested:
+            return response(localized(
+                self.locale, "指定产品的产量请在工厂问数里问，综合分析只给全厂汇总。",
+                "For a specific product's output, use Factory Q&A. Comprehensive analysis summarizes the whole factory.",
+                "Per la produzione di un singolo prodotto, usa le domande sui dati della fabbrica. "
+                "L’analisi complessiva riepiloga i dati dell’intera fabbrica.",
+            ), fact_check={"violations": [], "production_source": production_source})
+
         key = result_key(cache_scope, "factory-production-synthesis", {
             "window": window, "source": snapshot.source, "version": snapshot.version,
-            "products": snapshot.products,
             "collected_at": snapshot.collected_at, "stale": snapshot.stale, "can_view_prices": self._can_view_prices,
-        }, prompt_version="factory-production-v3", model_version="deterministic", question=question)
+        }, prompt_version="factory-production-v4", model_version="deterministic", question=question)
         async with analysis_result(key) as cached:
             if cached.entry.hit:
                 return response(**cached.entry.value, source=RESULT_SOURCE_CACHE,
@@ -1844,7 +1852,7 @@ class ComprehensiveSynthesisEngine:
                     "Impossibile verificare il riepilogo della produzione. Riprova.",
                 ), source=RESULT_SOURCE_DEGRADED, fact_check={"violations": violations})
             payload = {"answer": narrative.answer, "fact_check": {
-                "violations": [], "production_source": "blacklake-production" if snapshot.blacklake else "native-production",
+                "violations": [], "production_source": production_source,
             }}
             await cached.store(payload)
             return response(**payload, cache_token=cached.response_fields.get("cacheToken"))

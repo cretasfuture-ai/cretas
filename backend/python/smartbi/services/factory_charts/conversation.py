@@ -751,6 +751,29 @@ def joint_family_requirement(question: str) -> str:
     return next(iter(families)) if len(families) == 1 else ""
 
 
+_SUBJECT_MARKER = re.compile(
+    r"(?P<marker>(?<!哪几个)(?<!什么)(?<!多少)产品(?:编码)?|\bsku\b|\bproducts?\b|\bprodott[oi]\b)"
+    r"\s*(?P<separator>[:：#])?\s*(?P<token>[^，。！？?\s]{1,40})", re.I,
+)
+_GENERIC_SUBJECT_PREFIXES = (
+    "分析", "趋势", "质量", "成本", "产量", "销售", "采购", "比较", "哪个", "哪些", "高", "低",
+    "变化", "结构", "排名", "按", "类别", "名称", "维度", "哪几个", "是哪几个", "有哪些",
+)
+_GENERIC_SUBJECT_WORDS = {
+    "analysis", "are", "at", "comparison", "cost", "for", "had", "has", "have", "in", "is", "last", "of",
+    "output", "performance", "production", "quality", "ranking", "sales", "structure", "this", "trend", "was", "were",
+    "a", "analisi", "classifica", "confronto", "costo", "da", "del", "della", "di", "ha", "nel", "nella",
+    "produzione", "qualità", "sono", "struttura", "tendenza", "vendite", "è",
+}
+
+
+def _mentions_subject_name(question: str, label: str) -> bool:
+    name = label.split(" · ", 1)[0]
+    if name.isascii():
+        return bool(re.search(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", question, re.I))
+    return name in question
+
+
 def resolve_subject(question: str, subjects: Sequence[Mapping[str, Any]], explicit: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
     """Resolve only an exact/unique authorized product; unknown is clarification."""
     entries = [(str(item.get("id")), str(item.get("label"))) for item in subjects if item.get("id") and item.get("label")]
@@ -758,36 +781,34 @@ def resolve_subject(question: str, subjects: Sequence[Mapping[str, Any]], explic
         if any(item_id == explicit for item_id, _ in entries):
             return explicit, None
         return None, "所选产品不在当前工厂授权数据目录中"
-    exact = [(item_id, label) for item_id, label in entries if label and label in question]
-    if len(exact) == 1:
-        return exact[0][0], None
-    if len(exact) > 1:
+    names = {item_id for item_id, label in entries if _mentions_subject_name(question, label)}
+    skus = {str(item["id"]) for item in subjects if item.get("id") and item.get("sku")
+            and re.search(r"(?<![A-Za-z0-9])" + re.escape(str(item["sku"])) + r"(?![A-Za-z0-9])", question)}
+    markers = []
+    for match in _SUBJECT_MARKER.finditer(question):
+        token = match["token"].rstrip(".,;:：")
+        if (not token or token.startswith(_GENERIC_SUBJECT_PREFIXES) or token.casefold() in _GENERIC_SUBJECT_WORDS
+                or (not match["separator"] and re.match(r"20\d{2}(?:年|[-/]\d|$)", token))):
+            continue
+        markers.append((match, token))
+    if len(names | skus) > 1 or len({token.casefold() for match, token in markers
+                                     if match["marker"].casefold() in {"sku", "产品编码"}}) > 1:
         return None, "产品名称对应多个授权产品，请选择明确的产品"
-    sku_matches = [
-        str(item["id"]) for item in subjects if item.get("id") and item.get("sku")
-        and re.search(r"(?<![A-Za-z0-9])" + re.escape(str(item["sku"])) + r"(?![A-Za-z0-9])", question)
-    ]
-    if len(sku_matches) == 1:
-        return sku_matches[0], None
-    if sku_matches:
-        return None, "问题中包含多个授权产品，请选择明确的产品"
-    # A product/SKU marker makes an unknown product explicit.  Generic
-    # analysis words are excluded so normal questions keep factory scope.
-    generic = re.search(r"(?:按|以|从|看)?产品(?:维度|类别|名称|排名|比较|分析|成本|产量|质量)|哪个产品|哪些产品", question)
-    marker = re.search(r"(?:(?<!哪几个)(?<!什么)(?<!多少)产品|SKU|sku)[：:\s-]*([^，。！？?\s]{1,40})", question)
-    generic_prefixes = (
-        "分析", "趋势", "质量", "成本", "产量", "销售", "采购", "比较", "哪个", "哪些", "高", "低",
-        "变化", "结构", "排名", "按", "类别", "名称", "维度", "哪几个", "是哪几个", "有哪些",
-    )
-    if marker and not generic and not marker.group(1).startswith(generic_prefixes):
-        token = marker.group(1)
-        base_matches = [(item_id, label) for item_id, label in entries
-                        if label.split(" · ", 1)[0] == token or token in label.split(" · ", 1)[0]]
-        if len(base_matches) > 1:
+    if names or skus:
+        return next(iter(names | skus)), None
+    unknown = False
+    for _, token in markers:
+        matches = {item_id for item_id, label in entries if token.casefold() in label.split(" · ", 1)[0].casefold()}
+        if len(matches) > 1:
             return None, "产品名称对应多个授权产品，请选择明确的产品"
-        if len(base_matches) == 1:
-            return base_matches[0][0], None
+        names.update(matches)
+        unknown |= not matches
+    if len(names) > 1:
+        return None, "产品名称对应多个授权产品，请选择明确的产品"
+    if unknown:
         return None, "问题中的产品不在当前工厂授权数据目录中"
+    if names:
+        return next(iter(names)), None
     return None, None
 
 

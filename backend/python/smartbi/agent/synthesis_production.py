@@ -11,7 +11,7 @@ from common.smartbi_analysis_cache import fingerprint
 from smartbi import config
 from smartbi.gold.factory_production_etl import batch_yield_rate
 from smartbi.services import external_production
-from smartbi.services.factory_charts import blacklake_ask, sources
+from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation, sources
 from smartbi.services.factory_charts.blacklake_ask import localized_text as localized
 from smartbi.shared.retired_tenants import is_retired_tenant
 from smartbi_compat.tenant import get_tenant_type
@@ -82,7 +82,7 @@ class ProductionSnapshot:
     version: str = ""
     has_stage_reports: bool = False
     empty_state: str = ""
-    products: tuple[tuple[str, str], ...] = ()
+    product_requested: bool = False
 
     @property
     def blacklake(self):
@@ -101,32 +101,7 @@ def _quantity(value):
     return number if number.is_finite() and number >= 0 else None
 
 
-async def _product_catalog(factory_id: str, source: str) -> tuple[tuple[str, str], ...]:
-    """Read product identity independently of the selected quantity window."""
-    if source == BLACKLAKE_SOURCE:
-        sql = """
-            SELECT DISTINCT ON (product_code) product_code AS id,
-                   COALESCE(NULLIF(product_name, ''), product_code) AS name
-            FROM fact_external_production_daily
-            WHERE factory_id = $1 AND source_system = 'blacklake'
-              AND process_name = $2 AND NULLIF(product_code, '') IS NOT NULL
-            ORDER BY product_code, report_date DESC, product_name
-        """
-        params = (factory_id, external_production.FINISHED_PROCESS)
-    else:
-        sql = """
-            SELECT DISTINCT ON (product_type_id) product_type_id AS id,
-                   COALESCE(NULLIF(product_name, ''), product_type_id) AS name
-            FROM fact_production_batch
-            WHERE factory_id = $1 AND status = 'COMPLETED' AND NULLIF(product_type_id, '') IS NOT NULL
-            ORDER BY product_type_id, stat_date DESC NULLS LAST, source_pk DESC
-        """
-        params = (factory_id,)
-    records = await sources._tenant_rows(config.get_pg_pool, factory_id, sql, params)
-    return tuple((row["id"], row["name"]) for row in records)
-
-
-async def read_production(factory_id: str, window, source: str) -> ProductionSnapshot:
+async def read_production(factory_id: str, window, source: str, question: str = "") -> ProductionSnapshot:
     start, end = window
     # Same configured-source selection as the Blacklake question path, even
     # when its current period is empty or the first snapshot has not synced.
@@ -134,6 +109,11 @@ async def read_production(factory_id: str, window, source: str) -> ProductionSna
         data = await external_production.load_external_production(
             factory_id, start, end, configured_source=True,
         )
+        subject, error = conversation.resolve_subject(
+            question, configured_blacklake_ask.production_subjects(data.rows if data else ()),
+        )
+        if subject or error:
+            return ProductionSnapshot(BLACKLAKE_SOURCE, (), product_requested=True)
         if data is None:
             return ProductionSnapshot(BLACKLAKE_SOURCE, ())
         rows = tuple(
@@ -148,12 +128,21 @@ async def read_production(factory_id: str, window, source: str) -> ProductionSna
         return ProductionSnapshot(
             BLACKLAKE_SOURCE, rows, data.collected_at,
             fingerprint([dict(row) for row in data.rows]), has_stage_reports=bool(data.rows),
-            products=await _product_catalog(factory_id, source),
         )
 
     raw = await sources.load_completed_batch_rows(factory_id, start, end)
     if len(raw) > 10_000:
         raise ValueError("Completed-batch row limit exceeded")
+    if question:
+        subject, error = conversation.resolve_subject(question, sources.completed_batch_subjects(raw))
+        if not (subject or error) and window != (None, None):
+            # The ask route starts discovery with its all-history production source.
+            history = await sources.load_completed_batch_rows(factory_id, None, None)
+            if len(history) > 10_000:
+                raise ValueError("Completed-batch subject discovery row limit exceeded")
+            subject, error = conversation.resolve_subject(question, sources.completed_batch_subjects(history))
+        if subject or error:
+            return ProductionSnapshot(NATIVE_SOURCE, (), product_requested=True)
     rows = tuple(
         ProductionRow(
             row["日期"], row["来源主键"], row["产品ID"], row["产品"], row["单位"],
@@ -162,10 +151,7 @@ async def read_production(factory_id: str, window, source: str) -> ProductionSna
         for row in raw
     )
     empty_state = "" if rows else await _native_empty_state(factory_id, start, end)
-    return ProductionSnapshot(
-        NATIVE_SOURCE, rows, version=fingerprint((rows, empty_state)), empty_state=empty_state,
-        products=await _product_catalog(factory_id, source),
-    )
+    return ProductionSnapshot(NATIVE_SOURCE, rows, version=fingerprint((rows, empty_state)), empty_state=empty_state)
 
 
 async def _native_empty_state(factory_id, start, end):
@@ -227,11 +213,6 @@ _TOPIC = (
 _LABEL = re.compile(r"\ue000\d+\ue001")
 _DISPLAY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?")
 _NUMERIC = re.compile(r"(?<!\d)[-−]?\d+(?:[.,]\d+)*")
-_EXPLICIT_SKU = re.compile(
-    r"(?:\bsku|产品编码)(?:\s*[:：#]\s*|\s+)"
-    r"(?=[a-z0-9_-]*[0-9_-])([a-z0-9][a-z0-9_-]*)(?![a-z0-9_-])",
-    re.I | re.ASCII,
-)
 
 
 @dataclass(frozen=True)
@@ -259,22 +240,6 @@ def grounded_quantities(prose, expected, locale):
     except InvalidOperation:
         return False
     return parsed == expected
-
-
-def _product_scope(products, question):
-    from smartbi.services.factory_charts.conversation import resolve_subject
-
-    sku = _EXPLICIT_SKU.search(question)
-    if sku:
-        matches = [code for code, _ in products if code.casefold() == sku[1].casefold()]
-        if len(matches) == 1:
-            return matches[0], None
-        return None, "ambiguous" if matches else "unknown"
-    subjects = [{"id": code, "label": name.casefold(), "sku": code.casefold()} for code, name in products]
-    selected, error = resolve_subject(question.casefold(), subjects)
-    if error and error != "问题中的产品不在当前工厂授权数据目录中":
-        return None, "ambiguous"
-    return selected, None
 
 
 @dataclass(frozen=True)
@@ -353,9 +318,8 @@ def production_answer(snapshot, question, window, locale):
         missing = ", ".join(topics)
         add(tr(f"本次只含生产产量（{span}），未涵盖{missing}。", f"This report covers production quantities ({span}). It omits {missing}.",
                f"Il riepilogo copre le quantità di produzione ({span}). Manca la parte su {missing}."))
-    selected, error = _product_scope(snapshot.products, question)
-    rows = tuple(row for row in snapshot.rows if selected is None or row.product_id == selected)
-    summaries = _summarize(rows, snapshot.blacklake) if not error else []
+    rows = snapshot.rows
+    summaries = _summarize(rows, snapshot.blacklake)
     amount = "good" if snapshot.blacklake else "actual"
     measure = tr("成品入库良品量", "Good output received", "Quantità conforme in ingresso") if snapshot.blacklake else tr(
         "实际产量", "Actual production", "Produzione effettiva",
@@ -379,20 +343,6 @@ def production_answer(snapshot, question, window, locale):
     elif not topics:
         add(f"{span} · " + tr("生产汇总。", "Production summary.", "Riepilogo di produzione."))
 
-    if selected:
-        name = product_label(dict(snapshot.products)[selected], selected)
-        add(tr(f"仅统计 {name}。", f"Product scope: {name}.", f"Dati del prodotto {name}."))
-        if not rows:
-            add(tr("该产品本期没有记录。", "This product has no records for this period.",
-                   "Il prodotto non ha registrazioni per questo periodo."))
-    if error == "ambiguous":
-        add(tr("产品名称对应多个授权产品，请选择明确的产品。",
-               "More than one product matches. Specify one product name or code.",
-               "Corrispondono più prodotti. Indica un solo nome o codice prodotto."))
-    elif error:
-        add(tr("该产品没有可确认的单列数据。请到工厂问数按产品名或编码核对。",
-               "No separate figures were verified for the product. Check its name or code in factory Q&A.",
-               "Dati separati del prodotto non verificati. Controlla nome o codice nella pagina delle domande."))
     if snapshot.blacklake and snapshot.collected_at:
         timestamp = external_production.collected_label(
             snapshot.collected_at, timezone_label=tr("北京时间", "Beijing time", "ora di Pechino"),
@@ -407,7 +357,7 @@ def production_answer(snapshot, question, window, locale):
     elif not snapshot.rows and snapshot.has_stage_reports:
         add(tr("该期间有工序报工，但没有成品入库记录。", "This period has stage reports but no finished goods receipts.",
                "Nel periodo risultano registrazioni di fase, ma nessun carico di prodotti finiti."))
-    elif not snapshot.rows and not selected and not error:
+    elif not rows:
         messages = {
             "in_progress": tr("该期间没有已完成的生产批次，有在制批次。", "This period has batches in progress and no completed batches.",
                               "Nel periodo ci sono lotti in corso e nessun lotto completato."),
@@ -419,7 +369,7 @@ def production_answer(snapshot, question, window, locale):
                             tr("该期间没有已完成的生产批次。", "There are no completed production batches for this period.",
                                "Nessun lotto di produzione completato per questo periodo."))
         add(messages.get(snapshot.empty_state, fallback_message))
-    elif rows and not snapshot.blacklake and not error:
+    elif not snapshot.blacklake:
         count = len({row.key for row in rows})
         add(f"{tr('已完成批次数', 'Completed batches', 'Lotti completati')} {count}.", count)
 
@@ -430,7 +380,7 @@ def production_answer(snapshot, question, window, locale):
         add(tr("综合分析不含工序转化率和工序排名。可到工序投入产出页查看。",
                "This summary covers batches. See the Process Input and Output page for stage conversion rates and rankings.",
                "Il riepilogo riguarda i lotti. Consulta la pagina degli ingressi e delle uscite per tassi e classifiche delle fasi."))
-    if any(not (row.unit or "").strip() for row in rows) and not error:
+    if any(not (row.unit or "").strip() for row in rows):
         add(tr("部分记录缺少计量单位，其数量未汇总。", "Some records lack a unit and their quantities are excluded.",
                "Le quantità prive di unità di misura sono escluse."))
 
@@ -474,7 +424,7 @@ def production_answer(snapshot, question, window, locale):
         if length > 1500:
             break
         retained.append((text, values))
-    if rows or error:
+    if rows:
         retained.append((detail, ()))
     prose = "\n".join(text for text, _ in retained)
     expected = tuple(Decimal(value) for _, values in retained for value in values)

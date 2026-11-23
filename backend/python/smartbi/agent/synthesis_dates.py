@@ -23,6 +23,7 @@ _DAY_UNIT = {"日", "号"}
 _ISO_DAY = re.compile(r"(?<![\w-])\d{4}-\d{2}-\d{2}(?![\d-])", re.ASCII)
 _ISO_MONTH = re.compile(r"(?<![\d-])(20\d{2})-(\d{2})(?![\d-])")
 _NAMED_MONTH = re.compile(rf"\b({'|'.join(_MONTHS)})\.?\s+(20\d{{2}})\b", re.I)
+_YEAR_NAMED_MONTH = re.compile(rf"\b(20\d{{2}})\s+({'|'.join(_MONTHS)})\b", re.I)
 _RELATIVE_ALIASES = {
     "last week": "上周", "this week": "本周", "last month": "上个月",
     "this month": "本月", "yesterday": "昨天", "today": "今天",
@@ -198,6 +199,7 @@ def factory_window(question: str, today: date, *, blacklake=False, locale="zh-CN
 
     text = _ISO_MONTH.sub(normalize_month, text)
     text = _NAMED_MONTH.sub(lambda match: f"{match[2]}年{_MONTHS[match[1].lower()]}月", text)
+    text = _YEAR_NAMED_MONTH.sub(lambda match: f"{match[1]}年{_MONTHS[match[2].lower()]}月", text)
     text = _LOCAL_PERIOD.sub(lambda match: _RELATIVE_ALIASES[match[0].lower()], text)
     months = [int(match[1]) for match in _CHINESE_MONTH.finditer(text)]
     if len(months) > 1 and months != sorted(months):

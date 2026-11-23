@@ -146,7 +146,7 @@ def _provenance(collected, stale: bool, tr) -> str:
               f" Fonte: Blacklake · {freshness}Rilevazione del {timestamp}.")
 
 
-def _products(rows) -> list[dict]:
+def production_subjects(rows) -> list[dict]:
     products = {}
     for row in rows:
         code = row["product_code"]
@@ -355,7 +355,7 @@ async def answer(
             collected = data.snapshots.get("project_cost") if data else None
             stale = bool(collected and datetime.now(timezone.utc) - collected > timedelta(hours=36))
 
-        products = _products(rows)
+        products = production_subjects(rows)
         explicit = request.analysis_subject
         subject, error = conversation.resolve_subject(request.question, products, explicit)
         if not subject and not error and scope.get("analysis_subject"):
