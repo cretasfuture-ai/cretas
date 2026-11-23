@@ -47,13 +47,6 @@ public final class DashboardInsightProjection {
                 .toList();
     }
 
-    public static DashboardResponse restrict(DashboardResponse dashboard) {
-        // Shared dashboard caches may still contain legacy free-form text.
-        return dashboard.toBuilder()
-                .aiInsights(rules(dashboard)).suggestions(List.of()).recommendations(List.of())
-                .build();
-    }
-
     static boolean hasUnverifiedAmount(String text) {
         if (text == null) return false;
         String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC);

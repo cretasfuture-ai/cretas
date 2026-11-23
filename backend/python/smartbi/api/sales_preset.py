@@ -31,10 +31,11 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from smartbi.api._revenue_report_helpers import _enforce_factory_match
+from smartbi.services.dashboard_price_projection import price_projected_route
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/smartbi/{factory_id}/sales-preset")
+router = APIRouter(prefix="/api/smartbi/{factory_id}/sales-preset", route_class=price_projected_route())
 
 
 async def _get_pool():

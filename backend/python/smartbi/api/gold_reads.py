@@ -47,10 +47,13 @@ from smartbi.services.insight_price_visibility import can_view_insight_prices
 from smartbi.services.materialized_analytics.price_projection import restrict_stored_item
 from smartbi.tenant_ctx import INTERNAL_SENTINEL, get_factory_id, set_factory_id
 from smartbi_compat._rbac_strip import PRICE_VIEW_ROLES, strip_price_for_role
+from smartbi.services.dashboard_price_projection import price_projected_route
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/gold", tags=["Gold Reads"])
+# Java reads this layer under its own identity and projects its own responses; template results carry their own rule.
+router = APIRouter(prefix="/gold", tags=["Gold Reads"],
+                   route_class=price_projected_route(jwt_only=True, skip=("/analysis-results", "/data-range")))
 
 # Module-level cache wrapper. The class is a thin stateless wrapper over the
 # asyncpg pool; we lazily bind it to the (singleton) pool on first use so the

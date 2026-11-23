@@ -36,6 +36,7 @@ from common.smartbi_analysis_cache import AnalysisScope, is_revoked, request_sco
 
 from smartbi.database.connection import get_db_context, is_postgres_enabled
 from smartbi.database.models import SmartBiPgAnalysisResult, SmartBiPgExcelUpload
+from smartbi.services import dashboard_price_projection as price_projection
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -107,6 +108,19 @@ def revoke_feedback_projection(upload_id: int, scope: AnalysisScope, token: str)
         return True
 
 
+def _restricted_result(result: Dict[str, Any], ai: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Copies for a caller without price access; the stored document is not touched."""
+    charts = result.get("charts")
+    kept = [chart for chart in charts if price_projection.operating_chart(chart)] if charts else charts
+    document = {
+        "charts": kept,
+        "kpiSummary": price_projection.restrict_summary(result.get("kpiSummary")),
+        "chartConfig": price_projection.first_chart_config(kept),
+    }
+    texts = json.dumps([ai.get("aiAnalysis"), ai.get("structuredAI")], ensure_ascii=False)
+    return document, (ai if price_projection.safe_text(texts) else {})
+
+
 # ─── GET: Load cached enrichment result ──────────────────────────
 
 @router.get("/analysis-cache/{upload_id}")
@@ -148,6 +162,12 @@ async def get_analysis_cache(upload_id: int, request: Request):
             # Older documents did not identify the role that generated the AI text.
             ai = {}
             missing = bool(result.get("aiAnalysis") or result.get("structuredAI") or result.get("aiCacheToken"))
+        visible = await price_projection.amounts_visible(request)
+        if not visible:
+            result, ai = _restricted_result(result, ai)
+        elif ai.get(price_projection.HIDDEN_MARKER):
+            # Written while this role could not see amounts; a caller who can needs its own text.
+            ai, missing = {}, True
         token = ai.get("aiCacheToken")
         invalidated = bool(token) and (
             token == ai.get("revokedToken") or await is_revoked(scope, token)
@@ -164,6 +184,7 @@ async def get_analysis_cache(upload_id: int, request: Request):
             "financialMetrics": result.get("financialMetrics"),
             "chartConfig": result.get("chartConfig"),
             "_partial": bool(invalidated or missing or (not scoped_ai and result.get("_partial"))),
+            **({} if visible else {price_projection.HIDDEN_MARKER: True}),
         }
 
     except HTTPException:
@@ -202,6 +223,9 @@ async def save_analysis_cache(upload_id: int, body: SaveCacheRequest, request: R
         if body.financialMetrics:
             payload["financialMetrics"] = body.financialMetrics
 
+        visible = await price_projection.amounts_visible(request)
+        if ai and not visible:
+            ai[price_projection.HIDDEN_MARKER] = True
         with get_db_context() as db:
             _require_own_upload(db, upload_id, factory_id, lock=True)
             existing = db.query(SmartBiPgAnalysisResult).filter(
@@ -210,6 +234,10 @@ async def save_analysis_cache(upload_id: int, body: SaveCacheRequest, request: R
                 SmartBiPgAnalysisResult.analysis_type == "enrichment_cache"
             ).first()
             previous = (existing.analysis_result or {}) if existing else {}
+            if not visible and existing:
+                # A restricted caller only holds a projected view; the shared charts and figures stay as stored.
+                shared = ("charts", "chartConfig", "kpiSummary", "financialMetrics")
+                payload = {key: previous[key] for key in shared if key in previous}
             scoped_ai = dict(previous.get("aiByScope") or {})
             if scope and ai:
                 revoked_token = scoped_ai.get(scope.prefix, {}).get("revokedToken")
