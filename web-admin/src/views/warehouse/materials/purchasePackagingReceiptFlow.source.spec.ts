@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { sourceWithChinese } from '@/i18n-pilot/sourceForTests';
 
-const source = readFileSync(resolve(import.meta.dirname, 'PendingPurchaseReceivingPanel.vue'), 'utf8');
+const source = sourceWithChinese(readFileSync(resolve(import.meta.dirname, 'PendingPurchaseReceivingPanel.vue'), 'utf8'));
 
 describe('采购收货多包装与基本单位落账契约', () => {
   it('实际到货包装可选，并即时展示折合基本量', () => {

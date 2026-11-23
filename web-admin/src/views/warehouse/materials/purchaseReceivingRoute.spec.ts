@@ -10,7 +10,7 @@ function source(path: string): string {
 describe('统一仓储待收货入口', () => {
   const detail = source('src/views/procurement/orders/detail.vue');
   const materials = sourceWithChinese(source('src/views/warehouse/materials/list.vue'));
-  const panel = source('src/views/warehouse/materials/PendingPurchaseReceivingPanel.vue');
+  const panel = sourceWithChinese(source('src/views/warehouse/materials/PendingPurchaseReceivingPanel.vue'));
   const dropZone = source('src/components/attachment/AttachmentDropZone.vue');
   const receiveApi = source('src/api/purchaseReceive.ts');
   const deepE2e = source('scripts/rn-closed-loop-deep-e2e.mjs');
