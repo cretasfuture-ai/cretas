@@ -25,6 +25,7 @@ import { useCapability } from '@/composables/useCapability';
 import CapabilityGate from '@/components/CapabilityGate.vue';
 import UnlockMoreCTA from '@/components/UnlockMoreCTA.vue';
 import { toDateString } from '@/utils/dateFormat';
+import { i18n } from '@/i18n';
 
 const { fetchCapability } = useCapability();
 
@@ -183,6 +184,8 @@ const goldTrendFallbackLabel = ref<string>('');
 // 评分趋势 cards. Gold aggregation needs NO upload-capability check.
 const goldBundle = ref<TrendBundleViewModel | null>(null);
 const goldBundleLoading = ref(false);
+/** 后端按价格权限去掉了营收: 说明权限, 不提示去上传 */
+const goldAmountsHidden = ref(false);
 let goldBundleRevenueChart: echarts.ECharts | null = null;
 let goldBundleWwChart: echarts.ECharts | null = null;
 
@@ -195,6 +198,7 @@ async function loadGoldBundle() {
     return;
   }
   goldBundleLoading.value = true;
+  goldAmountsHidden.value = false;
   try {
     // Omit start/end = all history (gold _parse_range treats missing bounds as open).
     const res = await pythonFetch(
@@ -206,6 +210,7 @@ async function loadGoldBundle() {
       goldBundle.value = null;
       return;
     }
+    goldAmountsHidden.value = res?.amountsHidden === true;
     goldBundle.value = goldTrendBundleToViewModel(res);
     updateGoldBundleCharts();
   } catch (e) {
@@ -806,7 +811,8 @@ onUnmounted(() => {
         class="chart-card"
         style="margin-bottom: 16px;"
       >
-        <el-empty :image-size="80">
+        <el-empty v-if="goldAmountsHidden" :image-size="80" :description="i18n.global.t('common.dashboard.amountsHidden')" />
+        <el-empty v-else :image-size="80">
           <template #description>
             <p style="margin: 0 0 8px;">暂无 POS 营收趋势数据</p>
             <p style="margin: 0; color: #909399; font-size: 13px;">

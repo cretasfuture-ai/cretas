@@ -43,6 +43,8 @@ export interface FinanceSummary {
     revenue: number;
     billCount: number;
   }>;
+  /** 后端按价格权限去掉了金额 */
+  amountsHidden?: boolean;
 }
 
 export interface DailyTrend {
