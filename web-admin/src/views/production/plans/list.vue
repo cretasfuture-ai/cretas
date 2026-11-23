@@ -248,14 +248,14 @@ const settlementStatusAbsentMap = ref<Record<string, boolean>>({});
 const selectedPlans = ref<TableRow[]>([]);
 const productionBatchMode = ref(false);
 const productionStatusFilters = [
-  { text: '待生产', value: 'PENDING' },
-  { text: '进行中', value: 'IN_PROGRESS' },
-  { text: '已完成', value: 'COMPLETED' },
-  { text: '已取消', value: 'CANCELLED' },
+  { get text() { return t('production.plans_list.text_a8ea49009cbf'); }, value: 'PENDING' },
+  { get text() { return t('production.plans_list.text_dc9591e56d50'); }, value: 'IN_PROGRESS' },
+  { get text() { return t('production.plans_list.text_f28461bb49c8'); }, value: 'COMPLETED' },
+  { get text() { return t('production.plans_list.text_a37778f17c5f'); }, value: 'CANCELLED' },
 ];
 const productionSourceFilters = [
-  { text: '存货生产', value: 'SAFETY_STOCK' },
-  { text: '销售订单', value: 'CUSTOMER_ORDER' },
+  { get text() { return t('production.plans_list.text_e391b8370ca2'); }, value: 'SAFETY_STOCK' },
+  { get text() { return t('production.plans_list.text_68bd4b5a1bf2'); }, value: 'CUSTOMER_ORDER' },
   { text: '历史导入', value: 'EXCEL_IMPORT' },
   { text: '历史 AI 创建', value: 'AI_CHAT' },
   { text: '历史 AI 预测', value: 'AI_FORECAST' },
@@ -472,7 +472,7 @@ function handleProductionDocumentCommand(command: ProductionDocumentCommand, row
     : command === 'material-requisition'
       ? 'consolidated-material-requisition'
       : 'batching-sheet';
-  const label = command === 'work-order' ? '生产工单' : command === 'material-requisition' ? '领料单' : '配料单';
+  const label = command === 'work-order' ? t('production.plans_list.text_ab2f0c85a7aa') : command === 'material-requisition' ? t('production.plans_list.text_17b4e90233e2') : t('production.plans_list.text_147ccc80903a');
   void safePrint(docType, factoryId.value, String(row.id), {
     fileName: `${label}_${row.planNumber || row.id}`,
   });
@@ -579,7 +579,7 @@ function processEntryActionLabel(row: TableRow): string {
 }
 
 function settlementActionLabel(row: TableRow): string {
-  return row.sourceType === 'SAFETY_STOCK' ? '生产小结' : '核对结单';
+  return row.sourceType === 'SAFETY_STOCK' ? '生产小结' : t('production.plans_list.text_639203de03d3');
 }
 
 interface RowWorkflowPreviewState {
@@ -771,19 +771,19 @@ const searchForm = ref({
   status: 'UNFINISHED'
 });
 const STATUS_FILTER_LABELS: Record<string, string> = {
-  UNFINISHED: '未完成', PREPARED: '草稿', PLANNED: '待执行', PENDING: '待执行 (PENDING)',
-  IN_PROGRESS: '进行中', PAUSED: '暂停', COMPLETED: '已结单', CANCELLED: '已取消',
+  get UNFINISHED() { return t('production.plans_list.text_6707de42c29d'); }, get PREPARED() { return t('production.plans_list.text_2a2fd29bd27a'); }, get PLANNED() { return t('production.plans_list.text_637da5612300'); }, get PENDING() { return t('production.plans_list.text_fdbb297c4fe6'); },
+  get IN_PROGRESS() { return t('production.plans_list.text_dc9591e56d50'); }, get PAUSED() { return t('production.plans_list.text_8d12fc0d4eb2'); }, get COMPLETED() { return t('production.plans_list.text_8c09bfd463a1'); }, get CANCELLED() { return t('production.plans_list.text_a37778f17c5f'); },
 };
 // Rule 1 (fool-proof-design): 按编号/关键词搜索在受限状态筛选下 0 结果时, 提示切到"全部"重试,
 // 而不是让用户误以为查不到这个计划 (#3 blocking-bug 场景: 按已知计划号搜, 状态默认"未完成")。
 const emptyText = computed(() => {
-  if (loading.value || tableData.value.length > 0) return '暂无数据';
+  if (loading.value || tableData.value.length > 0) return t('production.plans_list.text_497c85690c4c');
   const status = searchForm.value.status;
   if (searchForm.value.keyword && status) {
     const label = STATUS_FILTER_LABELS[status] || status;
-    return `当前筛选[${label}]无结果，试试切换状态筛选为「全部」`;
+    return t('production.plans_list.text_326318a9c466', { value1: String(label) });
   }
-  return '暂无数据';
+  return t('production.plans_list.text_497c85690c4c');
 });
 
 // Keep list and footer on the exact same filter contract. The backend groups quantities
@@ -885,7 +885,7 @@ async function submitSecondaryPlan() {
       secondaryDialogVisible.value = false;
       loadData();
     } else {
-      ElMessage({ message: res.message || '创建失败', type: 'error', duration: 0, showClose: true });
+      ElMessage({ message: res.message || t('production.plans_list.text_7e6a71efbf63'), type: 'error', duration: 0, showClose: true });
     }
   } catch (e) {
     handleCatchError(e, '创建独立再加工/返工计划失败');
@@ -1028,7 +1028,7 @@ async function loadSelectableSalesOrders() {
     } catch (e) {
       // UX polish (2026-05-20): interceptor handles 4xx/5xx with backend message;
       // fallback only for network errors (避免双 toast).
-      handleCatchError(e, '加载销售订单失败');
+      handleCatchError(e, t('production.plans_list.text_537cbf7820e8'));
     } finally {
       salesOrdersLoading.value = false;
       _selectableSalesOrdersInflight = null;
@@ -1967,7 +1967,7 @@ async function askForceStartReason(detail?: string): Promise<string | null> {
         + '这个计划关联的缺料还没解决。确需先开工，请写明原因（会记入「缺料异常」的处理记录）。',
       t('production.plans_list.message_eac9e9af1715'),
       {
-        inputValidator: (v: string) => (v && v.trim().length > 0) || '原因不能为空',
+        inputValidator: (v: string) => (v && v.trim().length > 0) || t('production.plans_list.text_aae88bfdc590'),
         confirmButtonText: t('production.plans_list.confirmbuttontext_3c6bdfd8a51d'),
         cancelButtonText: t('production.plans_list.cancelbuttontext_73dc65e0b4ef'),
         type: 'warning',
@@ -2416,7 +2416,7 @@ function materialBatchUnit(batch: MaterialBatchOption | null): string {
 }
 
 function materialBatchLabel(batch: MaterialBatchOption): string {
-  const name = batch.materialName || batch.materialTypeName || batch.materialTypeId || '原料';
+  const name = batch.materialName || batch.materialTypeName || batch.materialTypeId || t('production.plans_list.text_e63280c7ebcc');
   return `${name} | ${batch.batchNumber || batch.id} | 可用 ${materialBatchAvailable(batch)}${materialBatchUnit(batch)}`;
 }
 
@@ -2458,7 +2458,12 @@ const firstWipLineError = computed(() => {
   return '';
 });
 // 人工补录结单: 事实来自手填而不是报工, 后端要求原因并只认生产写权限 (审计落在结单上)。
-const MANUAL_OVERRIDE_REASON_OPTIONS = ['报工数据缺失，人工补录', '外部半成品领用补录', '报工与实际不符，人工核对', '其他'];
+const manualOverrideReasons = computed(() => [
+  { value: '报工数据缺失，人工补录', label: t('production.plans_list.manual_override_reason_0b76ceab7428') },
+  { value: '外部半成品领用补录', label: t('production.plans_list.manual_override_reason_0e962f0c9207') },
+  { value: '报工与实际不符，人工核对', label: t('production.plans_list.manual_override_reason_6b0f12ab55fb') },
+  { value: '其他', label: t('production.plans_list.manual_override_reason_d2909f1647e7') },
+]);
 const settlementNeedsManualReason = computed(
   () => !settlementPrefillClean.value || completeForm.value.semiFinishedConsumptions.length > 0,
 );
@@ -2470,21 +2475,21 @@ const settlementManualReason = computed(() => (
 const settlementManualBlockedReason = computed(() => {
   if (!settlementNeedsManualReason.value) return '';
   // 权限在后端判 (production:read_write, 403 文案说得清); 这里混进权限会抬「判不了的分支」上限
-  return settlementManualReason.value ? '' : '请选择人工补录原因';
+  return settlementManualReason.value ? '' : t('production.plans_list.text_b8af2a022255');
 });
 const completeSubmitDisabledReason = computed(() => {
   if (settlementPrefillClean.value && firstWipLineError.value) return firstWipLineError.value;
   if (settlementManualBlockedReason.value) return settlementManualBlockedReason.value;
-  if (completeActualQuantity.value + completeSemiFinishedOutputQuantity.value <= 0) return '请填写有效的成品或半成品实际产量';
-  if (!completeVarianceReasonReady.value) return '实际产量超过计划时必须选择差异原因';
+  if (completeActualQuantity.value + completeSemiFinishedOutputQuantity.value <= 0) return t('production.plans_list.text_b491e482b97a');
+  if (!completeVarianceReasonReady.value) return t('production.plans_list.text_1abad7d2ef28');
   const hasMaterialLines = completeForm.value.rawMaterialConsumptions.length > 0
     || completeForm.value.semiFinishedConsumptions.length > 0;
-  if (!hasMaterialLines) return '请至少录入一条原料/半成品实际领用明细';
+  if (!hasMaterialLines) return t('production.plans_list.text_ed3f1ecb606a');
   if (firstRawLineError.value) return firstRawLineError.value;
   if (firstWipLineError.value) return firstWipLineError.value;
   if (completeForm.value.laborSegments.length === 0 && !completeForm.value.laborDeferredReason) {
-    if (!completeForm.value.workerCount || completeForm.value.workerCount <= 0) return '请录入实际人数';
-    if (!completeForm.value.workMinutes || completeForm.value.workMinutes <= 0) return '请录入实际工时分钟';
+    if (!completeForm.value.workerCount || completeForm.value.workerCount <= 0) return t('production.plans_list.text_a1b401494892');
+    if (!completeForm.value.workMinutes || completeForm.value.workMinutes <= 0) return t('production.plans_list.text_4a21885e24bd');
   }
   return '';
 });
@@ -2534,7 +2539,7 @@ async function openSettlementManualWip() {
       wipList.value = res.data.filter((wip) => Number(wip.availableQuantity || 0) > 0);
     } else {
       wipList.value = [];
-      ElMessage({ message: res.message || '半成品可用库存加载失败，请刷新后重试', type: 'error', duration: 0, showClose: true });
+      ElMessage({ message: res.message || t('production.plans_list.text_6b8dd063f174'), type: 'error', duration: 0, showClose: true });
     }
   } catch (error: unknown) {
     handleCatchError(error, '半成品可用库存加载失败');
@@ -3013,9 +3018,9 @@ function isSettlementAbsent(row: TableRow): boolean {
 function postingStatusText(status?: string | null): string {
   const map: Record<string, string> = {
     PENDING_WAREHOUSE_RECEIPT: '待仓库确认',
-    PENDING_CLEARING: '中转挂账',
+    PENDING_CLEARING: t('production.plans_list.text_7a8a0cd31e02'),
     POSTED_WITH_TOLERANCE: '已入库(容差)',
-    POSTED: '已入库',
+    POSTED: t('production.plans_list.text_2bfa8a13150e'),
     PENDING_POSTING: '待过账',
   };
   return map[String(status || '')] || String(status || '未结单');
@@ -3150,28 +3155,28 @@ const receiptNeedsReason = computed(() => {
   return variance > 0 && variance > receiptTolerance.value;
 });
 const receiptSubmitDisabledReason = computed(() => {
-  if (!receiptSettlement.value) return '请先加载生产结单状态';
+  if (!receiptSettlement.value) return t('production.plans_list.text_febc5aa9c25a');
   if (receiptHasOutputLines.value) {
     const invalidIndex = receiptForm.value.outputLines.findIndex((line) => {
       const received = Number(line.receivedQuantity || 0);
       return received <= 0;
     });
     if (invalidIndex >= 0) {
-      return `第 ${invalidIndex + 1} 行本次实收必须大于 0`;
+      return t('production.plans_list.text_b1cca5058ff5', { value1: String(invalidIndex + 1) });
     }
     return '';
   }
-  if (!receiptReceivedQuantity.value || receiptReceivedQuantity.value <= 0) return '请输入仓库实际收到数量';
+  if (!receiptReceivedQuantity.value || receiptReceivedQuantity.value <= 0) return t('production.plans_list.text_0345648f1322');
   if (receiptExceedsAllowed.value) {
     return overReceiveBlockedMessage(
       receiptReportedQuantity.value, receiptDisplayUnit.value, receiptOverReceiveRule.value,
     );
   }
-  if (receiptNeedsReason.value && !receiptForm.value.varianceReason) return '超出容差的差异必须选择原因';
-  if (receiptNeedsReason.value && !receiptForm.value.responsibilitySide) return '超出容差的差异必须选择生产侧、仓库侧或称重误差';
-  if (receiptNeedsReason.value && receiptForm.value.responsibilitySide === 'PENDING') return '责任侧不能为待核对，请先明确归属';
+  if (receiptNeedsReason.value && !receiptForm.value.varianceReason) return t('production.plans_list.text_880944904888');
+  if (receiptNeedsReason.value && !receiptForm.value.responsibilitySide) return t('production.plans_list.text_4fa249102a05');
+  if (receiptNeedsReason.value && receiptForm.value.responsibilitySide === 'PENDING') return t('production.plans_list.text_7f7ed9425131');
   if (receiptNeedsReason.value && receiptForm.value.varianceReason === '其他' && !receiptForm.value.otherVarianceReason.trim()) {
-    return '请选择“其他”时必须补充说明';
+    return t('production.plans_list.text_9dd5f9eed3f6');
   }
   return '';
 });
@@ -3187,10 +3192,10 @@ const clearingPlanNumber = computed(() => {
   return String(r.planNumber || r.id || '');
 });
 const clearingDisabledReason = computed(() => {
-  if (!clearingSettlement.value) return '请先加载中转挂账状态';
-  if (!clearingForm.value.clearingReason) return '请选择清账原因';
+  if (!clearingSettlement.value) return t('production.plans_list.text_b07e5e1ab8e2');
+  if (!clearingForm.value.clearingReason) return t('production.plans_list.text_1be6f1099773');
   if (clearingForm.value.clearingReason === '其他' && !clearingForm.value.otherClearingReason.trim()) {
-    return '选择“其他”时必须补充清账原因';
+    return t('production.plans_list.text_26d62c6152cd');
   }
   return '';
 });
@@ -3375,7 +3380,7 @@ async function submitTransitClearing() {
         settlementStatusMap.value[rowId] = {
           ...settlementStatusMap.value[rowId],
           postingStatus: res.data?.postingStatus || 'POSTED',
-          postingMessage: res.data?.message || res.message || '中转挂账已清账',
+          postingMessage: res.data?.message || res.message || t('production.plans_list.text_68ba15729a1d'),
         };
       }
       clearingDialogVisible.value = false;
@@ -3590,7 +3595,7 @@ async function submitEditPlan() {
         editDialogVisible.value = false;
         loadData();
       } else {
-        ElMessage({ message: response.message || '更新失败', type: 'error', duration: 0, showClose: true });
+        ElMessage({ message: response.message || t('production.plans_list.text_ec99e5c45d64'), type: 'error', duration: 0, showClose: true });
       }
     } catch (e) {
       handleCatchError(e, '更新排产信息失败');
@@ -3647,7 +3652,7 @@ async function submitEditPlan() {
       editDialogVisible.value = false;
       loadData();
     } else {
-      ElMessage({ message: response.message || '更新失败', type: 'error', duration: 0, showClose: true });
+      ElMessage({ message: response.message || t('production.plans_list.text_ec99e5c45d64'), type: 'error', duration: 0, showClose: true });
     }
   } catch (e) {
     handleCatchError(e, '更新生产计划失败');
@@ -3781,7 +3786,7 @@ async function handleReverseInterimSettle(row: TableRow) {
         confirmButtonText: t('production.plans_list.confirmbuttontext_9cc5e4d81ec2'),
         cancelButtonText: t('production.plans_list.cancelbuttontext_2cd0f3be8738'),
         inputPlaceholder: '如：产量录错 / 批次选错',
-        inputValidator: (v: string) => (v && v.trim() ? true : '请填写撤销原因'),
+        inputValidator: (v: string) => (v && v.trim() ? true : t('production.plans_list.text_fa6686580712')),
       }
     );
     reason = (value || '').trim();
@@ -3856,7 +3861,7 @@ async function handleRejectReversal(reqRow: InterimSettleReversalRequest) {
   try {
     const { value } = await ElMessageBox.prompt(t('production.plans_list.message_1fa8eafb4592'), t('production.plans_list.message_f7d7443f0094'), {
       confirmButtonText: t('production.plans_list.confirmbuttontext_089e6ed3f55f'), cancelButtonText: t('production.plans_list.cancelbuttontext_2cd0f3be8738'),
-      inputValidator: (v: string) => (v && v.trim() ? true : '请填写驳回原因'),
+      inputValidator: (v: string) => (v && v.trim() ? true : t('production.plans_list.text_4efc016dbc36')),
     });
     reason = (value || '').trim();
   } catch {
@@ -3870,10 +3875,10 @@ async function handleRejectReversal(reqRow: InterimSettleReversalRequest) {
       ElMessage.success(res.message || t('production.plans_list.message_5279c5fed6dd'));
       await loadReversalRequests();
     } else {
-      ElMessage({ message: res.message || '驳回失败', type: 'error', duration: 0, showClose: true });
+      ElMessage({ message: res.message || t('production.plans_list.text_188fc644b59d'), type: 'error', duration: 0, showClose: true });
     }
   } catch (e: unknown) {
-    const errMsg = (e as any)?.response?.data?.message || '驳回失败';
+    const errMsg = (e as any)?.response?.data?.message || t('production.plans_list.text_188fc644b59d');
     ElMessage({ message: errMsg, type: 'error', duration: 0, showClose: true });
   } finally {
     reversalActingId.value = null;
@@ -4079,8 +4084,8 @@ function nextStepText(row: TableRow) {
     if (getSettlementStatusError(row)) return '入库状态加载失败';
     const settlement = getSettlementStatus(row);
     if (!settlement) return '加载入库状态';
-    if (settlement.postingStatus === 'PENDING_WAREHOUSE_RECEIPT') return '仓库确认入库';
-    if (settlement.postingStatus === 'PENDING_CLEARING') return '中转挂账清账';
+    if (settlement.postingStatus === 'PENDING_WAREHOUSE_RECEIPT') return t('production.plans_list.text_c3e464c67c4e');
+    if (settlement.postingStatus === 'PENDING_CLEARING') return t('production.plans_list.text_615b303181b9');
     if (settlement.postingStatus === 'POSTED_WITH_TOLERANCE') return '已入库(容差)';
     if (settlement.postingStatus === 'POSTED') return '成品库存已入库';
     return postingStatusText(settlement.postingStatus);
@@ -4098,8 +4103,8 @@ function nextStepText(row: TableRow) {
     return row.skipProcessReporting === false ? '逐道录入后核对销售订单数量' : '核对销售订单数量后结单';
   }
   if (status === 'PLANNED' || status === 'PREPARED') return '确认后进入未完成';
-  if (status === 'CANCELLED') return '已取消';
-  return '查看详情';
+  if (status === 'CANCELLED') return t('production.plans_list.text_a37778f17c5f');
+  return t('production.plans_list.text_a748cc074f78');
 }
 
 function nextStepTagType(row: TableRow) {
@@ -5902,7 +5907,7 @@ function guardProductionPlanAi(params: Record<string, unknown>) {
     <!-- #742 / 6.12 核对结单 dialog -->
     <CompatDialog
       v-model="completeDialogVisible"
-      :title="completeProductName ? `核对结单 — ${completeProductName}` : t('production.plans_list.title_639203de03d3')"
+      :title="completeProductName ? t('production.plans_list.text_fd4557c6e8f2', { value1: String(completeProductName) }) : t('production.plans_list.title_639203de03d3')"
       width="760px"
       top="4vh"
       class="settlement-dialog"
@@ -6177,7 +6182,7 @@ function guardProductionPlanAi(params: Record<string, unknown>) {
         </CompatFormItem>
         <CompatFormItem v-if="settlementNeedsManualReason" :label="t('production.plans_list.label_d7d0b2d05596')" required>
           <CompatSelect v-model="completeForm.manualOverrideReason" :placeholder="t('production.plans_list.placeholder_da590a8fe3ce')" style="width: 100%">
-            <CompatOption v-for="reason in MANUAL_OVERRIDE_REASON_OPTIONS" :key="reason" :label="reason" :value="reason" />
+            <CompatOption v-for="reason in manualOverrideReasons" :key="reason.value" :label="reason.label" :value="reason.value" />
           </CompatSelect>
           <CompatInput
             v-if="completeForm.manualOverrideReason === '其他'"
@@ -6433,7 +6438,7 @@ function guardProductionPlanAi(params: Record<string, unknown>) {
     <!-- 6.12: 生产报产与仓库实收必须双方核对；差异进入中转挂账 -->
     <CompatDialog
       v-model="receiptDialogVisible"
-      :title="receiptProductName ? `仓库确认入库 — ${receiptProductName}` : t('production.plans_list.title_c3e464c67c4e')"
+      :title="receiptProductName ? t('production.plans_list.text_a5c13391447d', { value1: String(receiptProductName) }) : t('production.plans_list.title_c3e464c67c4e')"
       width="720px"
       top="6vh"
       class="settlement-dialog"
@@ -6626,7 +6631,7 @@ function guardProductionPlanAi(params: Record<string, unknown>) {
 
     <CompatDialog
       v-model="clearingDialogVisible"
-      :title="clearingProductName ? `中转挂账清账 — ${clearingProductName}` : t('production.plans_list.title_615b303181b9')"
+      :title="clearingProductName ? t('production.plans_list.text_e30ef69bd19f', { value1: String(clearingProductName) }) : t('production.plans_list.title_615b303181b9')"
       width="560px"
       class="settlement-dialog"
       destroy-on-close
@@ -6712,7 +6717,7 @@ function guardProductionPlanAi(params: Record<string, unknown>) {
     <!-- #743 取消原因 dialog (快捷下拉 + 品名) -->
     <CompatDialog
       v-model="cancelDialogVisible"
-      :title="cancelProductName ? `取消计划 — ${cancelProductName} (${cancelPlanNumber})` : t('production.plans_list.title_10c3a2e7a980')"
+      :title="cancelProductName ? t('production.plans_list.text_528e6c6f1953', { value1: String(cancelProductName), value2: String(cancelPlanNumber) }) : t('production.plans_list.title_10c3a2e7a980')"
       width="460px"
       destroy-on-close
       append-to-body
@@ -6756,7 +6761,7 @@ function guardProductionPlanAi(params: Record<string, unknown>) {
     <!-- 编辑生产计划 dialog (更多→编辑 dead-stub 修复; 防呆 Rule 2: 标题带品名+单号) -->
     <CompatDialog
       v-model="editDialogVisible"
-      :title="editingProductName ? `编辑生产计划 — ${editingProductName} (${editingPlanNumber})` : t('production.plans_list.title_75dc8eb83cc1')"
+      :title="editingProductName ? t('production.plans_list.text_0774f85e2016', { value1: String(editingProductName), value2: String(editingPlanNumber) }) : t('production.plans_list.title_75dc8eb83cc1')"
       width="520px"
       destroy-on-close
       append-to-body
@@ -6936,7 +6941,7 @@ function guardProductionPlanAi(params: Record<string, unknown>) {
     <!-- SP-F: 逐工序电子表格抽屉 -->
     <CompatDrawer
       v-model="entryDrawerVisible"
-      :title="`逐工序录入 — ${entryProductLabel}`"
+      :title="t('production.plans_list.text_3f2cb4da2132', { value1: String(entryProductLabel) })"
       size="80%"
       :close-on-click-modal="false"
       :destroy-on-close="false"
