@@ -3491,7 +3491,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             key = result_key(cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
                               trusted_session_user_id if chat_session_parent else None,
-                              *(("upload-language-v2",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
+                              *(("upload-language-v3",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
                              prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
                              model_version="insights-routing-v1",
                              question=request.effective_query)
@@ -3501,9 +3501,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 _v2_writeback_bg(request.session_id, trusted_factory_id, trusted_session_user_id,
                                  query=request.effective_query, answer=hit["answer"], upload_id=validated_upload_id)
                 yield _sse_event("chunk", hit["answer"])
-                if hit.get("charts"):
+                if hit.get("charts") and (locale == DEFAULT_AI_LOCALE or not upload_grounding):
                     yield _sse_event("charts", hit["charts"])
-                yield _sse_event("done", {**hit, **cached.response_fields,
+                event = "verified-upload-answer" if upload_grounding and locale != DEFAULT_AI_LOCALE else "done"
+                yield _sse_event(event, {**hit, **cached.response_fields,
                                           "processingTimeMs": int((time.time() - start_time) * 1000)})
                 return
 
@@ -3527,9 +3528,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 fields = [field for field in available if field in (requested | named)]
                 if not fields and len(available) == 1:
                     fields = available
-                return _sse_event("verified-upload-summary", {
+                return _sse_event("verified-upload-answer", {
                     "success": True, "answer": verified_source_summary(locale, _rl_df, fields[:4]),
                     "incomplete": True, "charts": [], "source": "verified_upload_summary",
+                    "processingTimeMs": int((time.time() - start_time) * 1000),
                 })
 
             # Apr 28 2026: max_tokens 400 → 380. Initial reduction to 320
@@ -3565,12 +3567,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 yield _sse_event("chunk", chunk)
 
             if locale != DEFAULT_AI_LOCALE:
-                if upload_grounding:
-                    full_text = plain_model_answer(full_text)
                 try:
                     if _llm_truncated or not completion.completed:
                         raise AnswerLanguageError
-                    require_language(full_text, locale, names=business_names(data))
+                    preview = plain_model_answer(full_text) if upload_grounding else full_text
+                    require_language(preview, locale, names=business_names(data))
                 except AnswerLanguageError:
                     yield verified_upload_fallback()
                     return
@@ -3760,7 +3761,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # 仍会答错, 所以最终回答里没有代码算的合计就换掉那一句 (done.answer + answer_corrected)。
             try:
                 from smartbi.services.row_level_qa import reconcile_answer_with_totals
-                full_text, _total_fixed = reconcile_answer_with_totals(full_text, _rl_result)
+                full_text, _total_fixed = reconcile_answer_with_totals(full_text, _rl_result, locale=locale)
                 if _total_fixed:
                     logger.warning("[row-level-qa] LLM answer missed the computed total; replaced by code total")
                     _answer_corrected = True
@@ -3788,6 +3789,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                    exc_info=True)
                     charts, grounding_failed = [], True
             if grounding_failed:
+                if locale != DEFAULT_AI_LOCALE and upload_grounding:
+                    yield verified_upload_fallback()
+                    return
                 yield _sse_event("done", {
                     **_upload_grounding_fallback(original_answer, _llm_truncated),
                     **cached.response_fields,
@@ -3795,7 +3799,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 })
                 return
 
-            if charts:
+            if charts and (locale == DEFAULT_AI_LOCALE or not upload_grounding):
                 yield _sse_event("charts", charts)
 
             # Phase 1 (Apr 23 2026): fire-and-forget log of this LLM fallback.
@@ -3890,7 +3894,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     if _guard_warning:
                         raise AnswerLanguageError
                     full_text = await localize_answer(
-                        full_text, locale, cache_scope, insight_gen._call_llm_stream_text,
+                        plain_model_answer(full_text), locale, cache_scope, insight_gen._call_llm_stream_text,
                         names=business_names(data),
                     )
                 except AnswerLanguageError:
@@ -3989,7 +3993,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             }
             if full_text.strip() and completion.completed and not _llm_truncated and not _guard_warning:
                 await cached.store({key: value for key, value in final.items() if key != "log_id"})
-            yield _sse_event("done", {**final, **cached.response_fields,
+            event = "verified-upload-answer" if upload_grounding and locale != DEFAULT_AI_LOCALE else "done"
+            yield _sse_event(event, {**final, **cached.response_fields,
                                      "processingTimeMs": int((time.time() - start_time) * 1000)})
 
         except Exception as e:
@@ -4051,9 +4056,11 @@ async def _localized_chat_events(events, locale, scope, names):
                 continue
             if kind == "error":
                 raise AnswerLanguageError
-            if kind == "verified-upload-summary":
+            if kind == "verified-upload-answer":
                 payload = _json.loads(data_line.removeprefix("data: "))
                 yield _sse_event("chunk", payload["answer"])
+                if payload["charts"]:
+                    yield _sse_event("charts", payload["charts"])
                 yield _sse_event("done", payload)
                 return
             if kind != "done":

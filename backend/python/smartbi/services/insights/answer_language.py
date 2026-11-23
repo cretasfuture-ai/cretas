@@ -76,8 +76,9 @@ def verified_source_summary(locale: str, frame, fields) -> str:
 
     points = []
     for field in fields:
-        values = pd.to_numeric(frame[field], errors="coerce").dropna()
-        if not values.empty and isfinite(values.min()) and isfinite(values.max()):
+        observed = frame[field].dropna()
+        values = pd.to_numeric(observed, errors="coerce")
+        if not values.empty and values.notna().all() and isfinite(values.min()) and isfinite(values.max()):
             label = re.sub(r"[\r\n|<>`*]", " ", field)
             points.append(f"| {label} | {display(values.min())} | {display(values.max())} |")
     summary = f"{intro} {len(frame)}."

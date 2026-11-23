@@ -1078,7 +1078,7 @@ def _all_groups_prefix(claim: str, labels: Optional[list]) -> int:
     return 0
 
 
-def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult]) -> tuple:
+def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult], *, locale: str = "zh-CN") -> tuple:
     """Correct explicit totals with a uniquely identified metric."""
     if res is None or not res.asks_total or not res.totals or not answer:
         return answer, False
@@ -1152,7 +1152,19 @@ def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult]) -> tupl
     # A requested total absent from the answer is supplied separately without editing an ambiguous claim.
     missing = [f"全表 {name} = {_fmt(v)}" for name, v in res.totals.items() if name not in seen]
     if missing:
-        out = append_program_correction(out, "。\n".join(missing) + "。")
+        if locale == "zh-CN":
+            out = append_program_correction(out, "。\n".join(missing) + "。")
+        else:
+            prefix = {"en-US": "Source total", "it-IT": "Totale della fonte"}[locale]
+            lines = []
+            for name, value in res.totals.items():
+                if name in seen:
+                    continue
+                number = f"{value:.2f}".rstrip("0").rstrip(".")
+                if locale == "it-IT":
+                    number = number.replace(".", ",")
+                lines.append(f"{prefix} ({name}) = {number}.")
+            out = append_program_correction(out, "\n".join(lines), locale)
     return out, out != answer
 
 

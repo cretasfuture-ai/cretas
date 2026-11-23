@@ -237,15 +237,20 @@ async def test_wrong_language_chat_is_neither_emitted_nor_cached(entry, monkeypa
     ("Qual è l'intervallo della temperatura?", "stop"),
     ("温度的范围是多少？", "stop"),
     ("温度的范围是多少？", "length"),
+    ("温度的范围是多少？", "advice"),
+    ("温度的范围是多少？", "names"),
+    ("温度的范围是多少？", "mixed"),
 ])
 async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, query, finish):
     from tests.analysis_cache_fixtures import text_with_stop
     from tests.test_weimei_retest_r4 import FakeConn, _Pool
 
     client, calls, _, _ = entry
-    rows = [{"日期": f"2026-10-{day:02}", "温度℃": temperature}
+    rows = [{"日期": f"2026-10-{day:02}", "温度℃": temperature, "产品": "手工菠菜芝士馅团"}
             for day, temperature in enumerate((31, 42, 43.2), 1)]
-    fields = [("日期", False, True, True), ("温度℃", True, False, False)]
+    if finish == "mixed":
+        rows.append({"日期": "2026-10-04", "温度℃": "1,200", "产品": "手工菠菜芝士馅团"})
+    fields = [("日期", False, True, True), ("温度℃", True, False, False), ("产品", False, True, False)]
 
     async def pool():
         return _Pool(FakeConn({5336: (rows, fields)}, []))
@@ -256,8 +261,12 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
     async def stream(self, user, system, *, completion, **kwargs):
         assert "Italian (it-IT)" in system
         calls.append(user)
-        if finish == "stop":
+        if finish in {"stop", "advice", "names"}:
             yield "La temperatura va da **31** a **43,2** °C."
+            if finish == "advice":
+                yield "\n\n**Azioni**\n- Ridurre la temperatura entro 7 giorni."
+            if finish == "names":
+                yield " Il prodotto è 手工菠菜芝士馅团."
             completion.completed = True
         else:
             yield "La temperatura è di 999 °C."
@@ -276,14 +285,31 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
     assert len(calls) == 1 and "error" not in events, response.text
     assert response.headers["Content-Language"] == "it-IT"
     assert events["chunk"] == events["done"]["answer"]
-    if finish == "stop":
+    if finish in {"stop", "advice", "names"}:
         assert "La temperatura va da 31 a 43,2 °C." in events["chunk"]
         assert not events["done"].get("incomplete")
+        if finish == "advice":
+            assert "7 giorni" not in events["chunk"]
+        if finish == "names":
+            assert "手工菠菜芝士馅团" in events["chunk"]
     else:
         assert events["done"]["incomplete"] and "verificare la risposta completa" in events["chunk"]
-        assert "31" in events["chunk"] and "43,2" in events["chunk"]
+        if finish == "mixed":
+            assert "Massimo osservato" not in events["chunk"]
+        else:
+            assert "31" in events["chunk"] and "43,2" in events["chunk"]
         assert "999" not in response.text
         chat._capture_qa_distillation.assert_not_awaited()
+
+
+def test_italian_total_correction_uses_decimal_comma_without_grouping():
+    from smartbi.services.row_level_qa import ExecResult, reconcile_answer_with_totals
+
+    result = ExecResult(columns=["Peso kg"], rows=[[1234.25]], total_rows=1, matched_rows=1,
+                        totals={"Peso kg": 1234.25}, asks_total=True)
+    rendered, changed = reconcile_answer_with_totals("Il peso del lotto è stato misurato.", result, locale="it-IT")
+    assert changed and "Totale della fonte (Peso kg) = 1234,25." in rendered
+    assert "1,234" not in rendered
 
 
 @pytest.mark.parametrize(("locale", "valid", "invented", "wrong_terminology"), [
