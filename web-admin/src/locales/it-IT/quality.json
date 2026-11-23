@@ -1,9 +1,10 @@
 {
+  "quality.recall.transferReversed": "Stornati ({count}). Verificare dove si trova la merce.",
   "quality.recall.transferWarning": "Tracciabilità del richiamo incompleta. {linked} trasferimenti interni di prodotti finiti sono collegati e altri {possible} potrebbero esserlo.",
   "quality.recall.transferProvenance": "Il trasferimento registra solo il primo lotto di origine. Le scorte e le spedizioni mostrate si riferiscono all’intero lotto derivato. La quota di ciascun lotto di origine è sconosciuta.",
   "quality.recall.transferShipped": "Spediti, lotto derivato mancante ({count})",
   "quality.recall.transferReceived": "Ricevuti, lotto derivato mancante ({count})",
-  "quality.recall.transferUnresolved": "Confermati, lotto derivato da verificare ({count})",
+  "quality.recall.transferUnresolved": "Lotto derivato da verificare ({count})",
   "quality.recall.transferCancelled": "Annullati ({count})",
   "quality.recall.transferRejected": "Rifiutati ({count})",
   "quality.recall.transferLimited": "Alcuni lotti a valle richiedono una verifica per collegamenti ripetuti o per un limite di tracciamento.",

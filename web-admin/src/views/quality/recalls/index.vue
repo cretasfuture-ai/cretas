@@ -49,10 +49,17 @@ const detail = ref<FactoryRecallDetail | null>(null);
 const recallClosed = computed(() => detail.value?.status === 'COMPLETED' || detail.value?.status === 'CLOSED');
 const { t } = useI18n();
 const traceTransfer = computed(() => preview.value?.trace?.transfer);
+const hasTransferCounts = computed(() => {
+  const transfer = traceTransfer.value;
+  return !!transfer && (transfer.linkedDocuments > 0 || transfer.possibleDocuments > 0 || transfer.traversalLimited);
+});
 const transferWarning = computed(() => {
   const transfer = traceTransfer.value;
-  if (!transfer || !(transfer.linkedDocuments || transfer.possibleDocuments || transfer.traversalLimited)) return null;
-  return t('quality.recall.transferWarning', { linked: transfer.linkedDocuments, possible: transfer.possibleDocuments });
+  if (!transfer) return null;
+  if (hasTransferCounts.value) {
+    return t('quality.recall.transferWarning', { linked: transfer.linkedDocuments, possible: transfer.possibleDocuments });
+  }
+  return transfer.reversedDocuments > 0 ? t('quality.recall.transferReversed', { count: transfer.reversedDocuments }) : null;
 });
 const transferNotes = computed(() => {
   const transfer = traceTransfer.value;
@@ -65,6 +72,9 @@ const transferNotes = computed(() => {
     { key: 'quality.recall.transferRejected', count: transfer.rejectedDocuments },
   ];
   const notes = counts.filter(({ count }) => count > 0).map(({ key, count }) => t(key, { count }));
+  if (hasTransferCounts.value && transfer.reversedDocuments > 0) {
+    notes.push(t('quality.recall.transferReversed', { count: transfer.reversedDocuments }));
+  }
   if (transfer.traversalLimited) notes.push(t('quality.recall.transferLimited'));
   return notes;
 });
@@ -670,7 +680,9 @@ onActivated(() => {
               <div v-if="batch.basis === 'TRANSFER_CHILD'" class="trace-batch-caption">
                 {{ t('quality.recall.transferChild') }}{{ batch.transferNumber ? ` · ${batch.transferNumber}` : '' }}
               </div>
-              <div v-if="batch.basis === 'HISTORICAL_BATCH'" class="trace-batch-caption">{{ t('quality.recall.historicalBatch') }}</div>
+              <div v-if="batch.basis === 'HISTORICAL_BATCH'" class="trace-batch-caption">
+                {{ t('quality.recall.historicalBatch') }}{{ batch.transferNumber ? ` · ${batch.transferNumber}` : '' }}
+              </div>
             </div>
             <div v-if="batch.basis === 'CANDIDATE'" class="trace-candidate">{{ batch.reason }} · {{ t('quality.recall.pendingEvidence') }}</div>
             <template v-else>

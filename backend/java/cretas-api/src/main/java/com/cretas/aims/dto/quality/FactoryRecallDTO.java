@@ -120,9 +120,9 @@ public final class FactoryRecallDTO {
 
     public record TransferTrace(int linkedDocuments, int possibleDocuments, int shippedWithoutChild,
                                 int receivedWithoutChild, int unresolvedDocuments, int cancelledDocuments,
-                                int rejectedDocuments, boolean traversalLimited) {
+                                int rejectedDocuments, int reversedDocuments, boolean traversalLimited) {
         public boolean affectsCoverage() {
-            return linkedDocuments > 0 || possibleDocuments > 0 || traversalLimited;
+            return linkedDocuments > 0 || possibleDocuments > 0 || reversedDocuments > 0 || traversalLimited;
         }
     }
 

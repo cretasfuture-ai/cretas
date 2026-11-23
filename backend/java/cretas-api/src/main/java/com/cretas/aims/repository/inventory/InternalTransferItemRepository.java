@@ -37,7 +37,7 @@ public interface InternalTransferItemRepository extends JpaRepository<InternalTr
             @Param("sourceBatchId") String sourceBatchId,
             @Param("factoryId") String factoryId);
 
-    /** The recall walk reads an entire frontier per query. Include cancelled/rejected for display only. */
+    /** The recall walk includes reversed documents because their other lines may still hold stock. */
     @Query("SELECT i FROM InternalTransferItem i JOIN FETCH i.transfer t "
             + "WHERE i.sourceBatchId IN :sourceBatchIds" + FACTORY_FINISHED_GOODS + "AND t.status IN :statuses")
     List<InternalTransferItem> findIntraFactoryFinishedGoodsConsumers(
@@ -46,7 +46,7 @@ public interface InternalTransferItemRepository extends JpaRepository<InternalTr
 
     /** A different recorded first batch does not rule out consumption from this SKU/warehouse. */
     @Query("SELECT DISTINCT i.sourceBatchId AS sourceBatchId, i.targetBatchId AS targetBatchId, "
-            + "t.id AS transferId, i.productTypeId AS productTypeId, "
+            + "t.id AS transferId, t.status AS status, i.productTypeId AS productTypeId, "
             + "t.sourceWarehouseId AS warehouseId "
             + "FROM InternalTransferItem i JOIN i.transfer t WHERE i.productTypeId IN :productIds"
             + FACTORY_FINISHED_GOODS + "AND t.status IN :statuses")
@@ -58,6 +58,7 @@ public interface InternalTransferItemRepository extends JpaRepository<InternalTr
         String getSourceBatchId();
         String getTargetBatchId();
         String getTransferId();
+        TransferStatus getStatus();
         String getProductTypeId();
         String getWarehouseId();
     }

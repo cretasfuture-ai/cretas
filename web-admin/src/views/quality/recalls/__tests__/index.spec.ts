@@ -146,7 +146,7 @@ describe('quality recalls page', () => {
         transfer: {
           linkedDocuments: 3, possibleDocuments: 2, shippedWithoutChild: 1,
           receivedWithoutChild: 1, unresolvedDocuments: 0, cancelledDocuments: 1,
-          rejectedDocuments: 1, traversalLimited: false,
+          rejectedDocuments: 1, reversedDocuments: 1, traversalLimited: false,
         },
         finishedBatches: [
           matchedTrace.finishedBatches[0]!,
@@ -168,10 +168,34 @@ describe('quality recalls page', () => {
     expect(trace.text()).toContain('已收货，未找到子批');
     expect(trace.text()).toContain('已取消');
     expect(trace.text()).toContain('已拒绝');
+    expect(trace.text()).toContain('已冲销（1 单），实物去向需核实');
     expect(trace.text()).toContain('调拨子批 · MOVE-007');
     expect(trace.text()).toContain('4 kg');
     expect(trace.text()).toContain('CHILD-DELIVERY · Child buyer');
     expect(trace.find('[data-testid="recall-trace-warning"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('keeps the warning visible when reversal is the only transfer evidence', async () => {
+    vi.mocked(listFactoryRecalls).mockResolvedValue([]);
+    vi.mocked(previewFactoryRecall).mockResolvedValue({
+      ...preview,
+      trace: {
+        ...matchedTrace, status: 'PARTIAL', remainingInventory: null, unit: null,
+        transfer: {
+          linkedDocuments: 0, possibleDocuments: 0, shippedWithoutChild: 0, receivedWithoutChild: 0,
+          unresolvedDocuments: 0, cancelledDocuments: 0, rejectedDocuments: 0, reversedDocuments: 1, traversalLimited: false,
+        },
+        finishedBatches: [{
+          ...matchedTrace.finishedBatches[0]!, basis: 'HISTORICAL_BATCH',
+          remainingInventory: null, transferNumber: 'T-REVERSED',
+        }],
+      },
+    });
+    const wrapper = await openPage();
+    const trace = wrapper.get('[data-testid="recall-trace"]');
+    expect(trace.get('[data-testid="recall-transfer-warning"]').attributes('title')).toBe('已冲销（1 单），实物去向需核实');
+    expect(trace.text()).toContain('历史出货批次 · T-REVERSED');
     wrapper.unmount();
   });
 

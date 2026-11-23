@@ -25,19 +25,21 @@ class FactoryRecallTransferReader {
     private static final int MAX_DEPTH = 8;
     private static final int MAX_BATCHES = 300;
     private static final Set<TransferStatus> MOVED = Set.of(
-            TransferStatus.SHIPPED, TransferStatus.RECEIVED, TransferStatus.CONFIRMED);
+            TransferStatus.SHIPPED, TransferStatus.RECEIVED, TransferStatus.CONFIRMED, TransferStatus.REVERSED);
     private static final Set<TransferStatus> DISPLAYED = Set.of(
-            TransferStatus.SHIPPED, TransferStatus.RECEIVED, TransferStatus.CONFIRMED,
+            TransferStatus.SHIPPED, TransferStatus.RECEIVED, TransferStatus.CONFIRMED, TransferStatus.REVERSED,
             TransferStatus.CANCELLED, TransferStatus.REJECTED);
 
     private final InternalTransferItemRepository items;
     private final FinishedGoodsBatchRepository batches;
 
-    Result read(String factoryId, Map<String, FinishedGoodsBatch> roots) {
+    Result read(String factoryId, Map<String, FinishedGoodsBatch> roots,
+                Map<String, FinishedGoodsBatch> emptyCandidates) {
         Map<String, Child> children = new LinkedHashMap<>();
         Set<String> affected = new HashSet<>();
         Set<String> visited = new HashSet<>(roots.keySet());
-        Map<String, FinishedGoodsBatch> frontier = roots;
+        Map<String, FinishedGoodsBatch> frontier = new LinkedHashMap<>(roots);
+        frontier.putAll(emptyCandidates);
         Documents documents = new Documents();
         boolean limited = false;
 
@@ -51,9 +53,18 @@ class FactoryRecallTransferReader {
                 switch (transfer.getStatus()) {
                     case CANCELLED -> documents.cancelled.add(transfer.getId());
                     case REJECTED -> documents.rejected.add(transfer.getId());
-                    case SHIPPED, RECEIVED, CONFIRMED -> {
-                        documents.linked.add(transfer.getId());
+                    case SHIPPED, RECEIVED, CONFIRMED, REVERSED -> {
                         affected.add(item.getSourceBatchId());
+                        boolean candidate = depth == 0 && emptyCandidates.containsKey(item.getSourceBatchId());
+                        if (TransferStatus.REVERSED == transfer.getStatus()) {
+                            documents.reversed.add(transfer.getId());
+                        } else if (candidate) {
+                            documents.possible.add(transfer.getId());
+                        } else {
+                            documents.linked.add(transfer.getId());
+                        }
+                        // Uncertain origin is a warning only. Do not attribute the child to this producer.
+                        if (candidate) continue;
                         if (hasText(item.getTargetBatchId())) {
                             linked.add(item);
                         } else {
@@ -92,27 +103,30 @@ class FactoryRecallTransferReader {
                     continue;
                 }
                 children.put(targetId, new Child(target, item.getTransfer().getTransferNumber()));
+                if (TransferStatus.REVERSED == item.getTransfer().getStatus()) affected.add(targetId);
             }
             visited.addAll(next.keySet());
             frontier = next;
         }
 
-        var possible = possibleDocuments(factoryId, roots.values(), children.values(), affected);
-        possible.removeAll(documents.linked);
-        TransferTrace summary = new TransferTrace(documents.linked.size(), possible.size(), documents.shipped.size(),
+        checkPossibleDocuments(factoryId, roots.values(), emptyCandidates.values(), children.values(), affected, documents);
+        documents.possible.removeAll(documents.linked);
+        documents.possible.removeAll(documents.reversed);
+        TransferTrace summary = new TransferTrace(documents.linked.size(), documents.possible.size(), documents.shipped.size(),
                 documents.received.size(), documents.unresolved.size(), documents.cancelled.size(),
-                documents.rejected.size(), limited);
+                documents.rejected.size(), documents.reversed.size(), limited);
         return new Result(children.values(), affected, summary.affectsCoverage()
                 || summary.cancelledDocuments() > 0 || summary.rejectedDocuments() > 0 ? summary : null);
     }
 
-    private Set<String> possibleDocuments(String factoryId, Collection<FinishedGoodsBatch> roots,
-                                          Collection<Child> children, Set<String> affected) {
+    private void checkPossibleDocuments(String factoryId, Collection<FinishedGoodsBatch> roots,
+                                        Collection<FinishedGoodsBatch> emptyCandidates, Collection<Child> children,
+                                        Set<String> affected, Documents documents) {
         Map<String, List<FinishedGoodsBatch>> byProduct = new LinkedHashMap<>();
         roots.forEach(batch -> addByProduct(byProduct, batch));
+        emptyCandidates.forEach(batch -> addByProduct(byProduct, batch));
         children.forEach(child -> addByProduct(byProduct, child.batch()));
-        Set<String> possible = new HashSet<>();
-        if (byProduct.isEmpty()) return possible;
+        if (byProduct.isEmpty()) return;
         for (var item : items.findPossibleIntraFactoryFinishedGoodsConsumers(factoryId, byProduct.keySet(), MOVED)) {
             for (var batch : byProduct.getOrDefault(item.getProductTypeId(), List.of())) {
                 // The transfer stores only the first lot. Even a different recorded source
@@ -121,12 +135,15 @@ class FactoryRecallTransferReader {
                         && !batch.getId().equals(item.getTargetBatchId())
                         && (!hasText(batch.getWarehouseId()) || !hasText(item.getWarehouseId())
                             || Objects.equals(batch.getWarehouseId(), item.getWarehouseId()))) {
-                    possible.add(item.getTransferId());
+                    if (TransferStatus.REVERSED == item.getStatus()) {
+                        documents.reversed.add(item.getTransferId());
+                    } else {
+                        documents.possible.add(item.getTransferId());
+                    }
                     affected.add(batch.getId());
                 }
             }
         }
-        return possible;
     }
 
     private static void addByProduct(Map<String, List<FinishedGoodsBatch>> byProduct, FinishedGoodsBatch batch) {
@@ -144,6 +161,8 @@ class FactoryRecallTransferReader {
 
     private static class Documents {
         private final Set<String> linked = new HashSet<>();
+        private final Set<String> possible = new HashSet<>();
+        private final Set<String> reversed = new HashSet<>();
         private final Set<String> shipped = new HashSet<>();
         private final Set<String> received = new HashSet<>();
         private final Set<String> unresolved = new HashSet<>();

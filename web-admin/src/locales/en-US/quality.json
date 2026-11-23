@@ -1,9 +1,10 @@
 {
+  "quality.recall.transferReversed": "Reversed ({count}). Verify where the goods are.",
   "quality.recall.transferWarning": "Recall trace is incomplete. {linked} internal finished goods transfers are linked and {possible} more may be related.",
   "quality.recall.transferProvenance": "A transfer records only its first source batch. Stock and shipments shown for each child batch cover the whole batch. The share from each source is unknown.",
   "quality.recall.transferShipped": "Shipped, child batch missing ({count})",
   "quality.recall.transferReceived": "Received, child batch missing ({count})",
-  "quality.recall.transferUnresolved": "Confirmed, child batch unverified ({count})",
+  "quality.recall.transferUnresolved": "Child batch unverified ({count})",
   "quality.recall.transferCancelled": "Cancelled ({count})",
   "quality.recall.transferRejected": "Rejected ({count})",
   "quality.recall.transferLimited": "Some downstream batches still need verification due to repeated links or a trace limit.",

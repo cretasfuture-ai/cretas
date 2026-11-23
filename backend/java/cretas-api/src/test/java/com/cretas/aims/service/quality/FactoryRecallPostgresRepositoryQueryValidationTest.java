@@ -299,7 +299,55 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                 .andExpect(jsonPath("$.data.trace.status").value("MATCHED"))
                 .andExpect(jsonPath("$.data.trace.transfer").doesNotExist())
                 .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(1))
-                .andExpect(jsonPath("$.data.trace.finishedBatches[0].id").value("fg-cross-source"));
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].id").value("fg-cross-source"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].shipmentCoverage").value("INCOMPLETE"));
+    }
+
+    @Test
+    @Transactional
+    void reversedTransferDocumentKeepsLiveSiblingAndZeroedChildEvidence() throws Exception {
+        var x = production("PB-X");
+        var y = production("PB-Y");
+        y.setProductTypeId("SKU-B");
+        var xSource = stock("x-source", x.getBatchNumber(), FACTORY, "WH-SRC", "0", "0");
+        var xChild = stock("x-child", "TRF-FG-X1", FACTORY, "WH-DST", "0", "0");
+        xChild.setStatus(FinishedGoodsBatch.Status.REVERSED);
+        var ySource = stock("y-source", y.getBatchNumber(), FACTORY, "WH-SRC", "2", "2");
+        var yChild = stock("y-child", "TRF-FG-Y1", FACTORY, "WH-DST", "8", "3");
+        ySource.setProductTypeId("SKU-B");
+        yChild.setProductTypeId("SKU-B");
+        var document = transfer("T-REVERSED", "WH-SRC", xSource, xChild, FACTORY, "5", TransferStatus.REVERSED);
+        transferLine(document, ySource, yChild, "8");
+        delivery("X1-HISTORICAL", FACTORY, xChild.getId(), "kg", "1", SalesDeliveryStatus.RETURNED);
+        delivery("Y-DIRECT", FACTORY, ySource.getId(), "kg", "2", SalesDeliveryStatus.SHIPPED).setProductTypeId("SKU-B");
+        delivery("Y1-SALE", FACTORY, yChild.getId(), "kg", "3", SalesDeliveryStatus.SHIPPED).setProductTypeId("SKU-B");
+        em.flush();
+        em.clear();
+
+        var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY).param("batchId", y.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.status").value("PARTIAL"))
+                .andExpect(jsonPath("$.data.trace.remainingInventory").doesNotExist())
+                .andExpect(jsonPath("$.data.trace.transfer.reversedDocuments").value(1))
+                .andExpect(jsonPath("$.data.traceWarning").value("发现 1 单同厂成品调拨已冲销，实物去向需核实，召回追溯范围不全"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(2))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].id").value("y-source"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].shipmentCoverage").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].id").value("y-child"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].remainingInventory").value(5))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipmentCoverage").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipments[0].shipmentNumber").value("Y1-SALE"));
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY).param("batchId", x.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.status").value("PARTIAL"))
+                .andExpect(jsonPath("$.data.trace.transfer.reversedDocuments").value(1))
+                .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(2))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].basis").value("HISTORICAL_BATCH"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].transferNumber").value("T-REVERSED"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].remainingInventory").doesNotExist())
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipmentCoverage").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipments[0].shipmentNumber").value("X1-HISTORICAL"));
     }
 
     private FinishedGoodsBatch stock(String id, String number, String factory, String warehouse,
@@ -314,8 +362,8 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         return fg;
     }
 
-    private void transfer(String number, String warehouse, FinishedGoodsBatch source, FinishedGoodsBatch child,
-                          String targetFactory, String quantity, TransferStatus status) {
+    private InternalTransfer transfer(String number, String warehouse, FinishedGoodsBatch source, FinishedGoodsBatch child,
+                                      String targetFactory, String quantity, TransferStatus status) {
         var transfer = new InternalTransfer();
         transfer.setId(number);
         transfer.setTransferNumber(number);
@@ -327,6 +375,11 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         transfer.setTransferType(FACTORY.equals(targetFactory) ? TransferType.WAREHOUSE_TO_WAREHOUSE : TransferType.BRANCH_TO_BRANCH);
         transfer.setStatus(status);
         em.persist(transfer);
+        transferLine(transfer, source, child, quantity);
+        return transfer;
+    }
+
+    private void transferLine(InternalTransfer transfer, FinishedGoodsBatch source, FinishedGoodsBatch child, String quantity) {
         var item = new InternalTransferItem();
         item.setTransferId(transfer.getId());
         item.setItemType(TransferItemType.FINISHED_GOODS);

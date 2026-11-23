@@ -61,6 +61,7 @@ export interface RecallTraceMatch {
     unresolvedDocuments: number;
     cancelledDocuments: number;
     rejectedDocuments: number;
+    reversedDocuments: number;
     traversalLimited: boolean;
   } | null;
 }

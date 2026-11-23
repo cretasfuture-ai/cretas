@@ -8,15 +8,19 @@ export function QIRecallTrace({ context }: { context: RecallBatchContext }) {
   const { t } = useTranslation('quality');
   const { trace, operationBlockedReason, traceWarning } = context;
   const transfer = trace?.transfer;
-  const hasTransferWarning = !!transfer && (transfer.linkedDocuments > 0 || transfer.possibleDocuments > 0 || transfer.traversalLimited);
+  const hasTransferCounts = !!transfer && (transfer.linkedDocuments > 0 || transfer.possibleDocuments > 0 || transfer.traversalLimited);
+  const hasTransferWarning = !!transfer && (hasTransferCounts || transfer.reversedDocuments > 0);
   return (
     <View style={shared.card} testID="qi-recall-trace">
       {trace?.reason && <Text style={shared.note}>{trace.reason}</Text>}
       {hasTransferWarning && (
         <>
-          <Text style={shared.note}>
+          {hasTransferCounts && <Text style={shared.note}>
             {t('recall.transferWarning', { linked: transfer.linkedDocuments, possible: transfer.possibleDocuments })}
-          </Text>
+          </Text>}
+          {transfer.reversedDocuments > 0 && (
+            <Text style={shared.note}>{t('recall.transferReversed', { count: transfer.reversedDocuments })}</Text>
+          )}
           <Text style={shared.cardSub}>{t('recall.transferProvenance')}</Text>
         </>
       )}
@@ -38,7 +42,9 @@ export function QIRecallTrace({ context }: { context: RecallBatchContext }) {
           {batch.basis === 'TRANSFER_CHILD' && (
             <Text style={shared.cardSub}>{t('recall.transferChild')}{batch.transferNumber ? ` · ${batch.transferNumber}` : ''}</Text>
           )}
-          {batch.basis === 'HISTORICAL_BATCH' && <Text style={shared.cardSub}>{t('recall.historicalBatch')}</Text>}
+          {batch.basis === 'HISTORICAL_BATCH' && (
+            <Text style={shared.cardSub}>{t('recall.historicalBatch')}{batch.transferNumber ? ` · ${batch.transferNumber}` : ''}</Text>
+          )}
           {batch.basis === 'CANDIDATE' ? (
             <Text style={shared.cardSub}>{batch.reason}。库存和出货待核对。</Text>
           ) : (

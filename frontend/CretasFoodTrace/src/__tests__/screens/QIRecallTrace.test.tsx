@@ -28,7 +28,7 @@ describe('QI recall read evidence', () => {
             status: 'PARTIAL', reason: null, unit: null, remainingInventory: null,
             transfer: {
               linkedDocuments: 2, possibleDocuments: 1, shippedWithoutChild: 1, receivedWithoutChild: 0,
-              unresolvedDocuments: 0, cancelledDocuments: 0, rejectedDocuments: 0, traversalLimited: false,
+              unresolvedDocuments: 0, cancelledDocuments: 0, rejectedDocuments: 0, reversedDocuments: 1, traversalLimited: false,
             },
             finishedBatches: [{
               id: 'child', batchNumber: 'TRF-FG-007', productName: null, basis: 'TRANSFER_CHILD',
@@ -43,6 +43,7 @@ describe('QI recall read evidence', () => {
     expect(screen.getByText(/records only its first source batch/)).toBeOnTheScreen();
     expect(screen.getByText('Shipped, child batch missing (1)')).toBeOnTheScreen();
     expect(screen.getByText('Transfer child batch · MOVE-007')).toBeOnTheScreen();
+    expect(screen.getByText('Reversed (1). Verify where the goods are.')).toBeOnTheScreen();
     expect(screen.getByText('剩余库存 4 kg')).toBeOnTheScreen();
     expect(screen.getByText(/CHILD-DELIVERY · Child buyer/)).toBeOnTheScreen();
     expect(screen.queryByText('server fallback')).toBeNull();

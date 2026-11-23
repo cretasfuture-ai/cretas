@@ -93,14 +93,16 @@ class FactoryRecallTraceReader {
                 .anyMatch(PlanGoodsOwnership::isProductionOutput);
         Map<String, PlanGoodsOwnership.RecallOwnership> ownerships = new LinkedHashMap<>();
         Map<String, FinishedGoodsBatch> roots = new LinkedHashMap<>();
+        Map<String, FinishedGoodsBatch> emptyCandidates = new LinkedHashMap<>();
         for (FinishedGoodsBatch fg : goods.values()) {
             var ownership = PlanGoodsOwnership.forRecall(batch, fg, incoming.getOrDefault(fg.getId(), List.of()),
                     identities, planHasProductionEvidence);
             if (ownership == null) continue;
             ownerships.put(fg.getId(), ownership);
             if (ownership.basis() != MatchBasis.CANDIDATE) roots.put(fg.getId(), fg);
+            else if (retired(fg)) emptyCandidates.put(fg.getId(), fg);
         }
-        var transfer = transfers.read(factoryId, roots);
+        var transfer = transfers.read(factoryId, roots, emptyCandidates);
         Map<String, FinishedGoodsBatch> observed = new LinkedHashMap<>(roots);
         transfer.children().forEach(child -> observed.put(child.batch().getId(), child.batch()));
         ShipmentEvidence evidence = includeShipments ? readShipments(factoryId, observed.keySet()) : null;
@@ -110,11 +112,16 @@ class FactoryRecallTraceReader {
             var fg = goods.get(entry.getKey());
             var ownership = entry.getValue();
             boolean affected = transfer.affected().contains(fg.getId());
-            ShipmentRead shipment = evidence != null && ownership.basis() != MatchBasis.CANDIDATE
-                    ? shipments(factoryId, fg, evidence) : ShipmentRead.NOT_CHECKED;
+            if (ownership.basis() == MatchBasis.CANDIDATE) {
+                if (!retired(fg) || affected) {
+                    rows.add(row(fg, ownership.basis(), ownership.reason(), ShipmentRead.NOT_CHECKED, affected, false, null));
+                }
+                continue;
+            }
+            ShipmentRead shipment = evidence == null ? ShipmentRead.NOT_CHECKED : shipments(factoryId, fg, evidence);
             boolean historical = FinishedGoodsBatch.Status.REVERSED.equals(fg.getStatus()) || retired(fg) && !affected;
             if (historical) {
-                if (!affected && (ownership.basis() == MatchBasis.CANDIDATE || !batch.getBatchNumber().equals(fg.getBatchNumber())
+                if (!affected && (!batch.getBatchNumber().equals(fg.getBatchNumber())
                         || (shipment.rows().isEmpty() && !positive(fg.getShippedQuantity())))) continue;
                 ownership = new PlanGoodsOwnership.RecallOwnership(MatchBasis.HISTORICAL_BATCH, null);
             }
@@ -123,8 +130,9 @@ class FactoryRecallTraceReader {
         for (var child : transfer.children()) {
             var fg = child.batch();
             var shipment = evidence == null ? ShipmentRead.NOT_CHECKED : shipments(factoryId, fg, evidence);
-            rows.add(row(fg, MatchBasis.TRANSFER_CHILD, null, shipment, transfer.affected().contains(fg.getId()),
-                    FinishedGoodsBatch.Status.REVERSED.equals(fg.getStatus()), child.transferNumber()));
+            boolean historical = FinishedGoodsBatch.Status.REVERSED.equals(fg.getStatus());
+            rows.add(row(fg, historical ? MatchBasis.HISTORICAL_BATCH : MatchBasis.TRANSFER_CHILD, null, shipment,
+                    transfer.affected().contains(fg.getId()), historical, child.transferNumber()));
         }
         rows.sort(Comparator.comparing(FinishedBatchTrace::batchNumber).thenComparing(FinishedBatchTrace::id));
         if (transfer.summary() != null) {

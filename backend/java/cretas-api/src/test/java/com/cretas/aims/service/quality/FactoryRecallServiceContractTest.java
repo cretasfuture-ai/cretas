@@ -711,7 +711,7 @@ class FactoryRecallServiceContractTest {
 
         var preview = service.preview(FACTORY, BATCH_ID);
         assertEquals(FactoryRecallDTO.MatchStatus.PARTIAL, preview.getTrace().status());
-        assertEquals(new FactoryRecallDTO.TransferTrace(3, 1, 1, 1, 1, 1, 1, false), preview.getTrace().transfer());
+        assertEquals(new FactoryRecallDTO.TransferTrace(3, 1, 1, 1, 1, 1, 1, 0, false), preview.getTrace().transfer());
         assertEquals(List.of(source.getId()), preview.getTrace().finishedBatches().stream()
                 .map(FactoryRecallDTO.FinishedBatchTrace::id).toList());
         assertEquals(FactoryRecallDTO.ShipmentCoverage.INCOMPLETE, preview.getTrace().finishedBatches().get(0).shipmentCoverage());
@@ -723,8 +723,116 @@ class FactoryRecallServiceContractTest {
                         transfer("REJECTED", source.getId(), null, TransferStatus.REJECTED)));
         var cancelled = service.preview(FACTORY, BATCH_ID).getTrace();
         assertEquals(FactoryRecallDTO.MatchStatus.MATCHED, cancelled.status());
-        assertEquals(new FactoryRecallDTO.TransferTrace(0, 0, 0, 0, 0, 1, 1, false), cancelled.transfer());
+        assertEquals(new FactoryRecallDTO.TransferTrace(0, 0, 0, 0, 0, 1, 1, 0, false), cancelled.transfer());
         assertEquals(FactoryRecallDTO.ShipmentCoverage.COMPLETE, cancelled.finishedBatches().get(0).shipmentCoverage());
+    }
+
+    @Test
+    void reversedTransferKeepsLiveSiblingAndHistoricalChildEvidence() {
+        batch.setProductTypeId("SKU-B");
+        source.setProductTypeId("SKU-B");
+        source.setProducedQuantity(new BigDecimal("2"));
+        source.setShippedQuantity(new BigDecimal("2"));
+        var child = finished("y1", "TRF-FG-Y1", "kg");
+        child.setProducedQuantity(new BigDecimal("8"));
+        child.setShippedQuantity(new BigDecimal("3"));
+        var y = transfer("T-REVERSED", source.getId(), child.getId(), TransferStatus.REVERSED);
+        var x = transfer("T-REVERSED", "x", "x1", TransferStatus.REVERSED);
+        x.setTransfer(y.getTransfer());
+        var document = List.of(x, y);
+        lenient().when(transfers.findIntraFactoryFinishedGoodsConsumers(any(), eq(FACTORY), any()))
+                .thenAnswer(call -> {
+                    java.util.Collection<String> ids = call.getArgument(0);
+                    java.util.Collection<TransferStatus> statuses = call.getArgument(2);
+                    return document.stream().filter(line -> ids.contains(line.getSourceBatchId())
+                            && statuses.contains(line.getTransfer().getStatus())).toList();
+                });
+        lenient().when(finishedGoodsBatchRepository.findByFactoryIdAndIdIn(FACTORY, Set.of(child.getId())))
+                .thenReturn(List.of(child));
+        var rootSale = observedItem("ROOT-SALE", "kg", "2", SalesDeliveryStatus.SHIPPED);
+        var childSale = observedItem("Y1-SALE", "kg", "3", SalesDeliveryStatus.SHIPPED);
+        childSale.setFinishedGoodsBatchId(child.getId());
+        lenient().when(salesDeliveryItemRepository.findLegacyShippedLinesForRecall(eq(FACTORY), any(), any()))
+                .thenAnswer(call -> {
+                    java.util.Collection<String> ids = call.getArgument(1);
+                    return List.of(rootSale, childSale).stream().filter(item -> ids.contains(item.getFinishedGoodsBatchId())).toList();
+                });
+
+        var preview = service.preview(FACTORY, BATCH_ID);
+        assertEquals(FactoryRecallDTO.MatchStatus.PARTIAL, preview.getTrace().status());
+        assertNull(preview.getTrace().remainingInventory());
+        assertEquals(1, preview.getTrace().transfer().reversedDocuments());
+        assertTrue(preview.getTraceWarning().contains("实物去向需核实"));
+        assertEquals(List.of(source.getId(), child.getId()), preview.getTrace().finishedBatches().stream()
+                .map(FactoryRecallDTO.FinishedBatchTrace::id).toList());
+        assertEquals(FactoryRecallDTO.ShipmentCoverage.INCOMPLETE, preview.getTrace().finishedBatches().get(0).shipmentCoverage());
+        var live = preview.getTrace().finishedBatches().get(1);
+        assertEquals(FactoryRecallDTO.MatchBasis.TRANSFER_CHILD, live.basis());
+        assertEquals(new BigDecimal("5"), live.remainingInventory());
+        assertEquals(FactoryRecallDTO.ShipmentCoverage.INCOMPLETE, live.shipmentCoverage());
+        assertEquals("Y1-SALE", live.shipments().get(0).shipmentNumber());
+
+        child.setProducedQuantity(BigDecimal.ZERO);
+        child.setShippedQuantity(BigDecimal.ZERO);
+        child.setStatus(FinishedGoodsBatch.Status.REVERSED);
+        var historical = service.preview(FACTORY, BATCH_ID).getTrace().finishedBatches().get(1);
+        assertEquals(FactoryRecallDTO.MatchBasis.HISTORICAL_BATCH, historical.basis());
+        assertEquals("T-REVERSED", historical.transferNumber());
+        assertNull(historical.remainingInventory());
+        assertEquals(FactoryRecallDTO.ShipmentCoverage.INCOMPLETE, historical.shipmentCoverage());
+        assertEquals("Y1-SALE", historical.shipments().get(0).shipmentNumber());
+
+        y.setTargetBatchId(null);
+        var missing = service.preview(FACTORY, BATCH_ID).getTrace();
+        assertEquals(FactoryRecallDTO.MatchStatus.PARTIAL, missing.status());
+        assertEquals(1, missing.transfer().unresolvedDocuments());
+        assertEquals(1, missing.finishedBatches().size());
+    }
+
+    @Test
+    void reversedTransferFindsPotentialLaterSourceWithoutShowingItsChildAsAttributed() {
+        source.setWarehouseId("WH-A");
+        source.setProducedQuantity(BigDecimal.ZERO);
+        when(transfers.findPossibleIntraFactoryFinishedGoodsConsumers(eq(FACTORY), eq(Set.of("SKU-A")), any()))
+                .thenAnswer(call -> {
+                    java.util.Collection<TransferStatus> statuses = call.getArgument(2);
+                    return statuses.contains(TransferStatus.REVERSED)
+                            ? List.of(new PossibleTransfer("first-4", "reversed-child", "MOVE-4-PLUS-6",
+                                "SKU-A", "WH-A", TransferStatus.REVERSED))
+                            : List.of();
+                });
+        var preview = service.preview(FACTORY, BATCH_ID);
+        var trace = preview.getTrace();
+        assertEquals(FactoryRecallDTO.MatchStatus.PARTIAL, trace.status());
+        assertTrue(preview.getTraceWarning().contains("实物去向需核实"));
+        assertEquals(1, trace.transfer().reversedDocuments());
+        assertEquals(0, trace.transfer().linkedDocuments());
+        assertEquals(List.of(source.getId()), trace.finishedBatches().stream().map(FactoryRecallDTO.FinishedBatchTrace::id).toList());
+        assertEquals(FactoryRecallDTO.ShipmentCoverage.INCOMPLETE, trace.finishedBatches().get(0).shipmentCoverage());
+    }
+
+    @Test
+    void emptiedCandidateInAnotherWarehouseMakesCoveragePartialWithoutClaimingOwnership() {
+        batch.setProductionPlanId("plan-a");
+        source.setProductionPlanId("plan-a");
+        source.setWarehouseId("WH-A");
+        var candidate = finished("empty-candidate", "FG-EMPTY-CANDIDATE", "kg");
+        candidate.setWarehouseId("WH-B");
+        candidate.setProducedQuantity(BigDecimal.ZERO);
+        candidate.setShippedQuantity(BigDecimal.ZERO);
+        planGoods(List.of(source, candidate), new Producer(42L, "PB-42", "plan-a", true));
+        when(transfers.findIntraFactoryFinishedGoodsConsumers(eq(Set.of(source.getId(), candidate.getId())), eq(FACTORY), any()))
+                .thenReturn(List.of(transfer("CANDIDATE-MOVE", candidate.getId(), "unattributed-child", TransferStatus.CONFIRMED)));
+
+        var trace = service.preview(FACTORY, BATCH_ID).getTrace();
+        assertEquals(FactoryRecallDTO.MatchStatus.PARTIAL, trace.status());
+        assertEquals(1, trace.transfer().possibleDocuments());
+        assertEquals(List.of(candidate.getId(), source.getId()),
+                trace.finishedBatches().stream().map(FactoryRecallDTO.FinishedBatchTrace::id).toList());
+        var row = trace.finishedBatches().get(0);
+        assertEquals(FactoryRecallDTO.MatchBasis.CANDIDATE, row.basis());
+        assertNull(row.remainingInventory());
+        assertTrue(row.shipments().isEmpty());
     }
 
     @Test
@@ -963,8 +1071,12 @@ class FactoryRecallServiceContractTest {
     }
 
     private record PossibleTransfer(String getSourceBatchId, String getTargetBatchId, String getTransferId,
-                                    String getProductTypeId, String getWarehouseId)
-            implements InternalTransferItemRepository.PossibleFinishedGoodsConsumer { }
+                                    String getProductTypeId, String getWarehouseId, TransferStatus getStatus)
+            implements InternalTransferItemRepository.PossibleFinishedGoodsConsumer {
+        private PossibleTransfer(String sourceBatch, String targetBatch, String transfer, String sku, String warehouse) {
+            this(sourceBatch, targetBatch, transfer, sku, warehouse, TransferStatus.CONFIRMED);
+        }
+    }
 
     private InternalTransferItem transfer(String number, String sourceId, String targetId, TransferStatus status) {
         var order = new InternalTransfer();
