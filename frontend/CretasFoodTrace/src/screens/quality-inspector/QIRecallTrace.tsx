@@ -1,18 +1,44 @@
 import React from 'react';
 import { Text, View } from 'react-native';
+import { useTranslation } from 'react-i18next';
 import type { RecallBatchContext } from '../../services/api/qualityRecallApiClient';
 import { shared } from './qualityClosureShared';
 
 export function QIRecallTrace({ context }: { context: RecallBatchContext }) {
+  const { t } = useTranslation('quality');
   const { trace, operationBlockedReason, traceWarning } = context;
+  const transfer = trace?.transfer;
+  const hasTransferWarning = !!transfer && (transfer.linkedDocuments > 0 || transfer.possibleDocuments > 0 || transfer.traversalLimited);
   return (
     <View style={shared.card} testID="qi-recall-trace">
       {trace?.reason && <Text style={shared.note}>{trace.reason}</Text>}
-      {traceWarning && <Text style={shared.note}>{traceWarning}</Text>}
+      {hasTransferWarning && (
+        <>
+          <Text style={shared.note}>
+            {t('recall.transferWarning', { linked: transfer.linkedDocuments, possible: transfer.possibleDocuments })}
+          </Text>
+          <Text style={shared.cardSub}>{t('recall.transferProvenance')}</Text>
+        </>
+      )}
+      {transfer && (
+        <>
+          {transfer.shippedWithoutChild > 0 && <Text style={shared.cardSub}>{t('recall.transferShipped', { count: transfer.shippedWithoutChild })}</Text>}
+          {transfer.receivedWithoutChild > 0 && <Text style={shared.cardSub}>{t('recall.transferReceived', { count: transfer.receivedWithoutChild })}</Text>}
+          {transfer.unresolvedDocuments > 0 && <Text style={shared.cardSub}>{t('recall.transferUnresolved', { count: transfer.unresolvedDocuments })}</Text>}
+          {transfer.cancelledDocuments > 0 && <Text style={shared.cardSub}>{t('recall.transferCancelled', { count: transfer.cancelledDocuments })}</Text>}
+          {transfer.rejectedDocuments > 0 && <Text style={shared.cardSub}>{t('recall.transferRejected', { count: transfer.rejectedDocuments })}</Text>}
+          {transfer.traversalLimited && <Text style={shared.cardSub}>{t('recall.transferLimited')}</Text>}
+        </>
+      )}
+      {!hasTransferWarning && traceWarning && <Text style={shared.note}>{traceWarning}</Text>}
       {!trace?.finishedBatches.length && <Text style={shared.cardSub}>剩余库存没查到 · 出货范围没查到</Text>}
       {trace?.finishedBatches.map((batch) => (
         <View key={batch.id} style={{ marginBottom: 8 }}>
           <Text style={shared.cardTitle}>{batch.batchNumber}{batch.productName ? ` · ${batch.productName}` : ''}</Text>
+          {batch.basis === 'TRANSFER_CHILD' && (
+            <Text style={shared.cardSub}>{t('recall.transferChild')}{batch.transferNumber ? ` · ${batch.transferNumber}` : ''}</Text>
+          )}
+          {batch.basis === 'HISTORICAL_BATCH' && <Text style={shared.cardSub}>{t('recall.historicalBatch')}</Text>}
           {batch.basis === 'CANDIDATE' ? (
             <Text style={shared.cardSub}>{batch.reason}。库存和出货待核对。</Text>
           ) : (
@@ -22,7 +48,7 @@ export function QIRecallTrace({ context }: { context: RecallBatchContext }) {
                 剩余库存 {batch.remainingInventory == null ? '没查到' : `${batch.remainingInventory} ${batch.unit || ''}`}
               </Text>
               {batch.shipmentCoverage === 'INCOMPLETE'
-                ? <Text style={shared.note}>{batch.shipmentReason}</Text>
+                ? <Text style={shared.note}>{batch.shipmentReason || t('recall.incompleteShipment')}</Text>
                 : batch.shipments.length === 0 && <Text style={shared.cardSub}>没查到本成品批的出货记录</Text>}
               {batch.shipments.map((shipment, index) => (
                 <Text key={`${shipment.shipmentId}-${index}`} style={shared.cardSub}>

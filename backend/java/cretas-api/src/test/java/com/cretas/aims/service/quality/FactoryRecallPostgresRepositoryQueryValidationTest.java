@@ -4,7 +4,12 @@ import com.cretas.aims.controller.FactoryRecallController;
 import com.cretas.aims.entity.ProductionBatch;
 import com.cretas.aims.entity.enums.ProductionBatchStatus;
 import com.cretas.aims.entity.enums.SalesDeliveryStatus;
+import com.cretas.aims.entity.enums.TransferItemType;
+import com.cretas.aims.entity.enums.TransferStatus;
+import com.cretas.aims.entity.enums.TransferType;
 import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
+import com.cretas.aims.entity.inventory.InternalTransfer;
+import com.cretas.aims.entity.inventory.InternalTransferItem;
 import com.cretas.aims.entity.inventory.SalesDeliveryItem;
 import com.cretas.aims.entity.inventory.SalesDeliveryRecord;
 import com.cretas.aims.entity.lineage.BatchLineageEdge;
@@ -15,8 +20,10 @@ import com.cretas.aims.service.LinkArrayService;
 import com.cretas.aims.service.TraceabilityService;
 import com.cretas.aims.service.inventory.ReturnOrderService;
 import com.cretas.aims.service.unit.UnitContractService;
+import com.cretas.aims.service.unit.impl.UnitContractServiceImpl;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -44,6 +51,8 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -68,7 +77,8 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
     @EnableAutoConfiguration(exclude = {SecurityAutoConfiguration.class, UserDetailsServiceAutoConfiguration.class})
     @EntityScan("com.cretas.aims.entity")
     @EnableJpaRepositories("com.cretas.aims.repository")
-    @Import({FactoryRecallController.class, FactoryRecallService.class, FactoryRecallTraceReader.class})
+    @Import({FactoryRecallController.class, FactoryRecallService.class, FactoryRecallTraceReader.class,
+            FactoryRecallTransferReader.class})
     static class Runtime { }
 
     @MockBean private LinkArrayService links;
@@ -100,16 +110,22 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         registry.add("spring.jpa.properties.hibernate.default_schema", () -> SCHEMA);
     }
 
-    @Test
-    @Transactional
-    void previewUsesPostgresRelationsKeepsDistinctNativeUnitsAndExcludesForeignRows() throws Exception {
+    @BeforeEach
+    void prepareFixture() {
         assertThat(jdbc.queryForObject("SELECT version()", String.class)).startsWith("PostgreSQL");
         assertThat(jdbc.queryForObject("SELECT current_schema()", String.class)).isEqualTo(SCHEMA);
+        when(units.storageUnit(anyString(), anyString())).thenAnswer(
+                invocation -> UnitContractServiceImpl.crossLanguageCode(invocation.getArgument(1)));
         // Keep the fixture focused on recall relations inside this test's disposable schema.
         jdbc.execute("DO $$ DECLARE r record; BEGIN "
                 + "FOR r IN SELECT conrelid::regclass AS t, conname FROM pg_constraint "
                 + "WHERE contype = 'f' AND connamespace = '" + SCHEMA + "'::regnamespace LOOP "
                 + "EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', r.t, r.conname); END LOOP; END $$");
+    }
+
+    @Test
+    @Transactional
+    void previewUsesPostgresRelationsKeepsDistinctNativeUnitsAndExcludesForeignRows() throws Exception {
         ProductionBatch batch = production("PB-42");
         ProductionBatch unrelated = production("PB-43");
         ProductionBatch single = production("PB-SINGLE");
@@ -183,6 +199,116 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                         .param("batchId", historical.getId().toString()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.trace.finishedBatches[0].basis").value("CANDIDATE"));
+    }
+
+    @Test
+    @Transactional
+    void previewFollowsSameFactoryTransferChildrenWithoutAttributingWholeMultiSourceTransfer() throws Exception {
+        var batch = production("PB-TRANSFER");
+        var multi = production("PB-MULTI");
+        var full = production("PB-FULL");
+        var source = stock("fg-source", batch.getBatchNumber(), FACTORY, "WH-SRC", "2", "2");
+        var child = stock("fg-child", "TRF-FG-CHILD", FACTORY, "WH-MID", "3", "3");
+        var last = stock("fg-last", "TRF-FG-LAST", FACTORY, "WH-END", "5", "1");
+        stock("fg-multi", multi.getBatchNumber(), FACTORY, "WH-SRC", "0", "0");
+        var fullSource = stock("fg-full", full.getBatchNumber(), FACTORY, "WH-FULL", "0", "0");
+        var fullChild = stock("fg-full-child", "TRF-FG-FULL", FACTORY, "WH-DEST", "10", "0");
+        var foreign = stock("fg-foreign", "TRF-FG-FOREIGN", OTHER, "WH-END", "9", "0");
+        transfer("MOVE-8", "WH-SRC", source, child, FACTORY, "8", TransferStatus.CONFIRMED);
+        transfer("MOVE-5", "WH-MID", child, last, FACTORY, "5", TransferStatus.CONFIRMED);
+        transfer("MOVE-ALL", "WH-FULL", fullSource, fullChild, FACTORY, "10", TransferStatus.CONFIRMED);
+        transfer("X-FACTORY", "WH-SRC", source, foreign, OTHER, "8", TransferStatus.CONFIRMED);
+        transfer("SHIPPED", "WH-SRC", source, null, FACTORY, "1", TransferStatus.SHIPPED);
+        transfer("RECEIVED", "WH-SRC", source, null, FACTORY, "1", TransferStatus.RECEIVED);
+        transfer("CANCELLED", "WH-SRC", source, null, FACTORY, "1", TransferStatus.CANCELLED);
+        transfer("REJECTED", "WH-SRC", source, null, FACTORY, "1", TransferStatus.REJECTED);
+        delivery("ROOT-SALE", FACTORY, source.getId(), "kg", "2", SalesDeliveryStatus.SHIPPED);
+        var split = delivery("CHILD-SALE", FACTORY, child.getId(), "千克", "30", SalesDeliveryStatus.SHIPPED);
+        allocation(split, child.getId(), "3", "kg");
+        delivery("LAST-SALE", FACTORY, last.getId(), "千克", "1", SalesDeliveryStatus.RETURNED);
+        delivery("FOREIGN-SALE", OTHER, child.getId(), "kg", "88", SalesDeliveryStatus.SHIPPED);
+        em.flush();
+        em.clear();
+
+        var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
+                        .param("batchId", batch.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.status").value("PARTIAL"))
+                .andExpect(jsonPath("$.data.trace.remainingInventory").doesNotExist())
+                .andExpect(jsonPath("$.data.traceWarning").value("发现 4 单已记录的同厂成品调拨、0 单可能关联的调拨，召回追溯范围不全"))
+                .andExpect(jsonPath("$.data.trace.transfer.shippedWithoutChild").value(1))
+                .andExpect(jsonPath("$.data.trace.transfer.receivedWithoutChild").value(1))
+                .andExpect(jsonPath("$.data.trace.transfer.cancelledDocuments").value(1))
+                .andExpect(jsonPath("$.data.trace.transfer.rejectedDocuments").value(1))
+                .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(3))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].remainingInventory").value(0))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].shipments[0].quantity").value(2))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].shipmentCoverage").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].basis").value("TRANSFER_CHILD"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].transferNumber").value("MOVE-8"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipments.length()").value(1))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipments[0].shipmentNumber").value("CHILD-SALE"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipments[0].quantity").value(3))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[2].remainingInventory").value(4))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[2].shipments[0].shipmentNumber").value("LAST-SALE"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[2].shipmentCoverage").value("COMPLETE"));
+
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
+                        .param("batchId", multi.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.status").value("PARTIAL"))
+                .andExpect(jsonPath("$.data.trace.transfer.linkedDocuments").value(0))
+                .andExpect(jsonPath("$.data.trace.transfer.possibleDocuments").value(3))
+                .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(1))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].id").value("fg-multi"))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].shipmentCoverage").value("INCOMPLETE"));
+
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
+                        .param("batchId", full.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.status").value("PARTIAL"))
+                .andExpect(jsonPath("$.data.trace.transfer.linkedDocuments").value(1))
+                .andExpect(jsonPath("$.data.trace.transfer.possibleDocuments").value(0))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].remainingInventory").value(0))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].remainingInventory").value(10))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipmentCoverage").value("COMPLETE"));
+    }
+
+    private FinishedGoodsBatch stock(String id, String number, String factory, String warehouse,
+                                     String produced, String shipped) {
+        var fg = finished(id, number, factory, "kg");
+        fg.setWarehouseId(warehouse);
+        fg.setProducedQuantity(new BigDecimal(produced));
+        fg.setShippedQuantity(new BigDecimal(shipped));
+        if (fg.getProducedQuantity().compareTo(fg.getShippedQuantity()) == 0) {
+            fg.setStatus(FinishedGoodsBatch.Status.DEPLETED);
+        }
+        return fg;
+    }
+
+    private void transfer(String number, String warehouse, FinishedGoodsBatch source, FinishedGoodsBatch child,
+                          String targetFactory, String quantity, TransferStatus status) {
+        var transfer = new InternalTransfer();
+        transfer.setId(number);
+        transfer.setTransferNumber(number);
+        transfer.setSourceFactoryId(FACTORY);
+        transfer.setTargetFactoryId(targetFactory);
+        transfer.setSourceWarehouseId(warehouse);
+        if (child != null) transfer.setTargetWarehouseId(child.getWarehouseId());
+        transfer.setTransferDate(LocalDate.of(2026, 11, 23));
+        transfer.setTransferType(FACTORY.equals(targetFactory) ? TransferType.WAREHOUSE_TO_WAREHOUSE : TransferType.BRANCH_TO_BRANCH);
+        transfer.setStatus(status);
+        em.persist(transfer);
+        var item = new InternalTransferItem();
+        item.setTransferId(transfer.getId());
+        item.setItemType(TransferItemType.FINISHED_GOODS);
+        item.setSourceBatchId(source.getId());
+        if (child != null) item.setTargetBatchId(child.getId());
+        item.setProductTypeId(source.getProductTypeId());
+        item.setQuantity(new BigDecimal(quantity));
+        item.setUnit("kg");
+        em.persist(item);
     }
 
     private ProductionBatch production(String number) {

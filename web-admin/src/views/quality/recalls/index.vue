@@ -48,6 +48,26 @@ const selectedRecallId = ref('');
 const detail = ref<FactoryRecallDetail | null>(null);
 const recallClosed = computed(() => detail.value?.status === 'COMPLETED' || detail.value?.status === 'CLOSED');
 const { t } = useI18n();
+const traceTransfer = computed(() => preview.value?.trace?.transfer);
+const transferWarning = computed(() => {
+  const transfer = traceTransfer.value;
+  if (!transfer || !(transfer.linkedDocuments || transfer.possibleDocuments || transfer.traversalLimited)) return null;
+  return t('quality.recall.transferWarning', { linked: transfer.linkedDocuments, possible: transfer.possibleDocuments });
+});
+const transferNotes = computed(() => {
+  const transfer = traceTransfer.value;
+  if (!transfer) return [];
+  const counts = [
+    { key: 'quality.recall.transferShipped', count: transfer.shippedWithoutChild },
+    { key: 'quality.recall.transferReceived', count: transfer.receivedWithoutChild },
+    { key: 'quality.recall.transferUnresolved', count: transfer.unresolvedDocuments },
+    { key: 'quality.recall.transferCancelled', count: transfer.cancelledDocuments },
+    { key: 'quality.recall.transferRejected', count: transfer.rejectedDocuments },
+  ];
+  const notes = counts.filter(({ count }) => count > 0).map(({ key, count }) => t(key, { count }));
+  if (transfer.traversalLimited) notes.push(t('quality.recall.transferLimited'));
+  return notes;
+});
 const followUp = ref<RecallFollowUp | null>(null);
 const followUpLoading = ref(false);
 const followUpError = ref('');
@@ -636,10 +656,18 @@ onActivated(() => {
       <div v-if="preview" class="recall-workspace">
         <el-card shadow="never" data-testid="recall-trace">
           <template #header><span class="section-title">{{ t('quality.recall.traceTitle') }}</span></template>
-          <el-alert v-if="preview.traceWarning" data-testid="recall-trace-warning" type="warning" :closable="false" :title="preview.traceWarning" />
+          <el-alert v-if="transferWarning" data-testid="recall-transfer-warning" type="warning" :closable="false"
+            :title="transferWarning" :description="t('quality.recall.transferProvenance')" />
+          <el-alert v-else-if="preview.traceWarning" data-testid="recall-trace-warning"
+            type="warning" :closable="false" :title="preview.traceWarning" />
+          <ul v-if="transferNotes.length" class="trace-candidate">
+            <li v-for="note in transferNotes" :key="note">{{ note }}</li>
+          </ul>
           <p v-if="!preview.trace?.finishedBatches.length">{{ t('quality.recall.noTrace') }}</p>
           <div v-for="batch in preview.trace?.finishedBatches" :key="batch.id" class="trace-row">
             <strong>{{ batch.batchNumber }}{{ batch.productName ? ` · ${batch.productName}` : '' }}</strong>
+            <div v-if="batch.basis === 'TRANSFER_CHILD'">{{ t('quality.recall.transferChild') }}{{ batch.transferNumber ? ` · ${batch.transferNumber}` : '' }}</div>
+            <div v-if="batch.basis === 'HISTORICAL_BATCH'">{{ t('quality.recall.historicalBatch') }}</div>
             <div v-if="batch.basis === 'CANDIDATE'" class="trace-candidate">{{ batch.reason }} · {{ t('quality.recall.pendingEvidence') }}</div>
             <template v-else>
               <div>
@@ -648,7 +676,7 @@ onActivated(() => {
                   ? t('quality.recall.unknown') : `${batch.remainingInventory} ${batch.unit || ''}` }) }}
               </div>
               <div>
-                <div v-if="batch.shipmentCoverage === 'INCOMPLETE'" class="trace-candidate">{{ batch.shipmentReason }}</div>
+                <div v-if="batch.shipmentCoverage === 'INCOMPLETE'" class="trace-candidate">{{ batch.shipmentReason || t('quality.recall.incompleteShipment') }}</div>
                 <div v-else-if="!batch.shipments.length">{{ t('quality.recall.noShipments') }}</div>
                 <div v-for="(shipment, index) in batch.shipments" :key="`${shipment.shipmentId}-${index}`">
                   {{ shipment.shipmentNumber }}{{ shipment.customerName ? ` · ${shipment.customerName}` : '' }}

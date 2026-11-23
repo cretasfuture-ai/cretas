@@ -44,7 +44,8 @@ export interface RecallTraceMatch {
     id: string;
     batchNumber: string;
     productName: string | null;
-    basis: 'LINEAGE' | 'BATCH_NUMBER' | 'UNIQUE_PLAN' | 'SHARED_LINEAGE' | 'CANDIDATE';
+    basis: 'LINEAGE' | 'BATCH_NUMBER' | 'UNIQUE_PLAN' | 'SHARED_LINEAGE' | 'CANDIDATE' | 'TRANSFER_CHILD' | 'HISTORICAL_BATCH';
+    transferNumber?: string | null;
     reason: string | null;
     remainingInventory: number | null;
     unit: string | null;
@@ -59,6 +60,16 @@ export interface RecallTraceMatch {
       status?: string;
     }>;
   }>;
+  transfer?: {
+    linkedDocuments: number;
+    possibleDocuments: number;
+    shippedWithoutChild: number;
+    receivedWithoutChild: number;
+    unresolvedDocuments: number;
+    cancelledDocuments: number;
+    rejectedDocuments: number;
+    traversalLimited: boolean;
+  } | null;
 }
 
 export interface RecallBatchContext {

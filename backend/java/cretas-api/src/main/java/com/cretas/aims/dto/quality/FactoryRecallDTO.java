@@ -105,18 +105,39 @@ public final class FactoryRecallDTO {
 
     public enum MatchStatus { MATCHED, PARTIAL, AMBIGUOUS, UNMATCHED }
 
-    public enum MatchBasis { LINEAGE, BATCH_NUMBER, UNIQUE_PLAN, SHARED_LINEAGE, CANDIDATE }
+    public enum MatchBasis { LINEAGE, BATCH_NUMBER, UNIQUE_PLAN, SHARED_LINEAGE, CANDIDATE, TRANSFER_CHILD, HISTORICAL_BATCH }
 
     public enum ShipmentCoverage { COMPLETE, INCOMPLETE, NOT_CHECKED }
 
     /** Read evidence. The original inventory and shipment fields retain the workflow's strict scope. */
     public record TraceMatch(MatchStatus status, String reason, List<FinishedBatchTrace> finishedBatches,
-                             BigDecimal remainingInventory, String unit) { }
+                             BigDecimal remainingInventory, String unit, TransferTrace transfer) {
+        public TraceMatch(MatchStatus status, String reason, List<FinishedBatchTrace> finishedBatches,
+                          BigDecimal remainingInventory, String unit) {
+            this(status, reason, finishedBatches, remainingInventory, unit, null);
+        }
+    }
+
+    public record TransferTrace(int linkedDocuments, int possibleDocuments, int shippedWithoutChild,
+                                int receivedWithoutChild, int unresolvedDocuments, int cancelledDocuments,
+                                int rejectedDocuments, boolean traversalLimited) {
+        public boolean affectsCoverage() {
+            return linkedDocuments > 0 || possibleDocuments > 0 || traversalLimited;
+        }
+    }
 
     public record FinishedBatchTrace(String id, String batchNumber, String productName, MatchBasis basis,
                                      String reason, BigDecimal remainingInventory, String unit,
                                      List<TraceShipment> shipments, ShipmentCoverage shipmentCoverage,
-                                     String shipmentReason) { }
+                                     String shipmentReason, String transferNumber) {
+        public FinishedBatchTrace(String id, String batchNumber, String productName, MatchBasis basis,
+                                  String reason, BigDecimal remainingInventory, String unit,
+                                  List<TraceShipment> shipments, ShipmentCoverage shipmentCoverage,
+                                  String shipmentReason) {
+            this(id, batchNumber, productName, basis, reason, remainingInventory, unit, shipments,
+                    shipmentCoverage, shipmentReason, null);
+        }
+    }
 
     public record TraceShipment(String shipmentId, String shipmentNumber, String customerName,
                                 BigDecimal quantity, String unit, String status) { }

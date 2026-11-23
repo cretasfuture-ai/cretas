@@ -25,6 +25,7 @@ import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,6 +50,7 @@ class FactoryRecallTraceReader {
     private final SalesDeliveryItemBatchAllocationRepository allocations;
     private final SalesDeliveryItemRepository deliveryItems;
     private final UnitContractService units;
+    private final FactoryRecallTransferReader transfers;
 
     /**
      * Direct lineage wins. Without a direct producer, an exact number must agree with the
@@ -76,10 +78,8 @@ class FactoryRecallTraceReader {
             finishedBatches.findByFactoryIdAndProductionPlanIdAndDeletedAtIsNull(factoryId, planId)
                     .forEach(fg -> goods.put(fg.getId(), fg));
         }
-        // Returned stock is a separate lot. Reversed or never-produced rows do not establish output.
-        goods.values().removeIf(fg -> !factoryId.equals(fg.getFactoryId()) || fg.getReturnOrderItemId() != null
-                || FinishedGoodsBatch.Status.REVERSED.equals(fg.getStatus())
-                || (fg.getProducedQuantity() != null && fg.getProducedQuantity().signum() <= 0));
+        // Returned stock is a separate lot. A known retired batch still resolves its lineage edge.
+        goods.values().removeIf(fg -> !factoryId.equals(fg.getFactoryId()) || fg.getReturnOrderItemId() != null);
         boolean unavailableTarget = !goods.keySet().containsAll(linkedIds);
         Map<String, List<BatchLineageEdge>> incoming = goods.isEmpty() ? Map.of() :
                 lineage.findByFactoryIdAndTargetIdIn(factoryId, goods.keySet()).stream()
@@ -88,17 +88,63 @@ class FactoryRecallTraceReader {
         List<RecallProducer> identities = goods.isEmpty() ? List.of() : productionBatches.findRecallProducerIdentities(
                 factoryId, planId, goods.values().stream().map(FinishedGoodsBatch::getBatchNumber).distinct().toList());
         boolean planHasProductionEvidence = hasText(planId) && goods.values().stream()
-                .filter(fg -> planId.equals(fg.getProductionPlanId()))
+                .filter(fg -> planId.equals(fg.getProductionPlanId()) && !retired(fg))
                 .flatMap(fg -> incoming.getOrDefault(fg.getId(), List.of()).stream())
                 .anyMatch(PlanGoodsOwnership::isProductionOutput);
-        List<FinishedBatchTrace> rows = new ArrayList<>();
+        Map<String, PlanGoodsOwnership.RecallOwnership> ownerships = new LinkedHashMap<>();
+        Map<String, FinishedGoodsBatch> roots = new LinkedHashMap<>();
         for (FinishedGoodsBatch fg : goods.values()) {
             var ownership = PlanGoodsOwnership.forRecall(batch, fg, incoming.getOrDefault(fg.getId(), List.of()),
                     identities, planHasProductionEvidence);
-            if (ownership != null) rows.add(row(factoryId, fg, ownership, includeShipments));
+            if (ownership == null) continue;
+            ownerships.put(fg.getId(), ownership);
+            if (ownership.basis() != MatchBasis.CANDIDATE) roots.put(fg.getId(), fg);
+        }
+        var transfer = transfers.read(factoryId, roots);
+        Map<String, FinishedGoodsBatch> observed = new LinkedHashMap<>(roots);
+        transfer.children().forEach(child -> observed.put(child.batch().getId(), child.batch()));
+        ShipmentEvidence evidence = includeShipments ? readShipments(factoryId, observed.keySet()) : null;
+        List<FinishedBatchTrace> rows = new ArrayList<>();
+        for (var entry : ownerships.entrySet()) {
+            if (!roots.containsKey(entry.getKey()) && observed.containsKey(entry.getKey())) continue;
+            var fg = goods.get(entry.getKey());
+            var ownership = entry.getValue();
+            boolean affected = transfer.affected().contains(fg.getId());
+            ShipmentRead shipment = evidence != null && ownership.basis() != MatchBasis.CANDIDATE
+                    ? shipments(factoryId, fg, evidence) : ShipmentRead.NOT_CHECKED;
+            boolean historical = FinishedGoodsBatch.Status.REVERSED.equals(fg.getStatus()) || retired(fg) && !affected;
+            if (historical) {
+                if (!affected && (ownership.basis() == MatchBasis.CANDIDATE || !batch.getBatchNumber().equals(fg.getBatchNumber())
+                        || (shipment.rows().isEmpty() && !positive(fg.getShippedQuantity())))) continue;
+                ownership = new PlanGoodsOwnership.RecallOwnership(MatchBasis.HISTORICAL_BATCH, null);
+            }
+            rows.add(row(fg, ownership.basis(), ownership.reason(), shipment, affected, historical, null));
+        }
+        for (var child : transfer.children()) {
+            var fg = child.batch();
+            var shipment = evidence == null ? ShipmentRead.NOT_CHECKED : shipments(factoryId, fg, evidence);
+            rows.add(row(fg, MatchBasis.TRANSFER_CHILD, null, shipment, transfer.affected().contains(fg.getId()),
+                    FinishedGoodsBatch.Status.REVERSED.equals(fg.getStatus()), child.transferNumber()));
         }
         rows.sort(Comparator.comparing(FinishedBatchTrace::batchNumber).thenComparing(FinishedBatchTrace::id));
+        if (transfer.summary() != null) {
+            if (transfer.summary().affectsCoverage()) {
+                return new TraceMatch(MatchStatus.PARTIAL, null, rows, null, null, transfer.summary());
+            }
+            TraceMatch match = summarize(factoryId, rows, unavailableTarget);
+            return new TraceMatch(match.status(), match.reason(), rows, match.remainingInventory(), match.unit(),
+                    transfer.summary());
+        }
         return summarize(factoryId, rows, unavailableTarget);
+    }
+
+    private boolean retired(FinishedGoodsBatch fg) {
+        return FinishedGoodsBatch.Status.REVERSED.equals(fg.getStatus())
+                || (fg.getProducedQuantity() != null && fg.getProducedQuantity().signum() <= 0);
+    }
+
+    private boolean positive(BigDecimal value) {
+        return value != null && value.signum() > 0;
     }
 
     private boolean usableFinishedEdge(String factoryId, BatchLineageEdge edge) {
@@ -106,15 +152,16 @@ class FactoryRecallTraceReader {
                 && NODE_FINISHED_BATCH.equals(edge.getTargetType());
     }
 
-    private FinishedBatchTrace row(String factoryId, FinishedGoodsBatch fg, PlanGoodsOwnership.RecallOwnership ownership,
-                                   boolean includeShipments) {
-        boolean attributed = ownership.basis() != MatchBasis.CANDIDATE;
-        BigDecimal remaining = !attributed || fg.getProducedQuantity() == null || fg.getShippedQuantity() == null ? null
+    private FinishedBatchTrace row(FinishedGoodsBatch fg, MatchBasis basis, String reason, ShipmentRead shipment,
+                                   boolean transferred, boolean historical, String transferNumber) {
+        BigDecimal remaining = historical || basis == MatchBasis.CANDIDATE
+                || fg.getProducedQuantity() == null || fg.getShippedQuantity() == null ? null
                 : fg.getProducedQuantity().subtract(fg.getShippedQuantity());
-        ShipmentRead shipment = includeShipments && attributed ? shipments(factoryId, fg)
-                : new ShipmentRead(List.of(), ShipmentCoverage.NOT_CHECKED, null);
-        return new FinishedBatchTrace(fg.getId(), fg.getBatchNumber(), fg.getProductName(), ownership.basis(),
-                ownership.reason(), remaining, fg.getUnit(), shipment.rows(), shipment.coverage(), shipment.reason());
+        if (transferred && shipment.coverage() == ShipmentCoverage.COMPLETE) {
+            shipment = new ShipmentRead(shipment.rows(), ShipmentCoverage.INCOMPLETE, null);
+        }
+        return new FinishedBatchTrace(fg.getId(), fg.getBatchNumber(), fg.getProductName(), basis,
+                reason, remaining, fg.getUnit(), shipment.rows(), shipment.coverage(), shipment.reason(), transferNumber);
     }
 
     private TraceMatch summarize(String factoryId, List<FinishedBatchTrace> rows, boolean unavailableTarget) {
@@ -143,23 +190,35 @@ class FactoryRecallTraceReader {
                 canTotal ? units.storageUnit(factoryId, displayUnit) : null);
     }
 
-    private ShipmentRead shipments(String factoryId, FinishedGoodsBatch fg) {
+    private ShipmentEvidence readShipments(String factoryId, Collection<String> batchIds) {
+        if (batchIds.isEmpty()) return new ShipmentEvidence(Map.of(), Map.of(), Map.of());
+        var grouped = allocations.findByFactoryIdAndFinishedGoodsBatchIdIn(factoryId, batchIds).stream()
+                .collect(Collectors.groupingBy(SalesDeliveryItemBatchAllocation::getFinishedGoodsBatchId));
+        var itemIds = grouped.values().stream().flatMap(List::stream)
+                .map(allocation -> itemId(allocation.getDeliveryItemId())).filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        var lines = itemIds.isEmpty() ? Map.<Long, SalesDeliveryItem>of() :
+                deliveryItems.findRecallAllocationLines(factoryId, itemIds).stream()
+                        .collect(Collectors.toMap(SalesDeliveryItem::getId, item -> item));
+        var legacy = deliveryItems.findLegacyShippedLinesForRecall(factoryId, batchIds, HISTORICALLY_SHIPPED)
+                .stream().collect(Collectors.groupingBy(SalesDeliveryItem::getFinishedGoodsBatchId));
+        return new ShipmentEvidence(grouped, lines, legacy);
+    }
+
+    private ShipmentRead shipments(String factoryId, FinishedGoodsBatch fg, ShipmentEvidence evidence) {
         List<TraceShipment> result = new ArrayList<>();
         boolean missingEvidence = false;
-        for (SalesDeliveryItemBatchAllocation allocation :
-                allocations.findByFactoryIdAndFinishedGoodsBatchId(factoryId, fg.getId())) {
+        for (SalesDeliveryItemBatchAllocation allocation : evidence.allocations().getOrDefault(fg.getId(), List.of())) {
             Long itemId = itemId(allocation.getDeliveryItemId());
-            SalesDeliveryItem item = itemId == null ? null
-                    : deliveryItems.findByIdAndDeliveryRecordFactoryId(itemId, factoryId).orElse(null);
-            if (item == null || !factoryId.equals(allocation.getFactoryId())
-                    || !fg.getId().equals(allocation.getFinishedGoodsBatchId())) {
+            SalesDeliveryItem item = itemId == null ? null : evidence.lines().get(itemId);
+            if (item == null || !factoryId.equals(allocation.getFactoryId())) {
                 missingEvidence = true;
             } else {
                 missingEvidence |= !addShipment(result, factoryId, fg, item, allocation.getAllocatedQty(),
                         hasText(allocation.getUnit()) ? allocation.getUnit() : item.getUnit());
             }
         }
-        for (SalesDeliveryItem item : deliveryItems.findLegacyShippedLinesForRecall(factoryId, fg.getId(), HISTORICALLY_SHIPPED)) {
+        for (SalesDeliveryItem item : evidence.legacy().getOrDefault(fg.getId(), List.of())) {
             missingEvidence |= !addShipment(result, factoryId, fg, item, item.getDeliveredQuantity(), item.getUnit());
         }
         List<TraceShipment> rows = result.stream().sorted(Comparator.comparing(TraceShipment::shipmentNumber)
@@ -208,5 +267,10 @@ class FactoryRecallTraceReader {
         return hasText(canonicalLeft) && Objects.equals(canonicalLeft, canonicalRight);
     }
 
-    private record ShipmentRead(List<TraceShipment> rows, ShipmentCoverage coverage, String reason) { }
+    private record ShipmentEvidence(Map<String, List<SalesDeliveryItemBatchAllocation>> allocations,
+                                    Map<Long, SalesDeliveryItem> lines, Map<String, List<SalesDeliveryItem>> legacy) { }
+
+    private record ShipmentRead(List<TraceShipment> rows, ShipmentCoverage coverage, String reason) {
+        private static final ShipmentRead NOT_CHECKED = new ShipmentRead(List.of(), ShipmentCoverage.NOT_CHECKED, null);
+    }
 }

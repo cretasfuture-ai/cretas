@@ -136,6 +136,45 @@ async function openPage() {
 }
 
 describe('quality recalls page', () => {
+  it('shows warehouse transfer scope, lot stock and shipments with distinct transfer statuses', async () => {
+    vi.mocked(listFactoryRecalls).mockResolvedValue([]);
+    vi.mocked(previewFactoryRecall).mockResolvedValue({
+      ...preview,
+      traceWarning: 'server fallback',
+      trace: {
+        ...matchedTrace, status: 'PARTIAL', remainingInventory: null, unit: null,
+        transfer: {
+          linkedDocuments: 3, possibleDocuments: 2, shippedWithoutChild: 1,
+          receivedWithoutChild: 1, unresolvedDocuments: 0, cancelledDocuments: 1,
+          rejectedDocuments: 1, traversalLimited: false,
+        },
+        finishedBatches: [
+          matchedTrace.finishedBatches[0]!,
+          {
+            id: 'fg-transfer', batchNumber: 'TRF-FG-007', productName: null, basis: 'TRANSFER_CHILD',
+            transferNumber: 'MOVE-007', reason: null, remainingInventory: 4, unit: 'kg',
+            shipments: [{ shipmentId: 'child', shipmentNumber: 'CHILD-DELIVERY', customerName: 'Child buyer', quantity: 3, unit: 'kg' }],
+          },
+        ],
+      },
+    });
+
+    const wrapper = await openPage();
+    const trace = wrapper.get('[data-testid="recall-trace"]');
+    const warning = trace.get('[data-testid="recall-transfer-warning"]');
+    expect(warning.attributes('title')).toContain('已记录 3 单同厂成品调拨，另有 2 单可能关联');
+    expect(warning.attributes('description')).toContain('只记录首个来源批次');
+    expect(trace.text()).toContain('已发运，未找到子批');
+    expect(trace.text()).toContain('已收货，未找到子批');
+    expect(trace.text()).toContain('已取消');
+    expect(trace.text()).toContain('已拒绝');
+    expect(trace.text()).toContain('调拨子批 · MOVE-007');
+    expect(trace.text()).toContain('4 kg');
+    expect(trace.text()).toContain('CHILD-DELIVERY · Child buyer');
+    expect(trace.find('[data-testid="recall-trace-warning"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
   it('shows unknown stock and shipment evidence even when the compatibility fields say zero', async () => {
     vi.mocked(listFactoryRecalls).mockResolvedValue([]);
     vi.mocked(previewFactoryRecall).mockResolvedValue({
