@@ -29,7 +29,7 @@ _MEASUREMENT_FAMILIES = (
 _JUDGMENT = re.compile(
     r"(?:(?:处于|保持在|均在|在|未超出|超出)(?:合理|正常|标准|可接受)范围(?:内|外)?|没有问题|"
     r"未见明显异常波动|未见明显异常|不?符合(?:工艺)?标准|"
-    r"(?:偏离|超出)(?:工艺)?(?:正常|合理|标准)(?:区间|范围)|"
+    r"(?:偏离|超出)(?:工艺(?:正常|合理|标准)?|正常|合理|标准)(?:区间|范围)|"
     r"(?:均|都)?(?:无异常|正常|异常值|异常|未达标|达标|未超标|超标|不?合格)(?!率|品|件数|批次|人数|记录)|"
     r"\b(?:within|outside|in) (?:the )?(?:(?:normal|acceptable|specified|expected) )?(?:range|limits?)\b|"
     r"\b(?:no (?:significant )?(?:anomal(?:y|ies)|abnormalities)|abnormal|normal|anomalous|"
@@ -63,6 +63,9 @@ _ADVICE = re.compile(r"建议|实施时长|试点|\b(?:recommend\w*|action plan|
 _ADVICE_SECTION = re.compile(r"建议|行动|改进|\b(?:advice|actions?|improvements?|recommendations?|raccomandazioni|azioni|miglioramenti)\b", re.I)
 _BOLD_HEADING = re.compile(r"\s*\*\*([^*\n]+)\*\*\s*[:：]?\s*")
 _ADVICE_START = re.compile(r"^[\s*#>\-•\d.、]*?(?:建议|请|应|consider\b|si consiglia\b)", re.I)
+_CONDITION_START = re.compile(
+    r"^[\s*>\-•\d.、]*(?:建议\s*)?(?:如果|假如|若|当|\b(?:if|when|se|qualora)\b)", re.I,
+)
 _SENTENCES = re.compile(r"[^\n。！？!?；;]+?(?:[。！？!?；;]|\.(?=\s|$)|(?=\n|$))|[\n。！？!?；;]")
 _CLAUSES = re.compile(r"[，；;]|,(?!\d)|(?<!\d),")
 _NUMBER = r"\d+(?:,\d{3})*(?:\.\d+)?"
@@ -87,22 +90,43 @@ _USER_RANGE = re.compile(
 )
 _THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
 _PROPOSED_UNIT = r"(?:℃|°[CF]|摄氏度|%|％|度|分钟|minutes?|minuti)"
+_BOUND_WITH_UNIT = re.compile(rf"(?P<value>{_THRESHOLD_NUMBER})\s*(?P<unit>{_PROPOSED_UNIT})", re.I)
 _PROPOSED_BOUND = re.compile(
     rf"(?:(?:[<>]=?|[≤≥]|高于|低于|大于|小于|超过|below|above|less than|greater than|exceeds?|oltre|sotto|sopra|"
     rf"(?:inferiore|superiore) a|maggiore di)\s*{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT}|"
     rf"{_THRESHOLD_NUMBER}\s*(?:{_PROPOSED_UNIT}\s*)?(?:[-–—~～至到]|\b(?:to|and|e)\b)\s*"
-    rf"{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT}|{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT}\s*(?:以上|以下))", re.I,
+    rf"{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT}|{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT}\s*(?:以上|以下|以内|左右)|"
+    rf"(?:控制在|保持在|应在|应保持在|must be|should be|deve essere)\s*{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT})", re.I,
 )
 _AUTHORED_BOUND = re.compile(
-    r"建议|筛查|筛选|控制在|保持在|应在|应保持|阈值|限值|标准|(?:常规|合理|正常|理想)(?:温度|区间|范围)|"
-    r"\b(?:should|must|threshold|standard|normal range|keep|screen|filter|soglia|standard|"
-    r"deve|mantenere|consiglia|filtrare|intervallo normale)\b", re.I,
+    r"建议|应当|应该|控制在|应在|应保持|需保持|阈值|限值|标准|(?:常规|合理|正常|理想)(?:温度|区间|范围)|"
+    r"\b(?:should|must|threshold|standard|normal range|keep|soglia|standard|"
+    r"deve|mantenere|consiglia|intervallo normale)\b", re.I,
+)
+_OBSERVED_COUNT = re.compile(
+    rf"(?:的(?:共)?有|共(?:计)?|共有)\s*{_THRESHOLD_NUMBER}\s*(?:天|次|批|趟|条)"
+    rf"|\b(?:on|for|in|per)\s+{_THRESHOLD_NUMBER}\s+(?:days?|times?|batches|giorn[oi]|volte|lotti)\b", re.I,
+)
+_VERDICT_WORDING = re.compile(
+    rf"[ \t]*(?:(?:属于|(?:被)?判定为|判断为|是|为|已|\b(?:is|was|è)\b)\s*)?"
+    rf"(?:(?:明显|显著|严重)\s*)?(?:{_JUDGMENT.pattern})", re.I,
 )
 _VAGUE_SHARE = re.compile(r"大约一半|差不多一半|接近一半|将近一半|(?:不|未)?超过一半|一半以上|近一半|约一半|"
                           r"近五成|近半(?![年月日天周])|(?:未)?过半|\b(?:nearly|almost|about|(?:not )?more than) half\b|"
                           r"\b(?:quasi|circa|oltre|non oltre) la metà\b", re.I)
-_WHOLE_SHARE = re.compile(r"全月|全表|全部|全量|总用量|总量|总计|\b(?:of the total|del totale)\b", re.I)
-_SUBGROUP_SHARE = re.compile(r"系列|子组|剩余|其余|\b(?:series|subgroup|remaining|serie|restanti)\b", re.I)
+_VAGUE_SHARE_MARKER = re.compile(
+    r"占比|占(?!用)|\b(?:accounts? for|represents?|share|rappresenta|costituisce|quota)\b", re.I,
+)
+_WHOLE_SHARE_CN = r"(?:全[月表量部](?:总?用量|总量)?|总用量|总量|总计)"
+_SHARE_DENOMINATOR_CN = re.compile(
+    rf"{_WHOLE_SHARE_CN}\s*(?:(?:合计|共计)\s*)?"
+    rf"(?:(?P<total>{_NUMBER})\s*(?P<unit>卷|公斤|千克|kg|吨|件|箱|批|次|分钟|小时|元|欧元)\s*)?"
+    r"(?:中的?|的)?\s*(?:比例)?", re.I,
+)
+_SHARE_DENOMINATOR_FOREIGN = re.compile(r"(?:of the total(?: volume| usage)?|del totale)", re.I)
+_NEGATED_HALF = re.compile(
+    r"(?:没有|并未|并没有)\s*(?:超过一半|过半)|\b(?:not exceeding|no more than) half\b", re.I,
+)
 _AGGREGATE = re.compile(r"(?:合计|总计|共计|一共|总共|小计|共|累计|\b(?:total(?:led|ed)?|subtotal|in tutto|totale)\b)", re.I)
 _EXPLICIT_COUNT_TOTAL = re.compile(r"^\s*\**\s*(?:共有|共计|一共|总计|\btotal\s*[:=]|\bin tutto\b)\s*\**", re.I)
 _ROLLUP = re.compile(rf"(?P<n>{_NUMBER})\s*\**\s*(?P<unit>kg|公斤|吨|分钟|小时|元|欧元|"
@@ -148,6 +172,16 @@ def _numeric_measure(series: pd.Series) -> bool:
     return not values.empty and _to_num(values).notna().all()
 
 
+def _bound_values(text: str) -> set[tuple[Decimal, str]]:
+    aliases = {"°c": "℃", "摄氏度": "℃", "％": "%", "minutes": "分钟", "minute": "分钟", "minuti": "分钟"}
+    bounds = set()
+    for match in _BOUND_WITH_UNIT.finditer(text):
+        value = Decimal(match["value"].replace(",", ".").replace("−", "-"))
+        unit = match["unit"].casefold()
+        bounds.add((value, aliases.get(unit, unit)))
+    return bounds
+
+
 class _JudgmentAudit:
     def __init__(self, frame: pd.DataFrame, query: str):
         self.labels = {}
@@ -171,10 +205,17 @@ class _JudgmentAudit:
                 self.thresholds.update(explicit or (set(self.labels) if generic and len(self.labels) == 1 else set()))
         assessment = _QUOTED.sub("", query)
         self.asked = self.mentioned(assessment)
-        self.supplied = set()
-        for part in _CLAUSES.split(assessment):
-            if _USER_RANGE.search(part):
-                self.supplied.update(self.mentioned(part) or (self.asked if len(self.asked) == 1 else set()))
+        self.supplied: dict[str, set[tuple[Decimal, str]]] = {}
+        previous = set()
+        for sentence in _SENTENCES.findall(assessment):
+            for part in _CLAUSES.split(sentence):
+                named = self.mentioned(part)
+                if _USER_RANGE.search(part) or _THRESHOLD_FIELD.search(part) or _PROPOSED_BOUND.search(part):
+                    bounds = _bound_values(part)
+                    metrics = named or previous or self.asked
+                    if bounds and len(metrics) == 1:
+                        self.supplied.setdefault(next(iter(metrics)), set()).update(bounds)
+                previous = named or previous
 
     def mentioned(self, text: str) -> set[str]:
         named = {name for name, label in self.labels.items() if _names_column(text, name) or _names_column(text, label)}
@@ -202,25 +243,38 @@ class _JudgmentAudit:
             return sentence, False
 
         previous = set()
+        conditional = bool(_CONDITION_START.match(sentence))
 
-        def unsupported(clause):
+        def reconcile_clause(clause):
             nonlocal previous
             named = self.mentioned(_QUOTED.sub("", clause))
             metrics = named or previous or self.asked
             previous = named or previous
-            if not (metrics - self.thresholds - self.supplied):
-                return False
-            if _PROPOSED_BOUND.search(clause) and (advice_section or _AUTHORED_BOUND.search(clause)):
-                return not self.protected(clause, protect_advice=False)
-            return (_JUDGMENT.search(clause) and not _NO_BASIS.search(clause)
-                    and not self.protected(clause))
+            observed_count = _OBSERVED_COUNT.search(clause)
+            proposed = _PROPOSED_BOUND.search(clause)
+            if proposed and metrics and not observed_count and (
+                    advice_section or conditional or _AUTHORED_BOUND.search(clause)):
+                bounds = _bound_values(clause)
+                unsupported = any(not bounds.issubset(self.supplied.get(metric, set()))
+                                  for metric in metrics - self.thresholds)
+                if unsupported and not self.protected(clause, protect_advice=False):
+                    return ""
+            missing = metrics - self.thresholds - self.supplied.keys()
+            if missing and _JUDGMENT.search(clause) and not _NO_BASIS.search(clause) and not self.protected(clause):
+                if re.search(r"\d", clause):
+                    return _VERDICT_WORDING.sub("", clause)
+                return ""
+            return clause
 
-        cleaned = _without_clauses(sentence, unsupported)
+        cleaned = _rewrite_clauses(sentence, reconcile_clause)
+        if conditional and cleaned != sentence:
+            return "", True
         return cleaned, cleaned != sentence
 
 
-def _without_clauses(sentence: str, unsupported) -> str:
+def _rewrite_clauses(sentence: str, rewrite) -> str:
     quotes = [match.span() for match in _QUOTED.finditer(sentence)]
+    quotes.extend(match.span() for match in re.finditer(r"[（(][^()（）]*[）)]", sentence))
     parts = []
     start = 0
     for cut in _CLAUSES.finditer(sentence):
@@ -229,11 +283,13 @@ def _without_clauses(sentence: str, unsupported) -> str:
         parts.append(sentence[start:cut.start()])
         start = cut.end()
     parts.append(sentence[start:])
-    clauses = [clause for clause in parts if not unsupported(clause)]
-    if len(clauses) == len(parts):
+    clauses = [rewrite(clause) for clause in parts]
+    if clauses == parts:
         return sentence
     separator = "，" if re.search(r"[\u3400-\u9fff]", sentence) else ","
-    cleaned = separator.join(clauses).strip()
+    cleaned = separator.join(clause for clause in clauses if clause.strip()).strip()
+    cleaned = re.sub(r"([（(])\s*[,，]\s*", r"\1", cleaned)
+    cleaned = re.sub(r"\s*[（(]\s*[）)]", "", cleaned)
     if cleaned and sentence[-1] in "。.!！?？" and cleaned[-1] not in "。.!！?？":
         cleaned += sentence[-1]
     return cleaned
@@ -497,20 +553,47 @@ def _rewrite_vague_share(sentence: str, result: ExecResult | None, locale: str) 
     total = result.totals.get(field)
     if result.metric_functions.get(field) != "sum" or not total or total <= 0:
         return sentence
+    source_field = result.total_columns.get(field) or field
     clauses = re.split(r"([，；;]|,(?!\d)|(?<!\d),)", sentence)
     previous = []
     for index, clause in enumerate(clauses[::2]):
         shares = list(_VAGUE_SHARE.finditer(clause))
         prefix = clause[:shares[0].start()] if shares else clause
-        named = [value for label, value in result.rows if _names_column(prefix, str(label))]
-        matched = named or (previous if _SHARE.match(prefix.lstrip()) else [])
+        named = [(str(label), value) for label, value in result.rows if _names_column(prefix, str(label))]
+        matched = named or (previous if _VAGUE_SHARE_MARKER.match(prefix.lstrip()) else [])
         previous = named
-        marker = _SHARE.search(prefix)
-        if (len(shares) == 1 and marker and _WHOLE_SHARE.search(prefix[marker.start():])
-                and not _SUBGROUP_SHARE.search(prefix[marker.start():]) and len(matched) == 1
-                and matched[0] is not None and 0 <= matched[0] <= total):
-            share = f"{matched[0] / total:.1%}"
-            clauses[index * 2] = _VAGUE_SHARE.sub(share.replace(".", ",") if locale == "it-IT" else share, clause)
+        marker = _VAGUE_SHARE_MARKER.search(prefix)
+        if len(shares) != 1 or not marker or len(matched) != 1 or _NEGATED_HALF.search(clause):
+            continue
+        label, value = matched[0]
+        if value is None or not 0 <= value <= total:
+            continue
+        claim = shares[0]
+        between = prefix[marker.end():].strip()
+        trailing = clause[claim.end():]
+        scope = trailing.strip().rstrip("。.!?？！").rstrip()
+        share = f"{value / total:.1%}"
+        if locale == "it-IT":
+            share = share.replace(".", ",")
+
+        denominator = _SHARE_DENOMINATOR_CN.fullmatch(between)
+        if denominator and not scope:
+            if denominator["total"] and (
+                    Decimal(denominator["total"].replace(",", "")) != Decimal(str(total))
+                    or not _unit_matches(denominator["unit"], source_field)):
+                continue
+        elif not between and _SHARE_DENOMINATOR_FOREIGN.fullmatch(scope):
+            pass
+        elif not between and re.fullmatch(_WHOLE_SHARE_CN, scope):
+            clauses[index * 2] = f"{prefix.rstrip()}{scope}的{share}{trailing.lstrip()[len(scope):]}"
+            continue
+        elif not between and not scope and re.fullmatch(
+                rf"\s*{_WHOLE_SHARE_CN}(?:之)?中\s*{re.escape(label)}\s*(?:用量)?\s*",
+                prefix[:marker.start()], re.I):
+            pass
+        else:
+            continue
+        clauses[index * 2] = f"{prefix}{share}{trailing}"
     return "".join(clauses)
 
 
@@ -559,7 +642,8 @@ def _rewrite_deadlines(text: str, deadlines: set[str], day_deadlines: set[str], 
 
 def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
                           query: str = "", result: ExecResult | None = None,
-                          missing_chart: bool = False, full_source: bool = False) -> tuple[str, bool]:
+                          missing_chart: bool = False, full_source: bool = False,
+                          include_notes: bool = True) -> tuple[str, bool]:
     threshold_note, group_note, chart_note, staff = _TEXT[locale]
     factory = any(_FACTORY.search(str(name).replace("_", " ")) for name in frame)
     use_staff_term = factory and not any(_TRAFFIC.search(str(name)) for name in frame)
@@ -608,6 +692,8 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
     if removed_deadline_item:
         cleaned = re.sub(rf"(?mi)^#{{1,6}}[ \t*]*(?:{_DEADLINE_LABEL})[ \t*]*\n(?:[ \t]*\n)*(?=^#{{1,6}}\s|\Z)",
                          "", cleaned)
+    if not include_notes:
+        return cleaned, cleaned != answer
     if retained_verdict or (needs_threshold_note and not cleaned.strip()):
         threshold_note = _UNCONFIRMED_VERDICT[locale]
     if needs_threshold_note and threshold_note not in cleaned:

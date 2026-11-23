@@ -502,13 +502,14 @@ _BATCH_TOTAL_QUESTION = re.compile(
 )
 
 
-def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Optional[str]:
+def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Optional[RowLevelOutcome]:
     rank = _DAY_WITH_COMPANION.fullmatch(question.strip())
     batches = _BATCH_TOTAL_QUESTION.fullmatch(question.strip())
     match = rank or batches
     if not match or not frame.columns.is_unique:
         return None
-    _, dates = _date_column(frame, field_meta)
+    source_rows = len(frame)
+    date_col, dates = _date_column(frame, field_meta)
     if dates is None or dates.duplicated().any() or (match["month"] and dates.dt.year.nunique() != 1):
         return None
     if match["month"]:
@@ -524,12 +525,24 @@ def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Opti
                       and (not unit or re.search(unit, name, re.I))]
         return candidates[0] if len(candidates) == 1 else None
 
+    count = column({"批次数", "生产批数", "生产批次", "生产批次数"})
     if rank:
         metric = column({rank["metric"].strip()})
         companion = column({rank["companion"].strip()}, (rank["unit"] or "").lower())
         if not metric or not companion:
             return None
         values = _to_num(frame[metric]).replace([float("inf"), -float("inf")], float("nan"))
+        if _metric_base(metric) == "出成率":
+            stopped = _to_num(frame[count]).eq(0) if count else pd.Series(False, index=frame.index)
+            formula = derive_ratio_from_header(metric, frame.columns)
+            if formula and "-" not in metric:
+                inputs = frame[formula[1]].apply(_to_num)
+                known = inputs.ge(0).all(axis=1) & inputs.lt(float("inf")).all(axis=1)
+                stopped = inputs.eq(0).all(axis=1).where(known, stopped)
+            values = values[~stopped]
+            dates = dates.loc[values.index]
+            if dates.empty:
+                return RowLevelOutcome("text_listing", "所问日期范围内没有生产日，无法比较出成率。")
         if not values.notna().any():
             return None
         target = values.min() if rank["rank"] in _LOW_WORDS else values.max()
@@ -542,9 +555,23 @@ def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Opti
                  for index, date in winners.head(MAX_TIE_ROWS).items()]
         if len(winners) > MAX_TIE_ROWS:
             lines.append(f"共有 {len(winners)} 天并列，仅列出前 {MAX_TIE_ROWS} 天。")
-        return "\n".join(lines)
+        charts = []
+        if metric != companion and values.notna().all() and paired.loc[dates.index].notna().all():
+            from services.chart_builder import ChartBuilder
+            from smartbi.services.question_chart import build_general_axis_chart
 
-    count = column({"批次数", "生产批数", "生产批次", "生产批次数"})
+            daily = pd.DataFrame({date_col: dates.dt.strftime("%Y-%m-%d"),
+                                  metric: values, companion: paired.loc[dates.index]}).sort_values(date_col)
+            title = f"每日{_metric_base(metric)}与{_metric_base(companion)}"
+            chart = build_general_axis_chart(ChartBuilder(), "line", daily.to_dict("records"), daily,
+                                             date_col, [metric, companion], title)
+            if chart.get("success"):
+                charts.append({"type": "line", "title": title, "option": chart["config"]})
+        text = "\n".join(lines)
+        selected = frame.loc[winners.head(MAX_TIE_ROWS).index]
+        result = ExecResult(list(selected.columns), selected.values.tolist(), source_rows, len(dates))
+        return RowLevelOutcome("computed", text=text, result=result, answer=text, charts=charts)
+
     good = column({"良品", "良品产量", "良品重量"}, "kg|公斤|千克")
     total_output = column({"总产量", "总生产量", "实产总量"}, "kg|公斤|千克")
     output = good if "良品" in question else total_output or good
@@ -573,12 +600,12 @@ def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Opti
             for field in set(formula[0]) | set(formula[1]):
                 values = _to_num(frame[field])
                 if not (values.ge(0) & values.lt(float("inf"))).all():
-                    return text
+                        return RowLevelOutcome("text_listing", text)
                 sums[field] = values.sum()
             numerator, denominator = (sum(sums[field] for field in side) for side in formula)
             if denominator > 0 and numerator <= denominator:
                 text += f"\n整体加权出成率 {_fmt(float(numerator / denominator), pct=True)}，按源表公式的分子、分母分别求和。"
-    return text
+    return RowLevelOutcome("text_listing", text)
 
 
 def rule_based_plan(question: str, df: pd.DataFrame) -> Optional[tuple]:
@@ -1351,7 +1378,7 @@ def strip_code_separators(answer: str, res: Optional[ExecResult]) -> tuple:
 
 @dataclass
 class RowLevelOutcome:
-    kind: str                      # refuse | text_listing | daily_rank | computed | uncomputed | none
+    kind: str                      # refuse | text_listing | computed | uncomputed | none
     text: str = ""                 # refuse/text_listing: 完整答复; computed/uncomputed: 注入提示词的段落
     plan: Optional[dict] = None
     result: Optional[ExecResult] = None
@@ -1504,8 +1531,7 @@ async def answer_row_level(
         return RowLevelOutcome("none")
     daily_answer = _daily_source_answer(question, df, field_meta)
     if daily_answer is not None:
-        kind = "daily_rank" if _DAY_WITH_COMPANION.fullmatch(question.strip()) else "text_listing"
-        return RowLevelOutcome(kind, daily_answer)
+        return daily_answer
 
     text_listing = _text_listing_answer(question, df, field_meta)
     if text_listing is not None:

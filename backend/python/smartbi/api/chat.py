@@ -3306,12 +3306,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             "processingTimeMs": int((time.time() - start_time) * 1000),
                         })
                         return
-                    if _rl_out.kind == "daily_rank":
-                        _rl_text_answer = _rl_out.text
-                        _rl_answer_charts = _build_charts_for_query(
-                            request.effective_query, df, data, _rl_fm, upload_grounding=upload_grounding,
-                        )
-                    elif _rl_out.kind == "text_listing":
+                    if _rl_out.kind == "text_listing":
                         _rl_text_answer = _rl_out.text
                     elif _rl_out.answer is not None:
                         _rl_text_answer = _rl_out.answer
@@ -3373,9 +3368,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 {real_agg_block}{_rl_block}
 {financial_metrics}"""
 
-            from smartbi.services.general_analysis_grounding import ANSWER_RULES, reconcile_free_answer
-            from smartbi.services.llm_guard import SOURCE_ACTION_REC_GUARD_CLAUSE
-            from smartbi.services.question_chart import guard_requested_chart_metrics
+            from smartbi.services.general_analysis_grounding import ANSWER_RULES, group_claim_present, reconcile_free_answer
+            from smartbi.services.llm_guard import SOURCE_ACTION_REC_GUARD_CLAUSE, strip_unsupported_money_claims
+            from smartbi.services.question_chart import guard_requested_chart_metrics, plan_question_chart
 
             system_role = (
                 "你是食品企业的数据分析师。精炼回答，引用数字，给可执行建议。Markdown格式。"
@@ -3495,7 +3490,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # case is caught by post-loop safety net below.
             key = result_key(cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
-                              *(("upload-grounding-v3",) if upload_grounding else ()),
+                              *(("upload-grounding-v4",) if upload_grounding else ()),
                               trusted_session_user_id if chat_session_parent else None,
                               *(("upload-language-v6",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
                              prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
@@ -3506,7 +3501,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 hit = cached.entry.value
                 _v2_writeback_bg(request.session_id, trusted_factory_id, trusted_session_user_id,
                                  query=request.effective_query, answer=hit["answer"], upload_id=validated_upload_id)
-                yield _sse_event("chunk", hit["answer"])
+                if upload_grounding and locale == DEFAULT_AI_LOCALE:
+                    for sentence in _upload_answer_sentences(hit["answer"]):
+                        yield _sse_event("chunk", sentence)
+                else:
+                    yield _sse_event("chunk", hit["answer"])
                 if hit.get("charts") and (locale == DEFAULT_AI_LOCALE or not upload_grounding):
                     yield _sse_event("charts", hit["charts"])
                 event = "verified-upload-answer" if upload_grounding and locale != DEFAULT_AI_LOCALE else "done"
@@ -3521,6 +3520,15 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             completion = StreamCompletion()
             _silent_timeout = False
             answer_names = business_names(data) if locale != DEFAULT_AI_LOCALE else set()
+            chinese_upload = upload_grounding and locale == DEFAULT_AI_LOCALE
+            # A chart or an executed plan can replace claims across sentences. Hold
+            # those answers until the complete chart/plan reconciliation has run.
+            live_sentences = (chinese_upload and full_source and _rl_result is None
+                              and not plan_question_chart(query, df))
+            streamed = ""
+            checked_through = 0
+            money_support = prompt[len(session_context_block):] if session_context_block else prompt
+            aggregates_for_guard = agg_lines if "agg_lines" in locals() else None
             if locale != DEFAULT_AI_LOCALE:
                 system_role = output_prompt(system_role, locale)
 
@@ -3573,6 +3581,27 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 full_text += chunk
                 if not upload_grounding:
                     yield _sse_event("chunk", chunk)
+                elif live_sentences:
+                    parts = _upload_answer_sentences(full_text)
+                    boundary = len(full_text) - len(parts[-1])
+                    if boundary <= checked_through:
+                        continue
+                    checked_through = boundary
+                    prefix = full_text[:boundary]
+                    if group_claim_present(prefix) or re.search(r"(?m)^\s*(?:#|\||[-•]\s)", prefix):
+                        continue
+                    try:
+                        checked, _ = reconcile_free_answer(
+                            prefix, _rl_df, locale, query=query, full_source=True, include_notes=False,
+                        )
+                        checked, _ = strip_unsupported_money_claims(checked, money_support)
+                        if checked.startswith(streamed) and not detect_numeric_hallucination(checked, aggregates_for_guard):
+                            for sentence in _upload_answer_sentences(checked[len(streamed):]):
+                                yield _sse_event("chunk", sentence)
+                            streamed = checked
+                    except Exception:
+                        logger.warning("[general-analysis-stream] deferred upload sentence verification", exc_info=True)
+                        live_sentences = False
 
             if locale != DEFAULT_AI_LOCALE:
                 try:
@@ -3584,9 +3613,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     yield verified_upload_fallback()
                     return
             elif upload_grounding and (_llm_truncated or not completion.completed or not full_text.strip()):
-                notice = "本次未能生成完整答复。请缩小日期范围或明确要核对的指标后重试。"
+                notice = ("\n\n" if streamed else "") + "本次未能生成完整答复。请缩小日期范围或明确要核对的指标后重试。"
                 yield _sse_event("chunk", notice)
-                yield _sse_event("done", _upload_grounding_fallback(notice, incomplete=True))
+                yield _sse_event("done", _upload_grounding_fallback(streamed + notice, incomplete=True))
                 return
 
             # v5 safety net (Apr 26 2026): detect silent 0-chunk LLM completion
@@ -3807,10 +3836,14 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 if locale != DEFAULT_AI_LOCALE and upload_grounding:
                     yield verified_upload_fallback()
                     return
-                if upload_grounding:
+                if streamed:
+                    notice = "\n\n未能核实完整答复。请缩小日期范围或明确要核对的指标后重试。"
+                    yield _sse_event("chunk", notice)
+                    original_answer = streamed + notice
+                elif upload_grounding:
                     yield _sse_event("chunk", original_answer)
                 yield _sse_event("done", {
-                    **_upload_grounding_fallback(original_answer, _llm_truncated),
+                    **_upload_grounding_fallback(original_answer, _llm_truncated or bool(streamed)),
                     **cached.response_fields,
                     "processingTimeMs": int((time.time() - start_time) * 1000),
                 })
@@ -3880,8 +3913,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # so FE can surface it and ops sees it in the log.
             _guard_warning = None
             try:
-                _agg_for_guard = agg_lines if "agg_lines" in locals() else None
-                _guard_warning = detect_numeric_hallucination(full_text, _agg_for_guard)
+                _guard_warning = detect_numeric_hallucination(full_text, aggregates_for_guard)
                 if _guard_warning:
                     logger.warning(f"[stream] {_guard_warning}")
             except Exception as guard_err:
@@ -3892,9 +3924,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # A9: 建议里的金额必须在 LLM 拿到的数据里找得到, 否则改写 (答案已流出, 靠 done 覆盖)。
             _answer_replaced = False
             try:
-                from smartbi.services.llm_guard import strip_unsupported_money_claims
-                _support = prompt[len(session_context_block):] if session_context_block else prompt
-                _clean_text, _removed_claims = strip_unsupported_money_claims(full_text, _support)
+                _clean_text, _removed_claims = strip_unsupported_money_claims(full_text, money_support)
                 if _removed_claims:
                     logger.warning(f"[stream] unsupported money claims rewritten: {_removed_claims}")
                     full_text = _clean_text
@@ -3998,6 +4028,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # + chat-session upsert above use _spawn_bg to schedule background
             # tasks anchored in _PENDING_BG_TASKS, so they survive generator
             # cancellation.
+            remaining_chunks = []
+            if chinese_upload:
+                if full_text.startswith(streamed):
+                    remaining_chunks = _upload_answer_sentences(full_text[len(streamed):])
+                else:
+                    _answer_replaced = True
             final = {
                 "success": True,
                 "answer": full_text,
@@ -4010,8 +4046,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             }
             if full_text.strip() and completion.completed and not _llm_truncated and not _guard_warning:
                 await cached.store({key: value for key, value in final.items() if key != "log_id"})
-            if upload_grounding and locale == DEFAULT_AI_LOCALE:
-                yield _sse_event("chunk", full_text)
+            for sentence in remaining_chunks:
+                if sentence:
+                    yield _sse_event("chunk", sentence)
             event = "verified-upload-answer" if upload_grounding and locale != DEFAULT_AI_LOCALE else "done"
             yield _sse_event(event, {**final, **cached.response_fields,
                                      "processingTimeMs": int((time.time() - start_time) * 1000)})
@@ -4057,6 +4094,12 @@ def _sse_event(event: str, data) -> str:
     """Format a single SSE event. JSON-encodes data for consistent frontend parsing."""
     payload = _json.dumps(data, ensure_ascii=False, default=str)
     return f"event: {event}\ndata: {payload}\n\n"
+
+
+def _upload_answer_sentences(text: str) -> list[str]:
+    # Split after sentence punctuation while keeping decimal points and Markdown
+    # line breaks intact. The last piece may still be a partial model sentence.
+    return re.split(r"(?<=[。！？!?])(?![。！？!?」”）》】]|$)|(?<=\.)(?=\s)", text)
 
 
 async def _localized_chat_events(events, locale, scope, names):

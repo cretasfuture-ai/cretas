@@ -1,16 +1,19 @@
 """Ensure uploaded-table findings use the full source and reach the customer SSE route."""
 
+from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.analysis_cache_fixtures import analysis_cache  # noqa: F401
 from tests.test_general_analysis_answer_grounding import fields
 from tests.test_weimei_retest_r3b import FILM_FIELDS, FILM_PLAN, FILM_Q, film_rows
 from tests.test_weimei_retest_r4 import _clean_agg_cache, ask  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
-def no_remote_templates(monkeypatch):
+def no_remote_templates(monkeypatch, analysis_cache):
     monkeypatch.setattr("smartbi.services.template_rag.cosine_topk", AsyncMock(return_value=[]))
 
 
@@ -108,3 +111,182 @@ async def test_source_bound_for_duration_does_not_authorize_temperature_limit(mo
     )
     assert "醒发分钟符合标准" in done["answer"]
     assert all(text not in done["answer"] for text in ("没有问题", "35 到 40", "35℃～40℃", "严重异常", ">=40℃"))
+
+
+@pytest.mark.parametrize("query,answer,kept,removed", [
+    ("醒发表温湿度情况如何？", "筛查发现湿度超过 90% 的有 1 天。建议湿度控制在 85% 以下。",
+     "筛查发现湿度超过 90% 的有 1 天。", "85%"),
+    ("温度是否正常，上限 40℃？湿度是否正常？",
+     "温度超过 40℃ 的有 1 天，建议控制在不超过 40℃。湿度最高 99%，属于异常。",
+     "温度超过 40℃ 的有 1 天，建议控制在不超过 40℃。", "属于异常"),
+    ("温度是否正常？", "温度最高 43.2℃ 属于异常。",
+     "温度最高 43.2℃。", "属于异常"),
+    ("良品重量是否正常？", "良品重量最高 52 kg 属于异常。",
+     "良品重量最高 52 kg。", "属于异常"),
+], ids=["observed-count", "user-limit", "measured-maximum", "measured-weight"])
+async def test_post_keeps_measurements_and_scopes_thresholds(monkeypatch, query, answer, kept, removed):
+    rows = [{"日期": "2026-10-01", "温度℃": 43.2, "湿度%": 99, "良品kg": 52},
+            {"日期": "2026-10-02", "温度℃": 32, "湿度%": 65, "良品kg": 45}]
+    events, done, prompts, _ = await ask(monkeypatch, query, {91: (rows, fields(rows))}, sheet_id="91",
+                                         answer=answer, post=True)
+    assert len(prompts) == 1 and not done.get("incomplete")
+    assert kept in done["answer"] and removed not in done["answer"]
+    assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
+
+
+@pytest.mark.parametrize("locale,answer", [
+    ("zh-CN", "FIL20-C 占全月用量的比例没有超过一半。全月一共用了 133 卷。"),
+    ("zh-CN", "FIL20-C 占全月用量的比例并未超过一半。全月一共用了 133 卷。"),
+    ("zh-CN", "FIL20-C 占全月用量的 39.1% 且其中过半在上旬使用。全月一共用了 133 卷。"),
+    ("en-US", "The share of the total for FIL20-C is not exceeding half. In total 133 rolls."),
+])
+async def test_post_share_does_not_turn_other_claims_into_numbers(monkeypatch, locale, answer):
+    _, done, prompts, _ = await ask(
+        monkeypatch, FILM_Q, {5321: (film_rows(), FILM_FIELDS)}, sheet_id="5321", plans=[FILM_PLAN],
+        answer=answer, post=True, locale=locale,
+    )
+    assert prompts and not done.get("incomplete") and done["answer"] == answer
+
+
+@pytest.mark.parametrize("locale,claim,exact,total", [
+    ("en-US", "FIL20-C accounts for nearly half of the total.",
+     "FIL20-C accounts for 39.1% of the total.", "In total 133 rolls."),
+    ("it-IT", "FIL20-C rappresenta quasi la metà del totale.",
+     "FIL20-C rappresenta 39,1% del totale.", "Il totale è di 133 rotoli."),
+    ("zh-CN", "全月用量中 FIL20-C 占近一半。",
+     "全月用量中 FIL20-C 占39.1%。", "全月一共用了 133 卷。"),
+    ("zh-CN", "FIL20-C 占近一半总用量。",
+     "FIL20-C 占总用量的39.1%。", "全月一共用了 133 卷。"),
+])
+async def test_r3_share_verifies_natural_whole_source_word_order(monkeypatch, locale, claim, exact, total):
+    _, done, prompts, _ = await ask(
+        monkeypatch, FILM_Q, {5321: (film_rows(), FILM_FIELDS)}, sheet_id="5321", plans=[FILM_PLAN],
+        answer=f"{claim} {total}", post=True, locale=locale,
+    )
+    assert prompts and not done.get("incomplete")
+    assert exact in done["answer"] and claim not in done["answer"]
+
+
+@pytest.mark.parametrize("scope", [
+    "FIL 类总用量的", "某供应商总用量的", "上旬总用量的", "全月 120 卷的", "全月 133 箱的",
+])
+async def test_r3_share_preserves_a_different_or_wrong_denominator(monkeypatch, scope):
+    answer = f"FIL20-C 占{scope}近一半。全月一共用了 133 卷。"
+    _, done, prompts, _ = await ask(
+        monkeypatch, FILM_Q, {5321: (film_rows(), FILM_FIELDS)}, sheet_id="5321", plans=[FILM_PLAN],
+        answer=answer, post=True,
+    )
+    assert prompts and not done.get("incomplete") and done["answer"] == answer
+
+
+@pytest.mark.parametrize("locale,observed,unsupported", [
+    ("zh-CN", "温度最高 43.2℃。", "建议温度控制在 40℃ 左右。"),
+    ("zh-CN", "温度最高 43.2℃。", "温度应在 38℃。"),
+    ("en-US", "The temperature reached 43.2 °C.", "The temperature must be 4 °C."),
+    ("it-IT", "La temperatura raggiunge 43,2 °C.", "La temperatura deve essere 4 °C."),
+    ("zh-CN", "温度最高 43.2℃。", "温度偏离工艺区间。"),
+    ("zh-CN", "温度最高 43.2℃。", "温度超出工艺范围。"),
+    ("zh-CN", "温度最高 43.2℃。", "若温度异常，立即停机检查。"),
+    ("zh-CN", "温度最高 43.2℃。", "如果温度超过 40℃，立即停机检查。"),
+    ("en-US", "The temperature reached 43.2 °C.", "If the temperature is abnormal, stop production."),
+    ("it-IT", "La temperatura raggiunge 43,2 °C.", "Se la temperatura è anomala, fermare la produzione."),
+])
+async def test_r3_unsupported_bounds_verdicts_and_actions_do_not_escape(monkeypatch, locale, observed, unsupported):
+    rows = [{"日期": "2026-10-01", "温度℃": 43.2}, {"日期": "2026-10-02", "温度℃": 31}]
+    _, done, prompts, _ = await ask(
+        monkeypatch, "温度情况如何？", {91: (rows, fields(rows))}, sheet_id="91",
+        answer=f"{observed}\n{unsupported}", post=True, locale=locale,
+    )
+    assert prompts and not done.get("incomplete") and observed in done["answer"]
+    assert unsupported not in done["answer"]
+    assert all(action not in done["answer"] for action in ("停机检查", "stop production", "fermare la produzione"))
+
+
+async def test_r3_observed_range_survives_without_a_user_or_source_limit(monkeypatch):
+    rows = [{"日期": "2026-10-01", "温度℃": 43.2}, {"日期": "2026-10-02", "温度℃": 31}]
+    answer = "本月温度保持在 31℃～43.2℃。"
+    _, done, prompts, _ = await ask(
+        monkeypatch, "温度情况如何？", {91: (rows, fields(rows))}, sheet_id="91", answer=answer, post=True,
+    )
+    assert prompts and not done.get("incomplete") and done["answer"] == answer
+
+
+async def test_post_streams_verified_sentences_before_model_finishes(monkeypatch):
+    rows = [{"日期": "2026-10-01", "温度℃": 43.2, "湿度%": 99}]
+    streamed = []
+    observed_while_model_running = []
+
+    async def fragments():
+        yield "温度最高 43."
+        yield "2℃ 属于异常。湿度"
+        observed_while_model_running.extend(streamed)
+        yield "最高 99%。建议复核记录。"
+
+    def collect(event):
+        if event[0] == "chunk":
+            streamed.append(event[1])
+
+    _, done, prompts, _ = await ask(
+        monkeypatch, "温度湿度是否正常？", {91: (rows, fields(rows))}, sheet_id="91",
+        answer=fragments(), post=True, observe_event=collect,
+    )
+    assert len(prompts) == 1
+    assert observed_while_model_running == ["温度最高 43.2℃。"]
+    assert len(streamed) >= 2 and "".join(streamed) == done["answer"]
+    assert "异常" not in done["answer"] and "湿度最高 99%" in done["answer"]
+
+
+async def test_upload_soft_timeout_ends_with_notice_and_without_cache_fallback(monkeypatch, caplog):
+    from smartbi.api import chat
+    from smartbi.services.llm_answer_cache import LlmAnswerCache
+
+    now = 1000
+    monkeypatch.setattr(chat, "time", SimpleNamespace(time=lambda: now))
+    lookup = AsyncMock(side_effect=[None, {"answer_text": "旧缓存中的估算为 999。"}])
+    monkeypatch.setattr(LlmAnswerCache, "get", lookup)
+    rows = [{"日期": "2026-10-01", "温度℃": 43.2, "湿度%": 99}]
+
+    async def fragments():
+        nonlocal now
+        yield "实测温度最高 43.2℃。后续"
+        now += 26
+        yield "估算为 999。"
+
+    events, done, prompts, _ = await ask(
+        monkeypatch, "温度湿度是否正常？", {91: (rows, fields(rows))}, sheet_id="91", answer=fragments(),
+    )
+    assert len(prompts) == 1 and done["incomplete"]
+    assert "未能生成完整答复" in done["answer"] and "999" not in done["answer"]
+    assert "LLM soft timeout 26.0s" in caplog.text
+    lookup.assert_awaited_once()
+    assert not done.get("cacheHit")
+    assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
+
+
+async def test_daily_rank_plot_uses_scoped_rows_beyond_the_sample(monkeypatch):
+    dates = [date(2026, 8, 1) + timedelta(days=offset) for offset in range(61)]
+    rows = [{"日期": day.isoformat(), "出成率(良品/投入)": .82 if day == dates[-1] else .95,
+             "废品kg": 18 if day == dates[-1] else 5} for day in dates]
+    _, done, prompts, _ = await ask(
+        monkeypatch, "9月哪天出成率最低？当天废品多少公斤？", {91: (rows, fields(rows))}, sheet_id="91", post=True,
+    )
+    assert not prompts and "2026-09-30" in done["answer"] and "82.00%" in done["answer"]
+    chart, = done["charts"]
+    assert chart["option"]["xAxis"]["data"] == [day.isoformat() for day in dates[31:]]
+    assert {series["name"]: series["data"][-1] for series in chart["option"]["series"]} == {
+        "出成率(良品/投入)": 82, "废品kg": 18,
+    }
+
+
+@pytest.mark.parametrize("rate_on_workday,expected", [(0.8, "80.00%"), (0.0, "0.00%")])
+async def test_daily_yield_rank_excludes_shutdown_but_keeps_real_zero_yield(monkeypatch, rate_on_workday, expected):
+    rows = [
+        {"日期": "2026-10-01", "批次数": 0, "出成率(良品/投入)": 0, "投入kg": 0, "良品kg": 0, "废品kg": 0},
+        {"日期": "2026-10-02", "批次数": 1, "出成率(良品/投入)": rate_on_workday,
+         "投入kg": 100, "良品kg": 100 * rate_on_workday, "废品kg": 100 * (1 - rate_on_workday)},
+    ]
+    _, done, prompts, _ = await ask(
+        monkeypatch, "10月哪天出成率最低？当天废品多少公斤？", {91: (rows, fields(rows))}, sheet_id="91", post=True,
+    )
+    assert not prompts and "2026-10-02" in done["answer"] and expected in done["answer"]
+    assert "2026-10-01" not in done["answer"]
