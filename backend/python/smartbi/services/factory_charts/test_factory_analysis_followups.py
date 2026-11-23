@@ -33,3 +33,13 @@ async def test_without_suggestions_followups_remain_empty(locale, analysis_cache
     result = await ask("今天库存多少", locale=locale)
     assert result["status"] == "answered"
     assert result["followUpQuestions"] == []
+
+
+def test_suggested_cancel_prompt_cancels_in_every_language():
+    from smartbi.services.factory_charts import conversation
+    from smartbi.services.insights.answer_language import factory_analysis_prompts
+
+    for locale in ("zh-CN", "en-US", "it-IT"):
+        assert conversation.is_cancel(factory_analysis_prompts(locale, "cancel")[0])
+    for question in ("How many orders were cancelled?", "Show cancelled orders", "Ordini annullati"):
+        assert not conversation.is_cancel(question)
