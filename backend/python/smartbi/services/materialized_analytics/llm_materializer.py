@@ -33,6 +33,8 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
+from smartbi_compat.tenant import TenantType
+
 from .tenant_profile import TEMPLATE_SCHEMA_VERSION
 from .templates.base import TemplateResult
 
@@ -60,7 +62,7 @@ _JARGON_BAN = (
     "不要编造数据里没有的数字, 只解读给定的数字。"
 )
 
-# 餐饮租户使用门店经营口吻。
+# 历史餐饮上传 (Domain.RESTAURANT) 才用门店口吻。
 _SYSTEM_ROLE_RESTAURANT = (
     "你是资深的餐饮经营分析顾问, 但要像跟门店老板面对面口头汇报一样说人话。"
     "基于下面每个分析模块已经算好的 KPI 和关键数据, 为每个模块写一句自然、有归因、"
@@ -74,9 +76,7 @@ _SYSTEM_ROLE_FACTORY = (
     "你是资深的食品工厂经营分析顾问, 要像跟工厂老板、生产主管面对面口头汇报一样说人话。"
     "基于下面每个分析模块已经算好的 KPI 和关键数据, 为每个模块写一句自然、有归因、"
     "可落地的经营洞察 (说清「现状 → 为什么 → 怎么办」), 再写一段跨模块的总览。"
-    "用食品制造和批发销售场景解读，围绕产品、客户、渠道、订单和交付。生产建议须有产量、"
-    "排产、原料或质量数据支持。销售波动的原因须有数据支持，可以建议核对客户订单、"
-    "交付批次或渠道销售记录。 "
+    "建议围绕生产、排产、原料、质量、成本、订单来写; 这是工厂数据, 不是餐厅, "
     "不许出现「" + "」「".join(FACTORY_FORBIDDEN_WORDS) + "」这类餐饮用语。"
     "必须用大白话、口语化, 车间主任一看就懂; " + _JARGON_BAN
 )
@@ -134,13 +134,14 @@ def _summarize_result_for_prompt(result: TemplateResult) -> Dict[str, Any]:
 def _build_prompt(
     payload: List[Dict[str, Any]],
     domain: str,
+    *,
+    verified_factory: bool = False,
 ) -> str:
     """Build the single aggregated user prompt."""
     blocks = json.dumps(payload, ensure_ascii=False, default=str, indent=None)
-    restaurant = is_restaurant_domain(domain)
     attribution = (
-        "每条都要有具体归因和下一步动作"
-        if restaurant else "每条都要有下一步动作，证据不足时给出核查方向"
+        "每条都要有下一步动作，证据不足时给出核查方向"
+        if verified_factory else "每条都要有具体归因和下一步动作"
     )
     return (
         f"业态领域: {domain}\n"
@@ -170,7 +171,7 @@ async def generate_llm_insights(
     factory_id: Optional[str] = None,
     *,
     cache_scope: AnalysisScope | None = None,
-    tenant_type: str | None = None,
+    tenant_type: TenantType | None = None,
     data_version=None,
     cache_fields: dict | None = None,
 ) -> Optional[str]:
@@ -205,14 +206,21 @@ async def generate_llm_insights(
         _summarize_result_for_prompt(r)
         for r in applicable[:_MAX_TEMPLATES_IN_PROMPT]
     ]
-    prompt = _build_prompt(prompt_payload, domain)
+    verified_factory = tenant_type is not None and tenant_type.is_factory_tenant
+    prompt = (_build_prompt(prompt_payload, domain, verified_factory=True)
+              if verified_factory else _build_prompt(prompt_payload, domain))
     system_role = system_role_for(domain)
-    key = result_key(
-        cache_scope, "materialized-summary",
-        (data_version, tenant_type, domain, prompt_payload, system_role),
-        prompt_version=f"materialized-summary-v{TEMPLATE_SCHEMA_VERSION}",
-        model_version="insights-routing-v1",
-    )
+    inputs = (data_version, prompt_payload, domain, system_role)
+    prompt_version = "materialized-summary-v1"
+    if verified_factory:
+        system_role += (
+            "用食品制造和批发销售场景解读，围绕产品、客户、渠道、订单和交付。"
+            "销售波动须有数据才能归因，可建议核对客户订单、交付批次或渠道销售记录。"
+        )
+        inputs = (data_version, prompt_payload, domain, system_role, tenant_type.value)
+        prompt_version = f"materialized-summary-v{TEMPLATE_SCHEMA_VERSION}"
+    key = result_key(cache_scope, "materialized-summary", inputs,
+                     prompt_version=prompt_version, model_version="insights-routing-v1")
     async with analysis_result(key) as cached:
         if cached.entry.hit:
             value = cached.entry.value

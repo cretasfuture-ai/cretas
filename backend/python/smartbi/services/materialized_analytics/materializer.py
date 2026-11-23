@@ -20,8 +20,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .compute.polars_backend import PolarsBackend
-from .tenant_profile import materialization_tenant_type, template_domain
-from .schema import DataSchema, Domain, Field, FieldRole
+from .domain_detector import get_default_detector
+from .schema import DataSchema, Field, FieldRole
 from .templates.base import TemplateResult
 from .templates.registry import get_registry, load_all_templates
 
@@ -126,10 +126,13 @@ def build_schema(
     field_meta: List[Dict[str, Any]],
     row_count: int,
     sample_rows: Optional[List[Dict[str, Any]]] = None,
-    *,
-    domain: Domain = Domain.UNKNOWN,
 ) -> DataSchema:
-    """Construct DataSchema using the domain selected from tenant metadata."""
+    """Construct DataSchema from raw field_definitions rows.
+
+    Domain detection runs last; pass sample_rows (small slice) for
+    future detectors that need data inspection (not currently used by
+    legacy detector interface while keeping factory uploads fail-closed).
+    """
     fields = tuple(
         Field(
             name=fd['original_name'],
@@ -140,6 +143,9 @@ def build_schema(
     )
     primary_measure = _pick_primary_measure(field_meta, sample_rows=sample_rows)
     time_field = _pick_time_field(field_meta)
+
+    detector = get_default_detector()
+    domain = detector.detect(list(fields), sample_rows or [])
 
     return DataSchema(
         upload_id=upload_id,
@@ -200,8 +206,6 @@ async def materialize_upload(
         if not field_meta:
             logger.warning(f"[materializer] upload {upload_id}: no field_definitions")
             return []
-
-    tenant_type = await materialization_tenant_type(factory_id)
 
     # Phase 2+4 (fused): stream rows in chunks, convert each chunk to polars
     # immediately, and release the dict batch before accumulating the next.
@@ -279,11 +283,8 @@ async def materialize_upload(
         f"{len(field_meta)} fields in {t_load:.1f}s ({len(frames)} chunks)"
     )
 
-    # Phase 3: Column metadata drives computation; tenant type drives business wording.
-    schema = build_schema(
-        upload_id, factory_id, field_meta, row_count, sample_rows=sample,
-        domain=template_domain(tenant_type),
-    )
+    # Phase 3: Build schema (domain detection inside) — uses the small sample.
+    schema = build_schema(upload_id, factory_id, field_meta, row_count, sample_rows=sample)
     logger.info(
         f"[materializer] upload {upload_id}: domain={schema.domain.value}, "
         f"primary_measure={schema.primary_measure}, time_field={schema.time_field}"
@@ -339,6 +340,5 @@ async def materialize_upload(
     if _out_ctx is not None:
         _out_ctx["backend"] = backend
         _out_ctx["schema"] = schema
-        _out_ctx["tenant_type"] = tenant_type
         _out_ctx["field_meta"] = field_meta
     return results

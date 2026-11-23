@@ -30,6 +30,9 @@ async def _trigger_materialization(
         from smartbi.services.materialized_analytics.persistence import (
             save_materialization_results,
         )
+        from smartbi.services.materialized_analytics.tenant_profile import (
+            materialization_tenant_type, template_schema_version,
+        )
         from smartbi.tenant_ctx import set_factory_id, reset_factory_id
 
         # Set ContextVar BEFORE any pool.acquire() so the setup callback
@@ -59,6 +62,9 @@ async def _trigger_materialization(
         if tenant_token is None:
             tenant_token = set_factory_id(factory_id)
         field_meta = materialize_ctx["field_meta"]
+        tenant_type = await materialization_tenant_type(factory_id)
+        if refresh_stale and (tenant_type is None or not tenant_type.is_factory_tenant):
+            return
 
         # LLM insight materialization (Fix2): generate rich, natural-language
         # insights for the applicable templates so cache hits serve LLM-quality
@@ -76,7 +82,7 @@ async def _trigger_materialization(
             exec_summary = await generate_llm_insights(
                 results, domain_value, factory_id=factory_id, data_version=upload_id,
                 cache_scope=AnalysisScope(factory_id, "system:materialization"),
-                tenant_type=materialize_ctx["tenant_type"].value,
+                tenant_type=tenant_type,
             )
             logger.info(
                 f"[hook] upload {upload_id}: LLM insight materialization done "
@@ -92,7 +98,8 @@ async def _trigger_materialization(
             )
 
         saved = await save_materialization_results(
-            pool, upload_id, factory_id, domain_value, results, refresh_stale=refresh_stale,
+            pool, upload_id, factory_id, domain_value, results,
+            schema_version=template_schema_version(tenant_type), refresh_stale=refresh_stale,
         )
         applied = sum(1 for r in results if r.applies)
         logger.info(

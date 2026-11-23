@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import os
 import pytest
+from unittest.mock import AsyncMock
+
+from smartbi.services.materialized_analytics import persistence
+from smartbi_compat.tenant import TenantType
 
 from smartbi.services.materialized_analytics.persistence import (
     _result_to_row_fields,
@@ -55,7 +59,7 @@ def test_result_to_row_fields_no_chart():
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_persistence_roundtrip_real_db():
+async def test_persistence_roundtrip_real_db(monkeypatch):
     """Save → load roundtrip against test smartbi_db using a fake upload slot.
 
     Uses upload_id=3971 which exists in test DB. Inserts fake materialized
@@ -77,6 +81,8 @@ async def test_persistence_roundtrip_real_db():
     TEST_UPLOAD = 3971
     TEST_FACTORY = "F001"
     TEST_DOMAIN = "restaurant"
+    tenant_type = AsyncMock(return_value=TenantType.RESTAURANT)
+    monkeypatch.setattr(persistence, "materialization_tenant_type", tenant_type)
 
     # Fake results
     results = [
@@ -122,7 +128,7 @@ async def test_persistence_roundtrip_real_db():
         assert top_n["kpis"]["top_value"] == 999
         assert top_n["insight_text"] == "X 独占 100%"
         assert top_n["domain"] == "restaurant"
-        assert top_n["schema_version"] == TEMPLATE_SCHEMA_VERSION
+        assert top_n["schema_version"] == 1
 
         # Find the anomaly one (chart_config = None)
         anomaly = next(r for r in loaded if r["code"] == "anomaly_detection")
@@ -145,9 +151,11 @@ async def test_persistence_roundtrip_real_db():
 
         # A read-triggered refresh repairs the old domain without promoting the
         # upload to latest or replacing an already refreshed candidate.
+        tenant_type.return_value = TenantType.FACTORY
         results[0].llm_insight = "核对各产品客户订单"
         assert await save_materialization_results(
-            pool, TEST_UPLOAD, TEST_FACTORY, "unknown", results, refresh_stale=True,
+            pool, TEST_UPLOAD, TEST_FACTORY, "unknown", results,
+            schema_version=TEMPLATE_SCHEMA_VERSION, refresh_stale=True,
         ) == 2
         refreshed = await load_materialization_results(pool, TEST_UPLOAD, TEST_FACTORY)
         top_n3 = next(r for r in refreshed if r["code"] == "top_n_by_dim")
@@ -157,7 +165,8 @@ async def test_persistence_roundtrip_real_db():
 
         results[0].llm_insight = "older concurrent worker"
         assert await save_materialization_results(
-            pool, TEST_UPLOAD, TEST_FACTORY, "unknown", results, refresh_stale=True,
+            pool, TEST_UPLOAD, TEST_FACTORY, "unknown", results,
+            schema_version=TEMPLATE_SCHEMA_VERSION, refresh_stale=True,
         ) == 0
         assert await load_materialization_results(pool, TEST_UPLOAD, TEST_FACTORY) == refreshed
 

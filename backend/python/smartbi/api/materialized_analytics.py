@@ -54,6 +54,9 @@ from smartbi.services.materialized_analytics.persistence import (  # noqa: E402
     save_materialization_results,
 )
 from smartbi.services.materialized_analytics.price_projection import restrict_cached_result  # noqa: E402
+from smartbi.services.materialized_analytics.tenant_profile import (  # noqa: E402
+    materialization_tenant_type, template_schema_version,
+)
 from smartbi.services.materialized_analytics.schema import Domain  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -262,6 +265,7 @@ async def trigger_materialization(upload_id: int, request: Request) -> Dict[str,
     results = await materialize_upload(pool, upload_id, _out_ctx=materialize_ctx)
     schema = materialize_ctx.get("schema")
     domain_value = schema.domain.value if schema else Domain.UNKNOWN.value
+    tenant_type = await materialization_tenant_type(user_factory) if schema else None
 
     # LLM insight materialization (Fix2): mirror hooks._trigger_materialization
     # so the manual / frontend re-materialize path ALSO upgrades the formulaic
@@ -281,7 +285,7 @@ async def trigger_materialization(upload_id: int, request: Request) -> Dict[str,
         exec_summary = await generate_llm_insights(
             results, domain_value, factory_id=user_factory, cache_scope=request_scope(request),
             data_version=upload_id, cache_fields=cache_fields,
-            tenant_type=materialize_ctx["tenant_type"].value if schema else None,
+            tenant_type=tenant_type,
         )
         logger.info(
             f"[materialize] upload {upload_id}: LLM insight materialization done "
@@ -296,7 +300,8 @@ async def trigger_materialization(upload_id: int, request: Request) -> Dict[str,
         )
 
     saved = await save_materialization_results(
-        pool, upload_id, user_factory, domain_value, results
+        pool, upload_id, user_factory, domain_value, results,
+        schema_version=template_schema_version(tenant_type),
     )
 
     applied = sum(1 for r in results if r.applies)
@@ -476,8 +481,10 @@ async def reclassify_upload(
 
         schema = materialize_ctx.get("schema")
         domain_value = schema.domain.value if schema else Domain.UNKNOWN.value
+        tenant_type = await materialization_tenant_type(user_factory) if schema else None
         saved = await save_materialization_results(
-            pool, upload_id, user_factory, domain_value, results
+            pool, upload_id, user_factory, domain_value, results,
+            schema_version=template_schema_version(tenant_type),
         )
         remat_result = {
             "total_templates": len(results),

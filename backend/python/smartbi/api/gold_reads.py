@@ -24,10 +24,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from smartbi.config import get_pg_pool
-from smartbi.services.materialized_analytics.hooks import schedule_stale_template_refresh
-from smartbi.services.materialized_analytics.tenant_profile import (
-    is_current_template_narrative, materialization_tenant_type,
-)
+from smartbi.services.materialized_analytics.persistence import readable_template_rows
 from smartbi.gold import (
     channel_breakdown,
     daily_trend,
@@ -535,7 +532,7 @@ async def _query_analysis_results_batch(
                 """,
                 factory_id, upload_id, template_codes,
             )
-            items = [_row_to_result(r) for r in rows]
+            items = [_row_to_result(r) for r in await readable_template_rows(rows, factory_id)]
             found = {i["template_code"] for i in items}
             # Among requested codes: found-in-upload vs not-found-in-upload vs never-seen.
             ever_seen_rows = await conn.fetch(
@@ -573,7 +570,7 @@ async def _query_analysis_results_batch(
             """,
             factory_id, template_codes,
         )
-        items = [_row_to_result(r) for r in rows]
+        items = [_row_to_result(r) for r in await readable_template_rows(rows, factory_id)]
         found = {i["template_code"] for i in items}
         never = sorted(set(template_codes) - found)
         return {
@@ -588,29 +585,6 @@ async def _project_template_items(result: dict, request: Request) -> dict:
     if not await can_view_insight_prices(request):
         result["items"] = [restrict_stored_item(item, request) for item in result["items"]]
     return _apply_rbac_strip(result, _get_role(request))
-
-
-async def _refresh_stale_template_narratives(result: dict, factory_id: str) -> None:
-    if not result["items"]:
-        return
-    try:
-        tenant_type = await materialization_tenant_type(factory_id)
-    except Exception as exc:
-        # Only the narrative depends on tenant metadata. Charts and KPIs still
-        # go through the normal price projection, including during an outage.
-        logger.warning("Template tenant type unavailable for %s: %s", factory_id, type(exc).__name__)
-        tenant_type = None
-
-    stale_uploads = set()
-    for item in result["items"]:
-        version = item.pop("schema_version")
-        if tenant_type is None:
-            item["insights"] = []
-        elif not is_current_template_narrative(tenant_type, item["domain"], version):
-            item["insights"] = []
-            stale_uploads.add(item["upload_id"])
-    for upload_id in sorted(stale_uploads):
-        schedule_stale_template_refresh(factory_id, upload_id)
 
 
 @router.get("/analysis-results")
@@ -659,7 +633,6 @@ async def get_analysis_results(
             result = await _query_analysis_results_batch(
                 pool, fid, codes_list, upload_id,
             )
-            await _refresh_stale_template_narratives(result, fid)
             return await _project_template_items(result, request)
         except HTTPException:
             raise
@@ -691,8 +664,7 @@ async def get_analysis_results(
                 """,
                 fid, upload_id,
             )
-        result = {"items": [_row_to_result(r) for r in rows]}
-        await _refresh_stale_template_narratives(result, fid)
+        result = {"items": [_row_to_result(r) for r in await readable_template_rows(rows, fid)]}
         return await _project_template_items(result, request)
     except Exception as e:
         logger.exception("analysis-results by-upload failed: %s", e)
@@ -720,7 +692,6 @@ def _row_to_result(row) -> dict:
         "upload_id": int(row["upload_id"]),
         "template_code": row["template_code"],
         "domain": row["domain"],
-        "schema_version": row["schema_version"],
         "analysis_type": row["analysis_type"],
         "analysis_result": _j(row["analysis_result"]),
         "chart_configs": _j(row["chart_configs"]),

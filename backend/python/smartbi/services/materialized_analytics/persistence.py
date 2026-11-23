@@ -10,9 +10,11 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .tenant_profile import TEMPLATE_SCHEMA_VERSION
+from .hooks import schedule_stale_template_refresh
+from .schema import Domain
+from .tenant_profile import is_current_factory_narrative, materialization_tenant_type
 from .templates.base import TemplateResult
-from .templates.registry import get_registry
+from .templates.registry import get_registry, load_all_templates
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +50,7 @@ async def save_materialization_results(
     factory_id: str,
     domain: str,
     results: List[TemplateResult],
-    schema_version: int = TEMPLATE_SCHEMA_VERSION,
+    schema_version: int = 1,
     *,
     refresh_stale: bool = False,
 ) -> int:
@@ -122,6 +124,37 @@ async def save_materialization_results(
     return count
 
 
+async def readable_template_rows(rows, factory_id: str):
+    """Keep valid template narratives before any caller-specific projection."""
+    if not rows:
+        return rows
+
+    tenant_type = await materialization_tenant_type(factory_id)
+    if tenant_type is None:
+        return [{**row, "insights": []} for row in rows]
+    if tenant_type.is_restaurant_tenant:
+        return rows
+
+    load_all_templates()
+    registered_codes = set(get_registry().codes())
+    readable = []
+    stale_uploads = set()
+    for row in rows:
+        code = row["template_code"]
+        if code not in registered_codes and row["domain"] == Domain.RESTAURANT.value:
+            # A retired restaurant template cannot be regenerated for a factory.
+            continue
+        if not is_current_factory_narrative(row["domain"], row["schema_version"]):
+            if code in registered_codes:
+                stale_uploads.add(row["upload_id"])
+            row = {**row, "insights": []}
+        readable.append(row)
+
+    for upload_id in sorted(stale_uploads):
+        schedule_stale_template_refresh(factory_id, upload_id)
+    return readable
+
+
 async def load_materialization_results(
     pool,
     upload_id: int,
@@ -132,7 +165,7 @@ async def load_materialization_results(
     async with pool.acquire() as conn:
         if factory_id is not None:
             rows = await conn.fetch(
-                """SELECT template_code, analysis_result, chart_configs, kpi_values,
+                """SELECT upload_id, template_code, analysis_result, chart_configs, kpi_values,
                           insights, domain, schema_version, created_at
                    FROM smart_bi_pg_analysis_results
                    WHERE upload_id = $1 AND factory_id = $2 AND template_code IS NOT NULL
@@ -141,13 +174,16 @@ async def load_materialization_results(
             )
         else:
             rows = await conn.fetch(
-                """SELECT template_code, analysis_result, chart_configs, kpi_values,
+                """SELECT upload_id, factory_id, template_code, analysis_result, chart_configs, kpi_values,
                           insights, domain, schema_version, created_at
                    FROM smart_bi_pg_analysis_results
                    WHERE upload_id = $1 AND template_code IS NOT NULL
                    ORDER BY template_code""",
                 upload_id
             )
+
+    if rows:
+        rows = await readable_template_rows(rows, factory_id or rows[0]["factory_id"])
 
     out: List[Dict[str, Any]] = []
     for row in rows:

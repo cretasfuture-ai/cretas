@@ -65,7 +65,7 @@ class MonthlyTrend(AnalysisTemplate):
         agg = aggregation_for_measure(measure)
         is_avg = agg == "avg"
         unit = measure_unit(measure)
-        # 餐饮租户使用门店口吻，工厂租户使用生产经营口吻。
+        # 只有历史餐饮上传 (Domain.RESTAURANT) 才用餐饮口吻; 新上传与工厂数据一律工厂词
         is_restaurant = schema.domain == Domain.RESTAURANT
 
         # Probe daily first; downsample if too many points

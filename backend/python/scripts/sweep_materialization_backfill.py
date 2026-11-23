@@ -187,6 +187,9 @@ async def _rematerialize_upload(
             save_materialization_results,
         )
         from smartbi.services.materialized_analytics.schema import Domain
+        from smartbi.services.materialized_analytics.tenant_profile import (
+            materialization_tenant_type, template_schema_version,
+        )
         from smartbi.services.materialized_analytics.llm_materializer import (
             generate_llm_insights,
         )
@@ -199,13 +202,14 @@ async def _rematerialize_upload(
 
         schema = materialize_ctx.get("schema")
         domain_value = schema.domain.value if schema else Domain.UNKNOWN.value
+        tenant_type = await materialization_tenant_type(factory_id) if schema else None
 
         # LLM insight materialization — this is where distillation samples are written
         applied = 0
         try:
             exec_summary = await generate_llm_insights(
                 results, domain_value, factory_id=factory_id,
-                tenant_type=materialize_ctx["tenant_type"].value if schema else None,
+                tenant_type=tenant_type,
             )
             applied = sum(1 for r in results if r.llm_insight)
             logger.info(
@@ -217,7 +221,10 @@ async def _rematerialize_upload(
             logger.warning(f"[mat] upload {upload_id}: LLM insight gen failed: {llm_err}")
 
         # Persist (idempotent ON CONFLICT DO NOTHING for templates)
-        await save_materialization_results(pool, upload_id, factory_id, domain_value, results)
+        await save_materialization_results(
+            pool, upload_id, factory_id, domain_value, results,
+            schema_version=template_schema_version(tenant_type),
+        )
         return True
 
     except Exception as e:
