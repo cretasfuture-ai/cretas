@@ -4,9 +4,11 @@ import json
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date
 from pathlib import Path
+from time import time
 from types import SimpleNamespace
 
 import httpx
+import jwt
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -16,6 +18,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 
 from auth_middleware import JWTAuthMiddleware
+from common.smartbi_analysis_cache import AnalysisScope
 from smartbi.api import analysis_cache, factory_overview, financial_ratios, gold_reads, rfm, sales_preset
 from smartbi.database.models import Base, SmartBiPgAnalysisResult, SmartBiPgExcelUpload
 from smartbi.services import dashboard_price_projection as projection
@@ -24,6 +27,8 @@ from smartbi_compat.api import (
     analysis, analysis_department, analysis_drilldown, analysis_finance, analysis_inventory, analysis_procurement,
     analysis_production, analysis_quality, analysis_region, analysis_sales, dashboard_composite, incentive_plan,
 )
+from smartbi_compat._rbac_strip import PRICE_VIEW_ROLES
+from smartbi_compat.auth import PRIVILEGED_ROLES
 from tests.test_chart_insight_answer_cache import FACTORY, SECRET, headers
 
 # Every amount-bearing token in the fixture; none may appear anywhere in a restricted body.
@@ -34,6 +39,8 @@ ROLE = "production_manager"
 DATES = {"startDate": "2026-11-01", "endDate": "2026-11-05"}
 BASE = f"/api/mobile/{FACTORY}/smart-bi"
 INTERNAL = "synthetic-dashboard-price-key"
+PLATFORM_NAMESPACE = "PLATFORM"
+PLATFORM_ROLE, = PRICE_VIEW_ROLES & PRIVILEGED_ROLES
 
 
 @compiles(JSONB, "sqlite")
@@ -85,14 +92,15 @@ class _Pool:
 
 @pytest.fixture
 async def entry(monkeypatch):
-    policy = SimpleNamespace(allowed=False, available=True, calls=0)
+    policy = SimpleNamespace(allowed=False, available=True, calls=0,
+                             identity={"factoryId": FACTORY, "userId": "42", "role": ROLE})
     monkeypatch.setenv("JAVA_API_BASE_URL", "http://127.0.0.1:10010")
     monkeypatch.setenv("INTERNAL_API_SECRET", INTERNAL)
     monkeypatch.setenv("JWT_SECRET", SECRET)
 
     def check(request):
         assert request.url.path == "/api/internal/permissions/insight-price-view"
-        assert dict(request.url.params) == {"factoryId": FACTORY, "userId": "42", "role": ROLE}  # the signed identity
+        assert dict(request.url.params) == policy.identity  # the signed identity
         policy.calls += 1
         return httpx.Response(200 if policy.available else 503,
                               json={"success": True, "data": {"allowed": policy.allowed}})
@@ -196,6 +204,97 @@ DASHBOARD_ROUTES = [
 ]
 GOLD_ROUTES = [("GET", f"/api/smartbi/gold/{name}", {"start_date": "2026-11-01", "end_date": "2026-11-05"})
                for name in ("finance-summary", "daily-trend", "kpi-summary")]
+
+
+def platform_headers(*, factory=PLATFORM_NAMESPACE, actor_type="PLATFORM_ADMIN", secret=SECRET):
+    bearer = jwt.encode({"factoryId": factory, "role": PLATFORM_ROLE, "userId": 42,
+                         "actorType": actor_type, "exp": int(time()) + 120}, secret, algorithm="HS256")
+    return {"Authorization": f"Bearer {bearer}"}
+
+
+@pytest.mark.parametrize("route", DASHBOARD_ROUTES + GOLD_ROUTES, ids=lambda r: r[1].rsplit("smart-bi/", 1)[-1])
+async def test_verified_platform_preserves_amounts_only_on_a_route_it_could_already_read(entry, route):
+    client, policy, _ = entry
+    method, path, args = route
+    kwargs = {"json": args} if method == "POST" else {"params": args}
+    platform_path = path.replace(f"/api/mobile/{FACTORY}/", f"/api/mobile/{PLATFORM_NAMESPACE}/")
+    response = await client.request(method, platform_path, headers=platform_headers(), **kwargs)
+    assert response.status_code == 200, response.text
+    assert "7833.47" in response.text and "amountsHidden" not in response.text
+    assert policy.calls == 0
+
+    # Existing tenant validation still runs; an explicit platform JWT cannot pick a customer using an input value.
+    if path != platform_path:
+        denied = await client.request(method, path, headers=platform_headers(), **kwargs)
+    else:
+        denied = await client.get(path, headers=platform_headers(), params={**args, "factory_id": FACTORY})
+    assert denied.status_code == 403, denied.text
+
+
+async def test_factory_price_denial_cannot_be_bypassed_by_platform_headers_parameters_or_token_shape(entry):
+    client, policy, _ = entry
+    _, path, dates = GOLD_ROUTES[0]
+    claimed = {"X-User-Role": PLATFORM_ROLE, "X-Actor-Type": "PLATFORM_ADMIN",
+               "X-Verified-Platform-Actor": "true", "X-Factory-Id": PLATFORM_NAMESPACE}
+    params = {**dates, "role": PLATFORM_ROLE, "actorType": "PLATFORM_ADMIN", "verified_platform_actor": "true"}
+    response = await client.get(path, headers={**headers(role=ROLE), **claimed}, params=params)
+    assert response.status_code == 200 and response.json()["amountsHidden"] is True
+    assert_clean(response.text)
+
+    # Even a signed platform-shaped claim has no platform authority in a factory token namespace.
+    policy.identity = {**policy.identity, "role": PLATFORM_ROLE}
+    response = await client.get(path, headers=platform_headers(factory=FACTORY), params=params)
+    assert response.status_code == 200 and response.json()["amountsHidden"] is True
+    assert_clean(response.text)
+    assert policy.calls == 2
+
+    response = await client.get(path, headers=platform_headers(secret="synthetic-untrusted-signing-key-32"), params=params)
+    assert response.status_code == 401
+    assert policy.calls == 2
+
+
+@pytest.mark.parametrize("platform_first", [True, False])
+async def test_platform_and_factory_gold_cache_stays_separate_in_both_orders(entry, platform_first):
+    client, policy, monkeypatch = entry
+    _, path, args = GOLD_ROUTES[0]
+    rows, hits = {}, []
+
+    class Cache:
+        async def get(self, factory, key):
+            value = rows.get((factory, key))
+            if value is not None:
+                hits.append((factory, key))
+            return copy.deepcopy(value)
+
+        async def put(self, factory, key, value):
+            rows[(factory, key)] = copy.deepcopy(value)
+
+    monkeypatch.setattr(gold_reads, "_get_cache", lambda _pool: Cache())
+    # Hold tenant, role and numeric ID constant to prove the platform identity itself partitions the cache.
+    policy.identity = {"factoryId": PLATFORM_NAMESPACE, "role": PLATFORM_ROLE, "userId": "42"}
+    for is_platform in (platform_first, not platform_first, platform_first, not platform_first):
+        auth = platform_headers() if is_platform else headers(factory=PLATFORM_NAMESPACE, role=PLATFORM_ROLE)
+        response = await client.get(path, headers=auth, params=args)
+        assert response.status_code == 200, response.text
+        if is_platform:
+            assert response.json()["grandTotal"] == 98765 and "amountsHidden" not in response.text
+        else:
+            assert response.json()["amountsHidden"] is True
+            assert_clean(response.text)
+    assert policy.calls == 2 and len(rows) == 2 and len(set(hits)) == 2
+    policy.allowed = True
+    priced = await client.get(path, headers=headers(factory=PLATFORM_NAMESPACE, role=PLATFORM_ROLE), params=args)
+    assert priced.json()["grandTotal"] == 98765 and "amountsHidden" not in priced.text
+
+
+async def test_platform_dashboard_can_still_get_customer_gold_facts_over_the_existing_service_read(entry):
+    client, policy, _ = entry
+    _, path, args = GOLD_ROUTES[0]
+    response = await client.get(path, params={**args, "factory_id": FACTORY}, headers={
+        "X-Internal-Secret": INTERNAL, "X-Factory-Id": FACTORY, "X-User-Role": PLATFORM_ROLE,
+    })
+    assert response.status_code == 200 and response.json()["grandTotal"] == 98765
+    assert "amountsHidden" not in response.text and policy.calls == 0
 
 
 async def call(client, route, **extra):
@@ -486,6 +585,28 @@ def stored(monkeypatch):
         with Session() as s:
             return s.query(SmartBiPgAnalysisResult).one().analysis_result
     return read
+
+
+async def test_platform_cache_read_preserves_the_existing_upload_scope_and_factory_ai_boundary(entry, stored):
+    client, policy, _ = entry
+    path = "/api/smartbi/analysis-cache/11"
+    assert (await client.get(path, headers=platform_headers())).status_code == 404
+
+    # Same synthetic scope and role, with distinct authenticated actor types.
+    factory_scope = AnalysisScope(PLATFORM_NAMESPACE, PLATFORM_ROLE).prefix
+    with analysis_cache.get_db_context() as db:
+        db.query(SmartBiPgExcelUpload).one().factory_id = PLATFORM_NAMESPACE
+        row = db.query(SmartBiPgAnalysisResult).one()
+        row.factory_id = PLATFORM_NAMESPACE
+        row.analysis_result = {**document(), "aiByScope": {factory_scope: {"aiAnalysis": "营收达到 98765 元"}}}
+    platform = (await client.get(path, headers=platform_headers())).json()
+    assert platform["financialMetrics"] == document()["financialMetrics"]
+    assert "amountsHidden" not in platform and platform["aiAnalysis"] is None and policy.calls == 0
+
+    policy.allowed = True
+    policy.identity = {"factoryId": PLATFORM_NAMESPACE, "role": PLATFORM_ROLE, "userId": "42"}
+    factory = (await client.get(path, headers=headers(factory=PLATFORM_NAMESPACE, role=PLATFORM_ROLE))).json()
+    assert factory["aiAnalysis"] == "营收达到 98765 元" and policy.calls == 1
 
 
 async def test_saved_workbook_analysis_is_projected_on_read_and_never_overwritten_by_a_restricted_caller(entry, stored):

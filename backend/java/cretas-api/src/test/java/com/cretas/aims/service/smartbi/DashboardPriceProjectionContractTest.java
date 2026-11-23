@@ -17,6 +17,8 @@ import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.config.FactoryModuleConfig;
 import com.cretas.aims.entity.enums.FactoryType;
+import com.cretas.aims.entity.enums.FactoryUserRole;
+import com.cretas.aims.entity.enums.PlatformRole;
 import com.cretas.aims.entity.smartbi.SmartBiAnalysisCache;
 import com.cretas.aims.entity.smartbi.postgres.SmartBiPgAnalysisResult;
 import com.cretas.aims.entity.smartbi.postgres.SmartBiPgExcelUpload;
@@ -32,6 +34,8 @@ import com.cretas.aims.repository.smartbi.SmartBiUsageRecordRepository;
 import com.cretas.aims.repository.smartbi.postgres.SmartBiPgAnalysisResultRepository;
 import com.cretas.aims.repository.smartbi.postgres.SmartBiPgExcelUploadRepository;
 import com.cretas.aims.security.InsightPriceAccess;
+import com.cretas.aims.security.AuthenticatedActor;
+import com.cretas.aims.security.PlatformRoleBoundary;
 import com.cretas.aims.security.PriceVisibility;
 import com.cretas.aims.service.TokenBlacklistService;
 import com.cretas.aims.service.impl.PermissionServiceImpl;
@@ -49,10 +53,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -61,6 +68,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -82,6 +90,7 @@ class DashboardPriceProjectionContractTest {
     private static final List<String> AMOUNTS = List.of("7833.47", "174.08", "2727.45", "2612.15", "14321", "3446.21",
             "1627.53", "6205.94", "98765", "55555", "43210", "66.6", "九万八千", "华北", "DEMO工厂");
     private static final String CUSTOM = "/dashboard/executive/custom?startDate=2026-11-01&endDate=2026-11-05";
+    private static final String MONTH = "/dashboard/executive?period=month";
 
     private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules()
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -264,12 +273,107 @@ class DashboardPriceProjectionContractTest {
         assertThat(body(mvc, get(BASE + "/dashboard/executive?period=month"))).contains("7833.47");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {MONTH, CUSTOM, "/dashboard?period=month"})
+    void signedPlatformActorSeesAmountsButStillGetsTheLegacySalesTextProjection(String path) throws Exception {
+        String token = jwt.generatePlatformToken(24L, "platform-fixture", PlatformRole.super_admin.name());
+        JsonNode data = mapper.readTree(authenticatedBody(mvc, get(BASE + path), token)).path("data");
+        JsonNode sales = data.has("sales") ? data.path("sales") : data;
+        assertThat(sales.at("/kpiCards/0/rawValue").decimalValue()).isEqualByComparingTo("7833.47");
+        assertThat(sales.has("amountsHidden")).isFalse();
+        assertThat(sales.path("aiInsights").findValuesAsText("message"))
+                .containsExactly("本期账单数为 45 单。", "本期门店数为 3 家。");
+        assertThat(sales.path("suggestions")).isEmpty();
+        assertThat(sales.path("recommendations")).isEmpty();
+        if (data.has("sales")) {
+            assertThat(data.at("/finance/kpiCards/0/rawValue").decimalValue()).isEqualByComparingTo("7833.47");
+        }
+    }
+
+    @Test
+    void platformActorWithoutTheExistingFactoryBypassRemainsRestricted() throws Exception {
+        String token = jwt.generatePlatformToken(24L, "platform-fixture", PlatformRole.auditor.name());
+        String response = authenticatedBody(mvc, get(BASE + MONTH), token);
+        assertNoAmounts(response);
+        assertThat(mapper.readTree(response).at("/data/amountsHidden").asBoolean()).isTrue();
+        assertThat(rows.keySet()).containsExactly("dashboard:month:price-hidden");
+    }
+
+    @Test
+    void signedFactoryActorWithoutPriceAccessCannotSelectThePricedCache() throws Exception {
+        caller = "dispatcher"; // On Gold's legacy amount allow-list, but denied by configured permissions.
+        config.setRoleModuleOverride(Map.of("dispatcher", Map.of("analytics", "r", "sales", "-", "finance", "-")));
+        readSalesFromGold();
+        String response = body(mvc, get(BASE + MONTH));
+        assertNoAmounts(response);
+        assertThat(mapper.readTree(response).at("/data/amountsHidden").asBoolean()).isTrue();
+        assertThat(mapper.readTree(response).at("/data/kpiCards/0/rawValue").asInt()).isEqualTo(45);
+        assertThat(rows.keySet()).containsExactly("dashboard:month:price-hidden");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void platformAndFactoryReadersDoNotServeEachOthersCachedRows(boolean platformFirst) throws Exception {
+        readSalesFromGold();
+        String platformRole = FactoryUserRole.platform_admin.name();
+        String platform = jwt.generatePlatformToken(24L, "platform-fixture", platformRole);
+        if (!platformFirst) {
+            caller = "equipment_admin";
+            assertNoAmounts(body(mvc, get(BASE + MONTH)));
+        }
+        caller = "factory_super_admin";
+        for (boolean platformRead : List.of(platformFirst, !platformFirst, platformFirst)) {
+            String response = platformRead ? authenticatedBody(mvc, get(BASE + MONTH), platform)
+                    : body(mvc, get(BASE + MONTH));
+            assertThat(mapper.readTree(response).at("/data/kpiCards/0/rawValue").decimalValue())
+                    .isEqualByComparingTo("7833.47");
+        }
+
+        caller = "equipment_admin";
+        assertNoAmounts(body(mvc, get(BASE + MONTH)));
+        assertThat(authenticatedBody(mvc, get(BASE + MONTH), platform)).contains("7833.47");
+        assertNoAmounts(body(mvc, get(BASE + MONTH)));
+
+        String otherPlatform = jwt.generatePlatformToken(24L, "platform-fixture", PlatformRole.super_admin.name());
+        JsonNode otherPlatformRevenue = mapper.readTree(authenticatedBody(mvc, get(BASE + MONTH), otherPlatform))
+                .at("/data/kpiCards/0/rawValue");
+        assertThat(otherPlatformRevenue.isNull()).as("Gold's legacy role mask is still applied").isTrue();
+        assertThat(authenticatedBody(mvc, get(BASE + MONTH), platform)).contains("7833.47");
+        assertThat(builds).hasValue(4);
+        assertThat(rows.keySet()).containsExactlyInAnyOrder("dashboard:month", "dashboard:month:price-hidden",
+                "dashboard:month:platform:" + platformRole, "dashboard:month:platform:" + PlatformRole.super_admin.name());
+    }
+
+    @Test
+    void anInternalDashboardBuildWithoutARequestUsesTheRestrictedCache() throws Exception {
+        readSalesFromGold();
+        assertThat(GoldDashboardBuilder.amountsMaskedForCurrentRole()).isTrue();
+        assertThat(service.getExecutiveDashboard(FACTORY, "month").getKpiCards().get(0).getRawValue()).isNull();
+        assertThat(rows.keySet()).containsExactly("dashboard:month:price-hidden");
+    }
+
+    @Test
+    void goldCacheRoleMustComeFromTheAuthenticatedActor() {
+        var request = new MockHttpServletRequest();
+        request.addHeader("X-User-Role", "factory_super_admin");
+        request.addParameter("role", "factory_super_admin");
+        request.setAttribute("role", "factory_super_admin");
+        var previous = RequestContextHolder.getRequestAttributes();
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        try {
+            assertThat(GoldDashboardBuilder.amountsMaskedForCurrentRole()).isTrue();
+        } finally {
+            RequestContextHolder.setRequestAttributes(previous);
+        }
+    }
+
     /** Real builder over a Gold client that blanks amounts by the forwarded role, as Python does. */
     private void readSalesFromGold() throws Exception {
         var gold = mock(com.cretas.aims.client.GoldFinanceClient.class);
+        var pythonPriceRoles = pythonGoldAmountRoles();
         when(gold.fetchFinanceSummary(anyString(), any(), any(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
             var facts = new HashMap<String, Object>(Map.of("bill_count", 45, "store_count", 3));
-            boolean shown = !GoldDashboardBuilder.amountsMaskedForCurrentRole();
+            boolean shown = pythonGoldShowsAmounts(pythonPriceRoles);
             facts.put("total_revenue", shown ? 7833.47 : null);
             facts.put("avg_bill_value", shown ? 174.08 : null);
             var store = new HashMap<String, Object>(Map.of("store_name", "一店"));
@@ -279,12 +383,12 @@ class DashboardPriceProjectionContractTest {
         });
         when(gold.fetchDailyTrend(anyString(), any(), any())).thenAnswer(call -> {
             var point = new HashMap<String, Object>(Map.of("date", "2026-11-01"));
-            point.put("revenue", GoldDashboardBuilder.amountsMaskedForCurrentRole() ? null : 1627.53);
+            point.put("revenue", pythonGoldShowsAmounts(pythonPriceRoles) ? 1627.53 : null);
             return Map.of("points", List.of(point));
         });
         when(gold.fetchTopProducts(anyString(), any(), any(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
             var item = new HashMap<String, Object>(Map.of("product_name", "酱卤"));
-            item.put("revenue", GoldDashboardBuilder.amountsMaskedForCurrentRole() ? null : 3446.21);
+            item.put("revenue", pythonGoldShowsAmounts(pythonPriceRoles) ? 3446.21 : null);
             return Map.of("top_products", List.of(item));
         });
         var builder = new GoldDashboardBuilder(gold);
@@ -293,6 +397,10 @@ class DashboardPriceProjectionContractTest {
             return builder.buildFromGoldWithCharts(FACTORY, call.getArgument(1), call.getArgument(2));
         });
         builds.set(0); // stubbing above ran the previous answer once
+    }
+
+    private static boolean pythonGoldShowsAmounts(Set<String> roles) {
+        return AuthenticatedActor.fromCurrentRequest().map(AuthenticatedActor::role).filter(roles::contains).isPresent();
     }
 
     @ParameterizedTest
@@ -326,16 +434,23 @@ class DashboardPriceProjectionContractTest {
     }
 
     @Test
-    void goldMaskingRolesAreTheOnesPythonUses() throws Exception {
+    void goldMaskingRolesAreTheFactoryRolesPythonUses() throws Exception {
+        var roles = pythonGoldAmountRoles();
+        assertThat(roles).hasSize(9);
+        var factoryRoles = roles.stream().filter(role -> !PlatformRoleBoundary.isPlatformTier(role)).toList();
+        assertThat(factoryRoles).hasSize(8);
+        assertThat(ReflectionTestUtils.getField(GoldDashboardBuilder.class, "GOLD_AMOUNT_ROLES"))
+                .isEqualTo(Set.copyOf(factoryRoles));
+    }
+
+    private static Set<String> pythonGoldAmountRoles() throws Exception {
         String python = java.nio.file.Files.readString(java.nio.file.Path.of("../../python/smartbi_compat/_rbac_strip.py"));
         var block = java.util.regex.Pattern.compile("PRICE_VIEW_ROLES: frozenset\\[str\\] = frozenset\\(\\{(.*?)\\}\\)",
                 java.util.regex.Pattern.DOTALL).matcher(python);
         assertThat(block.find()).isTrue();
         var roles = java.util.regex.Pattern.compile("\"([a-z_]+)\"").matcher(block.group(1)).results()
                 .map(match -> match.group(1)).toList();
-        assertThat(roles).hasSize(9);
-        assertThat(ReflectionTestUtils.getField(GoldDashboardBuilder.class, "GOLD_AMOUNT_ROLES"))
-                .isEqualTo(java.util.Set.copyOf(roles));
+        return Set.copyOf(roles);
     }
 
     @Test
@@ -588,9 +703,14 @@ class DashboardPriceProjectionContractTest {
         user.setIsActive(true);
         when(users.findById(24L)).thenReturn(Optional.of(user));
         when(users.findByIdAndFactoryId(24L, FACTORY)).thenReturn(Optional.of(user));
+        return authenticatedBody(target, request, jwt.generateToken(24L, FACTORY, "fixture", caller));
+    }
+
+    private String authenticatedBody(MockMvc target, MockHttpServletRequestBuilder request, String token) throws Exception {
         var response = target.perform(request
-                        .header("Authorization", "Bearer " + jwt.generateToken(24L, FACTORY, "fixture", caller))
-                        .header("X-User-Role", "factory_super_admin").header("X-User-Id", "999"))
+                        .header("Authorization", "Bearer " + token)
+                        .header("X-User-Role", FactoryUserRole.platform_admin.name()).header("X-User-Id", "999")
+                        .param("role", FactoryUserRole.platform_admin.name()).param("actorType", "PLATFORM_ADMIN"))
                 .andExpect(status().isOk()).andReturn().getResponse();
         String text = response.getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
         assertThat(mapper.readTree(text).path("success").asBoolean()).as(text).isTrue();

@@ -47,7 +47,7 @@ from smartbi.services.insight_price_visibility import can_view_insight_prices
 from smartbi.services.materialized_analytics.price_projection import restrict_stored_item
 from smartbi.tenant_ctx import INTERNAL_SENTINEL, get_factory_id, set_factory_id
 from smartbi_compat._rbac_strip import PRICE_VIEW_ROLES, strip_price_for_role
-from smartbi.services.dashboard_price_projection import price_projected_route
+from smartbi.services.dashboard_price_projection import platform_reader, price_projected_route
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +253,9 @@ async def get_finance_summary(
     # for this caller — we cache the POST-strip result and never re-strip.
     cacheable = fid != INTERNAL_SENTINEL
     cache = _get_cache(pool)
+    cache_options = {"top_n_stores": top_n_stores}
+    if platform_reader(request):
+        cache_options["platform_actor"] = True
     cache_key = compute_cache_key(
         "finance-summary",
         # start/end may be None (all-history). Pass the parsed date's ISO
@@ -261,7 +264,7 @@ async def get_finance_summary(
         # on None).
         start.isoformat() if start is not None else None,
         end.isoformat() if end is not None else None,
-        role, {"top_n_stores": top_n_stores},
+        role, cache_options,
     )
     try:
         if cacheable:

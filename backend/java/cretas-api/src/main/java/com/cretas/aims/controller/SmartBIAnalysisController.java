@@ -204,7 +204,8 @@ public class SmartBIAnalysisController {
     // ==================== Price projection ====================
 
     private boolean amountsVisible(String factoryId) {
-        return insightPrices != null && insightPrices.current(factoryId);
+        return InsightPriceAccess.platformDashboardReader().isPresent()
+                || (insightPrices != null && insightPrices.current(factoryId));
     }
 
     private NLQueryResponse projectAnswer(String factoryId, NLQueryResponse answer) {

@@ -224,8 +224,10 @@ public class SmartBIServiceImpl implements SmartBIService {
         // not share a row: a masked build would otherwise be served to callers who may see amounts.
         // Gold masks by a fixed role list, which is not the configured price access: a caller may see amounts
         // and still build from masked facts, and such a build is a third tier.
-        String tier = insightPrices == null || !insightPrices.current(factoryId) ? ":price-hidden"
-                : com.cretas.aims.service.smartbi.GoldDashboardBuilder.amountsMaskedForCurrentRole() ? ":gold-masked" : "";
+        // Keep platform results apart from factory results and from platform roles whose Gold facts differ.
+        String tier = InsightPriceAccess.platformDashboardReader().map(actor -> ":platform:" + actor.role())
+                .orElseGet(() -> insightPrices == null || !insightPrices.current(factoryId) ? ":price-hidden"
+                        : com.cretas.aims.service.smartbi.GoldDashboardBuilder.amountsMaskedForCurrentRole() ? ":gold-masked" : "");
         String cacheKey = buildCacheKey("dashboard", period) + tier;
         Optional<Object> cached = getFromCache(factoryId, cacheKey);
         if (cached.isPresent()) {

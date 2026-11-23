@@ -1,8 +1,8 @@
 """Read-time price projection for dashboard responses (the Python twin of Java DashboardPriceProjection).
 
-Whether a caller is restricted is decided only by ``can_view_insight_prices``; this module decides what a
-restricted caller still gets. It works on a copy of the serialized response, so cached payloads stay whole and
-a priced response leaves the route byte for byte as before.
+The configured factory price check decides what a factory caller can see. This projection runs after a route's
+authentication, tenant checks and existing role masks. It works on a copy of the serialized response so stored
+payloads stay whole.
 
 Two modes:
 * ``dashboard``  deny by default: a number survives only when its name proves it is an operating count or rate.
@@ -385,6 +385,12 @@ async def amounts_visible(request: Request) -> bool:
         return False
 
 
+def platform_reader(request: Request) -> bool:
+    """An explicit platform actor established by JWT middleware, after the route authorizes its scope."""
+    state = request.state
+    return getattr(state, "auth_method", None) == "jwt" and getattr(state, "verified_platform_actor", False) is True
+
+
 def _project_body(body: Any, mode: str) -> Any:
     if isinstance(body, dict) and "success" in body and "data" in body:
         return {**body, "data": restrict(body["data"], mode)}
@@ -427,7 +433,7 @@ def price_projected_route(
                 trusted = service_readable and service_principal(request)
                 if trusted or response.status_code >= 300 or not isinstance(response, JSONResponse):
                     return response
-                if await amounts_visible(request):
+                if platform_reader(request) or await amounts_visible(request):
                     return response
                 body = _project_body(json.loads(response.body), mode)
                 headers = {k: v for k, v in response.headers.items()

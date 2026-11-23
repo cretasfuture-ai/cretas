@@ -367,15 +367,23 @@ public class SmartBIDashboardController {
     }
 
     private boolean amountsVisible(String factoryId) {
-        return insightPrices != null && insightPrices.current(factoryId);
+        return InsightPriceAccess.platformDashboardReader().isPresent()
+                || (insightPrices != null && insightPrices.current(factoryId));
     }
 
     /** Read-time projection: the cached object stays whole, only this caller's copy loses amounts. */
     private DashboardResponse projectDashboard(String factoryId, DashboardResponse dashboard) {
+        if (InsightPriceAccess.platformDashboardReader().isPresent()) {
+            return DashboardInsightProjection.restrict(dashboard);
+        }
         return amountsVisible(factoryId) ? dashboard : DashboardPriceProjection.restrict(dashboard);
     }
 
     private UnifiedDashboardResponse projectUnified(String factoryId, UnifiedDashboardResponse dashboard) {
+        if (InsightPriceAccess.platformDashboardReader().isPresent()) {
+            dashboard.setSales(DashboardInsightProjection.restrict(dashboard.getSales()));
+            return dashboard;
+        }
         return amountsVisible(factoryId) ? dashboard : DashboardPriceProjection.restrict(dashboard);
     }
 

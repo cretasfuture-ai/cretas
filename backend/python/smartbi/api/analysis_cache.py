@@ -178,7 +178,9 @@ async def get_analysis_cache(upload_id: int, request: Request):
             result = dict(row.analysis_result or {})
             cached_at = row.created_at.isoformat() if row.created_at else None
 
-        scope = request_scope(request)
+        platform = price_projection.platform_reader(request)
+        # A platform reader may see the existing chart facts, but does not adopt a factory role's AI cache scope.
+        scope = None if platform else request_scope(request)
         scoped_ai = result.get("aiByScope") or {}
         own: Dict[str, Any] = {}
         if scoped_ai:
@@ -189,7 +191,7 @@ async def get_analysis_cache(upload_id: int, request: Request):
             # Older documents did not identify the role that generated the AI text.
             ai = {}
             missing = bool(result.get("aiAnalysis") or result.get("structuredAI") or result.get("aiCacheToken"))
-        visible = await price_projection.amounts_visible(request)
+        visible = platform or await price_projection.amounts_visible(request)
         if not visible:
             ai = _restricted_ai(ai, own)
             # Text left out for its amounts is not finished work for this caller: it still needs its own.

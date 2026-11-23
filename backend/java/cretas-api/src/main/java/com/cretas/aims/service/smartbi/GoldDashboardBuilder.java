@@ -5,11 +5,10 @@ import com.cretas.aims.dto.smartbi.ChartConfig;
 import com.cretas.aims.dto.smartbi.DashboardResponse;
 import com.cretas.aims.dto.smartbi.KPICard;
 import com.cretas.aims.dto.smartbi.RankingItem;
+import com.cretas.aims.security.AuthenticatedActor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
-import org.springframework.web.context.request.RequestContextHolder;
-import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -52,20 +51,23 @@ public class GoldDashboardBuilder {
     private static final RoundingMode ROUNDING_MODE = RoundingMode.HALF_UP;
 
     /**
-     * Roles for which Python Gold returns amounts; every other role gets them as null. Same list as
-     * {@code PRICE_VIEW_ROLES} in backend/python/smartbi_compat/_rbac_strip.py.
+     * Factory roles for which Python Gold returns amounts, from {@code PRICE_VIEW_ROLES} in
+     * backend/python/smartbi_compat/_rbac_strip.py. The dashboard's price gate handles platform
+     * actors before checking which Gold cache tier to use.
      */
     private static final Set<String> GOLD_AMOUNT_ROLES = Set.of(
-            "factory_super_admin", "platform_admin", "procurement_manager", "finance_manager", "sales_manager",
+            "factory_super_admin", "procurement_manager", "finance_manager", "sales_manager",
             "dispatcher", "production_manager", "permission_admin", "department_admin");
 
     private final GoldFinanceClient goldFinanceClient;
 
-    /** Whether Gold blanks amounts for the role {@link GoldFinanceClient} forwards from the current request. */
+    /** Whether a price-authorized factory caller needs a cache row for Gold facts with blank amounts. */
     public static boolean amountsMaskedForCurrentRole() {
-        Object role = RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes servlet
-                ? servlet.getRequest().getAttribute("role") : null;
-        return role == null || !GOLD_AMOUNT_ROLES.contains(role.toString());
+        return AuthenticatedActor.fromCurrentRequest()
+                .filter(actor -> !actor.isPlatformAdmin())
+                .map(AuthenticatedActor::role)
+                .map(role -> !GOLD_AMOUNT_ROLES.contains(role))
+                .orElse(true);
     }
 
     /**
