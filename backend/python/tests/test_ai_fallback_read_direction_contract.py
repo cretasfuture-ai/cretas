@@ -113,7 +113,8 @@ READ_QUERIES = [
 ]
 
 
-@pytest.mark.parametrize("query", READ_QUERIES)
+# CI uses -k "not e2e": pytest escapes 帮 as \u5e2e in default parameter IDs.
+@pytest.mark.parametrize("query", READ_QUERIES, ids=[f"read-{i + 1}" for i in range(len(READ_QUERIES))])
 async def test_read_wording_holds_write_and_offers_related_read(recognize, query):
     post, _ = recognize
     data = await post(query)
@@ -137,7 +138,7 @@ WRITE_REQUESTS = [
 ]
 
 
-@pytest.mark.parametrize("query", WRITE_REQUESTS)
+@pytest.mark.parametrize("query", WRITE_REQUESTS, ids=[f"write-{i + 1}" for i in range(len(WRITE_REQUESTS))])
 async def test_real_write_keeps_original_first_and_confirmation(recognize, query):
     post, _ = recognize
     data = await post(query)
