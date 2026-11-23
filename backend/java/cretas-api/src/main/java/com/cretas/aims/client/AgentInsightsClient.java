@@ -116,10 +116,7 @@ public class AgentInsightsClient {
             long elapsed = System.currentTimeMillis() - t0;
             requireScopedResponse(req, resp);
             if (!resp.isSuccessful()) {
-                String body = resp.body() != null ? resp.body().string() : "";
-                throw new IOException(
-                        "Agent insights HTTP " + resp.code() + " in " + elapsed
-                                + "ms: " + body);
+                throw new IOException("Agent insights HTTP " + resp.code() + " in " + elapsed + "ms");
             }
             String body = resp.body() != null ? resp.body().string() : "{}";
             @SuppressWarnings("unchecked")
@@ -169,12 +166,8 @@ public class AgentInsightsClient {
         requireScopedResponse(req, resp);
         if (!resp.isSuccessful()) {
             int code = resp.code();
-            // I5 fix (reviewer Apr 24): cap body at 512 chars — nginx 502 HTML
-            // error pages can be multi-MB and explode log lines.
-            String body = resp.body() != null ? resp.body().string() : "";
-            if (body.length() > 512) body = body.substring(0, 512) + "...[truncated]";
             resp.close();
-            throw new IOException("Agent insights stream HTTP " + code + ": " + body);
+            throw new IOException("Agent insights stream HTTP " + code);
         }
         return resp;
     }
