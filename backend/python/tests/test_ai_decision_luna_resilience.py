@@ -2,14 +2,19 @@
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI, Request
 from prometheus_client import REGISTRY
+from prometheus_client.parser import text_string_to_metric_families
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from ai import api, legacy_exit_metrics, registry
@@ -18,7 +23,7 @@ from ai.db import IntentSnapshot
 from ai.matcher.decision import LETTERS, DecisionMatcher, RequestPurpose
 from ai.matcher.fallback_combo import ACTS
 from ai.orchestrator import Orchestrator
-from common import llm_client, llm_router
+from common import llm_client, llm_decision_guard, llm_router
 
 FACTORY = "F_LUNA_LOCAL"
 ROWS = [
@@ -62,6 +67,7 @@ class FakeSupplier:
         self.sequence = 0
         self.arrived = asyncio.Event()
         self.release = asyncio.Event()
+        self.predicate_probability = 0.05
 
     async def serve(self, reader, writer):
         self.sequence += 1
@@ -102,7 +108,7 @@ class FakeSupplier:
                                 "ORDER_LIST") else 0.0} for row in question["choices"]
                         ]
                     else:
-                        answer["probability"] = 0.05
+                        answer["probability"] = self.predicate_probability
                     raw, status = json.dumps({"answers": [answer]}).encode(), "200 OK"
                 writer.write(f"HTTP/1.1 {status}\r\nContent-Length: {len(raw)}\r\n\r\n".encode() + raw)
                 await writer.drain()
@@ -168,15 +174,28 @@ async def routes(monkeypatch, luna_policy="factory"):
 
 async def match(client):
     start = time.perf_counter()
-    response = await client.post("/api/ai/intent/match", json=BODY)
-    result = response.json()
-    assert response.status_code == 200 and result["success"], result
-    data = result["data"]
+    data = await match_data(client)
     return data["bestMatch"]["intentCode"], time.perf_counter() - start
 
 
+async def match_data(client, **body):
+    response = await client.post("/api/ai/intent/match", json={**BODY, **body})
+    result = response.json()
+    assert response.status_code == 200 and result["success"], result
+    return result["data"]
+
+
+async def wait_for_calls(supplier, lane, count):
+    async def wait():
+        while supplier.calls[lane] < count:
+            supplier.arrived.clear()
+            await supplier.arrived.wait()
+
+    await asyncio.wait_for(wait(), 3)
+
+
 def outcome(lane, reason):
-    labels = {"slot": f"decision_{lane}", "outcome": reason, "worker": str(os.getpid())}
+    labels = {"slot": f"decision_{lane}", "outcome": reason}
     return REGISTRY.get_sample_value("llm_decision_requests_total", labels) or 0
 
 
@@ -295,7 +314,7 @@ def test_circuit_is_scoped_to_endpoint_and_missing_configuration_is_counted(monk
             metrics = await client.get("/metrics")
             assert metrics.status_code == 200
             for result in ("success", "not_configured", "cb_open"):
-                labels = f'outcome="{result}",slot="decision_choice",worker="{os.getpid()}"'
+                labels = f'outcome="{result}",slot="decision_choice"'
                 assert f"llm_decision_requests_total{{{labels}}}" in metrics.text
 
     asyncio.run(run())
@@ -363,3 +382,174 @@ def test_warm_primary_latency_sample(monkeypatch):
             assert latency < OLD_BUDGET_SECONDS
 
     asyncio.run(run())
+
+
+@pytest.mark.usefixtures("local_only")
+@pytest.mark.parametrize("policy", ["AGGRESSIVE", "CONSERVATIVE"])
+@pytest.mark.parametrize("blocked_by", ["busy", "pool_timeout", "cb_open"])
+def test_unavailable_predicate_still_asks(monkeypatch, policy, blocked_by):
+    async def run():
+        async with routes(monkeypatch) as (supplier, client):
+            supplier.predicate_probability = 0.95
+            clock = SimpleNamespace(monotonic=time.monotonic)
+            monkeypatch.setattr(llm_decision_guard, "time", clock)
+            if blocked_by == "pool_timeout":
+                with monkeypatch.context() as pool_limit:
+                    pool_limit.setitem(llm_decision_guard.DECISIONS_MAX_INFLIGHT, "decision_predicate", 1)
+                    llm_client.get_decision_http_client("decision_predicate", os.environ["LLM_EGRESS_PROXY"])
+
+            baseline = await match_data(client, askPolicy=policy)
+            assert baseline["requiresConfirmation"] is True
+            assert baseline["timingMs"]["lunaAskP"] == 950
+            pending = []
+            if blocked_by == "cb_open":
+                supplier.mode = dict.fromkeys(supplier.mode, "429")
+                await match_data(client, askPolicy=policy)
+                assert supplier.calls["choice"] == supplier.calls["predicate"] == 2
+            else:
+                holder_count = 4 if blocked_by == "busy" else 1
+                supplier.mode["predicate"] = "hold"
+                pending = [asyncio.create_task(match_data(client, askPolicy=policy)) for _ in range(holder_count)]
+                await wait_for_calls(supplier, "predicate", 1 + holder_count)
+
+            try:
+                seen = supplier.calls.copy()
+                during = await match_data(client, askPolicy=policy)
+                assert supplier.calls["predicate"] == seen["predicate"]
+                if blocked_by == "cb_open":
+                    assert supplier.calls["choice"] == seen["choice"]
+                else:
+                    assert supplier.calls["choice"] == seen["choice"] + 1
+                    assert during["bestMatch"]["intentCode"] == baseline["bestMatch"]["intentCode"]
+                assert during["requiresConfirmation"] is True
+                assert during["timingMs"]["decisionClarify"] == 1
+                assert "lunaAskP" not in during["timingMs"]
+                assert during["timingMs"]["lunaPredicateUnavailable"] == 1
+            finally:
+                supplier.release.set()
+                await asyncio.gather(*pending)
+
+            supplier.mode = dict.fromkeys(supplier.mode, "ok")
+            if blocked_by == "cb_open":
+                after_cooldown = time.monotonic() + llm_decision_guard.DECISIONS_COOLDOWN_SECONDS
+                clock.monotonic = lambda: after_cooldown
+                # Choice takes the single half-open probe. The next request can send both lanes.
+                await match_data(client, askPolicy=policy)
+            recovered = await match_data(client, askPolicy=policy)
+            assert recovered["requiresConfirmation"] is True
+            assert recovered["timingMs"]["lunaAskP"] == 950
+            supplier.predicate_probability = 0.05
+            healthy = await match_data(client, askPolicy=policy)
+            assert healthy["requiresConfirmation"] is False
+            assert healthy["timingMs"]["lunaReadWithDefaults"] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.usefixtures("local_only")
+def test_saturated_egress_leaves_room_for_backup_under_worker_cap(monkeypatch):
+    async def choose():
+        return await llm_router.call_decision_choice(
+            [{"role": "user", "content": "查订单列表"}], [("A", "ORDER_LIST")], timeout=5,
+        )
+
+    async def predicate():
+        return await llm_router.call_decision_predicate("先问", "查订单列表", timeout=5)
+
+    async def run():
+        async with routes(monkeypatch) as (primary, _):
+            backup = FakeSupplier()
+            backup.mode = dict.fromkeys(backup.mode, "hold")
+            server = await asyncio.start_server(backup.serve, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setenv("LLM_EGRESS_PROXY_FALLBACK", f"http://127.0.0.1:{port}")
+            primary.mode = dict.fromkeys(primary.mode, "hold")
+            tasks = [asyncio.create_task(choose()) for _ in range(16)]
+            try:
+                await wait_for_calls(primary, "choice", 16)
+                tasks.extend(asyncio.create_task(predicate()) for _ in range(2))
+                await wait_for_calls(primary, "predicate", 2)
+                with pytest.raises(llm_router.LLMChainExhausted, match=": busy"):
+                    await choose()
+                monkeypatch.setenv("LLM_EGRESS_FORCE", "fallback1")
+                # The backup receives both lanes before anything on the primary is released.
+                for call, lane in ((choose, "choice"), (predicate, "predicate")):
+                    task = asyncio.create_task(call())
+                    tasks.append(task)
+                    done, _ = await asyncio.wait({task}, timeout=0.10)
+                    if done:
+                        task.result()
+                    await wait_for_calls(backup, lane, 1)
+                with pytest.raises(llm_router.LLMChainExhausted, match=": busy"):
+                    await choose()
+                assert sum(primary.calls.values()) + sum(backup.calls.values()) == 20
+                primary.release.set()
+                backup.release.set()
+                results = await asyncio.gather(*tasks)
+                assert results[18:] == [{"A": 0.95}, 0.05]
+                assert await choose() == {"A": 0.95}
+            finally:
+                primary.release.set()
+                backup.release.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                server.close()
+                await server.wait_closed()
+                handlers = tuple(backup.handlers)
+                for task in handlers:
+                    task.cancel()
+                await asyncio.gather(*handlers, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_decision_counters_keep_the_same_labels_across_workers_and_restarts(tmp_path):
+    worker = """
+import asyncio
+import sys
+
+import httpx
+from fastapi import FastAPI
+from prometheus_fastapi_instrumentator import Instrumentator
+from common.llm_decision_guard import record_decision_outcome
+
+async def run():
+    for _ in range(int(sys.argv[1])):
+        record_decision_outcome("decision_choice", "success")
+    record_decision_outcome("decision_predicate", "busy")
+    app = FastAPI()
+    Instrumentator().expose(app, endpoint="/metrics")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+        response = await client.get("/metrics")
+        response.raise_for_status()
+        print(response.text)
+
+asyncio.run(run())
+"""
+
+    def read_worker(successes, multiproc_dir=None):
+        env = os.environ.copy()
+        for name in ("PROMETHEUS_MULTIPROC_DIR", "prometheus_multiproc_dir"):
+            env.pop(name, None)
+        if multiproc_dir is not None:
+            env["PROMETHEUS_MULTIPROC_DIR"] = str(multiproc_dir)
+        text = subprocess.check_output(
+            [sys.executable, "-B", "-c", worker, str(successes)],
+            cwd=Path(llm_decision_guard.__file__).resolve().parents[1],
+            env=env, text=True, timeout=20,
+        )
+        return {
+            tuple(sorted(sample.labels.items())): sample.value
+            for family in text_string_to_metric_families(text)
+            for sample in family.samples if sample.name == "llm_decision_requests_total"
+        }
+
+    choice = (("outcome", "success"), ("slot", "decision_choice"))
+    predicate = (("outcome", "busy"), ("slot", "decision_predicate"))
+    first, second = read_worker(2), read_worker(3)
+    assert first == {choice: 2, predicate: 1}
+    assert second == {choice: 3, predicate: 1}
+    assert Counter(first) + Counter(second) == {choice: 5, predicate: 2}
+    # The same metric can use the instrumentator's standard multiprocess mode when enabled.
+    assert read_worker(2, tmp_path) == {choice: 2, predicate: 1}
+    assert read_worker(3, tmp_path) == {choice: 5, predicate: 2}
+    assert read_worker(1, tmp_path) == {choice: 6, predicate: 3}

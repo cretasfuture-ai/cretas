@@ -48,7 +48,8 @@ def _option_set_hash(rows) -> str:
     from ai.api import option_set_hash  # 函数内导入: ai.api 导入本模块
     return option_set_hash(rows)
 from ai.db import _is_write_row
-from ai.matcher.decision import (ASK_KEY, CLARIFY_KEY, DIALOGUE_ACTS, NONE_KEY, NON_INTENT_KEYS, RequestPurpose,
+from ai.matcher.decision import (ASK_KEY, ASK_UNAVAILABLE_KEY, CLARIFY_KEY, DIALOGUE_ACTS,
+                                 NONE_KEY, NON_INTENT_KEYS, RequestPurpose,
                                  intent_text)
 from ai.matcher.fallback_combo import HOPS, FallbackDecision, FallbackThresholds, run_fallback
 from ai.ask_policy import AskTier, resolve as resolve_ask_tier
@@ -339,6 +340,9 @@ class Orchestrator:
                 probs = await self.decision_matcher.choose_luna(
                     query, role, options, history, special_options=special,
                     ask=ask_tier is not None, ask_rules=ask_tier.rules if ask_tier is not None else None)
+                if probs is not None and ASK_UNAVAILABLE_KEY in probs:
+                    timing["lunaPredicateUnavailable"] = 1
+                    probs = {code: p for code, p in probs.items() if code != ASK_UNAVAILABLE_KEY} or None
             if probs is None:
                 luna_reason = exit_metrics.get_luna_failure_reason()  # None = 没启用 Luna
                 modes = {c: ("WRITE" if _is_write_row(by_code[c]) else "READ") for c in codes}
@@ -528,7 +532,9 @@ class Orchestrator:
         if special and p_none >= 0.5 and p_none > top_real and p_none >= p_clarify:
             return self._none_result(query, timing, t0)
         # 「需要先问清楚」最大 → 一律出按钮 (不管真实第一名的概率是多少)
-        force_clarify = special and p_clarify > top_real and p_clarify >= p_none
+        force_clarify = bool(timing.get("lunaPredicateUnavailable")) or (
+            special and p_clarify > top_real and p_clarify >= p_none
+        )
         auto_threshold = self.config.decision_auto_threshold
         if p_ask is not None and ranked and ask_tier is not None:
             # Luna 判断题在手: 先问 / 按默认直接办 / 写确认卡; 门槛按本厂档位 (ai/ask_policy.py)
@@ -576,7 +582,7 @@ class Orchestrator:
     def _result_from_fallback(self, fb: FallbackDecision, query: str, by_code: Dict[str, Any],
                               visible_intents: List[Dict[str, Any]], timing: Dict[str, int],
                               t0: float) -> IntentMatchResultDto:
-        """退路结论 -> 结果。只有「只读目标 + EXECUTE」交给 Java 直接办; 其余一律按钮 (requiresConfirmation)。
+        """退路结论 -> 结果。允许直接办的只读 EXECUTE 交给 Java；需澄清时提供候选按钮。
 
         写目标在退路上**一律不自动执行**: decide_v3 的 write_to_confirm 在这里也转成按钮 (首个按钮就是那个写意图,
         点了之后 Java 照常走写确认)。比 Luna 路径多一次点击, 换来退路上不存在「写意图直通 Java」这条路。
@@ -591,7 +597,8 @@ class Orchestrator:
             timing["fallbackAct"] = DIALOGUE_ACTS.index(fb.act)
         if fb.outcome == "NONE":
             return self._none_result(query, timing, t0, CANCEL_REPLY if fb.reason == "act_cancel" else NONE_REPLY)
-        if fb.outcome == "EXECUTE" and fb.intent in by_code and not _is_write_row(by_code[fb.intent]):
+        read_execute = fb.outcome == "EXECUTE" and fb.intent in by_code and not _is_write_row(by_code[fb.intent])
+        if read_execute and not timing.get("lunaPredicateUnavailable"):
             row = by_code[fb.intent]
             cand = CandidateIntentDto(
                 intentCode=fb.intent, intentName=row.get("intent_name") or fb.intent,
@@ -602,7 +609,7 @@ class Orchestrator:
             timing["totalMs"] = int((time.time() - t0) * 1000)
             return self._build_result(query=query, top_candidates=[cand], method=MatchMethod.LLM,
                                       visible_intents=visible_intents, min_confidence=0.0, timing=timing)
-        if fb.outcome == "EXECUTE":
+        if fb.outcome == "EXECUTE" and not read_execute:
             timing["fallbackWriteHeld"] = 1
         if fb.hop == "buttons":
             timing["fallbackNoSignal"] = 1  # 置信度一律 0: 没有任何模型给出概率, ⛔ 不编

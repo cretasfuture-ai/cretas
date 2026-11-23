@@ -74,7 +74,14 @@ _SPECIAL_KEYS = {"NONE": NONE_KEY, "CLARIFY": CLARIFY_KEY}
 # 第三批 (INTENT-DISTILL-20261111, 2026-11-14): Luna 判断题「这一轮是否必须先问」的概率, 和 Choice 分布放在同一个
 # dict 里交给 orchestrator (不是选项, 不进按钮); 没问 / 没拿到就不出现这个键, orchestrator 照旧按 v1 规则。
 ASK_KEY = "__ASK__"
-NON_INTENT_KEYS = frozenset({NONE_KEY, CLARIFY_KEY, ASK_KEY})
+ASK_UNAVAILABLE_KEY = "__ASK_UNAVAILABLE__"
+NON_INTENT_KEYS = frozenset({NONE_KEY, CLARIFY_KEY, ASK_KEY, ASK_UNAVAILABLE_KEY})
+
+
+class _PredicateStatus(Enum):
+    BACKPRESSURE = "backpressure"
+
+
 # 判断题说明 (保守档): 按史浩禾 300 题答案重校 (INTENT-DISTILL-20261111, 2026-11-19; 此前只按他前 39 题校, #1711 v3)。
 # Steve 11-14 定: Steve 的答案是主金标 (激进档用), 史浩禾的是第二意见; 保守档 = 史浩禾口径 = 多问。
 # 与 Steve 有争议的题 (两人答案不一致) 在金标里单列 status=disputed, 保守档仍按史浩禾的答案计分, 激进档不计分。
@@ -541,8 +548,8 @@ class DecisionMatcher:
 
     async def ask_probability(self, query: str, role: Optional[str],
                               history: Optional[List[Dict[str, Any]]] = None,
-                              rules: Optional[str] = None) -> Optional[float]:
-        """Luna 判断题: 这一轮必须先问的概率。没启用 / 失败 / 形状不对 -> None (⛔ 不编; 调用方按 v1 规则)。"""
+                              rules: Optional[str] = None) -> Optional[float | _PredicateStatus]:
+        """返回实测概率，准入拦截单独标记，其余不可用情况保持 v1 退路。"""
         from ai import legacy_exit_metrics as exit_metrics
         from common.llm_metrics import llm_caller_context  # type: ignore
         from common.llm_decision_guard import record_decision_outcome
@@ -558,8 +565,11 @@ class DecisionMatcher:
                                                      ask_predicate_text(query, role, history),
                                                      name=ASK_PREDICATE_NAME, timeout=min(3.0, self.timeout_s / 2))
         except Exception as ex:  # noqa: BLE001
-            if exit_metrics.classify_exception(ex) not in ("busy", "cb_open"):
+            reason = exit_metrics.classify_exception(ex)
+            if reason not in ("busy", "cb_open"):
                 logger.warning("decision ask predicate unavailable: %s", str(ex)[:300])
+            if reason in ("busy", "pool_timeout", "cb_open"):
+                return _PredicateStatus.BACKPRESSURE
             return None
 
     async def request_purpose(self, query: str, role: Optional[str],
@@ -644,11 +654,11 @@ class DecisionMatcher:
                           history: Optional[List[Dict[str, Any]]] = None,
                           special_options: bool = False, ask: bool = False,
                           ask_rules: Optional[str] = None) -> Optional[Dict[str, float]]:
-        """只问 Luna (OpenAI Decisions)。没启用 / 失败 -> None; 失败原因留在
+        """只问 Luna (OpenAI Decisions)。没有 Choice 概率时通常返回 None；失败原因留在
         ``legacy_exit_metrics.get_luna_failure_reason()`` (没启用时为 None), 由调用方决定下一跳。
 
-        ``ask=True`` 时与 Choice 并行再问一道判断题 (``ask_probability``), 拿到就以 ``ASK_KEY`` 放进返回的 dict;
-        判断题失败不影响 Choice (没有这个键 = orchestrator 照旧按 v1 规则)。"""
+        ``ask=True`` 时与 Choice 并行问判断题。真实概率放进 ``ASK_KEY``，准入拦截用
+        ``ASK_UNAVAILABLE_KEY`` 传递，供 orchestrator 保守先问。没有 Choice 概率时也可以单独传这个键。"""
         from ai import legacy_exit_metrics as exit_metrics  # 只计数 (INTENT-DISTILL-20261111)
 
         exit_metrics.set_luna_failure_reason(None)
@@ -661,12 +671,24 @@ class DecisionMatcher:
         try:
             probs = await self._choose_native(messages, LETTERS[:len(opts)], opts)
             if probs is None:
+                if ask_task is not None:
+                    if ask_task.done():
+                        ask_blocked = (
+                            not ask_task.cancelled() and ask_task.result() is _PredicateStatus.BACKPRESSURE
+                        )
+                    else:
+                        # 已开断路器共享给两个槽。Choice 快速退出时无需等待 Predicate 任务。
+                        ask_blocked = exit_metrics.get_luna_failure_reason() == "cb_open"
+                    if ask_blocked:
+                        return {ASK_UNAVAILABLE_KEY: True}
                 return None
             exit_metrics.record_luna_outcome(None, None)  # 只有问了 Luna 且拿到概率才会走到这里
             out = self._by_code(probs, opts, n_special)
             if ask_task is not None:
                 p_ask = await ask_task
-                if p_ask is not None:
+                if p_ask is _PredicateStatus.BACKPRESSURE:
+                    out[ASK_UNAVAILABLE_KEY] = True
+                elif p_ask is not None:
                     out[ASK_KEY] = p_ask
             return out
         finally:
@@ -730,8 +752,8 @@ class DecisionMatcher:
 
 
 __all__ = ["DecisionMatcher", "Decision", "letter_probs", "parse_shortlist", "build_choice_messages",
-           "NONE_KEY", "CLARIFY_KEY", "ASK_KEY", "NON_INTENT_KEYS", "SPECIAL_OPTIONS", "ASK_PREDICATE_RULES",
-           "ASK_PREDICATE_RULES_AGGRESSIVE",
+           "NONE_KEY", "CLARIFY_KEY", "ASK_KEY", "ASK_UNAVAILABLE_KEY", "NON_INTENT_KEYS", "SPECIAL_OPTIONS",
+           "ASK_PREDICATE_RULES", "ASK_PREDICATE_RULES_AGGRESSIVE",
            "ask_predicate_text",
            "build_shortlist_messages", "intent_text", "role_line", "ROLE_LABELS", "history_block",
            "sanitize_task_state", "task_state_text", "with_task_state", "TASK_STATE_TOP_KEYS",
