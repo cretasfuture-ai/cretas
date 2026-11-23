@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import logging
 import re
-from unicodedata import category
+from unicodedata import category, name
 
 from fastapi import HTTPException
 from common.smartbi_analysis_cache import fingerprint
@@ -49,20 +49,37 @@ _SUMMARY_TOKEN = re.compile(
 )
 
 
-_PRODUCT_MARKER = r"(?:产品(?:编码|编号)?|\b(?:sku|product|prodotto)\b)"
-_PRODUCT_SEPARATOR = r"[:：\-‐‑‒–—―−－]"
-_EXPLICIT_PRODUCT = re.compile(
-    rf"[\"'「」『』“”‘’„‟‚‛«»‹›〝〞＂＇]|{_PRODUCT_SEPARATOR}\s*{_PRODUCT_MARKER}"
-    rf"|{_PRODUCT_MARKER}\s*{_PRODUCT_SEPARATOR}"
-    r"|(?:产品|(?<![a-z0-9_])sku)(?=[a-z0-9_-]*\d)[a-z0-9_-]+"
+_PRODUCT_MARKER = re.compile(r"产品(?:编码|编号)?|(?<![a-z0-9_])(?:sku|product|prodotto)(?![a-z0-9_])", re.I)
+_PRODUCT_CODE = re.compile(
+    r"(?:产品|(?<![a-z0-9_])sku)(?=[a-z0-9_-]*\d)[a-z0-9_-]+"
     r"|(?:产品|(?<![a-z0-9_])sku)[\s编码编号]{0,6}\d+(?:[-_‐‑–—－]\d+)+"
     r"|(?:产品|(?<![a-z0-9_])sku)[\s编码编号]{0,6}(?=[a-z0-9_-]*[a-z])(?=[a-z0-9_-]*\d)[a-z0-9_-]+",
     re.I,
 )
 
 
+def _is_quotation_mark(char: str) -> bool:
+    kind = category(char)
+    if kind in {"Pi", "Pf"}:
+        return True
+    return kind in {"Ps", "Pe", "Po"} and any(
+        mark in name(char, "") for mark in ("QUOTATION MARK", "APOSTROPHE", "CORNER BRACKET")
+    )
+
+
 def has_explicit_factory_product(question: str) -> bool:
-    return bool(_EXPLICIT_PRODUCT.search(question))
+    if _PRODUCT_CODE.search(question) or any(_is_quotation_mark(char) for char in question):
+        return True
+    for marker in _PRODUCT_MARKER.finditer(question):
+        suffix = question[marker.end():].lstrip()
+        if suffix and (category(suffix[0]).startswith("P") or category(suffix[0]) == "So"):
+            return True
+        prefix = question[:marker.start()].rstrip()
+        if prefix and (category(prefix[-1]) == "Pd" or name(prefix[-1], "") in {
+            "COLON", "FULLWIDTH COLON", "MINUS SIGN",
+        }):
+            return True
+    return False
 
 
 def is_factory_output_summary(question: str) -> bool:

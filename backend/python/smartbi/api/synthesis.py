@@ -102,7 +102,7 @@ def _resolve_factory_window(question, locale, start_date=None, end_date=None):
         window = factory_window(question, business_today(), locale=locale)
         if start_date and end_date:
             start, end = _parse_date(start_date, "start_date"), _parse_date(end_date, "end_date")
-            if start <= end:
+            if start <= end and window in ((None, None), (start, end)):
                 return start, end
         elif not start_date and not end_date:
             return window

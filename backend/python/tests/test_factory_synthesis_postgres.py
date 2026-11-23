@@ -260,9 +260,13 @@ async def test_synthesis_locales_empty_and_restricted_chat(pg, locale, question,
         assert "91,8%" in result["answer"] and "scatole" in result["answer"]
     assert result["source"] == "comprehensive_synthesis" and result["fact_check"]["violations"] == []
     assert all("900007" not in str(frame) for frame in frames)
+    empty_question = {
+        "zh-CN": "综合分析", "en-US": "Comprehensive analysis", "it-IT": "Analisi complessiva",
+    }[locale]
     response = await client.post(PATH + "-stream", headers=auth, json={
-        "question": question, "start_date": "2026-06-01", "end_date": "2026-06-30",
+        "question": empty_question, "start_date": "2026-06-01", "end_date": "2026-06-30",
     })
+    assert response.status_code == 200, response.text
     answer = done(response)[0]["answer"]
     assert empty in answer and all(day in answer for day in ("2026-06-01", "2026-06-30"))
     assert " 0 kg" not in answer and "POS" not in answer
@@ -531,6 +535,9 @@ async def test_historical_product_requests_redirect_without_numbers(pg, monkeypa
 
 
 @pytest.mark.parametrize(("locale", "question"), [
+    pytest.param("zh-CN", "综合分析 SKU #2026-10 的产量", id="r6-hash-sku"),
+    pytest.param("zh-CN", "综合分析 SKU（2026-10）的产量", id="r6-parenthesized-sku"),
+    pytest.param("zh-CN", "综合分析2026年10月 产品﹁生产﹂的产量", id="r6-vertical-quote"),
     pytest.param("zh-CN", "综合分析 SKU: 2026-10 的产量", id="final-sku-date"),
     pytest.param("zh-CN", "综合分析 SKU 2026-10 的产量", id="final-sku-date-without-colon"),
     pytest.param("zh-CN", "综合分析2026年10月 产品「生产」的产量", id="final-quoted-chinese"),
@@ -588,6 +595,42 @@ async def test_final_period_refusals(pg, monkeypatch, locale, question, hint):
         selected = {"question": question, "start_date": "2026-10-01", "end_date": "2026-10-31"}
         assert (await client.post(PATH, headers=headers(factory, locale), json=selected)).status_code == 400
     reader.assert_not_called()
+
+
+@pytest.mark.parametrize(("factory", "question", "conflict", "match", "amount"), [
+    pytest.param(FACTORY, "综合分析2026年10月产品产量", ("2026-11-01", "2026-11-30"),
+                 ("2026-10-01", "2026-10-31"), "1,300 kg", id="r6-native-window-conflict"),
+    pytest.param(BLACKLAKE, "综合分析这个月的产量", ("2026-10-01", "2026-10-31"),
+                 ("2026-11-01", "2026-11-23"), "67 kg", id="r6-blacklake-window-conflict"),
+])
+async def test_factory_date_fields_cannot_override_question_period(pg, monkeypatch, factory, question, conflict, match, amount):
+    client, admin = pg
+    if factory == BLACKLAKE:
+        await admin.execute("""
+            INSERT INTO fact_external_production_daily VALUES
+            ($1, 'blacklake', '2026-11-02', 'A', 'Alpha', '成品入库', 'kg', 67, 0, 1)
+        """, BLACKLAKE)
+    read = AsyncMock(wraps=production.read_production)
+    monkeypatch.setattr(production, "read_production", read)
+    auth = headers(factory)
+    for path in (PATH, PATH + "-stream"):
+        response = await client.post(path, headers=auth, json={
+            "question": question, "start_date": conflict[0], "end_date": conflict[1],
+        })
+        assert response.status_code == 400 and "请换一种说法" in response.json()["detail"], response.text
+    read.assert_not_called()
+
+    chat_result = await client.post(CHAT, headers=auth, json={"query": question})
+    assert chat_result.status_code == 200, chat_result.text
+    assert amount in done(chat_result)[0]["answer"].splitlines()[0]
+    for path in (PATH, PATH + "-stream"):
+        for text in (question, "综合分析产量"):
+            response = await client.post(path, headers=auth, json={
+                "question": text, "start_date": match[0], "end_date": match[1],
+            })
+            assert response.status_code == 200, response.text
+            result = response.json() if path == PATH else done(response)[0]
+            assert amount in result["answer"].splitlines()[0]
 
 
 @pytest.mark.parametrize(("question", "span", "amount"), [
