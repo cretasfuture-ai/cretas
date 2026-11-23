@@ -16,8 +16,10 @@ import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.config.FactoryModuleConfig;
 import com.cretas.aims.entity.enums.FactoryType;
 import com.cretas.aims.i18n.FactoryLocaleResolver;
+import com.cretas.aims.i18n.RequestLocaleInterceptor;
 import com.cretas.aims.repository.AIAnalysisResultRepository;
 import com.cretas.aims.repository.FactoryRepository;
+import com.cretas.aims.repository.FactorySettingsRepository;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.repository.config.FactoryModuleConfigRepository;
 import com.cretas.aims.repository.config.AIReportPromptConfigRepository;
@@ -180,8 +182,9 @@ class SmartBiAnalysisVersionContractTest {
         ReflectionTestUtils.setField(auth, "userRepository", users);
         when(factories.findById(FACTORY)).thenReturn(Optional.of(factory(FACTORY)));
         when(factories.findById(OTHER_FACTORY)).thenReturn(Optional.of(factory(OTHER_FACTORY)));
+        var locale = new RequestLocaleInterceptor(new FactoryLocaleResolver(users, mock(FactorySettingsRepository.class)));
         mvc = MockMvcBuilders.standaloneSetup(controller, new GeneralAnalysisEntry(smartBiClient))
-                .addInterceptors(auth).build();
+                .addInterceptors(auth, locale).build();
     }
 
     private SmartBIServiceImpl newDashboardService(
@@ -429,6 +432,78 @@ class SmartBiAnalysisVersionContractTest {
     }
 
     @Test
+    void dashboardCachesEachLanguageAndPriceTierAtTheSignedHttpEntry() throws Exception {
+        var cases = List.of(
+                new DashboardAnswer("zh-CN", false, "核对订单记录。"),
+                new DashboardAnswer("en-US", false, "Check the order records."),
+                new DashboardAnswer("zh-CN", true, "本期销售额为 78123 元。"),
+                new DashboardAnswer("en-US", true, "The revenue was 78,123 CNY."));
+        for (var sample : cases) {
+            enqueueModel(mapper.writeValueAsString(List.of(Map.of("message", sample.message()))), "stop");
+        }
+        for (var sample : cases) {
+            dashboard(sample);
+            var request = outgoing();
+            assertIdentity(request, FACTORY, "viewer", "24");
+            assertThat(request.getHeader("Accept-Language")).isEqualTo(sample.language());
+            var messages = mapper.readTree(request.getBody().readUtf8()).path("messages");
+            var system = messages.get(0).path("content").asText();
+            if ("en-US".equals(sample.language())) {
+                assertThat(system).contains("Write user-facing prose in English (en-US)");
+            } else {
+                assertThat(system).contains("你是一位专业的BI分析师").doesNotContain("English (en-US)");
+            }
+            var user = messages.get(1).path("content").asText();
+            if (sample.priceVisible()) {
+                assertThat(user).contains("78123", "SALES_AMOUNT");
+            } else {
+                assertThat(user).contains("订单数").doesNotContain("78123", "SALES_AMOUNT");
+            }
+        }
+        for (var sample : cases.reversed()) {
+            dashboard(sample);
+        }
+        assertThat(python.getRequestCount()).isEqualTo(4);
+        assertThat(store).hasSize(4);
+        System.out.println("PASS dashboardCachesEachLanguageAndPriceTierAtTheSignedHttpEntry");
+    }
+
+    @Test
+    void dashboardPriceTierSeparatesCacheEntriesEvenWithIdenticalPromptData() throws Exception {
+        var keyMapper = spy(mapper);
+        doAnswer(call -> {
+            List<?> key = call.getArgument(0);
+            List<?> version = (List<?>) key.get(2);
+            // Hold both data prompts equal. Tenant, role, dates and locale stay fixed.
+            return mapper.writeValueAsBytes(List.of(key.get(0), key.get(1),
+                    version.subList(0, version.size() - 2)));
+        }).when(keyMapper).writeValueAsBytes(anyList());
+        ReflectionTestUtils.setField(dashboardService, "versionedAiResultCache", cache(keyMapper));
+
+        var hidden = new DashboardAnswer("en-US", false, "Check the order records.");
+        var visible = new DashboardAnswer("en-US", true, "The revenue was 78,123 CNY.");
+        for (var sample : List.of(visible, hidden)) {
+            enqueueModel(mapper.writeValueAsString(List.of(Map.of("message", sample.message()))), "stop");
+        }
+        for (var sample : List.of(visible, hidden, hidden, visible)) {
+            dashboard(sample);
+        }
+        assertThat(python.getRequestCount()).isEqualTo(2);
+        assertThat(store).hasSize(2);
+        System.out.println("PASS dashboardPriceTierSeparatesCacheEntriesEvenWithIdenticalPromptData");
+    }
+
+    private record DashboardAnswer(String language, boolean priceVisible, String message) {}
+
+    private void dashboard(DashboardAnswer answer) throws Exception {
+        dashboardPriceGrant.set(answer.priceVisible());
+        mvc.perform(signed(get(ROOT).header("Accept-Language", answer.language()), FACTORY, 24, "viewer"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Language", answer.language()))
+                .andExpect(jsonPath("$.data[0].message").value(answer.message()));
+    }
+
+    @Test
     void restrictedDashboardRejectsModelAmountsAndRemovesFirstScreenLegacyText() throws Exception {
         for (String output : List.of("本期销售额为 78123.", "营业额为九万八千元。")) {
             enqueueModel("[{\"message\":\"" + output + "\"}]", "stop");
@@ -590,8 +665,12 @@ class SmartBiAnalysisVersionContractTest {
     private record CacheEntry(String value, Instant expiresAt) {
     }
 
-    @SuppressWarnings("unchecked")
     private VersionedAiResultCache cache() {
+        return cache(mapper);
+    }
+
+    @SuppressWarnings("unchecked")
+    private VersionedAiResultCache cache(ObjectMapper cacheMapper) {
         var redis = mock(StringRedisTemplate.class);
         ValueOperations<String, String> values = mock(ValueOperations.class);
         when(redis.opsForValue()).thenReturn(values);
@@ -610,7 +689,7 @@ class SmartBiAnalysisVersionContractTest {
             return null;
         }).when(values).set(anyString(), anyString(), any(Duration.class));
         var beans = new StaticListableBeanFactory(Map.of("redis", redis));
-        return new VersionedAiResultCache(beans.getBeanProvider(StringRedisTemplate.class), mapper);
+        return new VersionedAiResultCache(beans.getBeanProvider(StringRedisTemplate.class), cacheMapper);
     }
 
     @RestController

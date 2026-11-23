@@ -40,6 +40,7 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import com.cretas.aims.i18n.AiOutputLanguage;
 import com.cretas.aims.i18n.RequestLocaleContext;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -952,13 +953,15 @@ public class SmartBIServiceImpl implements SmartBIService {
             String prompt = redacted.text(0);
 
             // 系统提示词
-            String systemPrompt = "你是一位专业的BI分析师，请基于给定的业务数据生成3-5条关键洞察。\n" +
+            String baseSystemPrompt = "你是一位专业的BI分析师，请基于给定的业务数据生成3-5条关键洞察。\n" +
                     "要求：\n" +
                     "1. 每条洞察包含：level（级别）、category（分类）、message（洞察内容）、relatedEntity（相关实体）、actionSuggestion（建议）\n" +
                     "2. level取值: RED（严重警告）, YELLOW（注意）, GREEN（良好）, INFO（信息）\n" +
                     "3. 优先发现异常和风险（用RED/YELLOW标记）\n" +
                     "4. 提供可操作的行动建议\n" +
                     "5. 返回JSON数组格式：[{\"level\":\"YELLOW\",\"category\":\"销售分析\",\"message\":\"华东区销售增长放缓\",\"relatedEntity\":\"华东区\",\"actionSuggestion\":\"建议加强华东区促销力度\"}]";
+
+            String systemPrompt = AiOutputLanguage.prompt(baseSystemPrompt, RequestLocaleContext.currentLanguage());
 
             // 调用 LLM — enableThinking(false) 避免 qwen3.5-plus 的 reasoning tokens
             // 撑爆 30s readTimeout (历史事故 2026-04-15: 驾驶舱洞察每次 93s 3x 重试失败)
