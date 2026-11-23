@@ -42,7 +42,9 @@ from typing import Any, Dict, List, Optional
 
 from common.smartbi_analysis_cache import AnalysisScope, analysis_result, result_key
 from smartbi.services.insight_price_visibility import contains_amount_label
+from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, valid_output
 from .claim_recompute import recompute_claim, infer_sign_from_prose
+from .localized_chart_rules import chart_rules
 from ..distillation_capture import persist_distillation_sample, compute_input_hash
 
 logger = logging.getLogger(__name__)
@@ -91,6 +93,7 @@ class ChartInsightContext:
     series_values: List[float] = field(default_factory=list)
     series_labels: List[str] = field(default_factory=list)
     data_version: str = ""   # Optional source snapshot and requested date range
+    locale: str = DEFAULT_AI_LOCALE
 
 
 @dataclass
@@ -205,6 +208,11 @@ def _comparison_insight(ctx: ChartInsightContext) -> Optional[InsightResult]:
 
     if ctx.x_dim == "product":
         labels = _comparison_product_names(labels)
+    if ctx.locale != DEFAULT_AI_LOCALE:
+        result = chart_rules(ctx, labels)
+        if result and (ctx.permission_tier != "finance_hidden" or not contains_amount_label(" ".join(result))):
+            return InsightResult(finding=result[0], suggestion=result[1], source="rules")
+        return None
 
     high_idx = max(range(len(values)), key=values.__getitem__)
     low_idx = min(range(len(values)), key=values.__getitem__)
@@ -252,6 +260,11 @@ def _deterministic_insight(ctx: ChartInsightContext) -> Optional[InsightResult]:
         return None
 
     input_hash = compute_input_hash(_corpus_input_text(ctx))
+    if ctx.locale != DEFAULT_AI_LOCALE:
+        result = chart_rules(ctx, labels)
+        if result and (ctx.permission_tier != "finance_hidden" or not contains_amount_label(" ".join(result))):
+            return InsightResult(finding=result[0], suggestion=result[1], input_hash=input_hash)
+        return None
     metric = _metric_label(ctx)
     chart_type = (ctx.chart_type or "").upper()
     x_dim = (ctx.x_dim or "").lower()
@@ -472,7 +485,11 @@ _PCT_STAT_TYPES: frozenset[str] = frozenset({
 _SINGLE_ENTITY_STATS: frozenset[str] = frozenset({"value", "share", "complement"})
 
 # Regex to find Arabic numbers (integers and decimals) in prose
-_ARABIC_NUMBER_RE = re.compile(r"\d+\.?\d*")
+_ARABIC_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+_LOCALIZED_NUMBER_RE = {
+    "en-US": re.compile(r"(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?"),
+    "it-IT": re.compile(r"(?:\d{1,3}(?:\.\d{3})+(?!\d)|\d+)(?:,\d+)?"),
+}
 
 _YEAR = r"\d{4}"
 _MONTH = r"(?:0?[1-9]|1[0-2])"
@@ -493,22 +510,30 @@ _CALENDAR_REFERENCE_RE = re.compile(
 )
 _LABEL_TOKEN_EDGE = r"[A-Za-z0-9_]"
 _CHART_IDENTIFIER_LABEL_RE = re.compile(
-    r"(?:产品(?:编码|编号)|批次(?:号|编号)?|工单(?:号|编号)?)\s*[:：]?\s*"
-    r"([A-Za-z0-9][A-Za-z0-9_./-]*)",
+    r"(?:产品(?:编码|编号)|批次(?:号|编号)?|工单(?:号|编号)?"
+    r"|product code|batch(?: number)?|work order(?: number)?|codice prodotto|lotto|ordine di produzione)"
+    r"\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9_./-]*)",
+    re.IGNORECASE,
 )
 _IDENTIFIER_PREFIX_RE = re.compile(
-    r"(?:产品(?:编码|编号)|批次(?:号|编号)?|工单(?:号|编号)?|SKU|编码|编号|期间)"
-    r"\s*为?\s*[:：]?\s*$", re.I,
+    r"(?:产品(?:编码|编号)|批次(?:号|编号)?|工单(?:号|编号)?|SKU|编码|编号|期间"
+    r"|product code|batch(?: number)?|work order(?: number)?|codice prodotto|lotto|ordine di produzione)"
+    r"\s*为?\s*[:：#]?\s*$", re.I,
 )
 _ENTITY_SUFFIX_RE = re.compile(r"\s*(?:的|占|高于|低于|多于|少于|排名)")
 _STAT_PREFIX_RE = re.compile(
-    r"(?:合计|总计|总量|总额|占比|增长率|增幅|降幅|平均值|最大值|最小值|增长|上涨|下降|减少|占|[¥￥])"
-    r"\s*(?:为|是|约为|约|达|[:：])?\s*[-+]?\s*$"
+    r"(?:合计|总计|总量|总额|占比|增长率|增幅|降幅|平均值|最大值|最小值|增长|上涨|下降|减少|占|[¥￥€$]"
+    r"|\b(?:total|average|share|increased|decreased|totale|media|quota|aumentat[oa]|diminuit[oa]))"
+    r"\s*(?:为|是|约为|约|达|was|is|by|del|di|è|[:：])?\s*[-+]?\s*$", re.I,
 )
-_STAT_SUFFIX_RE = re.compile(r"\s*(?:[%％‰]|[万亿]?元|倍|件|箱|吨|公斤|kg|个(?:月|季度)?|天)", re.I)
+_STAT_SUFFIX_RE = re.compile(
+    r"\s*(?:[%％‰]|[万亿]?元|倍|件|箱|吨|公斤|个(?:月|季度)?|天"
+    r"|(?:kg|yuan|euros?|dollars?|times|volte|units?|unità|boxes|scatole|days?|giorni)\b)", re.I,
+)
+_AMBIGUOUS_RATIO_RE = re.compile(r"\b(?:times (?:more|higher)|volte in più)\b", re.IGNORECASE)
 
 
-def _prose_number_context(prose: str, labels: List[str]) -> tuple[List[re.Match[str]], Dict[int, str]]:
+def _prose_number_context(prose: str, labels: List[str], locale: str = DEFAULT_AI_LOCALE) -> tuple[List[re.Match[str]], Dict[int, str]]:
     """Find statistics and the enclosing chart entities without changing prose offsets."""
     context_starts: set[int] = set()
     entities: Dict[int, str] = {}
@@ -554,8 +579,18 @@ def _prose_number_context(prose: str, labels: List[str]) -> tuple[List[re.Match[
             entities.setdefault(end, references[reference])
             add_reference(start, end)
 
-    numbers = [m for m in _ARABIC_NUMBER_RE.finditer(prose) if m.start() not in context_starts]
+    pattern = _LOCALIZED_NUMBER_RE.get(locale, _ARABIC_NUMBER_RE)
+    numbers = [m for m in pattern.finditer(prose) if m.start() not in context_starts]
     return numbers, entities
+
+
+def _prose_number(match: re.Match[str], locale: str) -> float:
+    text = match.group()
+    if locale == "it-IT":
+        text = text.replace(".", "").replace(",", ".")
+    elif locale == "en-US":
+        text = text.replace(",", "")
+    return float(text)
 
 
 def _coerce_number(v: Any) -> Optional[float]:
@@ -616,17 +651,21 @@ def _validate_claims(
     """
     # Collect prose fields (finding is primary; require a non-empty finding).
     finding = llm_obj.get("finding")
-    if not finding or not str(finding).strip():
+    if not isinstance(finding, str) or not finding.strip():
         logger.info("[chart-insight] validate: empty finding (keys=%s)", list(llm_obj.keys()))
         return None
-    prose_fields = [str(llm_obj.get(k)) for k in ("finding", "implication", "suggestion") if llm_obj.get(k)]
+    prose_fields = [llm_obj[k] for k in ("finding", "implication", "suggestion") if llm_obj.get(k) is not None]
+    if any(not isinstance(field, str) for field in prose_fields):
+        return None
     full_prose = " ".join(prose_fields)
+    if ctx.locale != DEFAULT_AI_LOCALE and _AMBIGUOUS_RATIO_RE.search(full_prose):
+        return None
 
     # --- Gate: every statistic in the prose must anchor to a TRUE recomputed stat ---
     # (Fable MF1: validate against the full arithmetic closure of the series, not just the
     # LLM's emitted claims — the closure is dense enough that checking doesn't throttle the
     # LLM's intelligence; an invented number matches no true stat → reject.)
-    numbers, entities = _prose_number_context(full_prose, ctx.series_labels)
+    numbers, entities = _prose_number_context(full_prose, ctx.series_labels, ctx.locale)
     if not numbers:
         # A data insight must cite at least one (verifiable) number.
         logger.info("[chart-insight] validate: finding has no statistics to verify → reject")
@@ -635,12 +674,18 @@ def _validate_claims(
     for match in numbers:
         num_str = match.group()
         try:
-            num_val = float(num_str)
+            num_val = _prose_number(match, ctx.locale)
         except ValueError:
-            continue
+            return None
         char_pos = match.start()
+        if ctx.locale != DEFAULT_AI_LOCALE and char_pos and full_prose[char_pos - 1] in {"-", "−"}:
+            num_val = -num_val
 
         candidates = _truth_candidates(num_val, ctx, tolerance_pct, tolerance_ratio)
+        if ctx.x_dim == "time" and infer_sign_from_prose(full_prose, char_pos, locale=ctx.locale) is False:
+            growth = recompute_claim(None, "growth", ctx.series_values, ctx.series_labels)
+            if growth is not None and growth < 0 and abs(num_val + growth) <= tolerance_pct:
+                candidates.append((None, "growth"))
         if not candidates:
             # The number matches no true stat of the series → invented/hallucinated → reject.
             logger.info("[chart-insight] validate: prose number %s matches no true series stat → reject",
@@ -741,7 +786,7 @@ def _annotate_direction_mismatch(
         if not directional_claims:
             return validated
 
-        numbers, _ = _prose_number_context(full_prose, ctx.series_labels)
+        numbers, _ = _prose_number_context(full_prose, ctx.series_labels, ctx.locale)
         # Recompute true sign for each directional claim
         mismatch_found = False
         for claim in directional_claims:
@@ -763,13 +808,13 @@ def _annotate_direction_mismatch(
             # Scan all numeric occurrences in prose; for each one close to claim_abs, check direction.
             for m in numbers:
                 try:
-                    prose_num = float(m.group())
+                    prose_num = _prose_number(m, ctx.locale)
                 except ValueError:
                     continue
                 if abs(prose_num - claim_abs) > 1.0:  # tolerance: 1 pct-point
                     continue
                 # Number matches the claim magnitude — check direction word in window
-                prose_dir = infer_sign_from_prose(full_prose, m.start())
+                prose_dir = infer_sign_from_prose(full_prose, m.start(), locale=ctx.locale)
                 if prose_dir is None:
                     continue  # no direction word nearby → not a directional assertion
                 true_positive = true_val >= 0
@@ -784,6 +829,8 @@ def _annotate_direction_mismatch(
             if mismatch_found:
                 break
 
+        if mismatch_found and ctx.locale != DEFAULT_AI_LOCALE:
+            return {**validated, "direction_flag": True}
         if mismatch_found:
             result = dict(validated)
             finding = result.get("finding") or ""
@@ -835,8 +882,8 @@ def _chart_data(ctx: ChartInsightContext) -> dict:
     }
 
 
-def chart_analysis_scope(factory_id: str, permission_tier: str) -> AnalysisScope:
-    return AnalysisScope(factory_id, f"chart:{permission_tier}")
+def chart_analysis_scope(factory_id: str, permission_tier: str, locale: str = DEFAULT_AI_LOCALE) -> AnalysisScope:
+    return AnalysisScope(factory_id, f"chart:{permission_tier}", locale)
 
 
 def _json_key(value: dict) -> str:
@@ -849,9 +896,10 @@ def _corpus_input_text(ctx: ChartInsightContext) -> str:
     if ctx.permission_tier == "finance_hidden":
         data["series_digest"] = hashlib.sha256(_json_key(data.pop("series_values")).encode()).hexdigest()
         data["relative_stats"] = _stats_for_tier(_compute_slot_values(ctx), ctx.permission_tier)
-    return f"chart_insight:{CHART_PROMPT_VERSION}:{CHART_MODEL_VERSION}:" + _json_key(
-        {**data, "factory_id": ctx.factory_id, "permission_tier": ctx.permission_tier},
-    )
+    fields = {**data, "factory_id": ctx.factory_id, "permission_tier": ctx.permission_tier}
+    if ctx.locale != DEFAULT_AI_LOCALE:
+        fields["locale"] = ctx.locale
+    return f"chart_insight:{CHART_PROMPT_VERSION}:{CHART_MODEL_VERSION}:" + _json_key(fields)
 
 
 # SQL for reading back a today's corpus row by input_hash (MF4).
@@ -958,7 +1006,7 @@ class ChartInsightService:
 
         # A closed browser connection may stop reading SSE while the provider is
         # still working. Finish accounting and caching under the captured tenant context.
-        scope = (chart_analysis_scope(jwt_factory_id, resolved_ctx.permission_tier)
+        scope = (chart_analysis_scope(jwt_factory_id, resolved_ctx.permission_tier, resolved_ctx.locale)
                  if jwt_factory_id and not serve_corpus else None)
         key = result_key(scope, "chart-insight", _chart_data(resolved_ctx),
                          prompt_version=CHART_PROMPT_VERSION, model_version=CHART_MODEL_VERSION)
@@ -978,7 +1026,12 @@ class ChartInsightService:
                 return _comparison_insight(ctx) or InsightUnavailable.RESULT_UNAVAILABLE
             except _RestrictedChartAnswer:
                 return _comparison_insight(ctx) or InsightResult(
-                    finding="当前价格权限下仅显示非金额图表洞察。", source="rules",
+                    finding={
+                        "zh-CN": "当前价格权限下仅显示非金额图表洞察。",
+                        "en-US": "Only chart insights without monetary amounts are available with this access.",
+                        "it-IT": "Con queste autorizzazioni sono disponibili solo analisi senza importi monetari.",
+                    }[ctx.locale],
+                    source="rules",
                 )
             if isinstance(result, InsightResult) and result.source in {"llm", "cache", "template", "rules"}:
                 stored_result = result
@@ -1032,6 +1085,7 @@ class ChartInsightService:
                     quality=4,
                     metadata={
                         "permission_tier": resolved_ctx.permission_tier,
+                        "locale": resolved_ctx.locale,
                         "gate": "deterministic-pre-budget",
                     },
                 )
@@ -1080,6 +1134,15 @@ class ChartInsightService:
         # A6: direction-word check — annotate growth claims where prose direction ≠ recomputed sign
         validated = _annotate_direction_mismatch(validated, llm_obj, resolved_ctx)
 
+        if resolved_ctx.locale != DEFAULT_AI_LOCALE and (
+            validated.get("direction_flag")
+            or not valid_output(
+                " ".join(str(val) for val in validated.values() if val),
+                resolved_ctx.locale, names=resolved_ctx.series_labels,
+            )
+        ):
+            return _comparison_insight(resolved_ctx) or InsightUnavailable.RESULT_UNAVAILABLE
+
         # C2 MF2: gate-passed → persist accepted output into corpus (fire-and-forget).
         # Only accepted outputs are stored. Rejected paths (validate None / ¥-gate None)
         # return before this point and never reach here.
@@ -1093,11 +1156,12 @@ class ChartInsightService:
             teacher_output=json.dumps(validated, ensure_ascii=False),
             business_type=_map_domain(resolved_ctx.domain),
             factory_id=resolved_ctx.factory_id,
-            system_prompt=_SYSTEM_PROMPT,
+            system_prompt=output_prompt(_SYSTEM_PROMPT, resolved_ctx.locale),
             teacher_model=self._get_teacher_model(),
             quality=5,  # claims-pinning verified: highest quality tier
             metadata={
                 "permission_tier": resolved_ctx.permission_tier,
+                "locale": resolved_ctx.locale,
                 "gate": "passed",
             },
         )
@@ -1256,7 +1320,7 @@ class ChartInsightService:
             "messages": [
                 {
                     "role": "system",
-                    "content": with_process_secret_harness(_SYSTEM_PROMPT),
+                    "content": with_process_secret_harness(output_prompt(_SYSTEM_PROMPT, ctx.locale)),
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -1387,6 +1451,10 @@ def _build_insight_prompt(ctx: ChartInsightContext, permission_tier: str) -> str
             f"  维度标签: {', '.join(ctx.series_labels[:5]) if ctx.series_labels else '(无)'}\n"
         )
 
+    ratio_instruction = (
+        "\nFor a ratio, say 'times as high as' or 'pari a ... volte' and avoid ambiguous 'times more'."
+        if ctx.locale != DEFAULT_AI_LOCALE else ""
+    )
     return f"""请为以下图表生成结构化洞察（JSON格式）。
 
 图表信息：
@@ -1429,4 +1497,4 @@ stat_type 取值范围（必须是以下之一）：
   例：❌"环比下降5.6%" → ✅"比上个月少了5.6%"
   例：❌"客单价承压" → ✅"每位客人平均花得少了"
 - 不用英文缩写。
-- 短句口语化，直接说该干什么，不只罗列数字。"""
+- 短句口语化，直接说该干什么，不只罗列数字。{ratio_instruction}"""

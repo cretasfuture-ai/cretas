@@ -260,11 +260,17 @@ class LocalePostgresRepositoryQueryValidationTest {
                 """
                 {"total_revenue":777777,"bill_count":5,"store_count":1}
                 """));
-        upstream.createContext("/", exchange -> {
-            String observed = exchange.getRequestHeaders().getFirst("Accept-Language");
-            byte[] sse = ("data: received=" + observed + "\n\n").getBytes(StandardCharsets.UTF_8);
+        upstream.createContext("/api/smartbi/insights/custom/stream", exchange -> {
             try (exchange) {
+                // The fixture actor has no price grant, so the upstream must acknowledge masking.
+                if (!"false".equals(exchange.getRequestHeaders().getFirst("X-SmartBI-Price-View"))) {
+                    exchange.sendResponseHeaders(400, -1);
+                    return;
+                }
+                String observed = exchange.getRequestHeaders().getFirst("Accept-Language");
+                byte[] sse = ("data: received=" + observed + "\n\n").getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                exchange.getResponseHeaders().set("X-SmartBI-Price-View", "false");
                 exchange.sendResponseHeaders(200, sse.length);
                 exchange.getResponseBody().write(sse);
             }

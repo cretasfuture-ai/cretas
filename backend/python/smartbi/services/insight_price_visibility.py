@@ -11,18 +11,36 @@ from smartbi.services.chat_session_service import parse_trusted_user_id
 from smartbi.services.factory_charts.finance_auth import java_base_url
 
 logger = logging.getLogger(__name__)
-_CURRENCY = r"元|人民币|美元|港元|日元|欧元|CNY|RMB|USD|EUR|HKD|JPY|GBP|dollars?"
-_NUMBER = r"[0-9]+(?:[,.][0-9]+)*|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+"
-_PRICE_LABEL = r"售价|单价|价格|成本|金额|营业额|销售额|营收|总额|利润|毛利|实付|应收|应付|\b(?:price|cost|amount|revenue|profit)\b"
+_CURRENCY = (
+    r"[¥$€£]|元|人民币|美元|港元|日元|欧元|"
+    r"(?:CNY|RMB|USD|EUR|HKD|JPY|GBP|yuan|renminbi|euros?|dollars?|dollari|pounds?|sterling|sterline)(?![a-z])"
+)
+_DIGITS = r"[0-9]+(?:[,.][0-9]+|[ '’][0-9]{3}(?![0-9]))*"
+_NUMBER = rf"{_DIGITS}|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+"
+_PRICE_LABEL = (
+    r"售价|单价|价格|成本|金额|营业额|销售额|营收|总额|利润|毛利|实付|应收|应付|"
+    r"\b(?:prices?|costs?|amounts?|revenues?|profits?|sales|turnover|margins?|"
+    r"prezz[oi]|cost[oi]|import[oi]|ricav[oi]|fatturat[oi]|util[ei]|profitt[oi]|margin[ei]|vendit[ae])\b"
+)
 _PRICE_LABEL_RE = re.compile(_PRICE_LABEL, re.IGNORECASE)
 _MONEY = re.compile(
-    rf"(?:[¥$€£]|{_CURRENCY})\s*[-+]?\s*(?:{_NUMBER})"
+    rf"(?:{_CURRENCY})\s*[-+−]?\s*(?:{_NUMBER})"
     rf"|(?:{_NUMBER})\s*(?:万亿|万|亿|千)?\s*(?:{_CURRENCY})"
     rf"|(?:{_PRICE_LABEL})[^0-9\n。！？;；]{{0,14}}?[-+]?\s*(?:{_NUMBER})"
-    r"(?![0-9]|[,.][0-9])(?!\s*(?:%|个百分点|年|月|日))",
+    r"(?![0-9]|[,.][0-9]|[ '’][0-9]{3})(?!\s*(?:%|个百分点|年|月|日))",
     re.IGNORECASE,
 )
-_UNQUALIFIED = re.compile(r"[0-9]+(?:[,.][0-9]+)*(?![0-9]|[,.][0-9])(?!\s*(?:%|笔|单|家|件|次|个|项|倍|条))")
+_UNQUALIFIED = re.compile(
+    rf"{_DIGITS}(?![0-9]|[,.][0-9]|[ '’][0-9]{{3}})"
+    r"(?!\s*(?:%|笔|单|家|件|次|个|项|倍|条|"
+    r"(?:orders?|stores?|units?|items?|pieces?|ordin[ei]|negoz[io]|unità|pezz[oi]|voc[ei])\b))",
+    re.IGNORECASE,
+)
+_SPELLED_SCALE = re.compile(
+    r"\b(?:hundreds?|thousands?|millions?|billions?|cento\w*|mille\w*|\w+mila|milion[ei]|miliard[oi])\b",
+    re.IGNORECASE,
+)
+_CURRENCY_RE = re.compile(rf"(?:{_CURRENCY})", re.IGNORECASE)
 _DATE_OR_CODE = re.compile(
     r"\b\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?\b|\d{4}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)?"
     r"|(?:\bSKU|产品编码|工单号|批次号)\s*[:#-]?\s*[A-Za-z0-9_-]+", re.IGNORECASE,
@@ -37,8 +55,11 @@ def contains_amount(text: str, *, include_unqualified: bool = False) -> bool:
 def contains_amount_label(text: str) -> bool:
     """Treat a reference that combines a price label with an unqualified value as sensitive."""
     normalized = unicodedata.normalize("NFKC", text)
-    return contains_amount(normalized) or (
-        bool(_PRICE_LABEL_RE.search(normalized)) and bool(_UNQUALIFIED.search(_DATE_OR_CODE.sub("", normalized)))
+    price_label = _PRICE_LABEL_RE.search(normalized)
+    return bool(
+        _MONEY.search(normalized)
+        or (price_label and _UNQUALIFIED.search(_DATE_OR_CODE.sub("", normalized)))
+        or (_SPELLED_SCALE.search(normalized) and (price_label or _CURRENCY_RE.search(normalized)))
     )
 
 

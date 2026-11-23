@@ -109,6 +109,81 @@ async def test_live_chart_model_currency_rejected_before_sse_or_cache(entry, mon
     assert model.await_count == 2
 
 
+@pytest.mark.parametrize(("locale", "unsafe", "amount", "chart_rule", "chat_rule"), [
+    ("en-US", "Revenue rose to 12,345", "12,345", "Only chart insights", "Only non-monetary"),
+    ("en-US", "The revenue was CNY 12,345.67.", "12,345.67", "Only chart insights", "Only non-monetary"),
+    ("en-US", "The revenue was 12,345.67 yuan.", "12,345.67", "Only chart insights", "Only non-monetary"),
+    ("it-IT", "Il fatturato è di € 12.345,67.", "12.345,67", "Con queste autorizzazioni", "Sono stati"),
+    ("it-IT", "Il fatturato è di 12.345,67 EUR.", "12.345,67", "Con queste autorizzazioni", "Sono stati"),
+    ("it-IT", "I ricavi sono saliti a 12.345,67 euro.", "12.345,67", "Con queste autorizzazioni", "Sono stati"),
+    ("it-IT", "I ricavi sono saliti a 12 345,67.", "12 345,67", "Con queste autorizzazioni", "Sono stati"),
+    ("it-IT", "Il fatturato è di dodicimila euro.", "dodicimila", "Con queste autorizzazioni", "Sono stati"),
+])
+async def test_foreign_live_amount_is_rejected_without_caching(entry, monkeypatch, locale, unsafe, amount,
+                                                               chart_rule, chat_rule):
+    client, _ = entry
+    model = AsyncMock(return_value={"choices": [{
+        "finish_reason": "stop", "message": {"content": json.dumps({"finding": unsafe})},
+    }]})
+    monkeypatch.setattr(llm_router, "call_chain", model)
+    chat_calls = []
+
+    async def chat_stream(self, prompt, system, *, completion, **kwargs):
+        chat_calls.append(prompt)
+        assert f"({locale})" in system and "78123" not in prompt
+        for part in unsafe.split(" "):
+            yield part + " "
+        completion.completed = True
+
+    monkeypatch.setattr(chat.InsightGenerator, "_call_llm_stream_text", chat_stream)
+    chart_body = payload(y_metric="cost", series_values=[78123, 54321])
+    chat_body = {"query": "Analyze performance", "data": [{"产量": 73, "sales": 78123}]}
+    for stream in (False, True):
+        auth = {**headers(role="viewer", stream=stream), "Accept-Language": locale}
+        chart_reply = await client.post(PATH, headers=auth, json=chart_body)
+        chart_result = (dict(_events(chart_reply))["final"] if stream else chart_reply.json())["data"]
+        assert chart_result["source"] == "rules" and chart_rule in chart_result["finding"]
+        assert not chart_result["cacheHit"] and not chart_result.get("cacheToken") and amount not in chart_reply.text
+
+        path = "/api/chat/general-analysis" + ("-stream" if stream else "")
+        chat_reply = await client.post(path, headers=auth, json=chat_body)
+        chat_result = dict(_events(chat_reply))["done"] if stream else chat_reply.json()
+        assert chat_rule in chat_result["answer"]
+        assert not chat_result["cacheHit"] and not chat_result.get("cacheToken") and amount not in chat_reply.text
+    assert model.await_count == len(chat_calls) == 2
+
+
+async def test_live_chart_cache_separates_language_and_configured_price_tier(entry, monkeypatch):
+    client, policy = entry
+    body = payload(chart_type="LINE", x_dim="time", y_metric="revenue", series_values=[10000, 78123],
+                   series_labels=["January", "February"])
+    cases = [
+        ("en-US", False, "The share of February was 88.7% of the total."),
+        ("it-IT", False, "La quota di February è del 88,7% sul totale."),
+        ("en-US", True, "The revenue for February was 78,123 EUR."),
+        ("it-IT", True, "Il fatturato di February è stato di 78.123 EUR."),
+    ]
+    model = AsyncMock(side_effect=[
+        {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"finding": finding})}}]}
+        for _, _, finding in cases
+    ])
+    monkeypatch.setattr(llm_router, "call_chain", model)
+    tokens = {}
+    for warm in (False, True):
+        for locale, allowed, expected in cases:
+            policy.allowed = allowed
+            auth = {**headers(role="viewer", stream=warm), "Accept-Language": locale}
+            response = await client.post(PATH, json=body, headers=auth)
+            final = dict(_events(response))["final"] if warm else response.json()
+            answer = final["data"]
+            assert answer["finding"] == expected and answer["cacheHit"] is warm
+            if warm:
+                assert answer["cacheToken"] == tokens[locale, allowed]
+            else:
+                tokens[locale, allowed] = answer["cacheToken"]
+    assert model.await_count == 4
+
+
 async def test_live_chart_deterministic_mode_never_persists_or_serves_absolute_amount(entry, monkeypatch):
     client, _ = entry
     monkeypatch.setenv("CHART_INSIGHT_DETERMINISTIC_FIRST", "1")
