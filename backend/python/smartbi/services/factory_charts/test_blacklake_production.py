@@ -515,6 +515,95 @@ def _numbers(lines):
     return [number.replace(",", ".") for number in re.findall(r"\d+(?:[.,]\d+)?", "\n".join(lines))]
 
 
+@pytest.mark.parametrize(("locale", "question", "period_start", "period_end", "opening"), [
+    pytest.param("zh-CN", "上周产量多少？", 16, 22, "2026-11-16 至 2026-11-22：成品入库良品量：26 KG。", id="zh-week"),
+    pytest.param("zh-CN", "过去7天产量多少？", 18, 24, "2026-11-18 至 2026-11-24：成品入库良品量：116 KG。", id="zh-rolling"),
+    ("en-US", "What was production last week?", 16, 22,
+     "Finished goods received: 26 kg of good product from 2026-11-16 to 2026-11-22."),
+    ("en-US", "Show output for the past 7 days.", 18, 24,
+     "Finished goods received: 116 kg of good product from 2026-11-18 to 2026-11-24."),
+    ("it-IT", "Qual è stata la produzione la settimana scorsa?", 16, 22,
+     "Prodotti finiti conformi ricevuti: 26 kg dal 2026-11-16 al 2026-11-22."),
+    ("it-IT", "Mostra la produzione degli ultimi 7 giorni.", 18, 24,
+     "Prodotti finiti conformi ricevuti: 116 kg dal 2026-11-18 al 2026-11-24."),
+])
+async def test_configured_production_relative_period(blacklake_app, monkeypatch, locale, question,
+                                                     period_start, period_end, opening):
+    app, rows, read, _ = blacklake_app
+    monkeypatch.setattr(ExternalProduction, "stale", property(lambda _: True))
+    rows.extend(_report(f"2026-11-{day}", "A", "甲", "成品入库", "KG", good, 7)
+                for day, good in [(15, 1000), (16, 10), (24, 100), (25, 2000)])
+    monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 11, 24))
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(external_production, "has_configured_blacklake", probe)
+
+    async def read_configured(factory_id, start, end, *, configured_source):
+        assert configured_source
+        return await read(factory_id, start, end)
+
+    monkeypatch.setattr(external_production, "load_external_production", read_configured)
+    provider = AsyncMock(return_value=None)
+    monkeypatch.setattr("common.llm_router.call_chain", provider)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"{PREFIX}/factory-analysis", headers={"Accept-Language": locale}, json={
+            "question": question, "source": "business", "year": 2026, "period_type": "all",
+        })
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    period = data["period"]
+    assert (period.get("startDate"), period.get("endDate")) == (
+        f"2026-11-{period_start}", f"2026-11-{period_end}",
+    ), (period, data["answer"], read.await_args_list)
+    probe.assert_awaited_once_with(FACTORY)
+    read.assert_awaited_once_with(FACTORY, date(2026, 11, period_start), date(2026, 11, period_end))
+    provider.assert_not_awaited()
+    assert data["status"] == "answered"
+    assert data["answer"].startswith(opening)
+    assert data["recommendations"] == data["selectedIds"] == []
+    if question == "上周产量多少？":
+        assert data["answer"] == opening + " 来源：黑湖 · 数据未更新 · 采集于 2026-11-20 08:00 北京时间。"
+        assert period["periodType"] == "all"  # Existing Chinese week response retains its metadata.
+    else:
+        assert period["periodType"] == "month_range"
+
+
+@pytest.mark.parametrize(("locale", "question", "correction", "prompt"), [
+    ("en-US", "What was production the week before last?", "last week", "Please use last week"),
+    ("en-US", "Show output for the past seven days.", "the past 7 days", "Please use last week"),
+    ("it-IT", "Mostra la produzione delle ultime due settimane.", "la settimana scorsa", "Usa la settimana scorsa"),
+    ("it-IT", "Qual è stata la produzione la settimana scorsa e questa settimana?", "la settimana scorsa",
+     "Usa la settimana scorsa"),
+])
+async def test_configured_production_unknown_period_asks_for_rephrasing(blacklake_app, monkeypatch, locale, question,
+                                                                        correction, prompt):
+    app, _, read, _ = blacklake_app
+    monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 11, 24))
+    monkeypatch.setattr(external_production, "has_configured_blacklake", AsyncMock(return_value=True))
+
+    async def read_configured(factory_id, start, end, *, configured_source):
+        assert configured_source
+        return await read(factory_id, start, end)
+
+    monkeypatch.setattr(external_production, "load_external_production", read_configured)
+    headers = {"Accept-Language": locale}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"{PREFIX}/factory-analysis", json={"question": question}, headers=headers)
+        assert response.status_code == 200, response.text
+        result = response.json()["data"]
+        assert result["status"] == "clarification" and prompt in result["answer"]
+        assert not result["period"]["startDate"] and not result["recommendations"]
+        read.assert_not_awaited()
+
+        response = await client.post(f"{PREFIX}/factory-analysis", headers=headers, json={
+            "question": correction, "contextId": result["contextId"],
+        })
+        assert response.status_code == 200, response.text
+        recovered = response.json()["data"]
+        assert recovered["status"] == "answered" and recovered["period"]["startDate"]
+        assert recovered["period"]["endDate"]
+        assert read.await_count == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("locale", ("zh-CN", "en-US", "it-IT"))
 @pytest.mark.parametrize("n", (4, 5, 6, 11))

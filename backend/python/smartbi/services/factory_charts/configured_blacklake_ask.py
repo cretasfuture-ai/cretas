@@ -20,6 +20,25 @@ _THIS_WEEK = relative_period.THIS_WEEK
 _DAYS = re.compile("|".join([*sorted(_LAST_WEEK | _THIS_WEEK), "今天", "昨天", "昨日", "前天"]))
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b", re.ASCII)
 _UNSUPPORTED_DATE = re.compile(r"\d+\s*日|上上周|下周|下星期|下个月|下月|\d+\s*周|周[一二三四五六日天]|(?:近|过去)\S*(?:天|周)")
+_ROLLING_WEEK = re.compile(r"(?:最近|近|过去)\s*[7七]\s*天")
+_FOREIGN_TOTAL = re.compile(
+    r"(?:(?:what was (?:the )?|show(?: me)? (?:the )?|qual è stata la |mostra la )?"
+    r"(?:production|output|produzione)|how much (?:did we produce|was produced)"
+    r"|quant[ao] (?:abbiamo prodotto|è stat[ao] prodott[ao]))\s+(.+)", re.I,
+)
+_FOREIGN_TIME = re.compile(
+    r"\b(?:days?|weeks?|months?|years?|quarters?|fortnights?|today|yesterday|ago|recently|"
+    r"giorn[io]|settiman[ae]|mes[ei]|ann[io]|trimestr[ei]|oggi|ieri|fa|recentemente)\b", re.I,
+)
+_FOREIGN_TIME_START = re.compile(
+    r"(?:\d|(?:for|in|over|during|from|between|the|last|past|previous|this|next|today|yesterday|recently|one|two|three|"
+    r"la|il|le|dell[aeo]|dal|degli|negli|nei|nella|questa|scors[aoei]|prossim[aoei]|ultim[io]|oggi|ieri|"
+    r"recentemente|due|tre)\b)", re.I,
+)
+_FOREIGN_PERIOD_PREFIX = re.compile(
+    r"^(?:(?:for|in|over|during|from) )?(?:the |dal |degli |negli |nei |della |nella |la |il )?", re.I,
+)
+_FOREIGN_ISO_RANGE = re.compile(r"\d{4}-\d{2}-\d{2}(?:\s+(?:to|al)\s+\d{4}-\d{2}-\d{2})?")
 
 
 @dataclass
@@ -37,6 +56,13 @@ class Answer:
     subject_pending: bool = False
 
 
+def _foreign_production_period(question: str) -> str | None:
+    match = _FOREIGN_TOTAL.fullmatch(" ".join(question.strip().rstrip("?! .").split()))
+    if match and _FOREIGN_TIME_START.match(match[1]) and (_FOREIGN_TIME.search(match[1]) or _ISO_DATE.search(match[1])):
+        return match[1]
+    return None
+
+
 def _metric(question: str) -> str | None:
     if conversation.is_joint_intent(question):
         return "joint" if re.search(r"生产|产量|工单|出成率", question) else None
@@ -51,7 +77,7 @@ def _metric(question: str) -> str | None:
         return "orders"
     if "出成率" in question:
         return "yield"
-    if re.search(r"产量|产出|成品入库|良品量|不良数量|不良率", question):
+    if re.search(r"产量|产出|成品入库|良品量|不良数量|不良率", question) or _foreign_production_period(question):
         return "production"
     return None
 
@@ -64,10 +90,36 @@ def _period_metadata(scope: dict, label: str, start: date | None = None, end: da
     }
 
 
-def _period(request, scope: dict, pending_period: str | None, question: str, tr) -> tuple[dict, dict, date | None, date | None]:
+def _period(
+    request, scope: dict, pending_period: str | None, question: str, tr, *, production: bool,
+) -> tuple[dict, dict, date | None, date | None]:
     choose_period = tr("请明确一个日期范围", "Please specify one date range", "Indica un solo intervallo di date")
+    foreign = _foreign_production_period(question) if production else None
+    if production and foreign is None and pending_period and _FOREIGN_TIME.search(question):
+        foreign = question.strip().rstrip("?! .")
+    recent_days = []
+    if foreign is not None:
+        phrase = _FOREIGN_PERIOD_PREFIX.sub("", foreign)
+        token = relative_period.FOREIGN_PERIOD_WORDS.get(phrase.lower())
+        recent = relative_period.FOREIGN_RECENT.fullmatch(phrase)
+        if token and _DAYS.fullmatch(token):
+            question = token
+        elif recent:
+            recent_days = [int(recent[1] or recent[2])]
+            question = ""
+        elif _FOREIGN_ISO_RANGE.fullmatch(phrase.lower()):
+            question = phrase
+        else:
+            raise ValueError(tr(
+                "请改用上周、本周、过去7天或 YYYY-MM-DD 日期范围提问",
+                "Please use last week, this week, the past 7 days or a YYYY-MM-DD date range",
+                "Usa la settimana scorsa, questa settimana, gli ultimi 7 giorni o un intervallo di date YYYY-MM-DD",
+            ))
     chinese_ranges = list(blacklake_ask.CHINESE_EXACT_DAY_RANGE.finditer(question))
     remaining = blacklake_ask.CHINESE_EXACT_DAY_RANGE.sub(" ", question)
+    if production:
+        recent_days.extend(7 for _ in _ROLLING_WEEK.finditer(remaining))
+        remaining = _ROLLING_WEEK.sub(" ", remaining)
     if _UNSUPPORTED_DATE.search(remaining) or blacklake_ask.has_day_range(_ISO_DATE.sub(" ", remaining)):
         raise ValueError(tr("请用上周、本周或 YYYY-MM-DD 日期范围提问",
                             "Ask about last week, this week or a YYYY-MM-DD date range",
@@ -78,7 +130,7 @@ def _period(request, scope: dict, pending_period: str | None, question: str, tr)
     natural_scope, error = conversation.resolve_period(remaining, scope)
     if error:
         raise ValueError(tr(error, choose_period, choose_period))
-    day_periods = len(short) + len(chinese_ranges) + bool(iso)
+    day_periods = len(short) + len(chinese_ranges) + bool(iso) + len(recent_days)
     if day_periods > 1 or len(iso) > 2 or (day_periods and natural_scope != scope):
         raise ValueError(tr("问题包含多个期间，请明确一个日期范围",
                             f"The question includes multiple periods. {choose_period}",
@@ -102,6 +154,12 @@ def _period(request, scope: dict, pending_period: str | None, question: str, tr)
             raise ValueError(tr("日期无效，请输入实际存在的 YYYY-MM-DD 日期",
                                 "The date is invalid. Enter a valid date in YYYY-MM-DD format",
                                 "La data non è valida. Inserisci una data valida nel formato YYYY-MM-DD")) from exc
+    elif recent_days:
+        try:
+            start, end = relative_period.rolling_day_bounds(recent_days[0], today)
+        except ValueError as exc:
+            raise ValueError(tr("近期范围需在 1 至 366 天之间", "Use a range of 1 to 366 days",
+                                "Indica un intervallo da 1 a 366 giorni")) from exc
     elif short:
         token = short[0]
         if token in _LAST_WEEK or token in _THIS_WEEK:
@@ -131,7 +189,10 @@ def _period(request, scope: dict, pending_period: str | None, question: str, tr)
         label = tr(f"{start} 至 {end}", f"{start} to {end}", f"Dal {start} al {end}")
     else:
         label = tr("全部历史", "All available records", "Tutte le registrazioni disponibili")
-    return resolved, _period_metadata(resolved, label, start, end), start, end
+    period = _period_metadata(resolved, label, start, end)
+    if (foreign is not None or recent_days) and start and end and start.year == end.year:
+        period.update(year=start.year, periodType="month_range", startMonth=start.month, endMonth=end.month)
+    return resolved, period, start, end
 
 
 def _provenance(collected, stale: bool, tr) -> str:
@@ -158,7 +219,7 @@ def _products(rows) -> list[dict]:
     return list(products.values())
 
 
-def _production_answer(rows, question: str, tr) -> str | None:
+def _production_answer(rows, question: str, tr, *, localized_period=None, locale="zh-CN") -> str | None:
     stages = bool(re.search(r"工序|各道|每道", question)) and snapshots.FINISHED_PROCESS not in question
     by_product = bool(re.search(r"各产品|每种|每个产品|按产品|产品.*(?:产量|产出)|产品排行|产品排名", question))
     unit_match = blacklake_ask._UNIT_SCOPE.search(question)
@@ -193,8 +254,19 @@ def _production_answer(rows, question: str, tr) -> str | None:
             label = tr(f"{label}（{unit}）", f"{label} ({unit})", f"{label} ({unit})")
         else:
             amount = defects if metric == "defects" else good
-            value = f"{amount.normalize():f} {unit}"
+            display_unit = unit
+            if localized_period and locale != "zh-CN":
+                display_unit = "kg" if unit.casefold() == "kg" else blacklake_ask.unit_label(unit, locale, amount == 1)
+            number = f"{amount.normalize():f}"
+            if localized_period and locale == "it-IT":
+                number = number.replace(".", ",")
+            value = f"{number} {display_unit}"
         values.append(f"{label} {value}".strip())
+    if localized_period and locale != "zh-CN":
+        start, end = localized_period["startDate"], localized_period["endDate"]
+        quantities = ", ".join(values)
+        return tr("", f"Finished goods received: {quantities} of good product from {start} to {end}.",
+                  f"Prodotti finiti conformi ricevuti: {quantities} dal {start} al {end}.")
     metric_label = tr(*blacklake_ask.METRIC_LABELS[metric])
     heading = tr(f"按工序分别统计{metric_label}", f"{metric_label.capitalize()} by production stage",
                  f"{metric_label.capitalize()} per fase di produzione") if stages else tr(
@@ -321,7 +393,8 @@ async def answer(
             if scope_error:
                 raise ValueError(tr(scope_error, "Please specify a valid period", "Indica un periodo valido"))
             period_question = metric_question if source_pending and retry else request.question
-            scope, period, start, end = _period(request, scope, pending_period, period_question, tr)
+            scope, period, start, end = _period(request, scope, pending_period, period_question, tr,
+                                                production=metric == "production")
         except ValueError as exc:
             scope["blacklakePendingQuestion"] = metric_question
             return respond(scope, period, f"{exc}{stop}", "clarification", period_error=str(exc),
@@ -386,8 +459,11 @@ async def answer(
                 scope["analysis_subject"] = explicit
 
         charts, catalog = [], []
+        localized_period = None
         if metric == "production":
-            result = _production_answer(rows, metric_question, tr)
+            if locale != "zh-CN" and period["startDate"] and _foreign_production_period(metric_question):
+                localized_period = period
+            result = _production_answer(rows, metric_question, tr, localized_period=localized_period, locale=locale)
         elif metric == "report":
             product_code = selected["sku"] if selected else explicit_code
             result, charts, catalog = _report_answer(metric_question, scope, period, data, rows, product_code, locale)
@@ -402,6 +478,8 @@ async def answer(
                         f"Ordini di produzione conteggiati per data di costo: {count}.") if count else None
         label = selected["label"] if selected else None
         prefix = f"{period['label']}{f' · {label}' if label else ''}" + tr("：", ": ", ": ")
+        if localized_period and result:
+            prefix = f"{label} · " if label else ""
         missing = tr("期间没有可用于回答本问题的黑湖记录。",
                      "Blacklake has no records that can answer this question for the selected period.",
                      "Blacklake non dispone di registrazioni per rispondere a questa domanda nel periodo selezionato.")
