@@ -90,7 +90,6 @@ class FinanceOverdueReceivableEntryContractTest {
     private static final String ROLE = "viewer";
     /** 线上原句, 带标点。 */
     private static final String QUESTION = "哪些客户有逾期应收？先催哪几张单，为什么？";
-    private static final String RECORD_REASON_QUESTION = "应收哪张单逾期最久，什么原因？";
     private static final String AR_INTENT = "ACCOUNTS_RECEIVABLE_AGING";
     /** 账龄工具 (overdue 块) 的真实输出形状, 数字来自工具, 必须原样到用户。 */
     private static final String TOOL_TEXT = "【逾期应收（账龄页口径：挂账流水里已过到期日的未结清单据）】\n"
@@ -116,10 +115,15 @@ class FinanceOverdueReceivableEntryContractTest {
                         "演示·上海连锁餐饮：¥15426.00", "演示·南京食品经销商：¥33516.00");
     }
 
-    @ParameterizedTest(name = "{0}")
-    @EnumSource(Entry.class)
-    void recordReasonQuestionStillQueriesRealReceivables(Entry entry) throws Exception {
-        String text = runRealOverdueTool(entry, RECORD_REASON_QUESTION, false, List.of(
+    @ParameterizedTest(name = "{0}「{1}」")
+    @CsvSource({
+            "WORKDESK_EXECUTE, 应收哪张单逾期最久，什么原因？",
+            "WORKDESK_EXECUTE, 应收里先催哪几张，为什么？",
+            "CREW_ASK, 应收哪张单逾期最久，什么原因？",
+            "CREW_ASK, 应收里先催哪几张，为什么？"
+    })
+    void recordReasonQuestionStillQueriesRealReceivables(Entry entry, String question) throws Exception {
+        String text = runRealOverdueTool(entry, question, false, List.of(
                 overdueDoc("AR-1", "C-1", "逾期客户", "100", 30)));
         assertThat(text).contains("单号 AR-1", "¥100.00", "理由：");
     }
@@ -274,9 +278,15 @@ class FinanceOverdueReceivableEntryContractTest {
             "WORKDESK_EXECUTE, 生产成本分哪几类，为什么这样分类？",
             "WORKDESK_EXECUTE, 生产成本通常分哪几类，分类依据是什么？",
             "WORKDESK_EXECUTE, 生产成本一般分为哪几类？",
+            "WORKDESK_EXECUTE, 生产成本分哪些费用类别，什么原因？",
+            "WORKDESK_EXECUTE, 生产成本有哪几类",
+            "WORKDESK_EXECUTE, 生产成本可以划分为哪些类别，为什么要这样分？",
             "CREW_ASK, 生产成本分哪几类，为什么这样分类？",
             "CREW_ASK, 生产成本通常分哪几类，分类依据是什么？",
-            "CREW_ASK, 生产成本一般分为哪几类？"
+            "CREW_ASK, 生产成本一般分为哪几类？",
+            "CREW_ASK, 生产成本分哪些费用类别，什么原因？",
+            "CREW_ASK, 生产成本有哪几类",
+            "CREW_ASK, 生产成本可以划分为哪些类别，为什么要这样分？"
     })
     void costClassificationGoesDirectlyToConsultationWithoutTools(Entry entry, String question) throws Exception {
         StreamTurnCollectorEntryParityContractTest.Harness h = harness();
