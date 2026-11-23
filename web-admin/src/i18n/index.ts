@@ -2,6 +2,7 @@ import { watch } from 'vue';
 import { createI18n } from 'vue-i18n';
 import { expandCatalogs } from './catalog.mjs';
 import { defaultLocale, effectiveLocale, supportedLocales } from './preferences';
+import { localeChain } from './localeRegistry';
 
 const shared = import.meta.glob<string>('../locales/*/{common,nav,validation,errors}.json', {
   eager: true, query: '?raw', import: 'default',
@@ -18,7 +19,10 @@ const loadedCatalogs = Object.fromEntries(supportedLocales.map(value => [
 export const i18n = createI18n({
   legacy: false,
   locale: effectiveLocale.value,
-  fallbackLocale: defaultLocale,
+  fallbackLocale: {
+    ...Object.fromEntries(supportedLocales.map(code => [code, localeChain(code).slice(1).map(entry => entry.code)])),
+    default: [defaultLocale],
+  },
   messages: Object.fromEntries(supportedLocales.map(value => [
     value, expandCatalogs(loadedCatalogs[value]),
   ])),

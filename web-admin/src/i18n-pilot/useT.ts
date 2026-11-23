@@ -1,12 +1,15 @@
 import { i18n, loadLocaleModule } from '@/i18n';
 import { defaultLocale } from '@/i18n/preferences';
+import { localeChain } from '@/i18n/localeRegistry';
 
 type Parameters = Record<string, unknown> | readonly unknown[];
 type Branch = { [name: string]: Branch | string };
 
 // 中文目录同步打进首包，作为目录还没懒加载完时的底：首屏最差显示中文，不闪裸 key。
-const catalogs = import.meta.glob<Record<string, string>>('../locales/zh-CN/*.json', { eager: true, import: 'default' });
-const bundledChinese = Object.assign({}, ...Object.values(catalogs)) as Record<string, string>;
+const catalogs = import.meta.glob<Record<string, string>>('../locales/*/*.json', { eager: true, import: 'default' });
+const bundledChinese = Object.assign({}, ...Object.entries(catalogs)
+  .filter(([path]) => path.startsWith(`../locales/${defaultLocale}/`))
+  .map(([, messages]) => messages)) as Record<string, string>;
 
 const requested = new Set<string>();
 function ensureModule(key: string): void {
@@ -50,8 +53,7 @@ export function useT() {
     ensureModule(key);
     const global = i18n.global;
     const all = global.messages.value;
-    const text = lookup(all[global.locale.value], key)
-      ?? lookup(all[defaultLocale], key)
+    const text = localeChain(global.locale.value).map(entry => lookup(all[entry.code], key)).find(value => value !== undefined)
       ?? bundledChinese[key]
       ?? key;
     return fill(text, values);
