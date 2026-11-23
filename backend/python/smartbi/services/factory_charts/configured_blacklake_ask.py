@@ -3,10 +3,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 import logging
 import re
 from types import SimpleNamespace
 
+from common.ai_output_language import request_ai_locale
 from smartbi.services import external_production as snapshots
 from . import blacklake_ask, blacklake_cost, blacklake_production, conversation, engine
 from .sources import dates
@@ -62,30 +64,35 @@ def _period_metadata(scope: dict, label: str, start: date | None = None, end: da
     }
 
 
-def _period(request, scope: dict, pending_period: str | None, question: str) -> tuple[dict, dict, date | None, date | None]:
+def _period(request, scope: dict, pending_period: str | None, question: str, tr) -> tuple[dict, dict, date | None, date | None]:
+    choose_period = tr("请明确一个日期范围", "Please specify one date range", "Indica un solo intervallo di date")
     if _UNSUPPORTED_DATE.search(question):
-        raise ValueError("请用上周、本周或 YYYY-MM-DD 日期范围提问")
+        raise ValueError(tr("请用上周、本周或 YYYY-MM-DD 日期范围提问",
+                            "Ask about last week, this week or a YYYY-MM-DD date range",
+                            "Indica la settimana scorsa, questa settimana o un intervallo di date YYYY-MM-DD"))
     today = snapshots.business_today()
     monday = today - timedelta(days=today.weekday())
     short = _DAYS.findall(question)
     iso = _ISO_DATE.findall(question)
     natural_scope, error = conversation.resolve_period(question, scope)
     if error:
-        raise ValueError(error)
-    if len(short) > 1 or len(iso) > 2 or ((short or iso) and natural_scope != scope):
-        raise ValueError("问题包含多个期间，请明确一个日期范围")
-    if short and iso:
-        raise ValueError("问题包含多个期间，请明确一个日期范围")
+        raise ValueError(tr(error, choose_period, choose_period))
+    if len(short) > 1 or len(iso) > 2 or (short and iso) or ((short or iso) and natural_scope != scope):
+        raise ValueError(tr("问题包含多个期间，请明确一个日期范围",
+                            f"The question includes multiple periods. {choose_period}",
+                            f"La domanda include più periodi. {choose_period}"))
     explicit = request.period_type is not None or any(
         value is not None for value in (request.year, request.start_month, request.end_month)
     )
     if pending_period and not (iso or short or explicit or natural_scope != scope):
-        raise ValueError(pending_period)
+        raise ValueError(choose_period)
     if iso:
         try:
             start, end = date.fromisoformat(iso[0]), date.fromisoformat(iso[-1])
         except ValueError as exc:
-            raise ValueError("日期无效，请输入实际存在的 YYYY-MM-DD 日期") from exc
+            raise ValueError(tr("日期无效，请输入实际存在的 YYYY-MM-DD 日期",
+                                "The date is invalid. Enter a valid date in YYYY-MM-DD format",
+                                "La data non è valida. Inserisci una data valida nel formato YYYY-MM-DD")) from exc
     elif short:
         token = short[0]
         if token in _LAST_WEEK:
@@ -104,22 +111,31 @@ def _period(request, scope: dict, pending_period: str | None, question: str) -> 
         if (start, end) != (explicit_start, explicit_end) and (
             explicit_start is None or start is None or end is None or not explicit_start <= start <= end <= explicit_end
         ):
-            raise ValueError("问题中的日期与所选期间不一致，请只指定一个期间")
+            raise ValueError(tr("问题中的日期与所选期间不一致，请只指定一个期间",
+                                f"The dates in the question differ from the selected period. {choose_period}",
+                                f"Le date della domanda non coincidono con il periodo selezionato. {choose_period}"))
     if start and end and start > end:
-        raise ValueError("开始日期不能晚于结束日期")
+        raise ValueError(tr("开始日期不能晚于结束日期", "The start date must be on or before the end date",
+                            "La data di inizio deve precedere o coincidere con la data di fine"))
     resolved = dict(natural_scope)
     resolved.pop("blacklakeDates", None)
     if start and end:
         resolved["blacklakeDates"] = [start.isoformat(), end.isoformat()]
-    label = f"{start} 至 {end}" if start and end else "全部历史"
+        label = tr(f"{start} 至 {end}", f"{start} to {end}", f"Dal {start} al {end}")
+    else:
+        label = tr("全部历史", "All available records", "Tutte le registrazioni disponibili")
     return resolved, _period_metadata(resolved, label, start, end), start, end
 
 
-def _provenance(collected, stale: bool) -> str:
+def _provenance(collected, stale: bool, tr) -> str:
     if not collected:
-        return " 来源：黑湖，快照尚未同步。"
-    freshness = "数据未更新 · " if stale else ""
-    return f" 来源：黑湖 · {freshness}采集于 {snapshots.collected_label(collected)}。"
+        return tr(" 来源：黑湖，快照尚未同步。", " Source: Blacklake. The snapshot has not synced yet.",
+                  " Fonte: Blacklake. Lo snapshot non è ancora stato sincronizzato.")
+    freshness = tr("数据未更新 · ", "Data is out of date · ", "Dati non aggiornati · ") if stale else ""
+    timestamp = snapshots.collected_label(collected, timezone_label=tr("北京时间", "Beijing time", "ora di Pechino"))
+    return tr(f" 来源：黑湖 · {freshness}采集于 {timestamp}。",
+              f" Source: Blacklake · {freshness}Collected at {timestamp}.",
+              f" Fonte: Blacklake · {freshness}Rilevazione del {timestamp}.")
 
 
 def _products(rows) -> list[dict]:
@@ -135,7 +151,7 @@ def _products(rows) -> list[dict]:
     return list(products.values())
 
 
-def _production_answer(rows, question: str) -> str | None:
+def _production_answer(rows, question: str, tr) -> str | None:
     stages = bool(re.search(r"工序|各道|每道", question)) and snapshots.FINISHED_PROCESS not in question
     by_product = bool(re.search(r"各产品|每种|每个产品|按产品|产品.*(?:产量|产出)|产品排行|产品排名", question))
     unit_match = blacklake_ask._UNIT_SCOPE.search(question)
@@ -150,7 +166,7 @@ def _production_answer(rows, question: str) -> str | None:
         product = row["product_name"] or row["product_code"]
         if product and row["product_code"] and row["product_code"] != product:
             product = f"{product} · {row['product_code']}"
-        label = " / ".join(part for part in (row["process_name"] if stages else "", product if by_product else "") if part)
+        label = ((row["process_name"] or "") if stages else "", (product or "") if by_product else "")
         total = totals[label, unit]
         total[0] += row["good_qty"]
         total[1] += row["defect_qty"]
@@ -158,24 +174,32 @@ def _production_answer(rows, question: str) -> str | None:
         return None
     if len(totals) > 100:
         raise ValueError("产品和单位分组超过100项，请缩小日期或指定产品")
-    metric = "不良率" if "不良率" in question else "不良数量" if "不良" in question else "良品量"
+    metric = "defect_rate" if "不良率" in question else "defects" if "不良" in question else "good"
     values = []
-    for (label, unit), (good, defects) in sorted(totals.items()):
-        if metric == "不良率":
+    for ((stage, product), unit), (good, defects) in sorted(totals.items()):
+        if stage in blacklake_ask.STAGE_LABELS:
+            stage = tr(*blacklake_ask.STAGE_LABELS[stage])
+        label = " / ".join(filter(None, (stage, product)))
+        if metric == "defect_rate":
             rate = snapshots.defect_rate(good, defects)
-            value = f"{rate:.2f}%" if rate is not None else "无记录"
-            label = f"{label}（{unit}）"
+            value = f"{rate:.2f}%" if rate is not None else tr("无记录", "no records", "nessuna registrazione")
+            label = tr(f"{label}（{unit}）", f"{label} ({unit})", f"{label} ({unit})")
         else:
-            amount = defects if metric == "不良数量" else good
+            amount = defects if metric == "defects" else good
             value = f"{amount.normalize():f} {unit}"
         values.append(f"{label} {value}".strip())
-    basis = "按工序分别统计" if stages else "成品入库"
-    return f"{basis}{metric}：{'；'.join(values)}。"
+    metric_label = tr(*blacklake_ask.METRIC_LABELS[metric])
+    heading = tr(f"按工序分别统计{metric_label}", f"{metric_label.capitalize()} by production stage",
+                 f"{metric_label.capitalize()} per fase di produzione") if stages else tr(
+        f"成品入库{metric_label}", f"{metric_label.capitalize()} at finished goods receipt",
+        f"{metric_label.capitalize()} al carico dei prodotti finiti")
+    return heading + tr("：", ": ", ": ") + tr("；", "; ", "; ").join(values) + tr("。", ".", ".")
 
 
-def _cost_answer(rows, question: str) -> str | None:
+def _cost_answer(rows, question: str, tr) -> str | None:
     if not rows:
         return None
+    currency = tr("元", "CNY", "CNY")
     if "单位成本" in question:
         groups = defaultdict(list)
         for row in rows:
@@ -184,32 +208,46 @@ def _cost_answer(rows, question: str) -> str | None:
                     groups[row["output_unit"]].append((row["output_qty"], row["unit_cost"]))
         if not groups:
             return None
-        values = [f"{sum(qty * cost for qty, cost in entries) / sum(qty for qty, _ in entries):.4f} 元/{unit}"
+        values = [f"{sum(qty * cost for qty, cost in entries) / sum(qty for qty, _ in entries):.4f} {currency}/{unit}"
                   for unit, entries in sorted(groups.items())]
-        return (f"工单加权单位成本：{'；'.join(values)}。按黑湖上报单价和工单产出量加权，"
-                "排除负材料或负总成本、缺少正单价或有效产出量的工单，不含制费。")
+        amounts = tr("；", "; ", "; ").join(values)
+        return tr(f"工单加权单位成本：{amounts}。按黑湖上报单价和工单产出量加权，"
+                  "排除负材料或负总成本、缺少正单价或有效产出量的工单，不含制费。",
+                  f"Weighted work order unit cost: {amounts}. The calculation uses unit costs and output quantities "
+                  "reported by Blacklake. It excludes manufacturing overhead and work orders with negative material "
+                  "or total costs, missing positive unit costs or invalid output quantities.",
+                  f"Costo unitario ponderato degli ordini di produzione: {amounts}. Il calcolo usa i costi unitari e le "
+                  "quantità prodotte registrate in Blacklake. Esclude le spese generali di produzione e gli ordini con costi "
+                  "dei materiali o costi totali negativi, senza un costo unitario positivo o con quantità prodotte non valide.")
     column = "material_cost" if re.search(r"材料成本|原料成本", question) else (
         "labor_cost" if "人工成本" in question else "total_cost"
     )
-    label = {"material_cost": "材料成本", "labor_cost": "人工成本", "total_cost": "工单总成本"}[column]
     values = [row[column] for row in rows if row[column] is not None]
     if not values:
         return None
-    return f"{label} {sum(values):.2f} 元（按有记录的工单计算净额，计入负金额，不含制费）。"
+    label = tr(*{
+        "material_cost": ("材料成本", "Material cost", "Costo dei materiali"),
+        "labor_cost": ("人工成本", "Labor cost", "Costo della manodopera"),
+        "total_cost": ("工单总成本", "Total work order cost", "Costo totale degli ordini di produzione"),
+    }[column])
+    total = f"{label} {sum(values):.2f} {currency}"
+    return tr(f"{total}（按有记录的工单计算净额，计入负金额，不含制费）。",
+              f"{total} (net of recorded negative amounts, excluding manufacturing overhead).",
+              f"{total} (al netto degli importi negativi registrati, spese generali di produzione escluse).")
 
 
-def _report_answer(question, scope, period, snapshot, rows, product):
+def _report_answer(question, scope, period, snapshot, rows, product, locale):
     intent = blacklake_ask.recognize(question)
-    label = period["label"] if _DAYS.search(question) or _ISO_DATE.search(question) else blacklake_ask.period_name(period)
+    label = blacklake_ask.period_name(period, locale, exact_dates=True)
     stages = {row["process_name"] for row in rows}
-    limited = blacklake_ask.limited_answer(intent, label, stages, product)
+    limited = blacklake_ask.limited_answer(intent, label, stages, product, locale)
     if limited or not rows:
         return limited, [], []
     dataset = blacklake_production.dataset_for(snapshot, rows)
     candidates, _ = engine.build([dataset], SimpleNamespace(**scope), False)
     selected_ids = set(intent.select(conversation.semantic_catalog(candidates)))
     selected = [row for row in candidates if row["id"] in selected_ids]
-    result = blacklake_ask.render(question, intent, selected, candidates, label)
+    result = blacklake_ask.render(question, intent, selected, candidates, label, locale)
     charts = selected if intent.metric in {"good", "defects"} and intent.kind != "compare" else []
     return result, charts, candidates
 
@@ -234,35 +272,58 @@ async def answer(
     from fastapi import HTTPException
     from smartbi_compat._rbac_role import ANALYTICS_READ_ROLES
 
+    locale = request_ai_locale(http_request)
+    tr = partial(blacklake_ask.localized_text, locale)
+    respond = partial(Answer, source_label=tr(snapshots.SOURCE_LABEL, "Blacklake", "Blacklake"))
+    stop = tr("。", ".", ".")
     if getattr(http_request.state, "role", None) not in ANALYTICS_READ_ROLES:
-        raise HTTPException(403, "当前身份没有经营分析查看权限")
-    configured = False
-    period = _period_metadata(scope, "日期待确认")
+        raise HTTPException(403, tr("当前身份没有经营分析查看权限", "Your role does not have access to business analytics",
+                                    "Il tuo ruolo non consente l'accesso all'analisi aziendale"))
+    period = _period_metadata(scope, tr("日期待确认", "Dates to confirm", "Date da confermare"))
     try:
         configured = await snapshots.has_configured_blacklake(factory_id)
-        if not configured:
-            if was_blacklake or source_pending:
-                return Answer(scope, period, "本厂当前未启用黑湖生产来源。请新开分析查询当前业务数据。", "unavailable")
-            return None
+    except Exception:
+        logger.warning("Could not verify production source for %s", factory_id, exc_info=True)
+        detail = tr("暂时无法核实本厂生产数据来源，请重试。", "Could not verify this factory's production source. Please try again.",
+                    "Al momento non è possibile verificare la fonte dei dati di produzione della fabbrica. Riprova.")
+        retry_scope = {**scope, "blacklakePendingQuestion": metric_question}
+        if not was_blacklake:
+            retry_scope["configuredExternalSource"] = "unverified"
+        return respond(retry_scope, period, detail, "unavailable",
+                       source_label=tr("生产来源待核实", "Production source unverified", "Fonte di produzione da verificare"),
+                       period_error=pending_period, subject_pending=require_subject)
+    if not configured:
+        if was_blacklake or source_pending:
+            message = tr("本厂当前未启用黑湖生产来源。请新开分析查询当前业务数据。",
+                         "This factory does not currently use Blacklake as a production source. Start a new analysis to see current business data.",
+                         "Questa fabbrica attualmente non usa Blacklake come fonte di produzione. Avvia una nuova analisi per vedere i dati aziendali correnti.")
+            return respond(scope, period, message, "unavailable")
+        return None
+
+    try:
         scope = {**scope, "configuredExternalSource": "blacklake"}
         if not was_blacklake and scope.pop("analysis_subject", None):
             require_subject = True
         if not metric:
-            message = "本次对话沿用黑湖生产范围，可查询产量、工单或成本。查看其他业务数据请新开分析。"
-            return Answer(scope, period, message, "clarification", period_error=pending_period,
-                          subject_pending=require_subject)
+            message = tr("本次对话沿用黑湖生产范围，可查询产量、工单或成本。查看其他业务数据请新开分析。",
+                         "This conversation covers Blacklake production quantities, work orders and costs. Start a new analysis for other business data.",
+                         "Questa conversazione riguarda quantità prodotte, ordini di produzione e costi di Blacklake. Avvia una nuova analisi per gli altri dati aziendali.")
+            return respond(scope, period, message, "clarification", period_error=pending_period,
+                           subject_pending=require_subject)
         try:
             if scope_error:
-                raise ValueError(scope_error)
+                raise ValueError(tr(scope_error, "Please specify a valid period", "Indica un periodo valido"))
             period_question = metric_question if source_pending and retry else request.question
-            scope, period, start, end = _period(request, scope, pending_period, period_question)
+            scope, period, start, end = _period(request, scope, pending_period, period_question, tr)
         except ValueError as exc:
             scope["blacklakePendingQuestion"] = metric_question
-            return Answer(scope, period, f"{exc}。", "clarification", period_error=str(exc),
-                          subject_pending=require_subject)
+            return respond(scope, period, f"{exc}{stop}", "clarification", period_error=str(exc),
+                           subject_pending=require_subject)
         if metric == "joint":
-            return Answer(scope, period, "当前黑湖快照无法核实该联合关系。请分别查询黑湖产量、工单或成本。", "unavailable",
-                          subject_pending=require_subject)
+            message = tr("当前黑湖快照无法核实该联合关系。请分别查询黑湖产量、工单或成本。",
+                         "The Blacklake snapshot cannot verify this relationship. Query production quantities, work orders or costs separately.",
+                         "Lo snapshot di Blacklake non consente di verificare questa relazione. Consulta separatamente quantità prodotte, ordini di produzione o costi.")
+            return respond(scope, period, message, "unavailable", subject_pending=require_subject)
         if metric in {"production", "report", "yield"}:
             data = await snapshots.load_external_production(factory_id, start, end, configured_source=True)
             rows = data.rows if data else []
@@ -271,10 +332,16 @@ async def answer(
         else:
             from smartbi.api.factory_production_gold import _can_view_cost, process_secret
             if not _can_view_cost(getattr(http_request.state, "role", None)):
-                return Answer(scope, period, "来源：黑湖。当前身份没有黑湖工单成本查看权限。", "unavailable")
+                message = tr("来源：黑湖。当前身份没有黑湖工单成本查看权限。",
+                             "Source: Blacklake. Your role does not have access to work order costs.",
+                             "Fonte: Blacklake. Il tuo ruolo non consente di consultare i costi degli ordini di produzione.")
+                return respond(scope, period, message, "unavailable")
             access = await process_secret.resolve_cost_scope(http_request, factory_id, [])
             if not access.is_full:
-                return Answer(scope, period, "来源：黑湖。当前成本授权未覆盖全部黑湖工单。", "unavailable")
+                message = tr("来源：黑湖。当前成本授权未覆盖全部黑湖工单。",
+                             "Source: Blacklake. Your cost access does not cover all work orders.",
+                             "Fonte: Blacklake. L'accesso ai costi non copre tutti gli ordini di produzione.")
+                return respond(scope, period, message, "unavailable")
             data = await snapshots.load_external_cost(factory_id, start, end, configured_source=True)
             rows = data.work_orders if data else []
             collected = data.snapshots.get("project_cost") if data else None
@@ -293,9 +360,14 @@ async def answer(
         if error and (rows or require_subject) and not absent_code and not explicit:
             scope["blacklakePendingQuestion"] = metric_question
             if error == "问题中的产品不在当前工厂授权数据目录中":
-                error = "所选期间的黑湖快照中无法核实该产品，请确认产品名称或 SKU"
-            return Answer(scope, period, error + "。" + _provenance(collected, stale), "clarification", products,
-                          subject_pending=True)
+                message = tr("所选期间的黑湖快照中无法核实该产品，请确认产品名称或 SKU。",
+                             "The Blacklake snapshot for this period could not verify the product. Confirm its name or SKU.",
+                             "Lo snapshot di Blacklake per questo periodo non consente di verificare il prodotto. Conferma il nome o lo SKU.")
+            else:
+                message = tr(error + stop, "Select one authorized product by name or SKU.",
+                             "Seleziona un solo prodotto autorizzato per nome o SKU.")
+            return respond(scope, period, message + _provenance(collected, stale, tr), "clarification", products,
+                           subject_pending=True)
         scope.pop("blacklakePendingQuestion", None)
         selected = next((item for item in products if item["id"] == subject), None)
         if selected:
@@ -308,37 +380,49 @@ async def answer(
 
         charts, catalog = [], []
         if metric == "production":
-            result = _production_answer(rows, metric_question)
+            result = _production_answer(rows, metric_question, tr)
         elif metric == "report":
             product_code = selected["sku"] if selected else explicit_code
-            result, charts, catalog = _report_answer(metric_question, scope, period, data, rows, product_code)
+            result, charts, catalog = _report_answer(metric_question, scope, period, data, rows, product_code, locale)
         elif metric == "cost":
-            result = _cost_answer(rows, metric_question)
+            result = _cost_answer(rows, metric_question, tr)
         elif metric == "yield":
-            result = snapshots.UNAVAILABLE_MESSAGE + "出成率。"
+            result = blacklake_ask.limited_answer(blacklake_ask.ReportQuestion("yield"), "", set(), None, locale)
         else:
             count = len({row["work_order_code"] for row in rows})
-            result = f"按工单成本日期统计，共 {count} 单。" if count else None
+            result = tr(f"按工单成本日期统计，共 {count} 单。",
+                        f"Work orders counted by cost date: {count}.",
+                        f"Ordini di produzione conteggiati per data di costo: {count}.") if count else None
         label = selected["label"] if selected else None
-        text = f"{period['label']}{f' · {label}' if label else ''}：" if metric != "report" or not result else ""
-        missing = "期间没有可用于回答本问题的黑湖记录。"
+        prefix = f"{period['label']}{f' · {label}' if label else ''}" + tr("：", ": ", ": ")
+        missing = tr("期间没有可用于回答本问题的黑湖记录。",
+                     "Blacklake has no records that can answer this question for the selected period.",
+                     "Blacklake non dispone di registrazioni per rispondere a questa domanda nel periodo selezionato.")
+        if metric == "report":
+            prefix = ""
+            missing = blacklake_ask.no_data_answer(blacklake_ask.period_name(period, locale, exact_dates=True), locale)
         if metric == "cost" and rows and re.search(r"工单总成本.*趋势|每日.*工单总成本", metric_question):
             dataset = blacklake_cost.dataset_for(rows, collected)
             candidates, _ = engine.build([dataset], SimpleNamespace(**scope), True)
             catalog = candidates
             charts = [item for item in candidates if item["analysis"]["familyId"] == "blacklake-cost.work-order-total.trend"]
             facts = conversation.facts_for(charts)
-            result = f"趋势内工单总成本合计 {facts[0]['value']} 元（排除负成本日期，不含制费）。" if facts else None
-        return Answer(scope, period, text + (result or missing) + _provenance(collected, stale),
-                      "answered" if result else "unavailable", products, label, charts=charts, catalog_charts=catalog)
+            amount = facts[0]["value"] if facts else None
+            result = tr(
+                f"趋势内工单总成本合计 {amount} 元（排除负成本日期，不含制费）。",
+                f"Total work order cost in the trend: {amount} CNY (excluding dates with negative costs and manufacturing overhead).",
+                f"Costo totale degli ordini di produzione nella serie: {amount} CNY (escluse le date con costi negativi e le spese generali di produzione).",
+            ) if amount is not None else None
+        return respond(scope, period, prefix + (result or missing) + _provenance(collected, stale, tr),
+                       "answered" if result else "unavailable", products, label, charts=charts, catalog_charts=catalog)
     except ValueError as exc:
-        return Answer(scope, period, f"{exc}。", "clarification")
+        message = tr(f"{exc}。", "Choose a shorter date range or specify a single product.",
+                     "Scegli un intervallo di date più breve o specifica un solo prodotto.")
+        return respond(scope, period, message, "clarification")
     except Exception:
         logger.warning("Configured external production question unavailable for %s", factory_id, exc_info=True)
-        detail = "黑湖快照读取失败，请重试。" if configured else "暂时无法核实本厂生产数据来源，请重试。"
-        if not configured and not was_blacklake:
-            scope = {**scope, "configuredExternalSource": "unverified"}
+        detail = tr("黑湖快照读取失败，请重试。", "Could not read the Blacklake snapshot. Please try again.",
+                    "Impossibile leggere lo snapshot di Blacklake. Riprova.")
         scope["blacklakePendingQuestion"] = metric_question
-        return Answer(scope, period, detail, "unavailable",
-                      source_label=snapshots.SOURCE_LABEL if configured else "生产来源待核实",
-                      period_error=pending_period, subject_pending=require_subject)
+        return respond(scope, period, detail, "unavailable", period_error=pending_period,
+                       subject_pending=require_subject)

@@ -12,12 +12,12 @@ from .planner_catalog import _UNIT_SCOPE, _unit
 UNIT_COST_LIMIT = "黑湖成本不含制造费用"
 
 _CODE = re.compile(r"(?:产品(?:编码)?|SKU)\s*[:：]?\s*([A-Z]+(?: [A-Z]+)?\d{5,})(?![A-Z0-9])")
-_METRICS = {
+METRIC_LABELS = {
     "good": ("良品量", "good quantity", "quantità conforme"),
     "defects": ("不良数量", "defective quantity", "quantità non conforme"),
     "defect_rate": ("不良率", "defect rate", "tasso di non conformità"),
 }
-_STAGES = {
+STAGE_LABELS = {
     FINISHED_PROCESS: (FINISHED_PROCESS, "Finished goods receipt", "Carico dei prodotti finiti"),
     "出料": ("出料", "Material output", "Uscita del materiale"),
 }
@@ -75,32 +75,36 @@ def explicit_code(question):
     return match[1] if match else None
 
 
-def _text(locale, zh, en, it):
+def localized_text(locale, zh, en, it):
     if locale == "it-IT":
         return it
     return en if locale == "en-US" else zh
 
 
-def period_name(period, locale=DEFAULT_AI_LOCALE):
+def period_name(period, locale=DEFAULT_AI_LOCALE, *, exact_dates=False):
+    if exact_dates and period.get("startDate") and period.get("endDate"):
+        start, end = period["startDate"], period["endDate"]
+        return localized_text(locale, f"{start} 至 {end}，", f"From {start} to {end}, ",
+                              f"Dal {start} al {end}, ")
     start, end = period.get("startMonth"), period.get("endMonth")
     if locale == DEFAULT_AI_LOCALE:
         return f"{start} 月" if start and start == end else period.get("label") or "所选期间"
     if period.get("periodType") == "all":
-        return _text(locale, "", "Across all available records, ", "Considerando tutte le registrazioni disponibili, ")
+        return localized_text(locale, "", "Across all available records, ", "Considerando tutte le registrazioni disponibili, ")
     year = period.get("year")
     if year and period.get("periodType") == "month_range" and start and end:
         span = f"{year}-{start:02d}"
         if start != end:
             span += f" – {year}-{end:02d}"
-        return _text(locale, "", f"For {span}, ", f"Per il periodo {span}, ")
+        return localized_text(locale, "", f"For {span}, ", f"Per il periodo {span}, ")
     if year:
-        return _text(locale, "", f"In {year}, ", f"Nel {year}, ")
-    return _text(locale, "", "For the selected period, ", "Per il periodo selezionato, ")
+        return localized_text(locale, "", f"In {year}, ", f"Nel {year}, ")
+    return localized_text(locale, "", "For the selected period, ", "Per il periodo selezionato, ")
 
 
 def limited_answer(intent, period, stages, product, locale=DEFAULT_AI_LOCALE):
     """Report source limits and verified empty stages before choosing charts."""
-    tr = partial(_text, locale)
+    tr = partial(localized_text, locale)
     if intent.kind == "cost":
         return tr(
             f"{period}没有可按成品入库报工量核算的单位成本。{UNIT_COST_LIMIT}。"
@@ -146,7 +150,7 @@ def limited_answer(intent, period, stages, product, locale=DEFAULT_AI_LOCALE):
 
 
 def no_data_answer(period, locale=DEFAULT_AI_LOCALE):
-    return _text(
+    return localized_text(
         locale,
         f"{period}黑湖没有可用于回答本问题的报工数据。",
         f"{period}Blacklake has no production records that can answer this question.",
@@ -172,7 +176,7 @@ def _rows_by_unit(candidates, family=None, scoped_unit=""):
 
 def _value(value, unit, metric, locale):
     if value is None:
-        return _text(locale, "无可计算的报工量", "no calculable quantity", "quantità non calcolabile")
+        return localized_text(locale, "无可计算的报工量", "no calculable quantity", "quantità non calcolabile")
     if metric == "defect_rate":
         number = f"{value:.3f}".rstrip("0").rstrip(".")
         return (number.replace(".", ",") if locale == "it-IT" else number) + "%"
@@ -186,13 +190,13 @@ def _value(value, unit, metric, locale):
 
 
 def render(question, intent, selected, catalog, period, locale=DEFAULT_AI_LOCALE):
-    tr = partial(_text, locale)
+    tr = partial(localized_text, locale)
     value_text = partial(_value, locale=locale)
     separator = tr("；", "; ", "; ")
     colon = tr("：", ": ", ": ")
     stop = tr("。", ".", ".")
     rows = _rows_by_unit(selected)
-    metric = tr(*_METRICS[intent.metric]) if intent.metric != "ranking" else ""
+    metric = tr(*METRIC_LABELS[intent.metric]) if intent.metric != "ranking" else ""
     if intent.kind == "compare":
         differences = []
         for unit, points in rows.items():
@@ -282,7 +286,7 @@ def render(question, intent, selected, catalog, period, locale=DEFAULT_AI_LOCALE
                        "in ogni giorno con registrazioni.")
 
     def point_label(label):
-        return tr(*_STAGES[label]) if intent.kind == "process" and label in _STAGES else label
+        return tr(*STAGE_LABELS[label]) if intent.kind == "process" and label in STAGE_LABELS else label
 
     detail = [
         unit + colon + separator.join(

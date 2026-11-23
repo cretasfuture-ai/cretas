@@ -23,8 +23,9 @@ def business_today() -> date:
     return datetime.now(_CHINA_TZ).date()
 
 
-def collected_label(value: datetime) -> str:
-    return value.astimezone(_CHINA_TZ).strftime("%Y-%m-%d %H:%M 北京时间")
+def collected_label(value: datetime, *, timezone_label: str = "北京时间") -> str:
+    timestamp = value.astimezone(_CHINA_TZ).strftime("%Y-%m-%d %H:%M")
+    return f"{timestamp} {timezone_label}"
 
 
 async def has_configured_blacklake(factory_id: str) -> bool:

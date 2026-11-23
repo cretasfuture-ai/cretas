@@ -901,6 +901,63 @@ async def test_configured_ask_uses_exact_natural_week_and_keeps_missing_week_emp
 
 
 @pytest.mark.asyncio
+async def test_configured_blacklake_ask_localizes_production_and_cost_access(stores, monkeypatch, full_cost_access):
+    from smartbi.services import external_production
+
+    bronze, source, target = stores
+    tenant = "FACTORY-EXTERNAL-FIXTURE"
+    monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 11, 23))
+    monkeypatch.setattr(conversation_store, "_STORE", conversation_store.MemoryConversationStore())
+    await bronze.execute("INSERT INTO factory_external_integrations VALUES ($1, 'blacklake', 'ACTIVE')", tenant)
+    await _snapshot(bronze, tenant, COLLECTED, [_line("盒", "12.5", "0")])
+    await _snapshot(bronze, tenant, COLLECTED, [_work_order("LAST-WEEK", total="314.15")], dataset="project_cost")
+    assert await sync_external_production(source, target) == 1
+    assert (await sync_external_cost(source, target, tenant))["snapshots"] == 1
+
+    async with _client() as client:
+        async def ask(question, locale, role="viewer"):
+            response = await client.post(
+                ASK_ROUTE, headers={**_headers(tenant, role=role), "Accept-Language": locale},
+                json={"source": "business", "periodType": "all", "question": question},
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["data"]
+
+        cost_question = "上周生产总成本"
+        authorized = await ask(cost_question, "zh-CN", "factory_super_admin")
+        assert authorized["status"] == "answered" and "314.15 元" in authorized["answer"]
+
+        for locale, source_label, production, collection, date_label, no_access in (
+            ("zh-CN", "黑湖", "成品入库良品量", "采集于 2026-11-18 23:09 北京时间",
+             "2026-11-16 至 2026-11-22", "没有黑湖工单成本查看权限"),
+            ("it-IT", "Blacklake", "Quantità conforme al carico dei prodotti finiti", "Rilevazione del 2026-11-18 23:09 ora di Pechino",
+             "Dal 2026-11-16 al 2026-11-22", "Il tuo ruolo non consente di consultare i costi degli ordini di produzione"),
+            ("en-US", "Blacklake", "Good quantity at finished goods receipt", "Collected at 2026-11-18 23:09 Beijing time",
+             "2026-11-16 to 2026-11-22", "Your role does not have access to work order costs"),
+        ):
+            result = await ask("上周各产品产量多少", locale)
+            assert production in result["answer"] and collection in result["answer"]
+            assert result["status"] == "answered" and result["sourceLabel"] == source_label
+            assert result["period"]["label"] == date_label and date_label in result["answer"]
+            assert (result["period"]["startDate"], result["period"]["endDate"]) == ("2026-11-16", "2026-11-22")
+            assert f"产品 A · {CODE} 12.5 盒" in result["answer"]
+
+            denied = await ask(cost_question, locale)
+            assert denied["status"] == "unavailable" and denied["sourceLabel"] == source_label
+            assert no_access in denied["answer"] and denied["facts"] == [] and denied["recommendations"] == []
+            serialized = json.dumps(denied)
+            assert "314.15" not in serialized and "314,15" not in serialized
+            assert "CNY" not in denied["answer"] and "元" not in denied["answer"]
+
+        missing = await ask("本周各产品产量多少", "it-IT")
+        assert missing["status"] == "unavailable" and "non dispone di registrazioni" in missing["answer"]
+        assert "12.5" not in missing["answer"] and "Rilevazione del" in missing["answer"]
+        clarify = await ask("最近一周各产品产量多少", "it-IT")
+        assert clarify["status"] == "clarification" and clarify["period"]["label"] == "Date da confermare"
+        assert "Indica la settimana scorsa" in clarify["answer"]
+
+
+@pytest.mark.asyncio
 async def test_factory_ask_data_uses_blacklake_facts_without_upload_or_remote_llm(stores, monkeypatch, full_cost_access):
     from types import SimpleNamespace
     from smartbi.services.factory_charts import (
