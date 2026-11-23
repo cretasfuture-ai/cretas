@@ -81,7 +81,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -119,7 +123,8 @@ class FinanceStatementChatRowScopePostgresContractTest {
     @EnableJpaRepositories(basePackages = "com.cretas.aims.repository", includeFilters = @Filter(
             type = FilterType.REGEX, pattern = ".*\\.(UserRepository|RoleDefinitionRepository|VoucherRepository"
             + "|VoucherEntryRepository|AccountRepository)"))
-    @Import({BusinessRowScope.class, DataScopeResolver.class, VoucherRowScopeQuery.class, VoucherReportScope.class})
+    @Import({BusinessRowScope.class, DataScopeResolver.class, VoucherRowScopeQuery.class, VoucherReportScope.class,
+            CashFlowService.class})
     static class Runtime {
         @Bean
         HibernatePropertiesCustomizer narrowSchema() {
@@ -165,16 +170,19 @@ class FinanceStatementChatRowScopePostgresContractTest {
     @Autowired private BusinessRowScope businessRowScope;
     @Autowired private VoucherRowScopeQuery voucherRowScopeQuery;
     @Autowired private VoucherReportScope voucherReportScope;
+    @Autowired private CashFlowService cash;
 
     private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
     private final ExecutorService sseWorker = Executors.newSingleThreadExecutor();
     private FinanceReportController rest;
     private ToolDispatchService dispatch;
+    private ToolCallRedundancyService redundancy;
     private Map<String, AbstractBusinessTool> tools;
     private long clerkA;
     private long clerkB;
     private long clerkNone;
     private long boss;
+    private long fullScopeClerk;
 
     @BeforeEach
     void seed() {
@@ -186,7 +194,9 @@ class FinanceStatementChatRowScopePostgresContractTest {
         clerkB = user("clerk-b", "finance_manager");
         clerkNone = user("clerk-none", "finance_manager");
         boss = user("boss", "factory_super_admin");
+        fullScopeClerk = user("factory-wide-clerk", "finance_full");
         jdbc.update("INSERT INTO factory_role_data_scopes VALUES (?, 'finance_manager', 'SELF')", FACTORY);
+        jdbc.update("INSERT INTO factory_role_data_scopes VALUES (?, 'finance_full', 'ALL')", FACTORY);
         // 收现 1000 / 成本 300 归 A; 收现 7000 / 成本 2000 归 B (凭证的归属取来源订单的制单人)
         voucher("A", clerkA, "1000", "300");
         voucher("B", clerkB, "7000", "2000");
@@ -194,7 +204,6 @@ class FinanceStatementChatRowScopePostgresContractTest {
         AccountingPeriodService periods = mock(AccountingPeriodService.class);
         IncomeStatementService income = new IncomeStatementService(entries, vouchers, accounts);
         BalanceSheetService balance = new BalanceSheetService(entries, vouchers, accounts, periods);
-        CashFlowService cash = new CashFlowService(vouchers, entries, accounts);
         rest = new FinanceReportController(balance, income, cash, mock(ShipmentSkuMarginService.class));
         ReflectionTestUtils.setField(rest, "businessRowScope", businessRowScope);
         ReflectionTestUtils.setField(rest, "voucherRowScopeQuery", voucherRowScopeQuery);
@@ -215,8 +224,9 @@ class FinanceStatementChatRowScopePostgresContractTest {
 
         ToolRegistry registry = mock(ToolRegistry.class);
         when(registry.isToolEnabledForFactory(anyString(), anyString())).thenReturn(true);
+        redundancy = mock(ToolCallRedundancyService.class);
         dispatch = new ToolDispatchService(registry, mapper, mock(DashScopeClient.class),
-                mock(ToolCallRedundancyService.class), mock(SelfCorrectionService.class),
+                redundancy, mock(SelfCorrectionService.class),
                 mock(CorrectionAgentService.class), mock(ExternalVerifierService.class),
                 mock(ToolResultValidatorService.class), mock(ParameterExtractionLearningService.class));
         ToolRbacEnforcer rbac = mock(ToolRbacEnforcer.class);
@@ -249,7 +259,7 @@ class FinanceStatementChatRowScopePostgresContractTest {
     @DisplayName("对话与 REST 同一账号: 三张表的合计 / 明细 / 口径逐字段相等, 请求线程与流式线程都一样")
     void chatEqualsRestFieldByFieldForEveryCaller() throws Exception {
         for (Map.Entry<Long, String> caller : Map.of(clerkA, "finance_manager", clerkB, "finance_manager",
-                boss, "factory_super_admin").entrySet()) {
+                boss, "factory_super_admin", fullScopeClerk, "finance_full").entrySet()) {
             for (String tool : FIELDS.keySet()) {
                 ObjectNode web = pick(tool, overRest(tool, caller.getKey(), caller.getValue()));
                 assertThat(pick(tool, ask(tool, caller.getKey(), caller.getValue())))
@@ -261,6 +271,35 @@ class FinanceStatementChatRowScopePostgresContractTest {
         // 阴性对照: 两个制单人的 web 结果确实不同, 上面的相等不是两边都空
         assertThat(pick("income_statement_query", overRest("income_statement_query", clerkA, "finance_manager")))
                 .isNotEqualTo(pick("income_statement_query", overRest("income_statement_query", clerkB, "finance_manager")));
+        for (String tool : FIELDS.keySet()) {
+            assertThat(pick(tool, ask(tool, fullScopeClerk, "finance_full")))
+                    .as("%s: explicitly full-scope finance account and admin see identical amounts", tool)
+                    .isEqualTo(pick(tool, overRest(tool, boss, "factory_super_admin")));
+        }
+    }
+
+    @Test
+    void theSameSessionRecalculatesForCurrentVoucherScope() throws Exception {
+        when(redundancy.isRedundant(anyString(), anyString(), anyMap())).thenReturn(true);
+        when(redundancy.getCachedResult(anyString(), anyString(), anyMap())).thenReturn(java.util.Optional.of(
+                "{\"success\":true,\"message\":\"存量全厂报表缓存\",\"data\":{\"data\":{\"totalRevenue\":8000}}}"));
+        when(redundancy.recordToolCall(any())).thenAnswer(invocation -> {
+            var call = invocation.getArgument(0, com.cretas.aims.entity.calibration.ToolCallRecord.class);
+            call.setId(73L);
+            return call;
+        });
+
+        for (String tool : FIELDS.keySet()) {
+            ObjectNode wholeFactory = pick(tool, ask(tool, boss, "factory_super_admin"));
+            ObjectNode restricted = pick(tool, ask(tool, clerkA, "finance_manager"));
+            assertThat(restricted).isEqualTo(pick(tool, overRest(tool, clerkA, "finance_manager")))
+                    .isNotEqualTo(wholeFactory);
+            assertThat(restricted.path("scopeApplied").asBoolean()).isTrue();
+        }
+        verify(redundancy, times(6)).recordToolCall(any());
+        verify(redundancy, never()).isRedundant(anyString(), anyString(), anyMap());
+        verify(redundancy, never()).getCachedResult(anyString(), anyString(), anyMap());
+        verify(redundancy, never()).cacheResult(anyString(), anyString(), anyMap(), anyString(), anyLong());
     }
 
     @Test

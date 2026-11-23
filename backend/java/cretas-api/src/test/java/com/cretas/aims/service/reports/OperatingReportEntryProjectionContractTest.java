@@ -3,7 +3,9 @@ package com.cretas.aims.service.reports;
 import com.cretas.aims.controller.AIController;
 import com.cretas.aims.entity.AIAnalysisResult;
 import com.cretas.aims.entity.User;
+import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.AIAnalysisResultRepository;
+import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.service.AIEnterpriseService;
 import com.cretas.aims.service.MobileService;
 import com.cretas.aims.service.PermissionService;
@@ -16,6 +18,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -27,7 +30,9 @@ class OperatingReportEntryProjectionContractTest {
     @Test void realListDetailAndCacheEntriesFinanceWarehouseFinancePreserveOnlyAllowedBody()throws Exception{
         var mapper=new ObjectMapper().findAndRegisterModules();var codec=new OperatingReportCodec(mapper);var projection=new OperatingReportProjection(codec);
         var permissions=mock(PermissionService.class);var mobile=mock(MobileService.class);var users=mock(com.cretas.aims.repository.UserRepository.class);
-        var reader=new OperatingReportReadAccess(mobile,new com.cretas.aims.security.PriceVisibility(permissions),users);
+        var rowScope=mock(BusinessRowScope.class);
+        when(rowScope.creatorIdsForExecution("SYNTH-A",321L,"production_manager")).thenReturn(null);
+        var reader=new OperatingReportReadAccess(mobile,new com.cretas.aims.security.PriceVisibility(permissions),users,rowScope);
         var repository=mock(AIAnalysisResultRepository.class);var service=new AIEnterpriseService();var controller=new AIController();
         var generator=mock(OperatingReportGenerator.class);when(generator.isFactory("SYNTH-A")).thenReturn(true);
         ReflectionTestUtils.setField(service,"operatingReports",generator);
@@ -49,15 +54,42 @@ class OperatingReportEntryProjectionContractTest {
         for(boolean allowed:List.of(true,false,true)){
             grant.set(allowed);
             User user=new User();user.setId(321L);user.setIsActive(true);user.setFactoryId("SYNTH-A");user.setRoleCode("production_manager");actor.set(user);
-            String detail=mvc.perform(get("/api/mobile/SYNTH-A/ai/reports/42").header("Authorization","Bearer SYNTHETIC_TOKEN")).andReturn().getResponse().getContentAsString();
+            String detail=mvc.perform(get("/api/mobile/SYNTH-A/ai/reports/42").header("Authorization","Bearer SYNTHETIC_TOKEN")).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
             String list=mvc.perform(get("/api/mobile/SYNTH-A/ai/reports").header("Authorization","Bearer SYNTHETIC_TOKEN")).andReturn().getResponse().getContentAsString();
-            assertEquals(allowed,detail.contains("55321"));assertEquals(allowed,list.contains("55321"));assertFalse(detail.contains("synthetic.sql"));assertFalse(detail.contains("principalType"));
+            assertEquals(allowed,detail.contains("55321"),"financial detail");
+            assertEquals(allowed,list.contains("55321"),"financial list summary");
+            assertFalse(detail.contains("synthetic.sql"));assertFalse(detail.contains("principalType"));
+            assertEquals(allowed,detail.contains("复核已过账凭证"),"financial conclusion");
             MockHttpServletRequest request=new MockHttpServletRequest();request.addHeader("Authorization","Bearer SYNTHETIC_TOKEN");RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
             try {
                 var cache=(com.cretas.aims.dto.MobileDTO.AICostAnalysisResponse)ReflectionTestUtils.invokeMethod(service,"buildResponseFromCache",record,"SYNTH-A");
                 assertEquals(allowed,cache.getReportAnalysis()!=null);assertFalse(cache.getAnalysis().contains("55321"));
             } finally {RequestContextHolder.resetRequestAttributes();}
         }
+        // The same user still has price permission, but now has an explicit row restriction.
+        when(rowScope.creatorIdsForExecution("SYNTH-A",321L,"production_manager")).thenReturn(List.of(321L));
+        String detail=mvc.perform(get("/api/mobile/SYNTH-A/ai/reports/42").header("Authorization","Bearer SYNTHETIC_TOKEN"))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        String list=mvc.perform(get("/api/mobile/SYNTH-A/ai/reports").header("Authorization","Bearer SYNTHETIC_TOKEN"))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        for(String body:List.of(detail,list)){
+            assertFalse(body.contains("55321"));
+            assertFalse(body.contains("复核已过账凭证"));
+        }
+        MockHttpServletRequest restrictedRequest=new MockHttpServletRequest();
+        restrictedRequest.addHeader("Authorization","Bearer SYNTHETIC_TOKEN");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(restrictedRequest));
+        try {
+            var cache=(com.cretas.aims.dto.MobileDTO.AICostAnalysisResponse)ReflectionTestUtils.invokeMethod(service,"buildResponseFromCache",record,"SYNTH-A");
+            assertNull(cache.getReportAnalysis());
+            assertFalse(cache.getAnalysis().contains("55321"));
+            assertFalse(cache.getAnalysis().contains("复核已过账凭证"));
+            var generation=new com.cretas.aims.dto.AIRequestDTO.ReportGenerationRequest();
+            generation.setReportType("daily");
+            var denied=assertThrows(BusinessException.class,()->controller.generateReport("SYNTH-A",generation,restrictedRequest));
+            assertTrue(denied.getMessage().contains("全工厂数据范围"));
+            verify(generator,never()).manual(any(),any(),any(),any(),any());
+        } finally {RequestContextHolder.resetRequestAttributes();}
         User foreign=new User();foreign.setId(321L);foreign.setRoleCode("finance_manager");foreign.setFactoryId("SYNTH-B");actor.set(foreign);
         assertFalse(mvc.perform(get("/api/mobile/SYNTH-A/ai/reports/42").header("Authorization","Bearer SYNTHETIC_TOKEN")).andReturn().getResponse().getContentAsString().contains("55321"));
         assertFalse(reader.current("SYNTH-A"));

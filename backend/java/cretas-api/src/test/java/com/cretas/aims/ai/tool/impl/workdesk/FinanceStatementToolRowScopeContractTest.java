@@ -14,6 +14,7 @@ import com.cretas.aims.dto.finance.report.IncomeStatementDTO;
 import com.cretas.aims.dto.skill.SkillContext;
 import com.cretas.aims.dto.skill.SkillDefinition;
 import com.cretas.aims.entity.enums.DataScope;
+import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.security.BusinessRowScope;
@@ -48,14 +49,20 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 /**
@@ -74,6 +81,7 @@ class FinanceStatementToolRowScopeContractTest {
     private final ObjectMapper mapper = new ObjectMapper();
     private final DataScopeResolver resolver = mock(DataScopeResolver.class);
     private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
+    private final BusinessRowScope rowScope = new BusinessRowScope(resolver, jdbc);
     /** 每次报表生成时线程上的范围: 受限 = 制单人列表, 全厂 = {@link #WHOLE_FACTORY}。 */
     private final List<Object> scopes = Collections.synchronizedList(new ArrayList<>());
     private IncomeStatementDTO income = incomeOf("1000", "300");
@@ -83,7 +91,7 @@ class FinanceStatementToolRowScopeContractTest {
 
     @BeforeEach
     void setUp() {
-        VoucherReportScope scope = new VoucherReportScope(new BusinessRowScope(resolver, jdbc));
+        VoucherReportScope scope = new VoucherReportScope(rowScope);
         // 出纳 CLERK: 工厂配了 finance_manager = 仅本人; BOSS: 全厂
         DataScopeContext clerk = user(CLERK, "finance_manager", DataScope.SELF);
         DataScopeContext boss = user(BOSS, "factory_super_admin", DataScope.ALL);
@@ -168,6 +176,8 @@ class FinanceStatementToolRowScopeContractTest {
     @Test
     @DisplayName("身份拿不到 / 对不上 / 范围算不出 ⇒ 拒绝, 报表根本不生成")
     void withoutAProvableIdentityNothingIsGenerated() throws Exception {
+        assertThatThrownBy(() -> rowScope.creatorIdsForExecution(FACTORY, null, "finance_manager"))
+                .isInstanceOfSatisfying(BusinessException.class, error -> assertThat(error.getCode()).isEqualTo(401));
         for (AbstractBusinessTool tool : tools.values()) {
             String name = tool.getToolName();
             Map<String, Object> anonymous = context(null, "finance_manager");
@@ -226,19 +236,58 @@ class FinanceStatementToolRowScopeContractTest {
     @Test
     @DisplayName("并行 Skill: 三个工具都在工作线程上按发起人的范围生成; 平台账号不因换线程丢身份")
     void parallelSkillWorkersKeepTheCallersIdentity() throws Exception {
-        SkillExecutorImpl executor = skillExecutor();
-        try (var ignored = AuthenticatedActor.trustedAsyncScope(actor(CLERK, "finance_manager"))) {
-            assertThat(executor.execute(threeStatements(), skillContext(CLERK, "finance_manager")).isSuccess()).isTrue();
-        }
-        assertThat(scopes).hasSize(3).containsOnly(List.of(CLERK));
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        SkillExecutorImpl executor = skillExecutor(worker);
+        try {
+            try (var ignored = AuthenticatedActor.trustedAsyncScope(actor(CLERK, "finance_manager"))) {
+                assertThat(executor.execute(threeStatements(), skillContext(CLERK, "finance_manager")).isSuccess()).isTrue();
+            }
+            assertThat(scopes).hasSize(3).containsOnly(List.of(CLERK));
+            assertWorkerHasNoActor(worker);
 
-        scopes.clear();
-        try (var ignored = AuthenticatedActor.trustedAsyncScope(new AuthenticatedActor(
-                AuthenticatedActorType.PLATFORM_ADMIN, CLERK, null, "super_admin"))) {
-            executor.execute(threeStatements(), skillContext(CLERK, "super_admin"));
+            scopes.clear();
+            try (var ignored = AuthenticatedActor.trustedAsyncScope(new AuthenticatedActor(
+                    AuthenticatedActorType.PLATFORM_ADMIN, CLERK, null, "super_admin"))) {
+                executor.execute(threeStatements(), skillContext(CLERK, "super_admin"));
+            }
+            assertThat(scopes).as("平台账号 id 与工厂用户相同, 按平台身份判, 不按那个工厂用户判")
+                    .hasSize(3).containsOnly(WHOLE_FACTORY);
+            assertWorkerHasNoActor(worker);
+        } finally {
+            executor.shutdown();
         }
-        assertThat(scopes).as("平台账号 id 与工厂用户相同, 按平台身份判, 不按那个工厂用户判")
-                .hasSize(3).containsOnly(WHOLE_FACTORY);
+    }
+
+    @Test
+    void reusedParallelWorkerClearsTheCallerWhenAToolThrows() throws Exception {
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            long workerId = worker.submit(() -> Thread.currentThread().threadId()).get(5, TimeUnit.SECONDS);
+            var actor = actor(CLERK, "finance_manager");
+            var throwingTool = spy(incomeTool);
+            var seen = new java.util.concurrent.atomic.AtomicReference<AuthenticatedActor>();
+            doAnswer(invocation -> {
+                seen.set(AuthenticatedActor.fromCurrentExecution().orElseThrow());
+                throw new IllegalStateException("report execution interrupted");
+            }).when(throwingTool).execute(any(ToolCall.class), anyMap());
+            tools.put(incomeTool.getToolName(), throwingTool);
+            SkillExecutorImpl executor = skillExecutor(worker);
+            try (var ignored = AuthenticatedActor.trustedAsyncScope(actor)) {
+                assertThat(executor.execute(threeStatements(), skillContext(CLERK, "finance_manager")).isSuccess()).isFalse();
+            }
+            assertThat(seen).hasValue(actor);
+            assertWorkerHasNoActor(worker);
+            assertThat(worker.submit(() -> Thread.currentThread().threadId()).get(5, TimeUnit.SECONDS))
+                    .isEqualTo(workerId);
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    private static void assertWorkerHasNoActor(ExecutorService worker) throws Exception {
+        assertThat(worker.submit(AuthenticatedActor::fromCurrentExecution).get(5, TimeUnit.SECONDS))
+                .as("池线程再次运行任务时没有前一个调用者")
+                .isEmpty();
     }
 
     @Test
@@ -339,7 +388,7 @@ class FinanceStatementToolRowScopeContractTest {
                 .costDataAvailable(c.signum() != 0).build();
     }
 
-    private SkillExecutorImpl skillExecutor() {
+    private SkillExecutorImpl skillExecutor(ExecutorService worker) {
         ToolRegistry registry = mock(ToolRegistry.class);
         tools.forEach((name, tool) -> {
             when(registry.getExecutor(name)).thenReturn(Optional.of(tool));
@@ -349,6 +398,7 @@ class FinanceStatementToolRowScopeContractTest {
         DashScopeClient llm = mock(DashScopeClient.class);
         when(llm.chat(any(), any())).thenReturn("{\"execution_order\":\"parallel\",\"tools_to_execute\":[]}");
         SkillExecutorImpl executor = new SkillExecutorImpl(registry, llm, mapper);
+        ReflectionTestUtils.setField(executor, "executorService", worker);
         ToolRbacEnforcer rbac = mock(ToolRbacEnforcer.class);
         when(rbac.check(any(), anyMap())).thenReturn(ToolRbacEnforcer.Decision.allow());
         when(rbac.isAllowed(any(), anyMap())).thenReturn(true);
