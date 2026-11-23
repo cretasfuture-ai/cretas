@@ -97,7 +97,8 @@ async def test_last_week_counts_only_rows_inside_the_shanghai_week(harness):
     assert data["period"]["startDate"] == "2026-11-16" and data["period"]["endDate"] == "2026-11-22"
     assert harness["model_calls"] >= 1
     # Undated / snapshot datasets are excluded and said so, never mixed into the period.
-    assert "未计入" in data["answer"] and "wip-flow" in data["answer"], data["answer"]
+    # Excluded datasets do not touch a production question, so no notice and no internal code.
+    assert "未计入" not in data["answer"] and "wip-flow" not in data["answer"] and "inventory" not in data["answer"]
     assert "777" not in data["answer"] and "9,000" not in data["answer"]
 
 
@@ -110,7 +111,7 @@ async def test_empty_window_says_no_records_and_never_widens_to_history(harness)
     assert "1,413" not in data["answer"] and "880" not in data["answer"] and "袋" not in data["answer"]
     assert data["recommendations"] == []
     # windowRecords counts dated rows only: the undated 777/555 rows and the inventory snapshot cannot hide emptiness.
-    assert "未计入" in data["answer"]
+    assert "未计入" not in data["answer"]
 
 
 @pytest.mark.asyncio
@@ -207,7 +208,38 @@ async def test_snapshot_dated_today_is_not_a_record_for_a_window_containing_toda
     harness["rows"] = [("2026-10-18", 880), ("2026-10-10", 534)]
     data = await ask("今天产量多少")  # inventory snapshot rows carry today's date but are not daily records
     assert data["status"] == "unavailable" and "该期间没有记录" in data["answer"], data
-    assert "inventory" in data["answer"]
+    stock = await ask("今天库存多少")
+    assert stock["status"] == "unavailable" and "该期间没有记录" in stock["answer"], stock
+    assert "未计入：物料库存" in stock["answer"] and "inventory" not in stock["answer"]
+
+
+@pytest.mark.asyncio
+async def test_exclusion_notice_appears_for_stock_questions_in_business_language(harness):
+    data = await ask("上周半成品库存和产量情况")
+    assert data["status"] == "answered", data
+    assert "未计入" in data["answer"]
+    assert "物料库存" in data["answer"] and "在制品流转" in data["answer"]
+    for code in ("inventory", "wip-flow", "finished-goods"):
+        assert code not in data["answer"], data["answer"]
+    assert "777" not in data["answer"] and "9,000" not in data["answer"]
+
+
+@pytest.mark.asyncio
+async def test_exclusion_notice_uses_the_callers_language(harness):
+    async with AsyncClient(transport=ASGITransport(app=app_for()), base_url="http://test") as client:
+        response = await client.post("/factory-analysis", json={"question": "上周半成品库存和产量情况"},
+                                     headers={"Accept-Language": "en-US"})
+    answer = response.json()["data"]["answer"]
+    assert "material stock" in answer and "work-in-progress flow" in answer, answer
+    assert "物料库存" not in answer and "inventory ·" not in answer
+
+
+@pytest.mark.asyncio
+async def test_no_time_word_request_has_no_window_in_planner_scope_or_period(harness):
+    await ask("各产品产量多少")
+    for version in harness["plan_versions"]:
+        assert "dayWindow" not in version["scope"], version
+        assert not {"startDate", "endDate"} & set(version["period"]), version
 
 
 @pytest.mark.asyncio

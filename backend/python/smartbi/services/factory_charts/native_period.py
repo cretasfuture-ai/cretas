@@ -163,8 +163,33 @@ def apply_to_datasets(datasets: Iterable[Any], start: date, end: date) -> tuple[
     return kept, excluded, records
 
 
-def excluded_notice(excluded: list[str], locale: str) -> str:
-    names = "、".join(dict.fromkeys(name.split(" · ", 1)[0] for name in excluded))
+# Source code -> (zh, en, it) business name, and the question words that make the
+# exclusion relevant.  Internal codes are never shown; an exclusion the question
+# does not touch is not mentioned at all.
+_SOURCE_NAMES = {
+    "inventory": ("物料库存", "material stock", "giacenza materiali"),
+    "finished-goods-inventory": ("成品库存", "finished goods stock", "giacenza prodotti finiti"),
+    "wip-inventory": ("半成品库存", "work-in-progress stock", "giacenza semilavorati"),
+    "historical-inventory": ("历史库存", "historical stock", "giacenza storica"),
+    "wip-flow": ("在制品流转", "work-in-progress flow", "flusso semilavorati"),
+}
+_SOURCE_TOPICS = {
+    "inventory": r"库存|原料|物料|stock|inventor|giacenz|material",
+    "finished-goods-inventory": r"成品库存|库存|stock|inventor|giacenz|finished|finit",
+    "wip-inventory": r"半成品|在制|库存|wip|work-in-progress|semilavorat|stock|giacenz",
+    "historical-inventory": r"库存|历史|stock|inventor|giacenz|histor|storic",
+    "wip-flow": r"半成品|在制|流转|wip|work-in-progress|semilavorat|flow|flusso",
+}
+
+
+def excluded_notice(excluded: list[str], question: str, locale: str) -> str:
+    """Notice for excluded datasets the question actually concerns ('' when none)."""
+    heads = [h for h in dict.fromkeys(name.split(" · ", 1)[0] for name in excluded)
+             if h in _SOURCE_NAMES and re.search(_SOURCE_TOPICS[h], question, re.I)]
+    if not heads:
+        return ""
+    index = {"en-US": 1, "it-IT": 2}.get(locale, 0)
+    names = ("、" if index == 0 else ", ").join(_SOURCE_NAMES[h][index] for h in heads)
     if locale == "en-US":
         return f"Not counted because they have no daily records: {names}."
     if locale == "it-IT":

@@ -768,8 +768,10 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         # (Rows but too few for any chart is a different case and keeps the normal path.)
         conversation.touch_context(context, request.question, [], scope=scope)
         text = native_period.empty_answer(*window, request_ai_locale(http_request))
-        if recommendation_data.get('windowExcluded'):
-            text += ' ' + native_period.excluded_notice(recommendation_data['windowExcluded'], request_ai_locale(http_request))
+        notice = native_period.excluded_notice(recommendation_data.get('windowExcluded') or [], request.question,
+                                               request_ai_locale(http_request))
+        if notice:
+            text += ' ' + notice
         return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
                                   question=request.question, status='unavailable', answer=text,
                                   selected_ids=[], recommendations=[], catalog=catalog, facts=[],
@@ -896,14 +898,17 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 missing = gap.get('missing') if isinstance(gap.get('missing'), list) else []
                 limitations.extend(str(item) for item in missing[:8] if item)
         limitations = list(dict.fromkeys(limitations))[:16]
-    if window and recommendation_data.get('windowExcluded'):
-        limitations = [*limitations, native_period.excluded_notice(recommendation_data['windowExcluded'],
-                                                                   request_ai_locale(http_request))]
+    notice = (native_period.excluded_notice(recommendation_data.get('windowExcluded') or [], request.question,
+                                            request_ai_locale(http_request)) if window else '')
     answer = conversation.render_answer(
         request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
     )
     if window:
         answer = f'{native_period.opening(*window, request_ai_locale(http_request))}{answer}'
+    if notice:
+        # Appended after rendering: the English/Italian renderer replaces free-text limitations.
+        answer = f'{answer}\n{notice}'
+        limitations = [*limitations, notice]
     conversation.touch_context(context, request.question, selected_ids, unresolved_product=False,
                                unresolved_period=False, period_error=None, scope=scope)
     return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
