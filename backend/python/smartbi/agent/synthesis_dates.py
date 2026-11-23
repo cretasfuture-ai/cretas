@@ -176,6 +176,36 @@ def narrative_date_error(text: str, window: tuple[date, date], locale: str) -> s
     return None
 
 
+def _normalize_factory_periods(text: str) -> str:
+    def normalize_month(match):
+        month = date(int(match[1]), int(match[2]), 1)
+        return f"{month.year}年{month.month}月"
+
+    text = _ISO_MONTH.sub(normalize_month, text)
+    text = _NAMED_MONTH.sub(lambda match: f"{match[2]}年{_MONTHS[match[1].lower()]}月", text)
+    text = _YEAR_NAMED_MONTH.sub(lambda match: f"{match[1]}年{_MONTHS[match[2].lower()]}月", text)
+    return _LOCAL_PERIOD.sub(lambda match: _RELATIVE_ALIASES[match[0].lower()], text)
+
+
+def strip_factory_periods(question: str) -> str:
+    """Remove recognized factory period expressions while preserving other text."""
+    from smartbi.services.factory_charts import blacklake_ask, native_period
+
+    text = blacklake_ask.CHINESE_EXACT_DAY_RANGE.sub(" ", question)
+    text = _ISO_DAY.sub(" ", text)
+    try:
+        text = _normalize_factory_periods(text)
+    except ValueError:
+        # Explicit date fields can take precedence over invalid text. Keep that text.
+        return question
+    text = native_period.strip(text)
+    return re.sub(
+        r"(?<!\d)(?:20\d{2}(?:年度|年)(?:\s*(?:1[0-2]|[1-9])\s*月)?|(?:1[0-2]|[1-9])\s*月)"
+        r"|(?:最近|近)\s*[一二两三四五六七八九十\d]+\s*个月|今年|去年|前年",
+        " ", text,
+    )
+
+
 def factory_window(question: str, today: date, *, blacklake=False, locale="zh-CN") -> tuple[date | None, date | None]:
     """Adapt date spelling to the factory ask resolver's Shanghai calendar."""
     from functools import partial
@@ -193,14 +223,7 @@ def factory_window(question: str, today: date, *, blacklake=False, locale="zh-CN
             tr("当前期间", "this date range", "questo intervallo"),
         ))
 
-    def normalize_month(match):
-        month = date(int(match[1]), int(match[2]), 1)
-        return f"{month.year}年{month.month}月"
-
-    text = _ISO_MONTH.sub(normalize_month, text)
-    text = _NAMED_MONTH.sub(lambda match: f"{match[2]}年{_MONTHS[match[1].lower()]}月", text)
-    text = _YEAR_NAMED_MONTH.sub(lambda match: f"{match[1]}年{_MONTHS[match[2].lower()]}月", text)
-    text = _LOCAL_PERIOD.sub(lambda match: _RELATIVE_ALIASES[match[0].lower()], text)
+    text = _normalize_factory_periods(text)
     months = [int(match[1]) for match in _CHINESE_MONTH.finditer(text)]
     if len(months) > 1 and months != sorted(months):
         raise ValueError(native_period.MULTIPLE)

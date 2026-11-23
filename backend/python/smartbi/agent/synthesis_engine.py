@@ -1800,7 +1800,9 @@ class ComprehensiveSynthesisEngine:
     # Step 1: dimension planning (rules-first, no LLM per feedback_rules_first)
     # =====================================================================
     async def _synthesize_production(self, factory_id, question, window, cache_scope, started, source):
-        from smartbi.agent.synthesis_production import grounded_quantities, localized, production_answer, read_production
+        from smartbi.agent.synthesis_production import (
+            grounded_quantities, is_factory_output_summary, localized, production_answer, read_production,
+        )
 
         def response(answer, *, source="factory_production", fact_check=None, **fields):
             return SynthesisResponse(
@@ -1808,8 +1810,17 @@ class ComprehensiveSynthesisEngine:
                 plan={"production": True}, fact_check=fact_check, **fields,
             )
 
+        if not is_factory_output_summary(question):
+            return response(localized(
+                self.locale, "综合分析只给全厂产量汇总；指定产品或其它维度请在工厂问数里问。",
+                "Comprehensive analysis summarizes output for the whole factory. "
+                "For specific products or other details, use Factory Q&A.",
+                "L’analisi complessiva riepiloga la produzione dell’intera fabbrica. "
+                "Per singoli prodotti o altri aspetti, usa le domande sui dati della fabbrica.",
+            ), fact_check={"violations": []})
+
         try:
-            snapshot = await read_production(factory_id, window, source, question)
+            snapshot = await read_production(factory_id, window, source)
         except Exception:
             logger.warning("Factory synthesis production source unavailable for %s", factory_id, exc_info=True)
             return response(localized(
@@ -1819,23 +1830,15 @@ class ComprehensiveSynthesisEngine:
             ), source=RESULT_SOURCE_DEGRADED)
 
         production_source = "blacklake-production" if snapshot.blacklake else "native-production"
-        if snapshot.product_requested:
-            return response(localized(
-                self.locale, "指定产品的产量请在工厂问数里问，综合分析只给全厂汇总。",
-                "For a specific product's output, use Factory Q&A. Comprehensive analysis summarizes the whole factory.",
-                "Per la produzione di un singolo prodotto, usa le domande sui dati della fabbrica. "
-                "L’analisi complessiva riepiloga i dati dell’intera fabbrica.",
-            ), fact_check={"violations": [], "production_source": production_source})
-
         key = result_key(cache_scope, "factory-production-synthesis", {
             "window": window, "source": snapshot.source, "version": snapshot.version,
             "collected_at": snapshot.collected_at, "stale": snapshot.stale, "can_view_prices": self._can_view_prices,
-        }, prompt_version="factory-production-v4", model_version="deterministic", question=question)
+        }, prompt_version="factory-production-v5", model_version="deterministic", question=question)
         async with analysis_result(key) as cached:
             if cached.entry.hit:
                 return response(**cached.entry.value, source=RESULT_SOURCE_CACHE,
                                 cache_hit=True, cache_token=cached.entry.token)
-            narrative = production_answer(snapshot, question, window, self.locale)
+            narrative = production_answer(snapshot, window, self.locale)
             violations = [message for message, _ in _grounding_findings(narrative.prose, FactBook(), question)]
             if not grounded_quantities(narrative.prose, narrative.expected, self.locale):
                 violations.append("quantities")

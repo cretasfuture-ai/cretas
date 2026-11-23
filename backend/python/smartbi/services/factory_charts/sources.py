@@ -132,15 +132,6 @@ async def load_completed_batch_rows(factory_id, start, end):
     return await _tenant_rows(config.get_pg_pool, factory_id, PRODUCTION_ID_SQL, (factory_id, start, end))
 
 
-def completed_batch_subjects(rows):
-    """Use the guided ask catalogue builder on authorized completed-batch rows."""
-    from .engine import analysis_subjects
-
-    identities = dict.fromkeys((row["产品ID"], row["产品"]) for row in rows)
-    frame = pd.DataFrame(list(identities), columns=["产品ID", "产品"])
-    return analysis_subjects([Dataset(frame, "production")], can_price=False)
-
-
 async def load(factory_id, request, can_price, auth_request=None):
     start, end = dates(request)
     sources = [

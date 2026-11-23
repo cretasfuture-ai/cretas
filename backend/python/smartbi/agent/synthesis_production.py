@@ -5,13 +5,15 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import logging
 import re
+from unicodedata import category
 
 from fastapi import HTTPException
 from common.smartbi_analysis_cache import fingerprint
 from smartbi import config
+from smartbi.agent.synthesis_dates import strip_factory_periods
 from smartbi.gold.factory_production_etl import batch_yield_rate
 from smartbi.services import external_production
-from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation, sources
+from smartbi.services.factory_charts import blacklake_ask, sources
 from smartbi.services.factory_charts.blacklake_ask import localized_text as localized
 from smartbi.shared.retired_tenants import is_retired_tenant
 from smartbi_compat.tenant import get_tenant_type
@@ -21,12 +23,36 @@ from smartbi_compat._rbac_role import ANALYTICS_READ_ROLES
 NATIVE_SOURCE = "fact_production_batch"
 BLACKLAKE_SOURCE = external_production.SOURCE_KEY
 logger = logging.getLogger(__name__)
-_PROCESS_RATE = re.compile(
-    r"转化率|工序.{0,10}出成率|工序.{0,8}(?:排行|排名)|包装.{0,8}出成率"
-    r"|\b(?:process|stage)\s+(?:conversion|yield|ranking)|\bconversion rate"
-    r"|\b(?:conversione|resa|classifica)\s+(?:di|del|della|per)\s+(?:processo|fase)",
-    re.I,
+FACTORY_SUMMARY_WORDS = {
+    "zh": (
+        "综合分析", "整体分析", "全面分析", "综合诊断", "整体诊断", "全面诊断", "多维分析", "多维度分析",
+        "综合评估", "整体情况", "综合看", "按产品", "各产品", "产品排名", "产品结构", "产品分布", "产品",
+        "按", "各", "产量", "生产", "产出", "品种", "汇总", "总结", "情况", "怎么样", "多少", "是", "的",
+        "排名", "结构", "分布", "全厂", "总量", "良品量", "不良量", "批次数", "已完成批次", "和", "与", "在",
+        "至", "到", "期间",
+    ),
+    "en": (
+        "comprehensive", "overall", "analysis", "production", "output", "product", "products", "sku", "skus",
+        "ranking", "structure", "breakdown", "distribution", "performance", "variety", "summary", "total", "factory",
+        "by", "for", "in", "of", "each", "all", "the", "during", "to", "from", "how", "much", "many", "is", "and",
+    ),
+    "it": (
+        "analisi", "complessiva", "completa", "produzione", "prodotto", "prodotti", "classifica", "struttura",
+        "distribuzione", "prestazioni", "varietà", "riepilogo", "totale", "fabbrica", "per", "ogni", "tutti", "tutte",
+        "durante", "nel", "nella", "in", "di", "del", "della", "dei", "delle", "da", "dal", "a", "al", "e", "quanto", "quanta",
+    ),
+}
+_SUMMARY_WORDS = frozenset(word for words in FACTORY_SUMMARY_WORDS.values() for word in words)
+# Latin words are read whole. Unspaced Chinese is segmented from the current cursor only.
+_SUMMARY_TOKEN = re.compile(
+    r"[a-zà-öø-ÿ0-9_]+|" + "|".join(sorted(FACTORY_SUMMARY_WORDS["zh"], key=len, reverse=True)) + r"|\S"
 )
+
+
+def is_factory_output_summary(question: str) -> bool:
+    text = strip_factory_periods(question).casefold()
+    return all(token in _SUMMARY_WORDS or category(token[0]).startswith("P") and len(token) == 1
+               for token in _SUMMARY_TOKEN.findall(text))
 
 
 async def is_factory_synthesis(factory_id: str) -> bool:
@@ -82,7 +108,6 @@ class ProductionSnapshot:
     version: str = ""
     has_stage_reports: bool = False
     empty_state: str = ""
-    product_requested: bool = False
 
     @property
     def blacklake(self):
@@ -101,7 +126,7 @@ def _quantity(value):
     return number if number.is_finite() and number >= 0 else None
 
 
-async def read_production(factory_id: str, window, source: str, question: str = "") -> ProductionSnapshot:
+async def read_production(factory_id: str, window, source: str) -> ProductionSnapshot:
     start, end = window
     # Same configured-source selection as the Blacklake question path, even
     # when its current period is empty or the first snapshot has not synced.
@@ -109,11 +134,6 @@ async def read_production(factory_id: str, window, source: str, question: str = 
         data = await external_production.load_external_production(
             factory_id, start, end, configured_source=True,
         )
-        subject, error = conversation.resolve_subject(
-            question, configured_blacklake_ask.production_subjects(data.rows if data else ()),
-        )
-        if subject or error:
-            return ProductionSnapshot(BLACKLAKE_SOURCE, (), product_requested=True)
         if data is None:
             return ProductionSnapshot(BLACKLAKE_SOURCE, ())
         rows = tuple(
@@ -133,16 +153,6 @@ async def read_production(factory_id: str, window, source: str, question: str = 
     raw = await sources.load_completed_batch_rows(factory_id, start, end)
     if len(raw) > 10_000:
         raise ValueError("Completed-batch row limit exceeded")
-    if question:
-        subject, error = conversation.resolve_subject(question, sources.completed_batch_subjects(raw))
-        if not (subject or error) and window != (None, None):
-            # The ask route starts discovery with its all-history production source.
-            history = await sources.load_completed_batch_rows(factory_id, None, None)
-            if len(history) > 10_000:
-                raise ValueError("Completed-batch subject discovery row limit exceeded")
-            subject, error = conversation.resolve_subject(question, sources.completed_batch_subjects(history))
-        if subject or error:
-            return ProductionSnapshot(NATIVE_SOURCE, (), product_requested=True)
     rows = tuple(
         ProductionRow(
             row["日期"], row["来源主键"], row["产品ID"], row["产品"], row["单位"],
@@ -203,13 +213,6 @@ def _name(value):
     return words if len(words) <= 36 else words[:35] + "…"
 
 
-_TOPIC = (
-    (r"客户|\bcustomers?\b|\bclient[ei]\b", ("客户", "customers", "clienti")),
-    (r"应收|回款|\breceivables?\b|\bcrediti\b", ("应收与回款", "receivables", "crediti")),
-    (r"成本|利润|毛利|\bcosts?\b|\bprofit\b|\bcost[oi]\b|\bmargin[ei]\b", ("成本和利润", "costs and profit", "costi e margini")),
-    (r"库存|\bstock\b|\binventory\b|\bgiacenz[ae]\b", ("库存", "inventory", "giacenze")),
-    (r"销售|营收|渠道|\bsales\b|\brevenue\b|\bvendit[ae]\b", ("销售", "sales", "vendite")),
-)
 _LABEL = re.compile(r"\ue000\d+\ue001")
 _DISPLAY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?")
 _NUMERIC = re.compile(r"(?<!\d)[-−]?\d+(?:[.,]\d+)*")
@@ -279,7 +282,7 @@ def _summarize(rows, blacklake):
     return summaries
 
 
-def production_answer(snapshot, question, window, locale):
+def production_answer(snapshot, window, locale):
     """Generate compact prose and verify every numeric field before inserting source labels."""
     def tr(zh, en, it):
         return localized(locale, zh, en, it)
@@ -313,11 +316,6 @@ def production_answer(snapshot, question, window, locale):
         span = tr(f"全部历史（{span}）", f"All available records ({span})", f"Tutte le registrazioni disponibili ({span})") if observed else tr(
             "全部历史", "All available records", "Tutte le registrazioni disponibili",
         )
-    topics = [tr(*names) for pattern, names in _TOPIC if re.search(pattern, question, re.I)]
-    if topics:
-        missing = ", ".join(topics)
-        add(tr(f"本次只含生产产量（{span}），未涵盖{missing}。", f"This report covers production quantities ({span}). It omits {missing}.",
-               f"Il riepilogo copre le quantità di produzione ({span}). Manca la parte su {missing}."))
     rows = snapshot.rows
     summaries = _summarize(rows, snapshot.blacklake)
     amount = "good" if snapshot.blacklake else "actual"
@@ -340,7 +338,7 @@ def production_answer(snapshot, question, window, locale):
         headings.append(heading)
     if headings:
         add(f"{span} · {measure} " + " / ".join(headings) + ".", *headline_facts)
-    elif not topics:
+    else:
         add(f"{span} · " + tr("生产汇总。", "Production summary.", "Riepilogo di produzione."))
 
     if snapshot.blacklake and snapshot.collected_at:
@@ -376,10 +374,6 @@ def production_answer(snapshot, question, window, locale):
     if snapshot.blacklake:
         add(tr("黑湖数据没有投入量，无法计算转化率。", "Blacklake has no input quantities, so the conversion rate cannot be calculated.",
                "Blacklake non riporta le quantità in ingresso, quindi il tasso di conversione non è calcolabile."))
-    elif _PROCESS_RATE.search(question):
-        add(tr("综合分析不含工序转化率和工序排名。可到工序投入产出页查看。",
-               "This summary covers batches. See the Process Input and Output page for stage conversion rates and rankings.",
-               "Il riepilogo riguarda i lotti. Consulta la pagina degli ingressi e delle uscite per tassi e classifiche delle fasi."))
     if any(not (row.unit or "").strip() for row in rows):
         add(tr("部分记录缺少计量单位，其数量未汇总。", "Some records lack a unit and their quantities are excluded.",
                "Le quantità prive di unità di misura sono escluse."))

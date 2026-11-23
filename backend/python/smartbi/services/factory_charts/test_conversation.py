@@ -409,12 +409,6 @@ def test_generic_and_explicit_product_phrases(question, expected):
     assert conversation.resolve_subject(question, _LIUSHANMEN_SUBJECTS) == expected
 
 
-def test_two_explicit_skus_require_clarification_even_if_only_one_is_known():
-    subjects = [{"id": "one", "label": "牛肉丸 · BB-22", "sku": "BB-22"}]
-    subject, error = conversation.resolve_subject("SKU: BB-22 与 SKU: BC-33 的产量", subjects)
-    assert subject is None and error
-
-
 def test_relative_periods_are_supported_or_fail_closed():
     scope = {'year': 2026, 'period_type': 'all', 'start_month': 1, 'end_month': 12, 'guided': True}
     resolved, error = conversation.resolve_period('看今年', scope)

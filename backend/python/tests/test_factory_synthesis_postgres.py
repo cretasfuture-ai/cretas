@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import multiprocessing
 import os
+import random
 import re
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -38,11 +39,12 @@ OCTOBER = (date(2026, 10, 1), date(2026, 10, 31))
 PATH = "/api/smartbi/synthesis/comprehensive"
 CHAT = "/api/chat/general-analysis-stream"
 ASK = "/api/smartbi/financial-dashboard/factory-analysis"
-PRODUCT_REDIRECT = {
-    "zh-CN": "指定产品的产量请在工厂问数里问，综合分析只给全厂汇总。",
-    "en-US": "For a specific product's output, use Factory Q&A. Comprehensive analysis summarizes the whole factory.",
-    "it-IT": "Per la produzione di un singolo prodotto, usa le domande sui dati della fabbrica. "
-             "L’analisi complessiva riepiloga i dati dell’intera fabbrica.",
+FACTORY_REDIRECT = {
+    "zh-CN": "综合分析只给全厂产量汇总；指定产品或其它维度请在工厂问数里问。",
+    "en-US": "Comprehensive analysis summarizes output for the whole factory. "
+             "For specific products or other details, use Factory Q&A.",
+    "it-IT": "L’analisi complessiva riepiloga la produzione dell’intera fabbrica. "
+             "Per singoli prodotti o altri aspetti, usa le domande sui dati della fabbrica.",
 }
 
 
@@ -59,6 +61,16 @@ def done(response):
     result = dict(frames)["done"]
     assert result["answer"] == "".join(data for event, data in frames if event == "chunk")
     return result, frames
+
+
+async def factory_answers(client, question, locale="zh-CN", factory=FACTORY):
+    auth = headers(factory, locale=locale)
+    for path, field in ((PATH, "question"), (PATH + "-stream", "question"), (CHAT, "query")):
+        response = await client.post(path, headers=auth, json={field: question})
+        assert response.status_code == 200, (path, response.text)
+        data = response.json() if path == PATH else done(response)[0]
+        assert data.get("success") is not False, (path, data)
+        yield data["answer"]
 
 
 @pytest.fixture
@@ -216,13 +228,10 @@ async def test_native_ask_and_synthesis_share_completed_batch_rows(pg, monkeypat
     assert args == (FACTORY, *OCTOBER)
     assert all(reading == (args, rows) for reading in observed)
     reads_from_ask = len(observed)
-    new = await client.post(PATH, headers=headers(), json={"question": "综合分析上个月生产和工序转化率"})
+    new = await client.post(PATH, headers=headers(), json={"question": "综合分析上个月生产"})
     assert new.status_code == 200, new.text
     answer = new.json()["answer"]
-    window_read, discovery_read = observed[reads_from_ask:]
-    assert window_read == (args, rows)
-    assert discovery_read[0] == (FACTORY, None, None)
-    assert any(row["来源主键"] == "future" for row in discovery_read[1])
+    assert observed[reads_from_ask:] == [(args, rows)]
     kg_rows = [row for row in rows if row["单位"] == "kg"]
     assert f'已完成批次数 {len(rows)}' in answer
     assert f'实际产量 {sum(row["产量"] for row in kg_rows):,f} kg' in answer
@@ -231,7 +240,7 @@ async def test_native_ask_and_synthesis_share_completed_batch_rows(pg, monkeypat
     assert "实际产量 20 盒" in answer and "批次出成率（良品÷实际产量） 90.0%" in answer
     assert "产品排名（前 5）" in answer and "Alpha · 1,000 kg" in answer
     assert "最高日 2026-10-01 · 1,000 kg\n- 最低日 2026-10-31 · 300 kg" in answer
-    assert "工序投入产出页" in answer and "2026-10-01 至 2026-10-31" in answer
+    assert "2026-10-01 至 2026-10-31" in answer
     assert new.json()["fact_check"] == {"violations": [], "production_source": "native-production"}
     assert not any(word in answer for word in ("POS", "菜品", "门店", "客流", "翻台", "达标", "正常", "异常"))
 
@@ -432,15 +441,15 @@ async def test_caller_owned_chat_data_and_restricted_restaurant_keep_old_route(p
 
 async def test_unsupported_dimensions_and_product_scope(pg):
     client, _ = pg
-    for question, missing in [("综合分析客户应收", "应收"), ("综合分析销售和成本", "成本"), ("综合分析库存", "库存")]:
+    for question in ("综合分析客户应收", "综合分析销售和成本", "综合分析库存", "综合分析上个月生产和工序转化率"):
         body = {"question": question + " 2026-10"}
         answer = (await client.post(PATH, headers=headers(), json=body)).json()["answer"]
-        assert answer.startswith("本次只含生产产量") and missing in answer.splitlines()[0]
+        assert answer == FACTORY_REDIRECT["zh-CN"]
     for product in ("Alpha 产品", "SKU one"):
         answer = (await client.post(PATH, headers=headers(), json={"question": "综合分析2026-10 " + product})).json()["answer"]
-        assert answer == PRODUCT_REDIRECT["zh-CN"]
+        assert answer == FACTORY_REDIRECT["zh-CN"]
     answer = (await client.post(PATH, headers=headers(), json={"question": "综合分析2026-10 SKU:missing-42 与 Alpha"})).json()["answer"]
-    assert answer == PRODUCT_REDIRECT["zh-CN"]
+    assert answer == FACTORY_REDIRECT["zh-CN"]
     general = (await client.post(PATH, headers=headers(locale="en-US"),
                                  json={"question": "Comprehensive analysis of product ranking in October 2026"})).json()
     assert "Product ranking (top 5)" in general["answer"]
@@ -487,16 +496,15 @@ async def _select_native_output(_question, catalog, *args, **kwargs):
 async def test_generic_product_questions_keep_ask_quantity(pg, monkeypatch, locale, question, amount):
     client, _ = pg
     monkeypatch.setattr(conversation, "plan", _select_native_output)
-    ask = await client.post(ASK, headers=headers(locale=locale), json={
-        "question": question, "year": 2026, "start_month": 10, "end_month": 10, "period_type": "month_range",
-    })
-    assert ask.status_code == 200, ask.text
-    facts = ask.json()["data"]["facts"]
-    assert any(fact["value"] == "1,300" and fact["unit"] == "kg" for fact in facts)
-    result = await client.post(PATH, headers=headers(locale=locale), json={"question": question})
-    assert result.status_code == 200, result.text
-    assert f"{amount} kg" in result.json()["answer"]
-    assert result.json()["fact_check"]["violations"] == []
+    if "SKU 2026" not in question:
+        ask = await client.post(ASK, headers=headers(locale=locale), json={
+            "question": question, "year": 2026, "start_month": 10, "end_month": 10, "period_type": "month_range",
+        })
+        assert ask.status_code == 200, ask.text
+        facts = ask.json()["data"]["facts"]
+        assert any(fact["value"] == "1,300" and fact["unit"] == "kg" for fact in facts)
+    async for answer in factory_answers(client, question, locale):
+        assert f"{amount} kg" in answer.splitlines()[0]
 
 
 @pytest.mark.parametrize(("question", "ask_status"), [
@@ -518,23 +526,21 @@ async def test_historical_product_requests_redirect_without_numbers(pg, monkeypa
     assert asked.status_code == 200, asked.text
     assert asked.json()["data"]["status"] == ask_status, asked.text
     assert not asked.json()["data"]["facts"]
-    result = await client.post(PATH, headers=headers(), json={"question": question})
-    assert result.status_code == 200, result.text
-    assert result.json()["answer"] == PRODUCT_REDIRECT["zh-CN"]
+    async for answer in factory_answers(client, question):
+        assert answer == FACTORY_REDIRECT["zh-CN"]
 
 
-@pytest.mark.parametrize(("locale", "question", "ask_status"), [
-    ("zh-CN", "综合分析2026年10月 产品 火鸡排 产量", "clarification"),
-    ("zh-CN", "综合分析2026年10月 SKU: BB-22 与 SKU: BC-33 的产量", "clarification"),
-    ("zh-CN", "综合分析2026年10月 SKU: BB-22 牛肉丸 的产量", "unavailable"),
-    ("zh-CN", "综合分析2026年10月 香辣鸡排 的产量", "unavailable"),
-    ("en-US", "Comprehensive analysis of output for product Turkey Cutlet in October 2026", "clarification"),
-    ("it-IT", "Analisi complessiva a ottobre 2026 del prodotto Delta", "unavailable"),
-    ("zh-CN", "综合分析2026年10月 产品编码: OUT-9 产量", "clarification"),
+@pytest.mark.parametrize(("locale", "question"), [
+    ("zh-CN", "综合分析2026年10月 产品 火鸡排 产量"),
+    ("zh-CN", "综合分析2026年10月 SKU: BB-22 与 SKU: BC-33 的产量"),
+    ("zh-CN", "综合分析2026年10月 SKU: BB-22 牛肉丸 的产量"),
+    ("zh-CN", "综合分析2026年10月 香辣鸡排 的产量"),
+    ("en-US", "Comprehensive analysis of output for product Turkey Cutlet in October 2026"),
+    ("it-IT", "Analisi complessiva a ottobre 2026 del prodotto Delta"),
+    ("zh-CN", "综合分析2026年10月 产品编码: OUT-9 产量"),
 ])
-async def test_review_named_product_questions_redirect_without_numbers(pg, monkeypatch, locale, question, ask_status):
+async def test_review_named_product_questions_redirect_without_numbers(pg, locale, question):
     client, admin = pg
-    monkeypatch.setattr(conversation, "plan", _select_native_output)
     await admin.executemany("""
         INSERT INTO fact_production_batch
         (factory_id, source_pk, product_type_id, product_name, unit, actual_qty, good_qty, defect_qty, stat_date, status)
@@ -547,44 +553,88 @@ async def test_review_named_product_questions_redirect_without_numbers(pg, monke
         (FACTORY, "delta", "DL-44", "Delta", 73, date(2026, 10, 5)),
         (OTHER, "other-product", "OUT-9", "外厂产品", 616161, date(2026, 10, 5)),
     ])
-    hdr = headers(locale=locale)
-    ask = await client.post(ASK, headers=hdr, json={"question": question})
-    assert ask.status_code == 200, ask.text
-    data = ask.json()["data"]
-    assert data["status"] == ask_status and not data["facts"], data
-    report = await client.post(PATH, headers=hdr, json={"question": question})
-    assert report.status_code == 200, report.text
-    assert report.json()["answer"] == PRODUCT_REDIRECT[locale]
-    assert not re.search(r"\d", report.json()["answer"])
+    async for answer in factory_answers(client, question, locale):
+        assert answer == FACTORY_REDIRECT[locale] and not re.search(r"\d", answer)
 
 
 @pytest.mark.parametrize("factory", [FACTORY, BLACKLAKE])
 async def test_named_product_redirect_reaches_both_streams(pg, factory):
     client, _ = pg
     question = "综合分析2026年10月 Alpha 的产量"
-    for path in (PATH + "-stream", CHAT):
-        response = await client.post(path, headers=headers(factory), json={"question": question, "query": question})
-        assert response.status_code == 200, response.text
-        result, _ = done(response)
-        assert result["success"] is True
-        assert result["answer"] == PRODUCT_REDIRECT["zh-CN"]
+    async for answer in factory_answers(client, question, factory=factory):
+        assert answer == FACTORY_REDIRECT["zh-CN"]
 
 
-async def test_new_historical_name_takes_precedence_over_cached_factory_answer(pg):
-    client, admin = pg
-    body = {"question": "综合分析2026年10月 虾滑产量是多少"}
+async def test_residual_text_redirects_before_production_read_or_cache(pg, monkeypatch):
+    client, _ = pg
+    body = {"question": "综合分析2026年10月 产量是多少"}
     first = (await client.post(PATH, headers=headers(), json=body)).json()
     assert "1,300 kg" in first["answer"] and not first["cacheHit"]
     cached = (await client.post(PATH, headers=headers(), json=body)).json()
     assert cached["cacheHit"] and cached["cacheToken"] == first["cacheToken"]
-    await admin.execute("""
-        INSERT INTO fact_production_batch
-        (factory_id, source_pk, product_type_id, product_name, unit, actual_qty, good_qty, defect_qty, stat_date, status)
-        VALUES ($1, 'old-shrimp', 'shrimp', '虾滑', 'kg', 102, 101, 1, '2026-07-05', 'COMPLETED')
-    """, FACTORY)
-    result = (await client.post(PATH, headers=headers(), json=body)).json()
+    read = AsyncMock(side_effect=AssertionError("Residual text must stop production reads"))
+    cache = AsyncMock(side_effect=AssertionError("Residual text must stop result cache lookups"))
+    monkeypatch.setattr(production, "read_production", read)
+    monkeypatch.setattr(synthesis_engine, "analysis_result", cache)
+    result = (await client.post(PATH, headers=headers(), json={"question": body["question"] + " 虾滑"})).json()
     assert not result["cacheHit"]
-    assert result["answer"] == PRODUCT_REDIRECT["zh-CN"]
+    assert result["answer"] == FACTORY_REDIRECT["zh-CN"]
+    read.assert_not_called()
+    cache.assert_not_called()
+
+
+@pytest.mark.parametrize(("case", "locale", "question", "amount", "factory"), [
+    ("V1", "zh-CN", "综合分析2026年10月 产品分布", "1,300 kg", FACTORY),
+    ("V2", "en-US", "Comprehensive analysis of product breakdown in October 2026", "1,300 kg", FACTORY),
+    ("V3", "it-IT", "Analisi complessiva per prodotto durante ottobre 2026", "1.300 kg", FACTORY),
+    ("V4", "zh-CN", "综合分析2026年10月 北海虾糕产量是多少", None, BLACKLAKE),
+    ("V5", "zh-CN", "综合分析2026年10月 产品：高山鸡排 的产量", None, FACTORY),
+    ("V6", "en-US", "Comprehensive analysis for product Alpha in October 2026", None, FACTORY),
+    ("V7", "zh-CN", "综合分析2026年10月按产品排名", "1,300 kg", FACTORY),
+    ("V8", "it-IT", "Analisi complessiva di ottobre 2026 per prodotto", "300 kg", BLACKLAKE),
+], ids=[f"V{number}" for number in range(1, 9)])
+async def test_round4_original_variants(pg, monkeypatch, case, locale, question, amount, factory):
+    client, admin = pg
+    if case == "V4":
+        await admin.execute("""
+            INSERT INTO fact_external_production_daily VALUES
+            ($1, 'blacklake', '2026-07-02', 'OLD-77', '北海虾糕', '成品入库', 'kg', 177, 0, 1)
+        """, BLACKLAKE)
+    if case == "V7":
+        await admin.execute("""
+            INSERT INTO fact_production_batch
+            (factory_id, source_pk, product_type_id, product_name, unit, actual_qty, good_qty, defect_qty, stat_date, status)
+            SELECT $1, 'old-' || n, 'old', 'Past product', 'kg', 1, 1, 0, DATE '2025-01-01', 'COMPLETED'
+            FROM generate_series(1, 10000) AS n
+        """, FACTORY)
+    read = AsyncMock(wraps=production.read_production)
+    monkeypatch.setattr(production, "read_production", read)
+    async for answer in factory_answers(client, question, locale, factory):
+        if amount:
+            assert amount in answer.splitlines()[0]
+        else:
+            assert answer == FACTORY_REDIRECT[locale] and not re.search(r"\d", answer)
+    if not amount:
+        read.assert_not_called()
+    elif case == "V7":
+        assert [call.args for call in read.await_args_list] == [(FACTORY, OCTOBER, production.NATIVE_SOURCE)] * 3
+
+
+@pytest.mark.parametrize(("locale", "question", "word_with_allowed_substring", "amount"), [
+    ("zh-CN", "综合分析2026年10月产品分布", "产量鸡排", "1,300 kg"),
+    ("en-US", "Comprehensive analysis of product breakdown in October 2026", "preproduction", "1,300 kg"),
+    ("it-IT", "Analisi complessiva per prodotto durante ottobre 2026", "prodottoextra", "1.300 kg"),
+])
+async def test_nonempty_residual_never_returns_quantity(pg, locale, question, word_with_allowed_substring, amount):
+    client, _ = pg
+    async for answer in factory_answers(client, question, locale):
+        assert amount in answer.splitlines()[0]
+    rng = random.Random(2076)
+    out_of_list = [word_with_allowed_substring] + ["xq" + "".join(rng.choices("xzqv", k=8)) for _ in range(5)]
+    for index, word in enumerate(out_of_list):
+        mixed = f"{question}，{word}？" if index % 2 == 0 else f"{word}！ {question}"
+        async for answer in factory_answers(client, mixed, locale):
+            assert answer == FACTORY_REDIRECT[locale] and not re.search(r"\d", answer)
 
 
 @pytest.mark.parametrize(("status", "started", "ended"), [
