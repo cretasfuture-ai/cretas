@@ -50,7 +50,9 @@ _PERIOD_WORDS = re.compile(
     r"|\b(?:today|yesterday|tomorrow|days?|weeks?|months?|years?|quarters?|dates?|periods?|fortnights?|"
     r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
     r"oggi|ieri|domani|giorn[io]|settiman[ae]|mes[ei]|ann[io]|trimestr[ei]|dat[ae]|period[io]|"
-    r"ultim[oaie]|scors[oaie]|prossim[oaie]|lunedì|martedì|mercoledì|giovedì|venerdì|sabato|domenica|q[1-4])\b", re.I,
+    r"ultim[oaie]|scors[oaie]|prossim[oaie]|lunedì|martedì|mercoledì|giovedì|venerdì|sabato|domenica|q[1-4]|[ymqwhd]td|lately|recent(?:ly)?|so far|to date|all.?time|"
+    r"annual(?:ly)?|monthly|weekly|daily|"
+    r"fin qui|finora|inizio anno|recente(?:mente)?|annuale|mensile|settimanale|giornalier[oa])\b", re.I,
 )
 _MONTH_NAME = re.compile(
     r"(?<!\w)(?!may\b)" + blacklake_ask._RANGE_MONTH
@@ -58,7 +60,8 @@ _MONTH_NAME = re.compile(
 )
 _ITALIAN_QUESTION = re.compile(
     r"\b(?:produzione|quant[aoe]|mostra(?:mi|re)?|puoi|favore|nostr[oaie]|totale|vendite|fatturato|"
-    r"oggi|ieri|domani|giorn[io]|settiman[ae]|mes[ei]|ann[io]|trimestr[ei]|ultim[oaie]|scors[oaie])\b", re.I,
+    r"oggi|ieri|domani|giorn[io]|settiman[ae]|mes[ei]|ann[io]|trimestr[ei]|ultim[oaie]|scors[oaie]|"
+    r"resa|riepilogo|finora|gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\b", re.I,
 )
 _ENGLISH_QUESTION = re.compile(
     r"\b(?:what|how|show|please|production|output|sales|today|yesterday|tomorrow|days?|weeks?|months?|years?)\b", re.I,
