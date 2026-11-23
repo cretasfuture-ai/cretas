@@ -1,11 +1,13 @@
 package com.cretas.aims.controller;
 
+import com.cretas.aims.annotation.ProcessSecretGuard;
 import com.cretas.aims.annotation.RequireModule;
 import com.cretas.aims.annotation.RequirePermission;
 import com.cretas.aims.config.RequireRole;
 import com.cretas.aims.dto.common.ApiResponse;
 import com.cretas.aims.dto.quality.ProcessCheckResponse;
 import com.cretas.aims.entity.enums.ProcessingStageType;
+import com.cretas.aims.entity.processsecret.ProcessSecretAction;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.service.quality.ProcessCheckService;
@@ -34,6 +36,9 @@ public class ProcessCheckController {
     @GetMapping
     @RequirePermission({"quality:read_write", "quality:read"})
     @RequireRole({"quality_inspector", "quality_manager", "factory_super_admin"})
+    // 工艺保密: 点名单个保密产品时无权即 403; 不点名时由服务层排除无权的保密产品
+    @ProcessSecretGuard(action = ProcessSecretAction.VIEW_FULL,
+            from = ProcessSecretGuard.Source.PRODUCT_PARAM, name = "productTypeId")
     public ApiResponse<ProcessCheckResponse> list(
             @PathVariable String factoryId,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate dateFrom,

@@ -12,7 +12,6 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -28,7 +27,8 @@ public class ProcessCheckService {
     private final ProcessingStageRecordRepository repository;
     private final ProcessSecretAggregateExclusions aggregateExclusions;
 
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    // 不能指定隔离级别: OSIV 下权限拦截器已用同一条非 autoCommit 连接查过库, 连接正处于 PG 事务中
+    @Transactional(readOnly = true)
     public ProcessCheckResponse list(String factoryId, LocalDate dateFrom, LocalDate dateTo,
                                      ProcessingStageType type, String productTypeId, String batchNumber,
                                      int page, int size) {
@@ -56,9 +56,12 @@ public class ProcessCheckService {
         List<TypeCount> summary = qualityTypes.stream()
                 .map(qc -> new TypeCount(qc, qc.getName(), counts.getOrDefault(qc, 0L))).toList();
         long total = summary.stream().mapToLong(TypeCount::count).sum();
-        List<Row> records = (page - 1L) * size >= total ? List.of()
+        long remaining = total - (page - 1L) * size;
+        // 两条语句之间可能新增记录: 本页行数以已算出的条数为上限, 不出现「共 2 条却列出 3 行」
+        List<Row> records = remaining <= 0 ? List.of()
                 : repository.findProcessChecks(factoryId, types, fromTime, untilTime, product, batch,
-                        excludedProducts, excludedPlans, PageRequest.of(page - 1, size));
+                        excludedProducts, excludedPlans, PageRequest.of(page - 1, size))
+                        .stream().limit(remaining).toList();
         return new ProcessCheckResponse(PageResponse.of(records, page, size, total), summary);
     }
 }
