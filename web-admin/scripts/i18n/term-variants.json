@@ -1,0 +1,12 @@
+{
+  "成品": { "en-US": ["finished products"], "it-IT": ["prodotti finiti"] },
+  "工序": { "en-US": ["production steps"], "it-IT": ["fasi di produzione"] },
+  "工单": { "en-US": ["work orders"], "it-IT": ["ordini di produzione"] },
+  "报工": { "it-IT": ["registrazioni della produzione"] },
+  "包装": { "it-IT": ["confezionamenti"] },
+  "投入": { "en-US": ["input quantities"] },
+  "产出": { "en-US": ["output quantities"], "it-IT": ["quantità prodotte"] },
+  "出成率": { "en-US": ["production yields"], "it-IT": ["rese di produzione"] },
+  "毛利率": { "en-US": ["gross margin percentages"], "it-IT": ["margini lordi percentuali"] },
+  "净利率": { "en-US": ["net margins"], "it-IT": ["margini netti"] }
+}
