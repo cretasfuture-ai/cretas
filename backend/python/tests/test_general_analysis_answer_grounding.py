@@ -40,11 +40,16 @@ async def test_threshold_judgment_needs_source_threshold(monkeypatch, locale, me
     answer = f"{measurement}，{judgment}" if locale == "zh-CN" else f"{measurement} {judgment}"
     done, _ = await run(monkeypatch, "温度有无异常？", rows, answer)
     assert done["answer_corrected"]
-    assert judgment not in done["answer"] and measurement in done["answer"] and notice in done["answer"]
+    if locale == "zh-CN":
+        assert done["answer"].startswith(measurement + "。") and judgment not in done["answer"]
+    else:
+        assert done["answer"].startswith(answer + "\n\n")  # Standalone sentence is inseparable under 打回 2 B1.
+    assert notice in done["answer"]
 
 
-async def test_matching_source_threshold_keeps_judgment(monkeypatch):
-    rows = [{"日期": "2024-11-05", "温度℃": 31, "温度上限℃": 40}]
+@pytest.mark.parametrize("threshold", [40, "≤40℃", "30–40℃"])
+async def test_matching_source_threshold_keeps_judgment(monkeypatch, threshold):
+    rows = [{"日期": "2024-11-05", "温度℃": 31, "温度上限℃": threshold}]
     answer = "最高温度为 31℃，未超标。"
     done, _ = await run(monkeypatch, "温度有无异常？", rows, answer)
     assert done["answer"] == answer and not done["answer_corrected"]
@@ -244,10 +249,12 @@ def test_non_stream_http_answer_and_insights_are_verified(monkeypatch):
     rows = [{"日期": "2024-11-05", "温度℃": 31}, {"日期": "2024-11-06", "温度℃": 43.2}]
     body = post_upload(monkeypatch, "温度有无异常？", rows, "温度范围 31–43.2℃，全部正常。", [{"text": "温度正常。"}])
     assert "31–43.2℃" in body["answer"] and "阈值" in body["answer"]
-    assert "正常" not in body["answer"] and "正常" not in body["insights"][0]["text"]
+    assert "正常" not in body["answer"]
+    assert body["insights"][0]["text"] == "温度正常。\n\n源表没有该指标的阈值，无法确认相关判定。"
 
 
-def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False):
+def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False, auto=False,
+                cacheable_generator=None):
     import smartbi.api.chat as chat
     from tests.test_chat_general_analysis_no_capture import INTERNAL, ROUTE, _client
     from tests.test_weimei_retest_r4 import FakeConn, _Pool
@@ -259,13 +266,20 @@ def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False):
         return {"summary": answer, "insights": list(items)}
 
     async def pool():
-        return _Pool(FakeConn({71: (rows, fields(rows))}, ()))
+        class UploadConn(FakeConn):
+            async def fetchrow(self, sql, *args):
+                return {"id": args[0] if args and isinstance(args[0], int) else 71}
+
+        return _Pool(UploadConn({71: (rows, fields(rows)), 72: (rows, fields(rows))}, ()))
 
     monkeypatch.setenv("INTERNAL_API_SECRET", INTERNAL["X-Internal-Secret"])
     monkeypatch.setattr(chat, "can_view_insight_prices", granted)
-    monkeypatch.setattr(chat.InsightGenerator, "generate_insights", insights)
+    if cacheable_generator is None:
+        monkeypatch.setattr(chat.InsightGenerator, "generate_insights", insights)
+    else:
+        monkeypatch.setattr(chat.InsightGenerator, "_generate_insights", cacheable_generator)
     monkeypatch.setattr("smartbi.config.get_pg_pool", pool)
-    source = {"data": rows, "allow_tenant_data_fallback": False} if inline else {"sheet_id": "71"}
+    source = {"data": rows, "allow_tenant_data_fallback": False} if inline else {} if auto else {"sheet_id": "71"}
     response = _client().post(ROUTE, headers=INTERNAL, json={"query": query, **source})
     assert response.status_code == 200
     body = response.json()
@@ -367,10 +381,10 @@ async def test_review_synthesis_fallback_with_upload_keeps_original(monkeypatch,
 
 
 @pytest.mark.parametrize(("locale", "query", "observation", "judgments", "note"), [
-    ("zh-CN", "温湿度是否正常？", "温度最高 43℃。", "温度没有问题。湿度在可接受范围。", "范围与极值"),
-    ("en-US", "Is temperature normal?", "The temperature reached 43 °C.", "Temperature has no issues. Humidity is acceptable.", "range and extremes"),
+    ("zh-CN", "温湿度是否正常？", "温度最高 43℃。", "温度没有问题。湿度在可接受范围。", "无法确认相关判定"),
+    ("en-US", "Is temperature normal?", "The temperature reached 43 °C.", "Temperature has no issues. Humidity is acceptable.", "cannot be confirmed"),
     ("it-IT", "La temperatura è nella norma?", "La temperatura raggiunge 43 °C.",
-     "La temperatura non presenta problemi. L'umidità è accettabile.", "l'intervallo e gli estremi"),
+     "La temperatura non presenta problemi. L'umidità è accettabile.", "non può essere confermata"),
 ])
 async def test_review_judgment_synonyms_and_unusable_thresholds(monkeypatch, locale, query, observation, judgments, note):
     from tests import test_weimei_retest_r4 as fixture
@@ -378,8 +392,7 @@ async def test_review_judgment_synonyms_and_unusable_thresholds(monkeypatch, loc
     monkeypatch.setattr(fixture._Request, "headers", {"Accept-Language": locale}, raising=False)
     rows = [{"温度℃": 43, "湿度%": 80, "温度标准": "未知", "湿度标准": ""}]
     done, _ = await run(monkeypatch, query, rows, f"{observation}\n{judgments}")
-    assert observation in done["answer"] and judgments.split("。")[0].split(".")[0] not in done["answer"]
-    assert "可接受" not in done["answer"] and "acceptable" not in done["answer"] and "accettabile" not in done["answer"]
+    assert done["answer"].startswith(f"{observation}\n{judgments}\n\n")
     assert note in done["answer"]
 
 
@@ -390,9 +403,9 @@ async def test_review_source_field_status_and_question_quotes_are_literal(monkey
     assert done["answer"] == answer and not done["answer_corrected"]
 
 
-async def test_review_assessment_gets_scope_note_even_with_unrecognized_wording(monkeypatch):
+async def test_r2_unrecognized_wording_remains_byte_identical(monkeypatch):
     done, _ = await run(monkeypatch, "温度有无异常？", [{"温度℃": 43}], "温度最高 43℃，波动不大。")
-    assert done["answer"].startswith("温度最高 43℃，波动不大。") and "范围与极值" in done["answer"]
+    assert done["answer"] == "温度最高 43℃，波动不大。" and not done["answer_corrected"]
 
 
 async def test_review_query_range_keeps_source_based_judgment(monkeypatch):
@@ -401,9 +414,9 @@ async def test_review_query_range_keeps_source_based_judgment(monkeypatch):
     assert done["answer"] == answer and not done["answer_corrected"]
 
 
-async def test_review_quoted_verdict_needs_a_literal_source_or_question_quote(monkeypatch):
+async def test_r2_quoted_verdict_is_protected_even_when_not_in_the_table(monkeypatch):
     done, _ = await run(monkeypatch, "温度是否正常？", [{"温度℃": 43}], "温度最高 43℃，温度为「正常」。")
-    assert done["answer"].startswith("温度最高 43℃。") and "「正常」" not in done["answer"]
+    assert done["answer"] == "温度最高 43℃，温度为「正常」。" and not done["answer_corrected"]
 
 
 async def test_review_user_temperature_range_does_not_license_humidity_judgment(monkeypatch):
@@ -438,3 +451,162 @@ async def test_review_standalone_advice_keeps_complete_text_and_markdown(monkeyp
     answer = "## 建议\n\n- 建议立即复核，**实施时间为 14 天试点**。\n- **下周**汇总数据。"
     done, _ = await run(monkeypatch, "请给建议", [{"生产人数": 52}], answer)
     assert done["answer"] == "## 建议\n\n- 建议按实际安排复核。\n- 按实际安排汇总数据。"
+
+
+@pytest.mark.parametrize(("text", "query"), [
+    ("缺陷类别为异常。", "请列出压片线的缺陷类别。"),
+    ("建议复核**温度异常**原因并检查传感器。", "温度是否正常？"),
+    ("## 改进\n\n温度异常。", "温度是否正常？"),
+    ("温度最高 43℃，缺陷类别为异常。", "温度是否正常？"),
+    ("温度最高 43℃，按返工口径判断为异常。", "温度是否正常？"),
+    ("温度最高 43℃，结论是「正常」。", "温度是否正常？"),
+])
+async def test_r2_protected_context_keeps_verdict_verbatim(monkeypatch, text, query):
+    rows = [{"温度℃": 43, "缺陷类别": "异常", "质检流向": "返工"}]
+    done, _ = await run(monkeypatch, query, rows, text)
+    assert done["answer"] == text and not done["answer_corrected"]
+
+
+@pytest.mark.parametrize("threshold", ["待定", "暂无", "见质检备注", "—", "", "TBD", "N/A", "未知"])
+async def test_r2_nonnumeric_threshold_does_not_authorize_verdict(monkeypatch, threshold):
+    answer = "温度最高 43℃，温度未超标。"
+    done, _ = await run(monkeypatch, "温度须复核吗？", [{"温度℃": 43, "温度标准": threshold}], answer)
+    assert done["answer"].startswith("温度最高 43℃。") and "阈值" in done["answer"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("query", ["每个车间的良品件数和占比是多少？", "各车间分别有多少条？"])
+async def test_r2_correct_numeric_sums_survive_row_count_audit(monkeypatch, stream, query):
+    rows = [{"车间": group, "良品件数": quantity} for group, quantity in
+            [("甲", 100), ("甲", 100), ("甲", 100), ("乙", 100), ("乙", 100)]]
+    unit = "件" if "良品" in query else "条"
+    answer = f"甲车间良品共 300 {unit}，占 60%。乙车间良品共 200 {unit}，占 40%。"
+    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
+    assert result["answer"] == answer
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_r2_numeric_share_is_preserved_even_when_row_share_differs(monkeypatch, stream):
+    rows = [{"车间": group, "退货条数": quantity} for group, quantity in
+            [("甲", 100), ("甲", 100), ("甲", 100), ("乙", 350), ("乙", 350)]]
+    answer = "甲车间 300 条，占 30%。乙车间 700 条，占 70%。"
+    query = "各车间各有多少条，占总数多少？"
+    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
+    assert result["answer"] == answer
+
+
+async def test_r2_explicit_non_count_units_in_list_and_table_are_left_alone(monkeypatch):
+    rows = [{"车间": g, "良品件数": 100} for g in ("甲", "甲", "甲", "乙", "乙")]
+    answer = "| 车间 | 数量（件） | 占比 |\n|---|---|---|\n| 甲 | 999 | 99% |\n\n- 乙：999 件，99%"
+    done, _ = await run(monkeypatch, "各车间各有多少条？", rows, answer)
+    assert done["answer"] == answer and not done["answer_corrected"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_r2_generated_question_chart_guard_failure_returns_answer(monkeypatch, caplog, stream):
+    import httpx
+    from smartbi.api import chat
+    from smartbi.services import question_chart
+    from tests.test_chat_general_analysis_no_capture import INTERNAL, ROUTE, _client
+    from tests.test_weimei_retest_r4 import _parse_sse
+
+    chart = {"question_chart": {"measure": "停机分钟"}, "option": {"series": [{"name": "停机分钟"}]}}
+    seen = []
+    later_guards = []
+
+    def fail(_query, charts):
+        assert chart in charts
+        seen.append(charts)
+        raise ValueError("generated question chart guard failed")
+
+    async def build_upload(*args):
+        return chart
+
+    def later_guard(*args):
+        later_guards.append(True)
+        return "must not replace the fallback answer"
+
+    monkeypatch.setattr(question_chart, "build_question_chart", lambda *args: chart)
+    monkeypatch.setattr(question_chart, "build_question_chart_for_upload", build_upload)
+    monkeypatch.setattr(question_chart, "guard_requested_chart_metrics", fail)
+    monkeypatch.setattr(chat, "detect_numeric_hallucination", later_guard)
+    rows = [{"温度℃": 43}]
+    query, answer = "温度是否正常？", "温度为 43℃，无异常。"
+    if stream:
+        from tests import test_weimei_retest_r4 as fixture
+
+        async def via_asgi(request, _):
+            from fastapi.responses import StreamingResponse
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_client().app),
+                                         base_url="http://offline.test") as client:
+                response = await client.post(ROUTE + "-stream", headers=INTERNAL, json=request.model_dump())
+            assert response.status_code == 200
+            events = _parse_sse(response.text)
+            assert [kind for kind, _ in events].count("done") == 1 and not any(kind == "error" for kind, _ in events)
+
+            async def body():
+                yield response.text
+
+            return StreamingResponse(body())
+
+        monkeypatch.setenv("INTERNAL_API_SECRET", INTERNAL["X-Internal-Secret"])
+        # Replace the test adapter's route call, not the ASGI router's registered endpoint.
+        monkeypatch.setattr(fixture.chat_mod, "general_analysis_stream", via_asgi)
+        result = (await run(monkeypatch, query, rows, answer))[0]
+    else:
+        result = post_upload(monkeypatch, query, rows, answer)
+    assert len(seen) == 1 and result["answer"] == answer and result["charts"] == []
+    assert later_guards == []
+    assert "generated question chart guard failed" in caplog.text
+
+
+def test_r2_http_cached_narrative_still_goes_through_postprocessing(monkeypatch):
+    from common import smartbi_analysis_cache as storage
+    from smartbi.services import general_analysis_grounding
+    from tests.analysis_cache_fixtures import MemoryCache
+
+    cache = MemoryCache()
+    monkeypatch.setattr(storage, "get_cache", lambda: cache)
+    generated, observed = [], []
+    answer = "温度为 43℃，无异常。"
+
+    async def generate(*args, **kwargs):
+        generated.append(True)
+        return {"summary": answer, "insights": [{"source": "llm"}]}
+
+    original = general_analysis_grounding.reconcile_free_answer
+
+    def observe(text, *args, **kwargs):
+        observed.append(text)
+        return original(text, *args, **kwargs)
+
+    monkeypatch.setattr(general_analysis_grounding, "reconcile_free_answer", observe)
+    query, rows = "温度是否正常？", [{"温度℃": 43}]
+    first = post_upload(monkeypatch, query, rows, answer, cacheable_generator=generate)
+    second = post_upload(monkeypatch, query, rows, answer, cacheable_generator=generate)
+    assert [first["cacheHit"], second["cacheHit"]] == [False, True] and len(generated) == 1
+    assert observed == [answer, answer] and first["answer"] == second["answer"]
+    assert "无异常" not in second["answer"] and "阈值" in second["answer"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_r2_auto_selected_owned_upload_still_uses_grounding(monkeypatch, stream):
+    from smartbi.services.upload_auto_select import UploadCandidate
+
+    query, answer = "温度是否正常？", "温度为 43℃，无异常。"
+    rows = [{"温度℃": 43}]
+    if stream:
+        candidate = UploadCandidate(71, "温度", "温度.xlsx", 1, ["温度℃"])
+        _, result, prompts, _ = await ask(monkeypatch, query, {71: (rows, fields(rows))},
+                                         answer=answer, candidates=[candidate])
+        assert len(prompts) == 1
+    else:
+        result = post_upload(monkeypatch, query, rows, answer, auto=True)
+    assert "43℃" in result["answer"] and "阈值" in result["answer"] and "无异常" not in result["answer"]
+
+
+async def test_r2_removed_deadline_section_does_not_leave_its_heading(monkeypatch):
+    answer = "## 实施时间\n- **实施时长：14 天试点**。\n\n## 行动建议\n- 整理班组异常登记。"
+    done, _ = await run(monkeypatch, "请给建议", [{"生产人数": 52}], answer)
+    assert done["answer"] == "## 行动建议\n- 整理班组异常登记。"

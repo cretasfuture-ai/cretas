@@ -43,11 +43,6 @@ _NO_BASIS = re.compile(
     r"cannot (?:determine|assess)|no (?:threshold|standard)|"
     r"impossibile|non (?:è possibile|si può)|manca (?:una|la) soglia", re.I,
 )
-_ASSESSMENT_QUESTION = re.compile(
-    r"有无异常|是否.{0,12}(?:正常|异常|达标|超标)|是否符合|\b(?:is|are|any)\b[^?]{0,60}"
-    r"\b(?:normal|abnormal|anomal(?:y|ies)|within limits)\b|\b(?:è|sono|ci sono)\b[^?]{0,60}"
-    r"\b(?:nella norma|anomal(?:ie|ia)|nei limiti)\b", re.I,
-)
 _FACTORY = re.compile(r"车间|产线|生产|实产|机台|良品|工序|作业人数|\b(?:factory|production|workshop|reparto|produzione)\b", re.I)
 _TRAFFIC = re.compile(r"客流量?|\b(?:foot traffic|customer traffic|affluenza (?:di clienti|dei clienti))\b", re.I)
 _DEADLINE_FIELD = re.compile(r"期限|截止|计划日期|实施时长|试点天数|\b(?:deadline|due date|pilot duration|scadenza|durata)\b", re.I)
@@ -64,11 +59,16 @@ _INLINE_DEADLINE = re.compile(
     rf"(?P<bold>\*\*)?{_PERIOD}(?(bold)\*\*)", re.I,
 )
 _ADVICE = re.compile(r"建议|实施时长|试点|\b(?:recommend\w*|action plan|pilot|raccomand\w*|pilota)\b", re.I)
+_ADVICE_SECTION = re.compile(r"建议|行动|改进|\b(?:advice|actions?|improvements?|recommendations?|raccomandazioni|azioni|miglioramenti)\b", re.I)
+_ADVICE_START = re.compile(r"^[\s*#>\-•\d.、]*?(?:建议|请|应|consider\b|si consiglia\b)", re.I)
 _SENTENCES = re.compile(r"[^\n。！？!?；;]+?(?:[。！？!?；;]|\.(?=\s|$)|(?=\n|$))|[\n。！？!?；;]")
 _CLAUSES = re.compile(r"[，；;]|,(?!\d)|(?<!\d),")
 _NUMBER = r"\d+(?:,\d{3})*(?:\.\d+)?"
-_COUNT = re.compile(rf"(?P<n>{_NUMBER})\s*\**\s*(?P<unit>趟|批|笔|条|项|箱|件|卷|次|个|人|记录|行|"
-                    r"(?:trips?|rows?|records?|items?|units?|cases?|lotti|righe|viaggi)\b)", re.I)
+_ROW_UNIT = r"趟|次|批|条|笔|记录|起|(?:rows?|records?|volte|registrazioni)\b"
+_COUNT = re.compile(rf"(?P<n>{_NUMBER})\s*\**\s*(?P<unit>{_ROW_UNIT}|项|箱|件|卷|个|人|行|"
+                    r"(?:trips?|items?|units?|cases?|lotti|righe|viaggi)\b)", re.I)
+_COUNTING_UNIT = re.compile(_ROW_UNIT, re.I)
+_COUNT_QUESTION = re.compile(rf"(?:多少|几)\s*(?:{_ROW_UNIT})|\b(?:how many|quante)\s+(?:{_ROW_UNIT})", re.I)
 _SHARE = re.compile(r"(?:占(?!用)|占比|\bshare\b|\bof the total\b|\bdel totale\b|\bquota\b)", re.I)
 _PERCENT = re.compile(r"(?P<n>\d+(?:[.,]\d+)?)\s*[%％]")
 _GROUP_NAMES = r"车间|产线|班组|门店|区域|品类|客户|供应商|机台|工段|workshop|plant|group|store|region|reparto"
@@ -78,7 +78,7 @@ _GROUP_MENTION = re.compile(
 )
 _LIST_GROUP = re.compile(rf"^\s*[-•]\s*\**\s*(?P<label>[\w.-]+)\s*\**\s*[:：]\s*\**\s*(?P<n>{_NUMBER})")
 _SHARE_NUMBER = re.compile(r"(?P<n>\d+(?:[.,]\d+)?(?:\s*/\s*\d+)?\s*[%％]?)")
-_QUOTED = re.compile(r"[「『“‘\"`][^」』”’\"`\n]+[」』”’\"`]")
+_QUOTED = re.compile(r"[「『“‘\"`][^」』”’\"`\n]+[」』”’\"`]|(?<!\w)'[^'\n]+'(?!\w)")
 _USER_RANGE = re.compile(
     r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%)?\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*"
     r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%|分钟|小时|minutes|ore|minuti)", re.I,
@@ -98,10 +98,21 @@ _TEXT = {
               "I conteggi, le quote o i totali sono stati corretti in base alla fonte.",
               "Le colonne disponibili non consentono di tracciare la metrica richiesta.", "numero di addetti"),
 }
+_UNCONFIRMED_VERDICT = {
+    "zh-CN": "源表没有该指标的阈值，无法确认相关判定。",
+    "en-US": "The source has no threshold for this metric. The assessment cannot be confirmed.",
+    "it-IT": "La fonte non indica soglie per questa metrica. La valutazione non può essere confermata.",
+}
 
 
 _MISSING_VALUES = {"", "-", "—", "n/a", "nan", "none", "null", "tbd", "无", "未知", "未设置", "未提供",
                    "未设定", "无数据", "不适用", "unknown", "ignoto"}
+_THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
+_BOUND_UNIT = r"(?:℃|°[CF]|摄氏度|度|[%％]|分钟|小时|秒|kg|g|ppm|min|ms|ore|minuti)?"
+_VALID_BOUND = re.compile(rf"\s*(?:<=|>=|[<>=≤≥]|不超过|至少|至多)?\s*{_THRESHOLD_NUMBER}\s*{_BOUND_UNIT}"
+                          rf"(?:\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*{_THRESHOLD_NUMBER}\s*{_BOUND_UNIT})?\s*", re.I)
+_MEASURE_UNIT = re.compile(r"(?:\s*[（(](?:℃|°[CF]|%|％|kg|g|分钟|小时|秒)[）)]|\s*(?:℃|°[CF]|%|％|kg|分钟|小时|秒))$", re.I)
+_CATEGORY_NAME = re.compile(r"类别|分类|状态|编码|编号|班组|车间|产线|\b(?:category|status|code|identifier)\b", re.I)
 
 
 def _source_values(frame: pd.DataFrame, pattern: re.Pattern):
@@ -111,51 +122,88 @@ def _source_values(frame: pd.DataFrame, pattern: re.Pattern):
             yield str(name), values[~values.isin(_MISSING_VALUES)]
 
 
-def _has_threshold(fields: list[str], text: str) -> bool:
-    families = {family for family in _MEASUREMENT_FAMILIES if family.search(text)}
-    linked = [{family for family in _MEASUREMENT_FAMILIES if family.search(name.replace("_", " "))}
-              for name in fields]
-    return bool(linked) and (not families or any(not item for item in linked) or families <= set().union(*linked))
+def _numeric_measure(series: pd.Series) -> bool:
+    if pd.api.types.is_bool_dtype(series) or pd.api.types.is_datetime64_any_dtype(series):
+        return False
+    values = series.dropna()
+    return not values.empty and _to_num(values).notna().all()
 
 
-def _strip_judgment(sentence: str, locale: str) -> str:
-    """Keep measurements in mixed clauses and remove evaluative fragments."""
-    sentence = re.sub(r"[（(][^（）()\d]*[）)]", lambda match: "" if _JUDGMENT.search(match[0]) else match[0], sentence)
-    kept = []
-    for clause in _CLAUSES.split(sentence):
-        judgment = _JUDGMENT.search(clause)
-        if not judgment or _NO_BASIS.search(clause):
-            kept.append(clause)
-            continue
-        before = clause[:judgment.start()]
-        if re.search(r"\d", before):
-            kept.append(re.sub(r"\s*[（(]\s*(?:可能为|属于|是|is|may be|è)?\s*$", "", before).rstrip())
-        elif re.search(r"\d", clause):
-            kept.append(_JUDGMENT.sub("", clause).strip())
-    text = ("，" if locale == "zh-CN" else ",").join(part for part in kept if part.strip()).rstrip()
-    if text and sentence[-1] in "。.!！?？" and text[-1] not in "。.!！?？":
-        text += sentence[-1]
-    return text
+def _strip_judgment(sentence: str) -> str:
+    """Remove only trailing, separable verdict clauses after a measured observation."""
+    if re.search(r"[（(][^（）()]*[）)]", sentence):
+        return sentence  # The parenthesis may also contain an action or another measurement.
+    terminal = re.search(r"[。.!！?？；;]$", sentence)
+    end = terminal.start() if terminal else len(sentence)
+    text = sentence[:end]
+    cuts = [match.end() for match in _CLAUSES.finditer(text)]
+    for start in reversed(cuts):
+        clause = text[start:].strip()
+        verdict = _JUDGMENT.search(clause)
+        if not verdict or verdict.end() != len(clause) or re.search(r"\d", clause) or _ADVICE_START.match(clause):
+            break
+        previous = text[:start - 1].rstrip()
+        if not re.search(r"\d", previous):
+            break
+        text = previous
+    return text + (terminal[0] if terminal else "") if text != sentence[:end] else sentence
 
 
-def _source_references(text: str, names: set[str], values: set[str], query: str) -> tuple[str, dict]:
-    """Protect literal field names, reported statuses, and quoted question terms."""
-    protected = {}
-    quoted_terms = {m[0][1:-1] for m in _QUOTED.finditer(query)}
+class _JudgmentAudit:
+    def __init__(self, frame: pd.DataFrame, query: str):
+        self.labels = {}
+        self.category_names = set()
+        self.category_columns = []
+        self.category_values = None
+        for name, series in frame.items():
+            name = str(name)
+            if _THRESHOLD_FIELD.search(name):
+                continue
+            if not _CATEGORY_NAME.search(name) and _numeric_measure(series):
+                self.labels[name] = _MEASURE_UNIT.sub("", name).strip()
+            else:
+                self.category_names.add(name)
+                self.category_columns.append(series)
+        self.thresholds = set()
+        for name, values in _source_values(frame, _THRESHOLD_FIELD):
+            if values.str.fullmatch(_VALID_BOUND).any():
+                explicit = self.mentioned(name)
+                generic = not _THRESHOLD_FIELD.sub("", name).strip(" _-:：")
+                self.thresholds.update(explicit or (set(self.labels) if generic and len(self.labels) == 1 else set()))
+        assessment = _QUOTED.sub("", query)
+        self.asked = self.mentioned(assessment)
+        self.supplied = set()
+        for part in _CLAUSES.split(assessment):
+            if _USER_RANGE.search(part):
+                self.supplied.update(self.mentioned(part) or (self.asked if len(self.asked) == 1 else set()))
 
-    def save(value: str) -> str:
-        marker = chr(0xE000 + len(protected))
-        protected[marker] = value
-        return marker
+    def mentioned(self, text: str) -> set[str]:
+        named = {name for name, label in self.labels.items() if _names_column(text, name) or _names_column(text, label)}
+        for family in _MEASUREMENT_FAMILIES:
+            if family.search(text):
+                related = {name for name in self.labels if family.search(name)}
+                if len(related) == 1:
+                    named.update(related)
+        return named
 
-    text = _QUOTED.sub(lambda m: save(m[0]) if m[0][1:-1].casefold() in values
-                       or m[0][1:-1] in names or m[0][1:-1] in quoted_terms else m[0], text)
-    for name in sorted(names, key=len, reverse=True):
-        if _JUDGMENT.search(name) and not _JUDGMENT.fullmatch(name) and name in text:
-            text = text.replace(name, save(name))
-    if re.search(r"状态|取值|列值|标记为|\b(?:status|value|stato|valore)\b", text, re.I):
-        text = _JUDGMENT.sub(lambda m: save(m[0]) if m[0].casefold() in values else m[0], text)
-    return text, protected
+    def protected(self, text: str, advice_section: bool) -> bool:
+        if (advice_section or _ADVICE_START.match(text) or text.lstrip().startswith("#")
+                or any(_JUDGMENT.search(quote[0]) for quote in _QUOTED.finditer(text))
+                or any(_names_column(text, name) for name in self.category_names)):
+            return True
+        if self.category_values is None:
+            self.category_values = {str(value).strip() for series in self.category_columns for value in series.dropna().unique()
+                                    if str(value).strip()}
+        return any(_names_column(text, value) for value in self.category_values if len(value) <= len(text))
+
+    def rewrite(self, sentence: str, advice_section: bool) -> tuple[str, bool]:
+        if not _JUDGMENT.search(sentence) or _NO_BASIS.search(sentence):
+            return sentence, False
+        metrics = self.mentioned(_QUOTED.sub("", sentence)) or self.asked
+        missing = metrics - self.thresholds - self.supplied
+        if not missing or self.protected(sentence, advice_section):
+            return sentence, False
+        return (_strip_judgment(sentence) if missing == metrics else sentence), True
 
 
 def _number(match: re.Match) -> Decimal:
@@ -185,7 +233,11 @@ def group_claim_present(answer: str) -> bool:
 
 
 def _row_counts(series: pd.Series) -> dict:
-    return series.dropna().astype(str).str.strip().str.casefold().value_counts().to_dict()
+    return series.dropna().astype(str).str.strip().value_counts().to_dict()
+
+
+def _names_column(text: str, name: str) -> bool:
+    return bool(name and re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text, re.I))
 
 
 def _numeric_rendering(value, literal: str, *, share: bool) -> str | None:
@@ -226,61 +278,77 @@ class _GroupClaimAudit:
         self.metric = None
         if result and result.verification_scope is not None:
             self.frame, self.metric = result.verification_scope
-        self.counts = {}
+        self.group_totals = {}
+        self.query_counts_rows = bool(_COUNT_QUESTION.search(query))
+        self.named_measure = any(
+            (_names_column(query, str(name)) or _names_column(query, _MEASURE_UNIT.sub("", str(name)).strip()))
+            and not _CATEGORY_NAME.search(str(name)) and not _THRESHOLD_FIELD.search(str(name))
+            and _numeric_measure(series) for name, series in frame.items()
+        )
         self.planned = {}
         self.table = None
         if result and result.mode == "grouped" and len(result.group_by) == 1:
             for row in result.rows:
-                self.planned[str(row[0]).strip().casefold()] = row[1:]
+                self.planned[str(row[0]).strip()] = row[1:]
 
     def facts(self, label: str, kind: str | None):
-        label = label.strip().casefold()
+        label = label.strip()
         result = self.result
+        facts = []
         if label in self.planned:
             if kind and kind.casefold() not in result.group_by[0].casefold():
                 return []
-            return [(result.metric_functions.get(col), result.total_columns.get(col, col) or col, value,
-                     result.totals.get(col)) for col, value in zip(result.columns[1:], self.planned[label])
-                    if value is not None and math.isfinite(float(value))]
+            facts = [(result.metric_functions.get(col), result.total_columns.get(col, col) or col, value,
+                      result.totals.get(col)) for col, value in zip(result.columns[1:], self.planned[label])
+                     if value is not None and math.isfinite(float(value))]
         if self.frame is None:
-            return []
+            return facts
         columns = [i for i, name in enumerate(self.frame.columns) if _GROUP_COLUMN.search(str(name))
                    and (not kind or kind.casefold() in str(name).casefold())]
         if len(columns) != 1:
-            return []
+            return facts
         index = columns[0]
-        grouping = self.frame.iloc[:, index]
-        function, measure, total = "count", "", len(self.frame)
-        if self.metric:
-            function = self.metric["func"]
-            measure = self.metric["col"] or self.metric["name"]
-            total = result.rows[0][0]
-        if index not in self.counts:
-            if function == "sum":
-                keys = grouping.dropna().astype(str).str.strip().str.casefold()
-                self.counts[index] = _to_num(self.frame[measure]).groupby(keys).sum(min_count=1).to_dict()
-            elif self.metric and self.metric["col"]:
-                self.counts[index] = _row_counts(grouping[self.frame[measure].notna()])
-            else:
-                self.counts[index] = _row_counts(grouping)
-        value = self.counts[index].get(label)
-        return [(function, measure, value, total)] if value is not None and math.isfinite(float(value)) else []
+        if index not in self.group_totals:
+            grouping = self.frame.iloc[:, index]
+            # Preserve every plausible source-backed count or sum. Use column
+            # positions so duplicate labels cannot select a different measure.
+            numerics = {i: _to_num(series) for i, (_, series) in enumerate(self.frame.items())
+                        if i != index and not pd.api.types.is_datetime64_any_dtype(series)}
+            numeric = pd.DataFrame(numerics, index=self.frame.index).dropna(axis=1, how="all")
+            keys = grouping.dropna().astype(str).str.strip()
+            self.group_totals[index] = (_row_counts(grouping), numeric.groupby(keys).sum(min_count=1), numeric.sum(min_count=1))
+        counts, sums, denominators = self.group_totals[index]
+        if label not in counts:
+            return facts
+        # Only validated row-count scope is eligible for replacement; a sum
+        # plan supplies preservation evidence without authorizing a row count.
+        mode = "rows" if self.metric is None or (self.metric["func"] == "count" and self.metric["col"] is None) else "count"
+        facts.append((mode, "", counts[label], len(self.frame)))
+        if label in sums.index:
+            facts.extend(("sum", str(self.frame.columns[i]), value, denominators[i])
+                         for i, value in sums.loc[label].items() if math.isfinite(float(value)))
+        return facts
 
-    @staticmethod
-    def _replace_claim(text, span, facts, *, share=False, unit="", count_only=False):
+    def _replace_claim(self, text, span, facts, *, share=False, unit=""):
         values = set()
-        for function, measure, value, total in facts:
+        row_value = None
+        for function, _measure, value, total in facts:
             if function == "ratio" and share:
                 values.add(float(value))
-            elif ((function == "count" and (not unit or _COUNT.fullmatch(f"1 {unit}")))
-                  or (function == "sum" and not count_only and (not unit or _unit_matches(unit, measure)))):
+            elif function in {"rows", "count", "sum"}:
                 if not share:
                     values.add(float(value))
                 elif total and 0 <= value <= total:
                     values.add(float(value / total))
-        if len(values) != 1:
+                if function == "rows" and (not share or total):
+                    row_value = float(value / total) if share else float(value)
+        eligible_unit = _COUNTING_UNIT.fullmatch(unit) if unit else self.query_counts_rows
+        if row_value is None or self.named_measure or not eligible_unit:
             return None
-        return _numeric_rendering(next(iter(values)), text[slice(*span)], share=share)
+        literal = text[slice(*span)]
+        if any(_numeric_rendering(value, literal, share=share) is None for value in values):
+            return None
+        return _numeric_rendering(row_value, literal, share=share)
 
     def rewrite(self, sentence: str) -> str:
         # Ignore markup without shifting offsets used to replace the number.
@@ -296,11 +364,14 @@ class _GroupClaimAudit:
         if plain.lstrip().startswith("|"):
             cells = list(re.finditer(r"(?<=\|)[^|]+(?=\|)", plain))
             if cells and (kind := _GROUP_COLUMN.fullmatch(cells[0][0].strip())):
-                self.table = (kind[0], {i: bool(_SHARE.search(cell[0])) for i, cell in enumerate(cells[1:], 1)
-                                        if _SHARE.search(cell[0]) or re.search(r"数量|计数|趟次|记录数|count", cell[0], re.I)})
+                roles = {i: bool(_SHARE.search(cell[0])) for i, cell in enumerate(cells[1:], 1)
+                         if _SHARE.search(cell[0]) or re.search(r"数量|计数|趟次|记录数|count", cell[0], re.I)}
+                # An explicit physical unit in a count header also governs its share column.
+                units = [re.search(r"[（(]\s*([^()（）]+)\s*[）)]", cells[i][0]) for i, share in roles.items() if not share]
+                self.table = (kind[0], roles, next((m[1].strip() for m in units if m), ""))
             elif cells:
-                kind, roles = self.table or (None, {1: False, 2: True}
-                                             if len(cells) == 3 and re.search(r"[%％/]", cells[2][0]) else {})
+                kind, roles, unit = self.table or (None, {1: False, 2: True}
+                                                   if len(cells) == 3 and re.search(r"[%％/]", cells[2][0]) else {}, "")
                 facts = self.facts(cells[0][0], kind) if roles and not re.fullmatch(r"\s*[:-]+\s*", cells[0][0]) else []
                 for i, share in roles.items():
                     if i >= len(cells) or not facts:
@@ -310,24 +381,30 @@ class _GroupClaimAudit:
                     pattern = _SHARE_NUMBER if share else re.compile(_NUMBER)
                     if pattern.fullmatch(claim):
                         start = cell.start() + len(cell[0]) - len(cell[0].lstrip())
-                        check((start, start + len(claim)), facts, share=share, count_only=True)
+                        check((start, start + len(claim)), facts, share=share, unit=unit)
         elif item := _LIST_GROUP.match(sentence):
             facts = self.facts(item["label"], None)
-            if sentence[item.end():].lstrip().startswith(("%", "％", "/")):
+            following = plain[item.end():].lstrip()
+            if following.startswith(("%", "％", "/")):
                 if claim := _SHARE_NUMBER.match(plain, item.start("n")):
-                    check((claim.start(), claim.start() + len(claim[0].rstrip())), facts, share=True, count_only=True)
+                    check((claim.start(), claim.start() + len(claim[0].rstrip())), facts, share=True)
             else:
-                check(item.span("n"), facts, count_only=True)
-                for claim in _PERCENT.finditer(plain, item.end()):
-                    check(claim.span(), facts, share=True, count_only=True)
+                explicit = _COUNT.match(plain, item.start("n"))
+                if explicit or not following or following[0] in "，,。.!！？?；;":
+                    unit = explicit["unit"] if explicit else ""
+                    check(item.span("n"), facts, unit=unit)
+                    for claim in _PERCENT.finditer(plain, item.end()):
+                        check(claim.span(), facts, share=True, unit=unit)
         elif _GROUP_COLUMN.search(plain):
             # Reset at every named group. Bare share clauses inherit only the
             # immediately preceding named group within this sentence.
             offset = 0
             facts = []
+            count_unit = ""
             for clause in re.split(r"([，；;]|,(?!\d)|(?<!\d),)", plain):
                 if group := _GROUP_MENTION.match(clause):
                     facts = self.facts(group["label"], group["kind"])
+                    count_unit = ""
                     if self.result and self.result.breakdown_values:
                         column, total, details = self.result.breakdown_values
                         values = [value for label, value, _ in details if value is not None and str(label) in clause]
@@ -342,6 +419,7 @@ class _GroupClaimAudit:
                     count_changed = False
                     for pattern in (_COUNT, _ROLLUP):
                         for claim in pattern.finditer(count_part):
+                            count_unit = claim["unit"]
                             span = (offset + claim.start("n"), offset + claim.end("n"))
                             count_changed |= check(span, facts, unit=claim["unit"])
                     if count_changed and (increment := re.search(r"另有(?=\s*\d)", count_part)):
@@ -352,7 +430,8 @@ class _GroupClaimAudit:
                         percentage = list(_PERCENT.finditer(tail)) or list(_SHARE_NUMBER.finditer(tail))[-1:]
                         for claim in percentage:
                             end = claim.start() + len(claim[0].rstrip())
-                            check((offset + marker.end() + claim.start("n"), offset + marker.end() + end), facts, share=True)
+                            check((offset + marker.end() + claim.start("n"), offset + marker.end() + end), facts,
+                                  share=True, unit=count_unit)
                 offset += len(clause)
         for (start, end), value in sorted(edits, reverse=True):
             sentence = sentence[:start] + value + sentence[end:]
@@ -370,7 +449,8 @@ def _correct_explicit_count_total(sentence: str, result: ExecResult | None, quer
     if total is None and result.mode == "aggregate" and result.rows:
         total = result.rows[0][result.columns.index(column)]
     claim = _COUNT.search(sentence)
-    if total is None or claim is None or not _unit_matches(claim["unit"], f"{column} {query}") or _matches(total, claim):
+    if (total is None or claim is None or not _COUNTING_UNIT.fullmatch(claim["unit"])
+            or not _unit_matches(claim["unit"], f"{column} {query}") or _matches(total, claim)):
         return sentence
     start, end = claim.span("n")
     return f"{sentence[:start]}{int(total)}{sentence[end:]}"
@@ -423,43 +503,26 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
                           query: str = "", result: ExecResult | None = None,
                           missing_chart: bool = False, full_source: bool = False) -> tuple[str, bool]:
     threshold_note, group_note, chart_note, staff = _TEXT[locale]
-    threshold_fields = [name for name, values in _source_values(frame, _THRESHOLD_FIELD) if not values.empty]
     factory = any(_FACTORY.search(str(name).replace("_", " ")) for name in frame)
     use_staff_term = factory and not any(_TRAFFIC.search(str(name)) for name in frame)
     deadline_values = list(_source_values(frame, _DEADLINE_FIELD))
     deadlines = {value for _, values in deadline_values for value in values.unique()}
     day_deadlines = {value.removesuffix(".0") for name, values in deadline_values
                      if re.search(r"天数|days|giorni", name, re.I) for value in values.unique()}
-    names = set(map(str, frame.columns))
-    status_values = {value for _, values in _source_values(frame, re.compile(r"状态|结果|判定|status|stato|result", re.I))
-                     for value in values.unique() if _JUDGMENT.fullmatch(value)}
-    for quote in _QUOTED.finditer(answer):
-        value = quote[0][1:-1]
-        if value.casefold() not in status_values and _JUDGMENT.fullmatch(value):
-            if any(series.eq(value).any() for _, series in frame.items()):
-                status_values.add(value.casefold())
-    assessment = _QUOTED.sub("", query)
-    assessment, _ = _source_references(assessment, names, status_values, "")
-    supplied_range = bool(_USER_RANGE.search(assessment))
-    range_families = set()
-    for part in _CLAUSES.split(assessment):
-        if _USER_RANGE.search(part):
-            range_families.update(family for family in _MEASUREMENT_FAMILIES if family.search(part))
-            if re.search(r"℃|°[CF]|摄氏度", part, re.I):
-                range_families.add(_MEASUREMENT_FAMILIES[0])
-
-    def range_covers(text: str) -> bool:
-        return supplied_range and (not range_families or all(
-            not family.search(text) or family in range_families for family in _MEASUREMENT_FAMILIES))
+    judgment = _JudgmentAudit(frame, query) if _JUDGMENT.search(answer) else None
     audit = _GroupClaimAudit(frame, result, query, full_source) if group_claim_present(answer) else None
     parts = []
-    removed_judgment = corrected_group = corrected_total = in_advice = deadline_section = False
+    needs_threshold_note = corrected_group = corrected_total = in_advice = deadline_section = advice_section = False
+    retained_verdict = removed_deadline_item = False
     for line in answer.splitlines(keepends=True):
         if line.lstrip().startswith("#"):
             deadline_section = bool(re.search(_DEADLINE_LABEL, line, re.I))
             in_advice = deadline_section or bool(_ADVICE.search(line))
+            advice_section = bool(_ADVICE_SECTION.search(line))
         if in_advice or _ADVICE.search(line) or re.search(_DEADLINE_LABEL, line, re.I):
-            line = _rewrite_deadlines(line, deadlines, day_deadlines, locale, deadline_section=deadline_section)
+            updated = _rewrite_deadlines(line, deadlines, day_deadlines, locale, deadline_section=deadline_section)
+            removed_deadline_item |= deadline_section and bool(line.strip()) and not updated
+            line = updated
         if use_staff_term:
             line = _TRAFFIC.sub(staff, line)
         if audit and not line.lstrip().startswith("|"):
@@ -472,25 +535,18 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
                 checked = audit.rewrite(sentence)
                 corrected_group |= checked != sentence
                 sentence = checked
-            masked, refs = _source_references(sentence, names, status_values, query)
-            metric_text = masked if any(f.search(masked) for f in _MEASUREMENT_FAMILIES) else assessment
-            if (not range_covers(metric_text) and _JUDGMENT.search(masked) and not _NO_BASIS.search(masked)
-                    and not _has_threshold(threshold_fields, metric_text)):
-                if in_advice:
-                    masked = masked.replace("异常值", "极值")
-                else:
-                    masked = _strip_judgment(masked, locale)
-                for marker, original in refs.items():
-                    masked = masked.replace(marker, original)
-                removed_judgment |= masked != sentence
-                sentence = masked
+            if judgment is not None:
+                sentence, missing = judgment.rewrite(sentence, advice_section)
+                needs_threshold_note |= missing
+                retained_verdict |= missing and _JUDGMENT.search(sentence) is not None
             parts.append(sentence)
     cleaned = "".join(parts)
-    if removed_judgment:
-        cleaned = re.sub(r"(?m)^#{1,6}[^\n]*\n(?:[ \t]*\n)*(?=^#{1,6}\s|\Z)", "", cleaned)
-    requested_without_basis = (_ASSESSMENT_QUESTION.search(assessment) and not range_covers(assessment)
-                               and not _has_threshold(threshold_fields, assessment))
-    if (removed_judgment or requested_without_basis) and threshold_note not in cleaned:
+    if removed_deadline_item:
+        cleaned = re.sub(rf"(?mi)^#{{1,6}}[ \t*]*(?:{_DEADLINE_LABEL})[ \t*]*\n(?:[ \t]*\n)*(?=^#{{1,6}}\s|\Z)",
+                         "", cleaned)
+    if retained_verdict:
+        threshold_note = _UNCONFIRMED_VERDICT[locale]
+    if needs_threshold_note and threshold_note not in cleaned:
         cleaned = f"{cleaned.rstrip()}\n\n{threshold_note}".lstrip()
     if corrected_group:
         cleaned = append_program_correction(cleaned, group_note, locale)

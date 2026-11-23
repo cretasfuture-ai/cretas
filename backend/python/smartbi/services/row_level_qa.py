@@ -893,6 +893,8 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         # astype(object): 混合 int/float 列 .values 会整体升成 float (编码 22002 -> 22002.0 -> 22,002)
         res = ExecResult(cols, shown.astype(object).values.tolist(), total, matched, fdesc, notes,
                          group_by=gb, mode="grouped", metric_functions={m["name"]: m["func"] for m in metrics})
+        if len(gb) == len(metrics) == 1 and metrics[0]["func"] == "count" and metrics[0]["col"] is None:
+            res.verification_scope = (work, metrics[0])
         if asks_total(question):
             res.all_group_labels = [label for group in gb for label in out[group].drop_duplicates()]
         res.notes.append(f"共 {len(out)} 个分组, 展示前 {len(shown)} 个")

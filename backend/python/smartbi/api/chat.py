@@ -3712,22 +3712,21 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             # 问题 51: 问题点名了维度/指标时, 用全量数据现算那一张图, 换掉
             # 「Top 5 省份」/前 50 行抽样饼图这类和问题对不上的图。
-            if _question_chart_upload_id is not None:
-                charts = await _prefer_question_chart_for_upload(
-                    query, df, charts, _question_chart_upload_id, trusted_factory_id,
-                    upload_grounding=upload_grounding,
-                )
-            else:
-                charts = _prefer_question_chart(query, df, charts, upload_grounding=upload_grounding)
-
             original_answer = full_text
             missing_chart = grounding_failed = False
-            if upload_grounding:
-                try:
+            try:
+                if _question_chart_upload_id is not None:
+                    charts = await _prefer_question_chart_for_upload(
+                        query, df, charts, _question_chart_upload_id, trusted_factory_id,
+                        upload_grounding=upload_grounding,
+                    )
+                else:
+                    charts = _prefer_question_chart(query, df, charts, upload_grounding=upload_grounding)
+                if upload_grounding:
                     charts, missing_chart = guard_requested_chart_metrics(query, charts)
-                except Exception:
-                    logger.warning("[general-analysis-stream] upload chart verification failed", exc_info=True)
-                    charts, grounding_failed = [], True
+            except Exception:
+                logger.warning("[general-analysis-stream] upload chart verification failed", exc_info=True)
+                charts, grounding_failed = [], True
 
             # 问题 51 返工 (LSM-COSTBI-F3): 文字结论必须和图同源。LLM 文字已流出去了,
             # 对不上图数据就用代码结论覆盖 (done.answer + answer_corrected, 前端据此替换)。
@@ -3763,9 +3762,14 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 except Exception:
                     logger.warning("[general-analysis-stream] upload answer verification failed; keeping original",
                                    exc_info=True)
-                    grounding_failed = True
+                    charts, grounding_failed = [], True
             if grounding_failed:
-                full_text, _answer_corrected = original_answer, False
+                yield _sse_event("done", {
+                    **_upload_grounding_fallback(original_answer, _llm_truncated),
+                    **cached.response_fields,
+                    "processingTimeMs": int((time.time() - start_time) * 1000),
+                })
+                return
 
             if charts:
                 yield _sse_event("charts", charts)
@@ -3869,7 +3873,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # generator closes (anchored in _PENDING_BG_TASKS).
             if (use_legacy_cache and request.allow_tenant_data_fallback
                     and not chat_session_parent and _session_factory_id
-                    and full_text and completion.completed and not _llm_truncated and not grounding_failed):
+                    and full_text and completion.completed and not _llm_truncated):
                 try:
                     from smartbi.services.llm_answer_cache import LlmAnswerCache as _LAC
                     from smartbi.services.query_normalizer import normalize_for_match
@@ -3927,7 +3931,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # materialized_cache / llm_answer_cache / capability_short_circuit)
             # return earlier and never reach here. Fire-and-forget — the helper
             # swallows all exceptions and never delays the stream.
-            if full_text and completion.completed and not _llm_truncated and not grounding_failed:
+            if full_text and completion.completed and not _llm_truncated:
                 await _capture_qa_distillation(
                     request.effective_query, full_text, http_request
                 )
@@ -3948,7 +3952,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 "answer_replaced": _answer_replaced,
                 **({"incomplete": True} if _llm_truncated else {}),
             }
-            if full_text.strip() and completion.completed and not _llm_truncated and not _guard_warning and not grounding_failed:
+            if full_text.strip() and completion.completed and not _llm_truncated and not _guard_warning:
                 await cached.store({key: value for key, value in final.items() if key != "log_id"})
             yield _sse_event("done", {**final, **cached.response_fields,
                                      "processingTimeMs": int((time.time() - start_time) * 1000)})
@@ -3975,6 +3979,19 @@ def _analysis_stream_response(http_request, events, names=()):
             CONTENT_LANGUAGE: locale,
         }
     )
+
+
+def _upload_grounding_fallback(answer: str, incomplete: bool) -> dict:
+    return {
+        "success": True,
+        "answer": answer,
+        "charts": [],
+        "answer_corrected": False,
+        "answer_replaced": False,
+        "warning": None,
+        "log_id": None,
+        **({"incomplete": True} if incomplete else {}),
+    }
 
 
 def _sse_event(event: str, data) -> str:
