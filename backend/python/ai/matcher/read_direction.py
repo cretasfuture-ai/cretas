@@ -6,7 +6,6 @@ import unicodedata
 from dataclasses import replace
 from typing import Any, Mapping, Optional
 
-from ai.db import _is_write_row
 from ai.matcher.decision import WRITE_ACTION_EXAMPLES
 from ai.matcher.fallback_combo import FallbackDecision
 from common.chinese_read_signals import AGGREGATE_VERBS, READ_VERBS
@@ -70,14 +69,14 @@ def guard_read_direction(
         return decision
     code = decision.intent or next(iter(decision.top), None)
     row = by_code.get(code or "")
-    if not row or not _is_write_row(row) or not is_explicit_read(query):
+    if not row or row.get("confirmation_mode") != "WRITE" or not is_explicit_read(query):
         return decision
 
     topic = _topic(code, row)
     alternatives: dict[str, float] = {}
     for read in decision.top:
         related = by_code.get(read)
-        if not related or _is_write_row(related) or not topic or _topic(read, related) != topic:
+        if not related or related.get("confirmation_mode") != "READ" or not topic or _topic(read, related) != topic:
             continue
         score = decision.intent_probs.get(read, 0.0)
         if score > 0 or decision.hop == "buttons":

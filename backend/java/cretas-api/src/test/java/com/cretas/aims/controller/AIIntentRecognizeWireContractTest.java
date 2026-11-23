@@ -1,16 +1,24 @@
 package com.cretas.aims.controller;
 
 import com.cretas.aims.ai.dto.ToolCall;
+import com.cretas.aims.ai.tool.ToolExecutor;
+import com.cretas.aims.ai.tool.ToolRegistry;
+import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.ai.tool.impl.TestIntentMatchingTool;
+import com.cretas.aims.ai.tool.impl.material.GateDiagnoseBatchTool;
+import com.cretas.aims.ai.tool.impl.material.MaterialBatchUseTool;
+import com.cretas.aims.ai.tool.impl.production.ProductionDemandQueryTool;
 import com.cretas.aims.cache.IntentResultCache;
 import com.cretas.aims.client.PythonAiMatcherClient;
 import com.cretas.aims.dto.intent.IntentMatchResult;
+import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.exception.GlobalExceptionHandler;
 import com.cretas.aims.service.IntentExecutorService;
 import com.cretas.aims.service.KeywordEffectivenessService;
 import com.cretas.aims.service.ParameterExtractionLearningService;
 import com.cretas.aims.service.impl.AIIntentServiceImpl;
 import com.cretas.aims.service.impl.IntentConfigRollbackService;
+import com.cretas.aims.service.intent.IntentAccessModeFilter;
 import com.cretas.aims.service.intent.IntentConfigManagementService;
 import com.cretas.aims.service.intent.IntentRecognitionPipelineService;
 import com.cretas.aims.utils.CookieAuthHelper;
@@ -38,6 +46,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -45,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -69,7 +79,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * 与之配对的「一定发生」读数 (硬约束 9): 没调到 Python 时 422==0 毫无意义。
  */
 @DisplayName("recognize 入口把登录用户的 userId 带给 Python /api/ai/intent/match")
-class AIIntentRecognizeUserIdWireTest {
+class AIIntentRecognizeWireContractTest {
 
     private static final String FACTORY = "F001";
     private static final String PYTHON_URL = "http://python.test";
@@ -83,6 +93,7 @@ class AIIntentRecognizeUserIdWireTest {
 
     private AIIntentServiceImpl intentService;
     private IntentRecognitionPipelineService pipeline;
+    private IntentConfigManagementService configService;
     private SimpleMeterRegistry meters;
     private JwtUtil jwtUtil;
     private MockMvc mvc;
@@ -118,7 +129,7 @@ class AIIntentRecognizeUserIdWireTest {
         pipeline = mock(IntentRecognitionPipelineService.class);
         when(pipeline.recognizeIntentWithConfidence(anyString(), any(), anyInt(), any(), any(), any()))
                 .thenAnswer(inv -> IntentMatchResult.empty(inv.getArgument(0)));
-        IntentConfigManagementService configService = mock(IntentConfigManagementService.class);
+        configService = mock(IntentConfigManagementService.class);
         when(configService.resolveBusinessDomain(FACTORY)).thenReturn("FACTORY");
         IntentResultCache cache = mock(IntentResultCache.class);
         when(cache.get(anyString(), anyString(), anyString(), anyString())).thenReturn(null);
@@ -156,6 +167,39 @@ class AIIntentRecognizeUserIdWireTest {
 
     private JsonNode soleSentBody() throws Exception {        assertEquals(1, pythonBodies.size(), "Python 必须被调用恰好 1 次 (配对的「一定发生」读数)");
         return JSON.readTree(pythonBodies.get(0));
+    }
+
+    @Test
+    void pythonReceivesSameConfirmationModesAsProductTools() throws Exception {
+        ToolRegistry tools = mock(ToolRegistry.class);
+        Map<String, ToolExecutor> bound = Map.of(
+                "production_demand_query", mock(ProductionDemandQueryTool.class, CALLS_REAL_METHODS),
+                "gate_diagnose_batch", mock(GateDiagnoseBatchTool.class, CALLS_REAL_METHODS),
+                "material_batch_use", mock(MaterialBatchUseTool.class, CALLS_REAL_METHODS));
+        when(tools.getExecutor(anyString())).thenAnswer(call -> Optional.ofNullable(bound.get(call.getArgument(0))));
+        when(configService.getAllIntents(FACTORY)).thenReturn(List.of(
+                AIIntentConfig.builder().id("demand").intentCode("PRODUCTION_DEMAND_QUERY")
+                        .sensitivityLevel("LOW").toolName("production_demand_query").configVersion(2).build(),
+                AIIntentConfig.builder().id("diagnose").intentCode("GATE_DIAGNOSE_BATCH")
+                        .sensitivityLevel("LOW").toolName("gate_diagnose_batch").configVersion(3).build(),
+                AIIntentConfig.builder().id("use").intentCode("MATERIAL_BATCH_USE")
+                        .sensitivityLevel("LOW").toolName("material_batch_use").configVersion(4).build(),
+                AIIntentConfig.builder().id("unknown").intentCode("UNRESOLVED_ROUTE")
+                        .sensitivityLevel("LOW").toolName("unregistered_tool").configVersion(1).build()));
+        ReflectionTestUtils.setField(intentService, "accessModeFilter",
+                new IntentAccessModeFilter(configService, new WriteGuardService(), tools));
+
+        mvc.perform(post("/api/mobile/{f}/ai-intents/recognize", FACTORY)
+                        .header("Authorization", "Bearer jwt-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userInput\":\"查缺产订单\"}"))
+                .andExpect(status().isOk());
+
+        JsonNode modes = soleSentBody().path("confirmationModes");
+        assertEquals(3, modes.size());
+        assertEquals("READ", modes.path("demand:2").asText());
+        assertEquals("READ", modes.path("diagnose:3").asText());
+        assertEquals("WRITE", modes.path("use:4").asText());
     }
 
     @Test

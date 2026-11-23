@@ -1,5 +1,6 @@
 package com.cretas.aims.service.intent;
 
+import com.cretas.aims.ai.catalog.FactoryIntentCatalog;
 import com.cretas.aims.ai.tool.ToolAccessModes;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolRegistry;
@@ -7,14 +8,17 @@ import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.service.execution.IntentPermissionGate;
+import com.cretas.aims.service.execution.IntentTurnSharedSteps;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -105,6 +109,47 @@ public class IntentAccessModeFilter {
             log.warn("工具解析失败, 按写处理: tool={}, err={}", toolName, e.getMessage());
             return true;
         }
+    }
+
+    /** Confirmation policy for the internal matcher, keyed by config ID and version. */
+    public Map<String, ToolExecutor.AccessMode> matcherConfirmationModes(String factoryId) {
+        Map<String, ToolExecutor.AccessMode> modes = new HashMap<>();
+        for (AIIntentConfig cfg : configService.getAllIntents(factoryId)) {
+            if (cfg.getId() == null) continue;
+            ToolExecutor.AccessMode mode = matcherConfirmationMode(cfg);
+            if (mode != null) {
+                modes.put(cfg.getId() + ":" + cfg.getConfigVersion(), mode);
+            }
+        }
+        return modes;
+    }
+
+    private ToolExecutor.AccessMode matcherConfirmationMode(AIIntentConfig cfg) {
+        if (IntentTurnSharedSteps.stopsForApproval(cfg, null)) {
+            return ToolExecutor.AccessMode.WRITE;
+        }
+        String toolName = cfg.getToolName();
+        if (toolName == null || toolName.isBlank()) {
+            List<String> skillTools = FactoryIntentCatalog.requiredSkillTools(
+                    FactoryIntentCatalog.skillName(cfg.getIntentCode()));
+            if (skillTools != null && !skillTools.isEmpty()) {
+                // Catalog-owned Skills can only execute their approved tool bindings.
+                // SkillExecutorImpl applies W0 to each of those tools.
+                List<ToolExecutor.AccessMode> modes = skillTools.stream().map(this::toolConfirmationMode).toList();
+                if (modes.contains(ToolExecutor.AccessMode.WRITE)) {
+                    return ToolExecutor.AccessMode.WRITE;
+                }
+                return modes.contains(null) ? null : ToolExecutor.AccessMode.READ;
+            }
+            return null;
+        }
+        return writeGuardService.isWriteIntent(cfg) ? ToolExecutor.AccessMode.WRITE : toolConfirmationMode(toolName);
+    }
+
+    private ToolExecutor.AccessMode toolConfirmationMode(String toolName) {
+        return toolRegistry.getExecutor(toolName)
+                .map(tool -> writeGuardService.isWriteTool(tool) ? ToolExecutor.AccessMode.WRITE : ToolExecutor.AccessMode.READ)
+                .orElse(null);
     }
 
     /**

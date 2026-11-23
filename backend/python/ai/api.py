@@ -114,6 +114,13 @@ async def _do_match(
     # 剔除无权限写意图。mode 为 None (老客户端) 时零行为变化。
     from ai.db import filter_rows_by_rw_mode
     visible_rows = filter_rows_by_rw_mode(visible_rows, body.mode, body.userPermissions)
+    if body.confirmationModes:
+        visible_rows = [
+            {**row, "confirmation_mode": body.confirmationModes.get(
+                f"{row['id']}:{'null' if row.get('config_version') is None else row['config_version']}"
+            )}
+            for row in visible_rows
+        ]
     if (body.businessType or "").upper() == "RESTAURANT":
         # R30: RESTAURANT_OPS_* 分析家族已由 tiered-first 反转接管 —
         # LLM 候选里保留它们只会制造误匹配面 (审计 S 类: 该家族描述互相

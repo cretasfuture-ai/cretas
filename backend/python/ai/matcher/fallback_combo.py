@@ -206,7 +206,7 @@ async def run_fallback(matcher, query: str, role: Optional[str], options: List[D
                        prev_intent: Optional[str] = None, notes: str = '') -> FallbackDecision:
     """跑完退路链, 一定返回一个结论 (最差是 buttons)。⛔ 从不返回 None 让调用方回落旧出口。
 
-    ``modes``: 意图码 -> READ / WRITE (线上用 ``ai.db._is_write_row``, 执行期写闸仍在 Java)。
+    ``modes``: 意图码 -> READ / WRITE (优先用 Java 写确认口径, 执行期写闸仍在 Java)。
     ``prev_intent``: 上一轮执行的意图; 线上 Python 拿不到 (Java 只传 role/content 的上文) ⇒ None,
     续句交给意图选择 + Java 的翻页/续句意图; 评测可传入以对齐离线读数。
     """

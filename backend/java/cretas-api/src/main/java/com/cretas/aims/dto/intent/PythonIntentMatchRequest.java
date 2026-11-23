@@ -1,5 +1,6 @@
 package com.cretas.aims.dto.intent;
 
+import com.cretas.aims.ai.tool.ToolExecutor;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -48,6 +49,9 @@ public class PythonIntentMatchRequest {
      * 调用者权限码集合 (module:action)。
      */
     private java.util.List<String> userPermissions;
+
+    /** Java write-confirmation policy by intent config ID and version, sent only between services. */
+    private Map<String, ToolExecutor.AccessMode> confirmationModes;
 
     /**
      * INTENT-DISTILL-20261111 第二批: 任务状态摘要 (只含 tasks[].level / intentCode / params, 值已脱敏)。

@@ -342,7 +342,7 @@ class Orchestrator:
                     ask=ask_tier is not None, ask_rules=ask_tier.rules if ask_tier is not None else None)
             if probs is None:
                 luna_reason = exit_metrics.get_luna_failure_reason()  # None = 没启用 Luna
-                modes = {c: ("WRITE" if _is_write_row(by_code[c]) else "READ") for c in codes}
+                modes = {c: self._fallback_mode(by_code[c]) for c in codes}
                 fallback = await run_fallback(self.decision_matcher, query, role, options, history, modes,
                                               FallbackThresholds.from_env())
                 fallback = guard_read_direction(fallback, query, by_code, contextual=bool(history))
@@ -575,6 +575,11 @@ class Orchestrator:
                                   min_confidence=min_confidence,
                                   timing=timing)
 
+    @staticmethod
+    def _fallback_mode(row: Dict[str, Any]) -> str:
+        # Older callers and unresolved bindings keep the pre-gate fallback policy.
+        return row.get("confirmation_mode") or ("WRITE" if _is_write_row(row) else "READ")
+
     def _result_from_fallback(self, fb: FallbackDecision, query: str, by_code: Dict[str, Any],
                               visible_intents: List[Dict[str, Any]], timing: Dict[str, int],
                               t0: float) -> IntentMatchResultDto:
@@ -603,7 +608,7 @@ class Orchestrator:
                 result.requiresConfirmation = True
                 result.clarificationQuestion = "您想查询哪项记录或统计？请再说明一下。"
                 return result
-        if fb.outcome == "EXECUTE" and fb.intent in by_code and not _is_write_row(by_code[fb.intent]):
+        if fb.outcome == "EXECUTE" and fb.intent in by_code and self._fallback_mode(by_code[fb.intent]) == "READ":
             row = by_code[fb.intent]
             cand = CandidateIntentDto(
                 intentCode=fb.intent, intentName=row.get("intent_name") or fb.intent,

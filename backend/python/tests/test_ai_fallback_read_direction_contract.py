@@ -21,10 +21,14 @@ WRITE = "PURCHASE_ORDER_APPROVE"
 READ = "PURCHASE_ORDER_LIST"
 UNRELATED = "INVENTORY_QUERY"
 WORK_COMPLETE = "WORK_PROCESS_TASK_COMPLETE"
+DEMAND_QUERY = "PRODUCTION_DEMAND_QUERY"
+DIAGNOSE_BATCH = "GATE_DIAGNOSE_BATCH"
+USE_BATCH = "MATERIAL_BATCH_USE"
+RECALL_ASSESSMENT = "FOOD_SAFETY_RECALL"
 
 
 def _catalog_row(code, **metadata):
-    return dict(id=code, intent_code=code, intent_name=code, is_active=True,
+    return dict(id=code, config_version=1, intent_code=code, intent_name=code, is_active=True,
                 business_type="FACTORY", factory_id=None, **metadata)
 
 
@@ -38,7 +42,19 @@ async def recognize(monkeypatch, egress_as_factory_request):
     state = {"hop": 1, "act": "NEW_TASK", "calls": [], "shortlist": [WRITE, UNRELATED, READ],
              "scores": {WRITE: .75, READ: .10, UNRELATED: .15}}
     rows = [_catalog_row(WRITE, sensitivity_level="LOW", required_permission="procurement:write"),
-            _catalog_row(READ), _catalog_row(UNRELATED), _catalog_row(WORK_COMPLETE, sensitivity_level="HIGH")]
+            _catalog_row(READ), _catalog_row(UNRELATED), _catalog_row(WORK_COMPLETE, sensitivity_level="HIGH"),
+            _catalog_row(DEMAND_QUERY, sensitivity_level="LOW", tool_name="production_demand_query"),
+            _catalog_row(DIAGNOSE_BATCH, semantic_domain="MATERIAL", semantic_object="BATCH",
+                         sensitivity_level="LOW", required_permission="inventory:read_write",
+                         tool_name="gate_diagnose_batch"),
+            _catalog_row(USE_BATCH, semantic_domain="MATERIAL", semantic_object="BATCH",
+                         sensitivity_level="LOW", tool_name="material_batch_use"),
+            _catalog_row(RECALL_ASSESSMENT, sensitivity_level="HIGH")]
+    confirmation_modes = {
+        f"{r['id']}:1": "WRITE" if r["intent_code"] in (WRITE, WORK_COMPLETE, USE_BATCH) else "READ"
+        for r in rows
+    }
+    state["confirmation_modes"] = confirmation_modes
     monkeypatch.setattr(api, "get_current_snapshot", lambda: IntentSnapshot(rows=rows))
     monkeypatch.setattr(registry, "get_registry", registry.RegistrySnapshot)
     monkeypatch.setattr(llm_router, "decision_choice_enabled", lambda: False)
@@ -93,7 +109,7 @@ async def recognize(monkeypatch, egress_as_factory_request):
             result = await client.post("/api/ai/intent/match", headers={
                 "X-Internal-Secret": secret, "X-Factory-Id": FACTORY,
             }, json={"factoryId": FACTORY, "userId": "7", "role": "operator", "businessType": "FACTORY",
-                     "query": query, "askPolicy": "aggressive", **options})
+                     "query": query, "askPolicy": "aggressive", "confirmationModes": confirmation_modes, **options})
             assert result.status_code == 200 and result.json()["success"], result.text
             data = result.json()["data"]
             assert data["timingMs"]["fallbackHop"] == state["hop"]
@@ -228,4 +244,57 @@ async def test_an_existing_read_winner_still_uses_the_read_threshold(recognize):
     data = await post("查看待审批单据")
     assert data["bestMatch"]["intentCode"] == READ
     assert data["requiresConfirmation"] is False
+    assert "fallbackReadDirection" not in data["timingMs"]
+
+
+@pytest.mark.parametrize("query,code", [
+    pytest.param("看看有哪些销售订单还差产量", DEMAND_QUERY, id="shortage-query"),
+    pytest.param("帮我看看这批为什么领不了料", DIAGNOSE_BATCH, id="batch-diagnosis"),
+    pytest.param("分析这次召回涉及哪些批次", RECALL_ASSESSMENT, id="read-only-skill"),
+])
+async def test_product_read_selection_keeps_first(recognize, query, code):
+    post, state = recognize
+    state["shortlist"] = [code, USE_BATCH]
+    state["scores"] = {code: .89, USE_BATCH: .11}
+    data = await post(query)
+    assert data["bestMatch"]["intentCode"] == code
+    assert data["topCandidates"][0]["confidence"] == .89
+    assert data["requiresConfirmation"] is False
+    assert "fallbackReadDirection" not in data["timingMs"]
+
+
+async def test_actual_material_use_versus_diagnosis(recognize):
+    post, state = recognize
+    state["shortlist"] = [USE_BATCH, DIAGNOSE_BATCH]
+    state["scores"] = {USE_BATCH: .89, DIAGNOSE_BATCH: .11}
+
+    read = await post("看看这批为什么领不了料")
+    assert [c["intentCode"] for c in read["topCandidates"]] == [DIAGNOSE_BATCH]
+    assert read["requiresConfirmation"] is True
+    assert read["timingMs"]["fallbackReadDirection"] == 1
+
+    write = await post("把这批原料领用五箱，然后查询库存状态")
+    assert write["bestMatch"]["intentCode"] == USE_BATCH
+    assert write["requiresConfirmation"] is True
+    assert write["timingMs"]["fallbackWriteHeld"] == 1
+    assert "fallbackReadDirection" not in write["timingMs"]
+
+
+async def test_only_modes_for_the_matching_config_version_drive_the_guard(recognize):
+    post, state = recognize
+    modes = dict(state["confirmation_modes"])
+    del modes[f"{READ}:1"]
+    modes[f"{READ}:2"] = "READ"
+    data = await post("查询待审批的采购订单", confirmationModes=modes)
+    assert data["bestMatch"] is None and data["topCandidates"] == []
+    assert data["requiresConfirmation"] is True and data["clarificationQuestion"]
+    assert data["timingMs"]["fallbackReadDirection"] == 1
+
+
+async def test_older_callers_keep_legacy_write_confirmation(recognize):
+    post, _ = recognize
+    data = await post("查询待审批的采购订单", confirmationModes=None)
+    assert data["bestMatch"]["intentCode"] == WRITE
+    assert data["requiresConfirmation"] is True
+    assert data["timingMs"]["fallbackWriteHeld"] == 1
     assert "fallbackReadDirection" not in data["timingMs"]

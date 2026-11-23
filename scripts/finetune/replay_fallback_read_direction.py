@@ -2,8 +2,9 @@
 """Replay the read-direction guard on a fixed INTENT-ZH-ACCURACY round-one split.
 
 The recording contains the final first choice and fallback stage, but omits the
-other candidates and their scores. Replay can measure write heads sent to a
-question. It cannot credit a recovered read candidate from an unrecorded list.
+other candidates and their scores. Use a separate export of Java confirmation
+modes for the guard. Score the same replays against both the original evaluation
+catalog and reviewed corrections. Never credit unrecorded candidates.
 """
 import argparse
 import json
@@ -31,14 +32,14 @@ def key(row):
     return row["group"], row["id"], row["case"], row["utterance_sha256"]
 
 
-def record_metrics(counts, row, first, mode):
-    if row["codes"]:
+def record_metrics(counts, codes, gold_mode, first, mode):
+    if codes:
         counts["first_total"] += 1
-        counts["first_hit"] += first in row["codes"]
-    if row["mode"] == "READ":
+        counts["first_hit"] += first in codes
+    if gold_mode == "READ":
         counts["read_total"] += 1
         counts["read_to_write"] += mode == "WRITE"
-    elif row["mode"] == "WRITE":
+    elif gold_mode == "WRITE":
         counts["write_total"] += 1
         counts["write_to_read"] += mode == "READ"
 
@@ -51,15 +52,31 @@ def ratios(counts):
     }
 
 
-def replay(results, manifest, catalog_path, split):
+def corrected_gold_mode(row, old_modes, corrected_modes):
+    codes = row["codes"]
+    mode = row["mode"]
+    # Change a direction label only when both catalogs agree within the entire
+    # allowed answer set and the old label matched the old catalog.
+    if codes and mode and {old_modes.get(code) for code in codes} == {mode}:
+        corrected = {corrected_modes.get(code) for code in codes}
+        if len(corrected) == 1:
+            return next(iter(corrected))
+    return mode
+
+
+def replay(results, manifest, catalog_path, confirmation_modes_path, correction_codes, split):
     texts = {key(row): row["text"] for row in rows(manifest, split)}
     catalog = json.loads(catalog_path.read_text(encoding="utf-8-sig"))
     modes = {row["code"]: row["mode"] for row in catalog}
-    # This frozen catalog exports a tool access mode, rather than DB sensitivity
-    # and permissions. Express the recorded mode as a fixture for _is_write_row.
-    by_code = {code: {"sensitivity_level": "HIGH" if mode == "WRITE" else "LOW"}
-               for code, mode in modes.items()}
-    before, after, coverage = Counter(), Counter(), Counter()
+    product_modes = json.loads(confirmation_modes_path.read_text(encoding="utf-8-sig"))
+    if not product_modes or set(product_modes.values()) - {"READ", "WRITE"}:
+        raise ValueError("expected Java confirmation mode export keyed by intent code")
+    corrections = {code: product_modes[code] for code in correction_codes}
+    if any(code not in modes or mode == modes[code] for code, mode in corrections.items()):
+        raise ValueError("correction code must have a changed mode in the recorded catalog")
+    corrected_modes = modes | corrections
+    by_code = {code: {"confirmation_mode": mode} for code, mode in product_modes.items()}
+    before, after, old_before, old_after, coverage = (Counter() for _ in range(5))
     changes = []
     seen = set()
     for row in rows(results, split):
@@ -77,12 +94,16 @@ def replay(results, manifest, catalog_path, split):
         first, old_mode = observation["first"], observation["selected_mode"]
         if modes.get(first) != old_mode:
             raise ValueError(f"catalog/recording drift for {row['case']}: {first}")
-        record_metrics(before, row, first, old_mode)
+        gold_mode = corrected_gold_mode(row, modes, corrected_modes)
+        if gold_mode != row["mode"]:
+            coverage["gold_modes_corrected"] += 1
+        record_metrics(old_before, row["codes"], row["mode"], first, old_mode)
+        record_metrics(before, row["codes"], gold_mode, first, corrected_modes.get(first))
         timing = observation["timing"]
         hop = timing.get("fallbackHop")
         if hop:
             coverage["fallback_scored"] += 1
-        if hop and first and old_mode == "WRITE":
+        if hop and first:
             act = timing.get("fallbackAct")
             # A write head cannot have returned NONE. The route holds it even if
             # the model called it EXECUTE. The gate runs for either disposition.
@@ -96,9 +117,10 @@ def replay(results, manifest, catalog_path, split):
                 if guarded.intent is not None or guarded.top:
                     raise AssertionError("replay invented an unrecorded candidate")
                 changes.append({"case": row["case"], "id": row["id"], "before": first,
-                                "gold_mode": row["mode"], "hop": hop})
+                                "gold_mode": gold_mode, "old_gold_mode": row["mode"], "hop": hop})
                 first = None
-        record_metrics(after, row, first, modes.get(first))
+        record_metrics(old_after, row["codes"], row["mode"], first, modes.get(first))
+        record_metrics(after, row["codes"], gold_mode, first, corrected_modes.get(first))
     if not coverage["fallback_scored"] or seen != texts.keys():
         raise ValueError("missing fallback observations or unmatched split rows")
     return {
@@ -107,9 +129,12 @@ def replay(results, manifest, catalog_path, split):
         "coverage": dict(coverage),
         "before": ratios(before),
         "after": ratios(after),
+        "old_catalog": {"before": ratios(old_before), "after": ratios(old_after)},
+        "catalog_corrections": {code: [modes[code], mode] for code, mode in corrections.items()},
         "clarified_by_gold_mode": dict(Counter(change["gold_mode"] or "unlabeled" for change in changes)),
         "changes": changes,
-        "input_sha256": {path.name: sha256(path.read_bytes()).hexdigest() for path in (results, manifest, catalog_path)},
+        "input_sha256": {path.name: sha256(path.read_bytes()).hexdigest()
+                         for path in (results, manifest, catalog_path, confirmation_modes_path)},
     }
 
 
@@ -118,13 +143,21 @@ def main():
     parser.add_argument("--results", required=True, type=Path)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--catalog", required=True, type=Path)
+    parser.add_argument("--confirmation-modes", required=True, type=Path,
+                        help="Frozen export of Java's write-confirmation modes by intent code")
+    parser.add_argument("--correction-code", action="append", default=[],
+                        help="Reviewed intent code to correct in evaluation using Java's exported mode")
     parser.add_argument("--split", required=True, choices=("dev", "holdout"))
     args = parser.parse_args()
-    result = replay(args.results, args.manifest, args.catalog, args.split)
+    result = replay(args.results, args.manifest, args.catalog, args.confirmation_modes, args.correction_code, args.split)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     before, after = result["before"], result["after"]
+    old_before, old_after = result["old_catalog"]["before"], result["old_catalog"]["after"]
     return int(after["read_to_write"][0] >= before["read_to_write"][0]
-               or after["write_to_read"][0] > before["write_to_read"][0])
+               or after["write_to_read"][0] > before["write_to_read"][0]
+               or after["first_hit"][0] < before["first_hit"][0]
+               or old_after["read_to_write"][0] > old_before["read_to_write"][0]
+               or old_after["write_to_read"][0] > old_before["write_to_read"][0])
 
 
 if __name__ == "__main__":
