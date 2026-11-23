@@ -1339,11 +1339,12 @@ async def _restricted_general_analysis(
 @router.post("/general-analysis", response_model=GeneralAnalysisResponse)
 async def general_analysis(request: GeneralAnalysisRequest, http_request: Request) -> GeneralAnalysisResponse:
     factory_id = _require_trusted_factory_id(http_request)
+    analysis_context = _validated_analysis_context(request.context)
     upload_id = await _require_owned_upload_id(request.sheet_id, factory_id)
     locale = request_ai_locale(http_request)
     if not await can_view_insight_prices(http_request):
         return await _restricted_general_analysis(request, http_request, factory_id, upload_id, locale)
-    result = await _general_analysis(request, http_request, locale, factory_id, upload_id)
+    result = await _general_analysis(request, http_request, locale, factory_id, upload_id, analysis_context)
     if locale == DEFAULT_AI_LOCALE:
         return result
     if not result.success:
@@ -1366,7 +1367,7 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
 
 async def _general_analysis(
     request: GeneralAnalysisRequest, http_request: Request, locale: str,
-    trusted_factory_id: str, validated_upload_id: Optional[int],
+    trusted_factory_id: str, validated_upload_id: Optional[int], analysis_context: Dict[str, Any],
 ) -> GeneralAnalysisResponse:
     """
     Perform general analysis based on query.
@@ -1383,7 +1384,6 @@ async def _general_analysis(
 
     # Trusted tenant and optional upload ownership are established before any
     # response-cache or sheet-cache lookup. Body identity fields are ignored.
-    analysis_context = _validated_analysis_context(request.context)
     (
         trusted_role,
         trusted_user_key,

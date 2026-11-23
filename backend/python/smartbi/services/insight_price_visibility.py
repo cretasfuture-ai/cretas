@@ -37,7 +37,13 @@ _UNQUALIFIED = re.compile(
     re.IGNORECASE,
 )
 _SPELLED_SCALE = re.compile(
-    r"\b(?:hundreds?|thousands?|millions?|billions?|cento\w*|mille\w*|\w+mila|milion[ei]|miliard[oi])\b",
+    r"\b(?:hundreds?|thousands?|millions?|billions?|\w*cento\w*|mille\w*|\w+mila|milion[ei]|miliard[oi])\b",
+    re.IGNORECASE,
+)
+_SPELLED_CURRENCY_AMOUNT = re.compile(
+    rf"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    rf"un|una|uno|due|tre|quattro|cinque|sei|sette|otto|nove|dieci|undici|dodici)"
+    rf"\s+(?:{_CURRENCY})",
     re.IGNORECASE,
 )
 _CURRENCY_RE = re.compile(rf"(?:{_CURRENCY})", re.IGNORECASE)
@@ -58,6 +64,7 @@ def contains_amount_label(text: str) -> bool:
     price_label = _PRICE_LABEL_RE.search(normalized)
     return bool(
         _MONEY.search(normalized)
+        or _SPELLED_CURRENCY_AMOUNT.search(normalized)
         or (price_label and _UNQUALIFIED.search(_DATE_OR_CODE.sub("", normalized)))
         or (_SPELLED_SCALE.search(normalized) and (price_label or _CURRENCY_RE.search(normalized)))
     )

@@ -118,6 +118,8 @@ async def test_live_chart_model_currency_rejected_before_sse_or_cache(entry, mon
     ("it-IT", "I ricavi sono saliti a 12.345,67 euro.", "12.345,67", "Con queste autorizzazioni", "Sono stati"),
     ("it-IT", "I ricavi sono saliti a 12 345,67.", "12 345,67", "Con queste autorizzazioni", "Sono stati"),
     ("it-IT", "Il fatturato è di dodicimila euro.", "dodicimila", "Con queste autorizzazioni", "Sono stati"),
+    ("it-IT", "Il saldo è di un euro.", "un euro", "Con queste autorizzazioni", "Sono stati"),
+    ("it-IT", "Il saldo è di duecento euro.", "duecento", "Con queste autorizzazioni", "Sono stati"),
 ])
 async def test_foreign_live_amount_is_rejected_without_caching(entry, monkeypatch, locale, unsafe, amount,
                                                                chart_rule, chat_rule):
