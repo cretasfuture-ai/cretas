@@ -948,6 +948,7 @@ public class SseStreamingService {
     }
 
     private IntentMatchResult namedArchiveAfterAbstention(String factoryId, String input, IntentMatchResult original) {
+        if (!NamedReadPhrases.hasExplicitReadVerb(input)) return original;
         for (var domain : NamedReadPhrases.Domain.values()) {
             if (NamedReadPhrases.archiveTarget(input, domain).filter(NamedReadPhrases.ArchiveTarget::canReportMissing).isEmpty()) {
                 continue;

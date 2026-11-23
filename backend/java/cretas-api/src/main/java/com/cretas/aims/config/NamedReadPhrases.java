@@ -8,7 +8,11 @@ import java.util.regex.Pattern;
 
 /** Syntax that delimits a target independently of the entity catalog. */
 public final class NamedReadPhrases {
-    private static final String READ = "(?:请问|(?:(?:请帮我|请|帮我|给我)\\h*)?(?:查询|查看|搜索|查(?:一下|一查|查)?|看(?:一下|一看|看|下)?))\\h*";
+    private static final String POLITE = "(?:(?:请帮我|请|帮我|给我)\\h*)?";
+    private static final String QUERY_VERB = "(?:查询|查看|搜索|查(?:一下|一查|查)|看(?:一下|一看|看|下))";
+    private static final String READ = "(?:请问|" + POLITE + "(?:" + QUERY_VERB + "|查|看))\\h*";
+    private static final Pattern EXPLICIT_READ_START = Pattern.compile(
+            "^(?:请问\\h*)?" + POLITE + QUERY_VERB);
     private static final String MATERIAL = "(?:原材料|物料|原料)";
     private static final String CUSTOMER = "客户";
     private static final String END = "(?:是什么|呢)?[？?。！!]*";
@@ -31,6 +35,10 @@ public final class NamedReadPhrases {
             + "(?=\\h*(?:的|[,，。？?；;、]|$)|\\h*(?:原材料|原料|物料|客户|库存|批次|资料|档案)[？?。！!]*$)");
 
     private NamedReadPhrases() {
+    }
+
+    public static boolean hasExplicitReadVerb(String input) {
+        return input != null && EXPLICIT_READ_START.matcher(input.strip()).find();
     }
 
     public enum Domain {

@@ -216,6 +216,7 @@ class IntentNamedReadR4EntryContractTest {
                 new Inquiry("WRITE", "请给客户海桐录入合同资料", writeIntent, "NO_PERMISSION", false),
                 new Inquiry("WRITE", "我要替换客户海桐的地址资料", writeIntent, "NO_PERMISSION", false),
                 new Inquiry("WRITE", "把客户海桐的资料归档", writeIntent, "NO_PERMISSION", false),
+                new Inquiry("WRITE", "请删除海桐的客户档案", writeIntent, "NEED_CLARIFICATION", false, true),
                 new Inquiry("CHAT", "你好，今天愉快", null, "", false),
                 new Inquiry("CHAT", "谢谢你", null, "", false),
                 new Inquiry("OTHER_DOMAIN", "查询物料板栗的卫生检测档案", null, "", false),
@@ -262,7 +263,9 @@ class IntentNamedReadR4EntryContractTest {
                 }
                 switch (question.group()) {
                     case "WRITE" -> {
-                        checks.assertThat(status).as(input).isEqualTo("NO_PERMISSION");
+                        checks.assertThat(status).as(input).isEqualTo(question.expected());
+                        checks.assertThat(mockingDetails(customers).getInvocations()).as(input + " customer reads").isEmpty();
+                        checks.assertThat(mockingDetails(batches).getInvocations()).as(input + " material reads").isEmpty();
                         verify(write, never()).execute(any(), any());
                     }
                     case "LIST", "DATE", "NAMED" -> {
