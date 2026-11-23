@@ -1,6 +1,7 @@
 package com.cretas.aims.service.inventory.impl;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.SupportedLocale;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.inventory.CreateReturnOrderRequest;
 import com.cretas.aims.entity.MaterialBatch;
@@ -1268,7 +1269,7 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
                         .map(l -> l.apply(lang)).collect(java.util.stream.Collectors.joining("; ")));
         log.warn("RETURN_PRICE_SOURCE_DIFF factoryId={} returnOrderId={} returnNumber={} detail={}",
                 factoryId, order.getId(), order.getReturnNumber(),
-                lines.stream().map(l -> l.apply("zh-CN")).toList());
+                lines.stream().map(l -> l.apply(SupportedLocale.DEFAULT)).toList());
         Runnable send = () -> {
             if (notificationService == null) {
                 log.error("退货发货价提醒未发出(通知服务不可用), 仅有日志: returnNumber={}", order.getReturnNumber());

@@ -48,8 +48,13 @@ public class DbNotificationServiceImpl implements NotificationService {
     @Override
     @Transactional
     public void notifyRole(String factoryId, String roleCode, NotificationText text) {
-        String lang = recipientLocale.forFactory(factoryId);
-        saveRoleNotification(factoryId, roleCode, text.title(lang), text.body(lang),
+        String lang = factoryLanguage(factoryId);
+        notifyLocalizedRole(factoryId, roleCode, text.title(lang), text.body(lang), lang);
+    }
+
+    @Transactional
+    public void notifyLocalizedRole(String factoryId, String roleCode, String title, String body, String lang) {
+        saveRoleNotification(factoryId, roleCode, title, body,
                 "\n" + OutputMessages.render(NotificationText.BUNDLE, lang, "common.roleFallback", roleCode));
     }
 

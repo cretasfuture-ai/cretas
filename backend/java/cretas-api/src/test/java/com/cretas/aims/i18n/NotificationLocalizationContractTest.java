@@ -14,16 +14,20 @@ import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.scheduler.FmrExpiryScanner;
 import com.cretas.aims.service.canvas.ThresholdResolverService;
 import com.cretas.aims.service.impl.NotificationServiceImpl;
+import com.cretas.aims.service.notification.impl.AliyunSmsNotificationServiceImpl;
 import com.cretas.aims.service.notification.impl.DbNotificationServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -49,7 +53,6 @@ import static org.mockito.Mockito.when;
 @DisplayName("I18N 通知：发送时按收件语言渲染")
 class NotificationLocalizationContractTest {
 
-    private static final String[] LANGS = {"zh-CN", "en-US", "it-IT"};
     private static final Pattern PLACEHOLDER = Pattern.compile("\\{(\\d+)}");
     private static final Pattern CJK = Pattern.compile("[\\u4e00-\\u9fff]");
 
@@ -119,16 +122,26 @@ class NotificationLocalizationContractTest {
 
     @Test
     @DisplayName("三语目录同键、占位符一致，并且每个 *.title 都有对应的 *.body")
-    void catalogsHaveSameKeysAndPlaceholders() {
-        Set<String> zhKeys = OutputMessages.keys(NotificationText.BUNDLE, "zh-CN");
+    void catalogsHaveSameKeysAndPlaceholders() throws IOException {
+        String prefix = NotificationText.BUNDLE + "_";
+        Set<String> languages = new HashSet<>();
+        for (var catalog : new PathMatchingResourcePatternResolver()
+                .getResources("classpath*:i18n/" + prefix + "*.properties")) {
+            String filename = catalog.getFilename();
+            String lang = filename.substring(prefix.length(), filename.length() - ".properties".length());
+            assertThat(SupportedLocale.canonical(lang)).as("configured language for " + filename).isEqualTo(lang);
+            languages.add(lang);
+        }
+        assertThat(languages).contains("zh-CN", "en-US", "it-IT");
+        Set<String> zhKeys = OutputMessages.keys(NotificationText.BUNDLE, SupportedLocale.DEFAULT);
         assertThat(zhKeys).isNotEmpty();
-        for (String lang : LANGS) {
+        for (String lang : languages) {
             assertThat(OutputMessages.keys(NotificationText.BUNDLE, lang))
                     .as("keys of " + lang).isEqualTo(zhKeys);
         }
         for (String key : zhKeys) {
             Set<String> zhPlaceholders = placeholders(OutputMessages.template(NotificationText.BUNDLE, "zh-CN", key));
-            for (String lang : LANGS) {
+            for (String lang : languages) {
                 assertThat(placeholders(OutputMessages.template(NotificationText.BUNDLE, lang, key)))
                         .as(key + " placeholders in " + lang).isEqualTo(zhPlaceholders);
             }
@@ -157,9 +170,12 @@ class NotificationLocalizationContractTest {
         assertThat(fmr.body("zh-CN")).isEqualTo(
                 String.format("发现 %d 条跨天未关单领料单, 请检查是否需要手动 close 或追加退料流水.", 3));
 
-        NotificationText delayed = NotificationText.of("schedule.delayed", "S1", "原因X", String.format("%.1f", 0.456 * 100));
-        assertThat(delayed.body("zh-CN")).isEqualTo(String.format(
+        NotificationText delayed = NotificationText.of("schedule.delayed", "S1", "原因X",
+                String.format(Locale.CHINA, "%.1f", 0.456 * 100));
+        assertThat(delayed.body("zh-CN")).isEqualTo(String.format(Locale.CHINA,
                 "调度计划 %s 出现延期风险。\n原因: %s\n当前效率: %.1f%%\n请及时采取措施。", "S1", "原因X", 0.456 * 100));
+        assertThat(NotificationText.of("schedule.confirmed", "S1", null).body("zh-CN"))
+                .isEqualTo(String.format("调度计划 %s 已由 %s 确认执行。", "S1", null));
 
         NotificationText overdue = NotificationText.of("purchase.variance.over", "PO1", "RC1", "面粉",
                 "10", "kg", "12", "+", "2");
@@ -255,6 +271,25 @@ class NotificationLocalizationContractTest {
         assertThat(n.getTargetRole()).isEqualTo(FactoryUserRole.factory_super_admin.name());
         assertThat(n.getContent()).contains("Il ruolo destinatario WORKSHOP_SUPERVISOR non ha utenti");
         assertThat(CJK.matcher(n.getTitle() + n.getContent()).find()).isFalse();
+    }
+
+    @Test
+    @DisplayName("短信网关委托落库时转发说明也按工厂语言，默认中文保持旧文案")
+    void smsGatewayRoleFallbackUsesFactoryLanguage() {
+        factoryLanguage.put("F-IT", "it-IT");
+        var gateway = new AliyunSmsNotificationServiceImpl(db, userRepository);
+        var text = NotificationText.of("fmr.stuck", 1);
+
+        gateway.notifyRole("F-IT", "WORKSHOP_SUPERVISOR", text);
+        gateway.notifyRole("F-NONE", "WORKSHOP_SUPERVISOR", text);
+
+        assertThat(saved).hasSize(2);
+        assertThat(forFactory("F-IT").getContent())
+                .contains("Il ruolo destinatario WORKSHOP_SUPERVISOR non ha utenti");
+        assertThat(forFactory("F-NONE").getTitle()).isEqualTo("[鲜棉仓清仓] 跨天未关单领料单");
+        assertThat(forFactory("F-NONE").getContent())
+                .isEqualTo("发现 1 条跨天未关单领料单, 请检查是否需要手动 close 或追加退料流水.\n"
+                        + "(原定接收岗位 WORKSHOP_SUPERVISOR 没有人, 已转发给厂长)");
     }
 
     // ==================== 真实入口：有具体收件人 ====================

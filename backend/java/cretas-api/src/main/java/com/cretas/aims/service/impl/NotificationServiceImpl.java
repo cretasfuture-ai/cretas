@@ -27,6 +27,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -305,7 +306,7 @@ public class NotificationServiceImpl implements NotificationService {
     @Transactional
     public void notifyScheduleDelayed(String factoryId, String scheduleId, String delayReason, double efficiency) {
         NotificationText text = NotificationText.of("schedule.delayed",
-                scheduleId, delayReason, String.format("%.1f", efficiency * 100));
+                scheduleId, delayReason, String.format(Locale.ROOT, "%.1f", efficiency * 100));
 
         // 默认调度员、厂长和车间主任, 工厂可配置
         sendByPolicy(factoryId, ThresholdKeys.PRODUCTION_NOTIFY_SCHEDULE_DELAYED,

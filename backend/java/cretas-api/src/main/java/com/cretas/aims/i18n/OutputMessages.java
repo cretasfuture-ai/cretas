@@ -75,7 +75,7 @@ public final class OutputMessages {
         if (arg instanceof java.util.function.Function<?, ?> f) {
             arg = ((java.util.function.Function<String, ?>) f).apply(lang);
         }
-        return arg == null ? "-" : String.valueOf(arg);
+        return String.valueOf(arg);
     }
 
     private static Properties load(String bundle, String language) {
