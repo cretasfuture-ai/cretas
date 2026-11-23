@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue';
 import { useRouter } from 'vue-router';
+import { useI18n } from 'vue-i18n';
 import { useAuthStore } from '@/store/modules/auth';
 import { usePermissionStore } from '@/store/modules/permission';
 import { get, post, put, del } from '@/api/request';
@@ -11,6 +12,7 @@ import type { TableRow } from '@/types/api';
 
 const authStore = useAuthStore();
 const router = useRouter();
+const { t } = useI18n();
 const permissionStore = usePermissionStore();
 const factoryId = computed(() => authStore.factoryId);
 const canWrite = computed(() => permissionStore.canWrite('hr'));
@@ -318,7 +320,7 @@ function getRoleText(role: string) {
               创建账号邀请
             </el-button>
             <el-button v-else-if="canWrite" type="primary" :icon="Plus" @click="router.push('/hr/employees')">
-              去员工档案建账号
+              {{ t('common.invitation.createAccount') }}
             </el-button>
           </div>
         </div>
@@ -330,8 +332,8 @@ function getRoleText(role: string) {
         type="warning"
         show-icon
         :closable="false"
-        title="手机号自助注册已关闭，员工账号由管理员在员工档案直接创建"
-        description="之前发出、还没注册的邀请也不能再由员工领取；请按下表的手机号和角色给他们建好账号，再让员工用账号密码登录。"
+        :title="t('common.invitation.closedTitle')"
+        :description="t('common.invitation.closedHint')"
       />
       <div v-else class="invitation-guide">
         <div class="guide-step"><strong>1</strong><span>管理员填写手机号、姓名和角色</span></div>
