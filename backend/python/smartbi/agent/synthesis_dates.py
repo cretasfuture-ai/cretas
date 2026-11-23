@@ -94,10 +94,15 @@ def _named_date(tokens: tuple[str, ...]) -> _DateMention | None:
         month = tokens[0]
         index = 2 if month in _MONTH_ABBREVIATIONS and tokens[1] == "." else 1
         day = tokens[index]
-        # "Mar. 40 CNY": no month has a 32nd+ day, so the number is an amount, not a date.
-        if not _is_day_or_month(day) or int(day) > 31:
+        if not _is_day_or_month(day):
             return None
         index += 1
+        # "Mar. 40 CNY": abbreviation + period + a number above 31, with no ordinal and no
+        # year after it, is an amount. Every other spelling keeps its calendar behaviour.
+        if (month in _MONTH_ABBREVIATIONS and tokens[index - 2] == "." and int(day) > 31
+                and tokens[index] not in _ORDINAL
+                and not _is_year(tokens[index + (tokens[index] == ",")])):
+            return None
         if tokens[index] in _ORDINAL:
             index += 1
     elif _is_day_or_month(tokens[0]):

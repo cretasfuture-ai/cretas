@@ -68,6 +68,11 @@ def test_month_abbreviation_before_an_amount_is_not_a_date(locale, answer):
     ("en-US", "The sale closed on Feb. 30."),
     ("en-US", "The sale closed on Nov. 31, 2026."),
     ("it-IT", "La vendita è del nov. 31."),
+    ("en-US", "The sale closed on November 32, 2026."),
+    ("en-US", "The sale closed on Nov. 32, 2026."),
+    ("en-US", "The sale closed on Nov. 32nd."),
+    ("it-IT", "La vendita è del novembre 32, 2026."),
+    ("it-IT", "La vendita è del nov. 32, 2026."),
 ])
 def test_impossible_abbreviated_day_up_to_31_is_still_a_calendar_error(locale, answer):
     assert narrative_date_error(answer, OCTOBER, locale) == "calendar"
