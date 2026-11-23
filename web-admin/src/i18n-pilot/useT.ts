@@ -1,6 +1,7 @@
 import { i18n, loadLocaleModule } from '@/i18n';
 import { defaultLocale } from '@/i18n/preferences';
 import { localeChain } from '@/i18n/localeRegistry';
+import { pseudoLocale, pseudoMessage } from '@/i18n/pseudoLocale';
 
 type Parameters = Record<string, unknown> | readonly unknown[];
 type Branch = { [name: string]: Branch | string };
@@ -53,6 +54,10 @@ export function useT() {
     ensureModule(key);
     const global = i18n.global;
     const all = global.messages.value;
+    if (import.meta.env.DEV && global.locale.value === pseudoLocale) {
+      const original = lookup(all[defaultLocale], key) ?? bundledChinese[key];
+      return original === undefined ? key : fill(pseudoMessage(original), values);
+    }
     const text = localeChain(global.locale.value).map(entry => lookup(all[entry.code], key)).find(value => value !== undefined)
       ?? bundledChinese[key]
       ?? key;

@@ -1,4 +1,5 @@
 import manifest from '../locales/locales.json';
+import { pseudoLocale } from './pseudoLocale';
 
 export const defaultLocale = manifest.defaultLocale;
 export const localeOptions = manifest.locales.filter(entry =>
@@ -6,6 +7,12 @@ export const localeOptions = manifest.locales.filter(entry =>
 );
 
 const byCode = new Map(localeOptions.map(entry => [entry.code, entry]));
+if (import.meta.env.DEV) {
+  const defaultEntry = byCode.get(defaultLocale)!;
+  const entry = { ...defaultEntry, code: pseudoLocale, fallback: defaultLocale, name: 'Pseudo (' + pseudoLocale + ')', status: 'draft' };
+  localeOptions.push(entry);
+  byCode.set(entry.code, entry);
+}
 
 export function localeChain(code: string) {
   const chain = [];

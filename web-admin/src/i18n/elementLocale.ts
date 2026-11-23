@@ -1,9 +1,9 @@
 import { computed } from 'vue';
-import type zhCn from 'element-plus/es/locale/lang/zh-cn';
+import type { Language } from 'element-plus/es/locale';
 import { effectiveLocale } from './preferences';
 import { localeChain } from './localeRegistry';
 
-const packs = import.meta.glob<typeof zhCn>('../../node_modules/element-plus/es/locale/lang/*.mjs', {
+const packs = import.meta.glob<Language>('../../node_modules/element-plus/es/locale/lang/*.mjs', {
   eager: true, import: 'default',
 });
 export const elementLocale = computed(() => localeChain(effectiveLocale.value)
