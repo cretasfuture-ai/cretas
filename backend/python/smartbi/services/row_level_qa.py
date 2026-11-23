@@ -1180,6 +1180,17 @@ _FOREIGN_TOTAL = {
         r"(?P<unit>[a-z]+)\s*[.!?]?\s*$", re.I,
     ),
 }
+_FOREIGN_TOTAL_TRAILING = {
+    "it-IT": re.compile(
+        r"^\s*(?:(?:sono stat[ie] )?(?:usat[ie]|prodott[ie]|registrat[ie]|consumat[ie])\s+)?"
+        r"(?P<number>[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?)\s+(?P<unit>[a-z]+)"
+        r"\s+in totale\s*[.!?]?\s*$", re.I,
+    ),
+    "en-US": re.compile(
+        r"^\s*(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s+(?P<unit>[a-z]+)"
+        r"(?:\s+(?:were|was)\s+(?:used|produced|recorded|consumed))?\s+(?:in total|altogether)\s*[.!?]?\s*$", re.I,
+    ),
+}
 _FOREIGN_TOTAL_UNITS = {
     "kg": {"it-IT": {"kg", "chilogrammi"}, "en-US": {"kg", "kilograms"}},
     "公斤": {"it-IT": {"kg", "chilogrammi"}, "en-US": {"kg", "kilograms"}},
@@ -1192,20 +1203,34 @@ def _reconcile_foreign_total(answer: str, res: ExecResult, locale: str) -> tuple
         number = format(value, ".15g")
         return number.replace(".", ",") if locale == "it-IT" else number
 
-    match = _FOREIGN_TOTAL[locale].fullmatch(answer)
-    if len(res.totals) == 1 and match and res.matched_rows == res.total_rows:
+    def value_of(match):
+        raw = match["number"]
+        return Decimal(raw.replace(".", "").replace(",", ".") if locale == "it-IT" else raw.replace(",", ""))
+
+    if len(res.totals) == 1 and res.matched_rows == res.total_rows:
         name, value = next(iter(res.totals.items()))
         unit = _UNIT_RE.search(res.total_columns.get(name) or name)
         source_unit = (unit[1] or unit[2]).casefold() if unit else ""
         units = _FOREIGN_TOTAL_UNITS.get(source_unit, {}).get(locale, set())
-        if match["unit"].casefold() in units:
-            raw = match["number"]
-            normalized = raw.replace(".", "").replace(",", ".") if locale == "it-IT" else raw.replace(",", "")
-            expected = Decimal(formatted(value).replace(",", "."))
-            if Decimal(normalized) == expected:
+        expected = Decimal(formatted(value).replace(",", "."))
+        labels = [re.escape(str(label)) for label in res.all_group_labels or [] if str(label).strip()]
+        groups = re.compile(r"(?<!\w)(?:" + "|".join(labels) + r")(?!\w)", re.I) if labels else None
+
+        match = _FOREIGN_TOTAL[locale].fullmatch(answer)
+        if match and match["unit"].casefold() in units and not (groups and groups.search(answer)):
+            if value_of(match) == expected:
                 return answer, False
             start, end = match.span("number")
             return f"{answer[:start]}{formatted(value)}{answer[end:]}", True
+
+        # A separately stated, correctly scoped total needs no duplicate correction.
+        for sentence in _SENTENCE_SPLIT_RE.split(answer):
+            if groups and groups.search(sentence):
+                continue
+            for clause in re.split(r",\s+|\n", sentence):
+                match = _FOREIGN_TOTAL[locale].fullmatch(clause) or _FOREIGN_TOTAL_TRAILING[locale].fullmatch(clause)
+                if match and match["unit"].casefold() in units and value_of(match) == expected:
+                    return answer, False
 
     prefix = {"en-US": "Source total", "it-IT": "Totale della fonte"}[locale]
     lines = [f"{prefix} ({name}) = {formatted(value)}." for name, value in res.totals.items()]

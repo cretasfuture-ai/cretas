@@ -3497,7 +3497,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                              (data, prompt, system_role, upload_id,
                               *(("upload-grounding-v3",) if upload_grounding else ()),
                               trusted_session_user_id if chat_session_parent else None,
-                              *(("upload-language-v5",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
+                              *(("upload-language-v6",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
                              prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
                              model_version="insights-routing-v1",
                              question=request.effective_query)
@@ -3520,6 +3520,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _llm_truncated = False
             completion = StreamCompletion()
             _silent_timeout = False
+            answer_names = business_names(data) if locale != DEFAULT_AI_LOCALE else set()
             if locale != DEFAULT_AI_LOCALE:
                 system_role = output_prompt(system_role, locale)
 
@@ -3578,7 +3579,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     if _llm_truncated or not completion.completed:
                         raise AnswerLanguageError
                     preview = plain_model_answer(full_text) if upload_grounding else full_text
-                    require_language(preview, locale, names=business_names(data))
+                    require_language(preview, locale, names=answer_names)
                 except AnswerLanguageError:
                     yield verified_upload_fallback()
                     return
@@ -3777,6 +3778,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 if _total_fixed:
                     logger.warning("[row-level-qa] LLM answer missed the computed total; replaced by code total")
                     _answer_corrected = True
+                    if locale != DEFAULT_AI_LOCALE:
+                        answer_names.update(_rl_result.totals)
             except Exception as _tot_err:
                 logger.warning(f"[row-level-qa] total reconcile failed (keep answer): {_tot_err}")
 
@@ -3909,7 +3912,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         raise AnswerLanguageError
                     full_text = await localize_answer(
                         plain_model_answer(full_text), locale, cache_scope, insight_gen._call_llm_stream_text,
-                        names=business_names(data),
+                        names=answer_names,
                     )
                 except AnswerLanguageError:
                     yield verified_upload_fallback()
@@ -3917,7 +3920,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             if locale != DEFAULT_AI_LOCALE:
                 if _guard_warning:
                     raise AnswerLanguageError
-                require_language(full_text, locale, names=business_names(data))
+                require_language(full_text, locale, names=answer_names)
 
             # v4 B2-B (Apr 26 2026): write LLM answer to cache BEFORE done
             # event — async generator gets cancelled by client right after
