@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error Node CLI module is outside the browser TypeScript project.
-import { scanLocaleLiterals } from '../../../scripts/i18n/locale-literals.mjs';
+import { gateLocaleLiterals, scanLocaleLiterals } from '../../../scripts/i18n/locale-literals.mjs';
 // @ts-expect-error Node CLI module is outside the browser TypeScript project.
 import { catalogStatus, gateCatalogs } from '../../../scripts/i18n/status.mjs';
 // @ts-expect-error Node CLI module is outside the browser TypeScript project.
@@ -50,15 +50,43 @@ describe('i18n maintenance tools', () => {
     const current = catalogStatus({ manifest, read, previous, glossary, modules: ['common'] });
     expect(current[0].counts).toMatchObject({ missing: 0, stale: 1 });
     expect(current[1].counts).toMatchObject({ missing: 1, placeholder: 1 });
-    expect(gateCatalogs(current, base, { 'en-US': { common: { missing: 1 } } }))
+    expect(gateCatalogs(current, base))
       .toEqual(expect.arrayContaining([expect.stringContaining('common.label: 中文原文已变更')]));
     const reviewed = catalogStatus({ manifest, previous, glossary, modules: ['common'],
       read: (file: string) => file === path + 'en-US/.source-hashes/common.json'
         ? JSON.stringify({ 'common.label': sourceHash(source['common.label']) }) : read(file) });
-    expect(gateCatalogs(reviewed, base, { 'en-US': { common: { missing: 1 } } })).toEqual([]);
+    expect(gateCatalogs(reviewed, base)).toEqual([]);
     const missing = catalogStatus({ manifest, read: previous, glossary, modules: ['common'] });
-    expect(gateCatalogs(missing, reviewed, { 'en-US': { common: { missing: 1 } } }))
+    expect(gateCatalogs(missing, reviewed))
       .toContain('en-US/common missing: 1 > 0');
+    expect(gateCatalogs(missing, missing)).toContain('en-US/common missing: 1 > 0');
+  });
+
+  it('limits literal growth per path and gives new paths a zero allowance', () => {
+    const oldPath = 'old.ts';
+    const newPath = 'new.ts';
+    const paths = [oldPath, newPath];
+    const previous = (path: string) => path === oldPath ? 'const locale = "en-US"' : undefined;
+    const read = (path: string) => path === oldPath ? 'const locale = "it-IT"' : 'const locale = "en-US"';
+    const { failures } = gateLocaleLiterals(paths, read, previous, ['en-US', 'it-IT']);
+    expect(failures).toEqual([expect.stringContaining('new.ts:1: use locales.json for locale literal en-US (1 > 0')]);
+  });
+
+  it('limits individual terminology violations per locale and module', () => {
+    const manifest = { defaultLocale: 'zh-CN', locales: [
+      { code: 'zh-CN', status: 'enabled' }, { code: 'en-US', status: 'enabled' },
+    ] };
+    const glossary = { 工单: { 'en-US': 'work order', disallowed: { 'en-US': ['job order', 'job ticket'] } } };
+    const snapshot = (translation: string) => catalogStatus({
+      manifest, glossary, modules: ['common', 'production'],
+      read: (path: string) => JSON.stringify({ label: path.includes('/zh-CN/') ? '工单' : translation }),
+    });
+    const base = snapshot('Job order');
+    expect(gateCatalogs(snapshot('Job ticket'), base)).toEqual([]);
+    expect(gateCatalogs(snapshot('Job order and job ticket'), base)).toEqual([
+      'en-US/common terminology: 3 > 2',
+      'en-US/production terminology: 3 > 2',
+    ]);
   });
 
   it('requires approved terms and rejects their disallowed alternatives', () => {

@@ -1,11 +1,9 @@
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { parse } from '@vue/compiler-sfc';
 import ts from 'typescript';
-import { liveRead, readManifest, repo } from './catalogs.mjs';
+import { repo } from './catalogs.mjs';
 
-export const exceptionPath = 'web-admin/scripts/i18n/locale-literal-exceptions.json';
-const sourceRoot = 'web-admin/src';
+export const sourceRoot = 'web-admin/src';
 const codePattern = /(?<![\w-])[a-z]{2,3}(?:-[A-Z][a-z]{3})?-(?:[A-Z]{2}|\d{3})(?![\w-])/g;
 
 export function scanLocaleLiterals(path, text, codes) {
@@ -49,34 +47,38 @@ export function scanLocaleLiterals(path, text, codes) {
   return hits;
 }
 
-export function literalInventory(manifest = readManifest()) {
-  const codes = manifest.locales.map(entry => entry.code);
-  const inventory = {};
-  function walk(folder) {
-    for (const entry of readdirSync(join(repo, folder), { withFileTypes: true })) {
-      const path = folder + '/' + entry.name;
-      if (entry.isDirectory()) {
-        if (!['locales', '__tests__', '__fixtures__', '__mocks__', 'tests', 'fixtures'].includes(entry.name)) walk(path);
-      } else if (/\.(?:vue|[cm]?[jt]sx?|json)$/.test(entry.name) && !/\.(?:spec|test|d)\.[cm]?[jt]sx?$/.test(entry.name)) {
-        const hits = scanLocaleLiterals(path, readFileSync(join(repo, path), 'utf8'), codes);
-        if (hits.length) inventory[path] = hits;
-      }
-    }
+export function changedLiteralPaths(base, head) {
+  const working = head === '--working-tree';
+  const paths = args => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).split('\0').filter(Boolean);
+  // A rename to a new path starts at zero, like any other new file.
+  const changed = paths(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AMT',
+    base, ...(working ? [] : [head]), '--', sourceRoot]);
+  if (working) {
+    changed.push(...paths(['ls-files', '-z', '--others', '--exclude-standard', '--', sourceRoot]));
   }
-  walk(sourceRoot);
-  return inventory;
+  return changed.filter(path => /\.(?:vue|[cm]?[jt]sx?|json)$/.test(path) &&
+    !/\/(?:locales|__tests__|__fixtures__|__mocks__|tests|fixtures)\/|\.(?:spec|test|d)\.[cm]?[jt]sx?$/.test(path));
 }
 
-export function gateLocaleLiterals(inventory = literalInventory(), exceptions = JSON.parse(liveRead(exceptionPath)).files) {
+export function gateLocaleLiterals(paths, read, previous, codes) {
   const failures = [];
-  for (const [path, hits] of Object.entries(inventory)) {
-    const counts = {};
+  let occurrences = 0;
+  for (const path of paths) {
+    const before = scanLocaleLiterals(path, previous(path) ?? '', codes);
+    const hits = scanLocaleLiterals(path, read(path) ?? '', codes);
+    occurrences += hits.length;
+    if (hits.length <= before.length) continue;
+    const oldCounts = new Map();
+    for (const { code } of before) oldCounts.set(code, (oldCounts.get(code) ?? 0) + 1);
+    let excess = hits.length - before.length;
     for (const { code, line } of hits) {
-      counts[code] = (counts[code] ?? 0) + 1;
-      if (counts[code] > (exceptions[path]?.counts[code] ?? 0)) {
-        failures.push(path + ':' + line + ': use locales.json for locale literal ' + code);
+      const count = oldCounts.get(code) ?? 0;
+      if (count) oldCounts.set(code, count - 1);
+      else {
+        failures.push(`${path}:${line}: use locales.json for locale literal ${code} (${hits.length} > ${before.length} in file)`);
+        if (--excess === 0) break;
       }
     }
   }
-  return failures;
+  return { failures, occurrences };
 }

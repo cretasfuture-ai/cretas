@@ -17,17 +17,19 @@ export const liveRead = path => {
   return existsSync(full) ? readFileSync(full, 'utf8') : undefined;
 };
 
-export function gitRead(ref) {
+export function gitRead(ref, ...paths) {
   // Validate the ref once so a missing file is distinct from an invalid revision.
   const sha = execFileSync('git', ['rev-parse', '--verify', ref + '^{commit}'], { cwd: repo, encoding: 'utf8' }).trim();
-  const files = new Set(execFileSync('git', ['ls-tree', '-r', '--name-only', '-z', sha, '--', webRoot, glossaryPath, variantsPath],
-    { cwd: repo, encoding: 'utf8' }).split('\0'));
+  const files = new Set(execFileSync('git', ['ls-tree', '-r', '--name-only', '-z', sha, '--', webRoot, glossaryPath,
+    variantsPath, ...paths], { cwd: repo, encoding: 'utf8' }).split('\0').filter(Boolean));
   const cache = new Map();
-  return path => {
+  const read = path => {
     if (!files.has(path)) return undefined;
     if (!cache.has(path)) cache.set(path, execFileSync('git', ['show', sha + ':' + path], { cwd: repo, encoding: 'utf8' }));
     return cache.get(path);
   };
+  read.paths = files;
+  return read;
 }
 
 export const parseJson = (raw, path) => {
@@ -57,7 +59,7 @@ export function canonicalCode(code) {
 
 export function readManifest(read = liveRead) {
   const manifest = parseJson(read(manifestPath), manifestPath);
-  const { defaultLocale, locales } = manifest;
+  const { defaultLocale, locales, pseudoLocale } = manifest;
   if (!Array.isArray(locales)) throw new Error('locales.json: expected locales array');
   const entries = new Map();
   for (const entry of locales) {
@@ -70,6 +72,9 @@ export function readManifest(read = liveRead) {
       throw new Error('locales.json: invalid or duplicate entry ' + code);
     }
     entries.set(code, entry);
+  }
+  if (pseudoLocale !== undefined && (canonicalCode(pseudoLocale) !== pseudoLocale || entries.has(pseudoLocale))) {
+    throw new Error('locales.json: pseudoLocale must be a distinct canonical locale code');
   }
   if (entries.get(defaultLocale)?.status !== 'enabled' || entries.get(defaultLocale)?.fallback !== null) {
     throw new Error('locales.json: default locale must be enabled and have a null fallback');
@@ -89,8 +94,12 @@ export function readManifest(read = liveRead) {
   return manifest;
 }
 
-export function modulesIn(root, source) {
-  return readdirSync(join(repo, root, source))
+export function modulesIn(root, source, read = liveRead) {
+  const folder = root + '/' + source + '/';
+  const names = read.paths
+    ? [...read.paths].filter(path => path.startsWith(folder)).map(path => path.slice(folder.length))
+    : readdirSync(join(repo, root, source));
+  return names
     .filter(name => /^[\w-]+\.json$/.test(name)).map(name => name.slice(0, -5)).sort();
 }
 
