@@ -228,9 +228,9 @@ async def test_native_ask_and_synthesis_share_completed_batch_rows(pg, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("locale", "question", "empty", "value"), [
-    ("zh-CN", "综合分析 2026-10", "该期间没有生产记录", "良品量 1,194 kg"),
-    ("en-US", "Comprehensive analysis for October 2026", "no production records", "Good output 1,194 kg"),
-    ("it-IT", "Analisi complessiva per ottobre 2026", "Nessuna registrazione di produzione", "Quantità conforme 1.194 kg"),
+    ("zh-CN", "综合分析 2026-10", "该期间没有已完成的生产批次", "良品量 1,194 kg"),
+    ("en-US", "Comprehensive analysis for October 2026", "no completed production batches", "Good output 1,194 kg"),
+    ("it-IT", "Analisi complessiva per ottobre 2026", "Nessun lotto di produzione completato", "Quantità conforme 1.194 kg"),
 ])
 async def test_synthesis_locales_empty_and_restricted_chat(pg, locale, question, empty, value):
     client, _ = pg
@@ -242,10 +242,10 @@ async def test_synthesis_locales_empty_and_restricted_chat(pg, locale, question,
     assert result["source"] == "comprehensive_synthesis" and result["fact_check"]["violations"] == []
     assert all("900007" not in str(frame) for frame in frames)
     response = await client.post(PATH + "-stream", headers=auth, json={
-        "question": question, "start_date": "2026-09-01", "end_date": "2026-09-30",
+        "question": question, "start_date": "2026-06-01", "end_date": "2026-06-30",
     })
     answer = done(response)[0]["answer"]
-    assert empty in answer and all(day in answer for day in ("2026-09-01", "2026-09-30"))
+    assert empty in answer and all(day in answer for day in ("2026-06-01", "2026-06-30"))
     assert " 0 kg" not in answer and "POS" not in answer
     assert synthesis.can_view_insight_prices.await_count == 2
 
@@ -430,25 +430,101 @@ async def test_unsupported_dimensions_and_product_scope(pg):
         answer = (await client.post(PATH, headers=headers(), json={"question": "综合分析2026-10 " + product})).json()["answer"]
         assert "仅统计 Alpha" in answer and "实际产量 1,000 kg" in answer
         assert "Beta" not in answer and "已完成批次数 1" in answer
-    answer = (await client.post(PATH, headers=headers(), json={"question": "综合分析2026-10 SKU missing"})).json()["answer"]
+    answer = (await client.post(PATH, headers=headers(), json={"question": "综合分析2026-10 SKU:missing-42 与 Alpha"})).json()["answer"]
     assert "没有可确认的单列数据" in answer and "1,300" not in answer
     general = (await client.post(PATH, headers=headers(locale="en-US"),
                                  json={"question": "Comprehensive analysis of product ranking in October 2026"})).json()
     assert "Product ranking (top 5)" in general["answer"]
+    general = (await client.post(PATH, headers=headers(locale="en-US"),
+                                 json={"question": "Comprehensive analysis SKU: ranking in October 2026"})).json()
+    assert "1,300 kg" in general["answer"]
 
 
 async def test_distinct_native_empty_states_and_source_errors(pg, monkeypatch):
     client, _ = pg
-    for month, phrase in [("07", "尚未同步"), ("08", "没有已完成的生产批次，有在制批次"), ("09", "该期间没有生产记录")]:
+    for month, phrase in [("07", "尚未同步"), ("08", "没有已完成的生产批次，有在制批次"), ("09", "没有已完成的生产批次，有在制批次")]:
         result = (await client.post(PATH, headers=headers(), json={"question": f"综合分析2026-{month}"})).json()
         assert phrase in result["answer"] and " 0 kg" not in result["answer"]
     monkeypatch.setattr(sources, "load_completed_batch_rows", AsyncMock(side_effect=RuntimeError("read unavailable")))
     body = {"question": "综合分析2026-10", "query": "综合分析2026-10"}
     for path in (PATH + "-stream", CHAT):
         result = done(await client.post(path, headers=headers(), json=body))[0]
-        assert result["success"] is False and "该期间没有生产记录" not in result["answer"]
+        assert result["success"] is False
+        assert "该期间没有生产记录" not in result["answer"] and "该期间没有已完成的生产批次" not in result["answer"]
     body["factory_id"] = OTHER
     assert (await client.post(PATH + "-stream", headers=headers(), json=body)).status_code == 403
+
+
+async def _select_native_output(_question, catalog, *args, **kwargs):
+    return [item["id"] for item in catalog
+            if item["familyId"] == "production.output" and item["chartType"] == "line"], {"mode": "ai"}
+
+
+@pytest.mark.parametrize(("locale", "question", "amount"), [
+    ("zh-CN", "综合分析 2026年10月 产品排名", "1,300"),
+    ("zh-CN", "综合分析2026年10月 产品产量排名", "1,300"),
+    ("zh-CN", "综合分析 10月 产品结构", "1,300"),
+    ("zh-CN", "综合分析2026年10月 SKU 排名", "1,300"),
+    ("zh-CN", "综合分析 2026年10月 SKU 产量", "1,300"),
+    ("zh-CN", "综合分析2026年10月 各 产品", "1,300"),
+    ("en-US", "Comprehensive analysis by product for October 2026", "1,300"),
+    ("en-US", "Comprehensive analysis of product performance in October 2026", "1,300"),
+    ("it-IT", "Analisi complessiva per prodotto a ottobre 2026", "1.300"),
+    ("it-IT", "Analisi completa per prodotto del mese scorso", "1.300"),
+])
+async def test_generic_product_questions_keep_ask_quantity(pg, monkeypatch, locale, question, amount):
+    client, _ = pg
+    monkeypatch.setattr(conversation, "plan", _select_native_output)
+    ask = await client.post(ASK, headers=headers(locale=locale), json={"question": "2026年10月产量是多少"})
+    assert ask.status_code == 200, ask.text
+    facts = ask.json()["data"]["facts"]
+    assert any(fact["value"] == "1,300" and fact["unit"] == "kg" for fact in facts)
+    result = await client.post(PATH, headers=headers(locale=locale), json={"question": question})
+    assert result.status_code == 200, result.text
+    assert f"{amount} kg" in result.json()["answer"]
+    assert result.json()["fact_check"]["violations"] == []
+
+
+@pytest.mark.parametrize(("name", "message", "ask_status"), [
+    ("虾滑", "该产品本期没有记录", "unavailable"),
+    ("牛肉丸", "产品名称对应多个授权产品，请选择明确的产品", "clarification"),
+])
+async def test_product_scope_uses_historical_catalog_without_widening(pg, monkeypatch, name, message, ask_status):
+    client, admin = pg
+    monkeypatch.setattr(conversation, "plan", _select_native_output)
+    await admin.execute("""
+        INSERT INTO fact_production_batch
+        (factory_id, source_pk, product_type_id, product_name, unit, actual_qty, good_qty, defect_qty, stat_date, status)
+        VALUES ($1, 'old-balls', 'balls', '牛肉丸', 'kg', 101, 100, 1, '2026-07-05', 'COMPLETED'),
+               ($1, 'old-shrimp', 'shrimp', '虾滑', 'kg', 102, 101, 1, '2026-07-05', 'COMPLETED'),
+               ($1, 'current-beef', 'beef', '牛肉', 'kg', 200, 190, 10, '2026-10-15', 'COMPLETED')
+    """, FACTORY)
+    question = f"2026年10月{name}产量是多少"
+    asked = await client.post(ASK, headers=headers(), json={"question": question})
+    assert asked.status_code == 200, asked.text
+    assert asked.json()["data"]["status"] == ask_status, asked.text
+    result = await client.post(PATH, headers=headers(), json={"question": "综合分析" + question})
+    assert result.status_code == 200, result.text
+    answer = result.json()["answer"]
+    assert message in answer
+    assert not any(qty in answer for qty in ("200 kg", "1,500 kg", "102 kg", "实际产量", "已完成批次数"))
+
+
+@pytest.mark.parametrize(("status", "started", "ended"), [
+    ("PAUSED", "2026-06-03", "2026-06-04"),
+    ("IN_PROGRESS", "2026-05-25", None),
+])
+async def test_open_or_paused_batches_overlap_the_requested_period(pg, status, started, ended):
+    client, admin = pg
+    await admin.execute("""
+        INSERT INTO production_batches VALUES
+            ($1, $2, $3::text::timestamp, $4::text::timestamp, NULL, false)
+    """, FACTORY, status, started, ended)
+    result = await client.post(PATH, headers=headers(), json={"question": "综合分析2026年6月"})
+    assert result.status_code == 200, result.text
+    answer = result.json()["answer"]
+    assert "该期间没有已完成的生产批次，有在制批次" in answer
+    assert "0 kg" not in answer and "没有生产记录" not in answer
 
 
 @pytest.mark.parametrize("locale", ["zh-CN", "en-US", "it-IT"])

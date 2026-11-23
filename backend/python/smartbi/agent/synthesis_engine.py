@@ -1820,8 +1820,9 @@ class ComprehensiveSynthesisEngine:
 
         key = result_key(cache_scope, "factory-production-synthesis", {
             "window": window, "source": snapshot.source, "version": snapshot.version,
+            "products": snapshot.products,
             "collected_at": snapshot.collected_at, "stale": snapshot.stale, "can_view_prices": self._can_view_prices,
-        }, prompt_version="factory-production-v2", model_version="deterministic", question=question)
+        }, prompt_version="factory-production-v3", model_version="deterministic", question=question)
         async with analysis_result(key) as cached:
             if cached.entry.hit:
                 return response(**cached.entry.value, source=RESULT_SOURCE_CACHE,
