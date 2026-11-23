@@ -176,12 +176,24 @@ _SPELLED_NUMBERS = re.compile(
     r"|settant\w*|ottant\w*|novant\w*|cento\w*|mille\w*|\w+mila|milion[ei]|miliard[oi])\b",
     re.IGNORECASE,
 )
+_MONETARY_TERMS = re.compile(
+    r"[¥￥€$£]|人民币|美元|欧元|营业额|营收|销售额|客单价|利润|"
+    r"\b(?:CNY|RMB|EUR|USD|GBP|yuan|renminbi|euros?|dollars?|dollari|pounds?|sterline"
+    r"|revenues?|turnover|prices?|profits?|fatturat[oi]|ricav[oi]|prezz[oi]|profitt[oi])\b",
+    re.IGNORECASE,
+)
 
 
 def is_unverified_numeric_text(text: str) -> bool:
     # Free-form numbers have no provenance. This also catches full-width,
     # Chinese and other Unicode numerals, including amounts with no currency unit.
     return any(character.isnumeric() or character in "两兩" for character in text) or bool(_SPELLED_NUMBERS.search(text))
+
+
+def _has_unverified_operating_answer(text: str) -> bool:
+    # Restricted model prose may discuss operations only, including in languages
+    # whose compound number words cannot be enumerated reliably.
+    return is_unverified_numeric_text(text) or bool(_MONETARY_TERMS.search(text))
 
 
 def _operations_rule_insight(data: Dict[str, Any], locale: str) -> str:
@@ -397,7 +409,7 @@ class AgentOrchestrator:
 
         # 5. Post-call bookkeeping
         post_budget = await self._budget.consume(factory_id, tokens)
-        if not self._price_visible and is_unverified_numeric_text(answer):
+        if not self._price_visible and _has_unverified_operating_answer(answer):
             return InsightResponse(
                 answer=_operations_rule_insight(data, self.locale),
                 source=RESULT_SOURCE_DEGRADED,
@@ -687,7 +699,7 @@ class AgentOrchestrator:
         # hits show real 门店/菜品 names, not 门店A).
         answer = restore_text("".join(full_text_parts), _scope.placeholder_map).strip()
         # Amounts can span provider chunks. Validate before emitting any restricted text.
-        if not self._price_visible and is_unverified_numeric_text(answer):
+        if not self._price_visible and _has_unverified_operating_answer(answer):
             await self._budget.consume(factory_id, total_tokens)
             yield {"type": "delta", "text": _operations_rule_insight(data, self.locale)}
             yield {"type": "done", "tokens": total_tokens, "degraded": True,
