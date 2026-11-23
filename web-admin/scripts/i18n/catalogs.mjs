@@ -161,8 +161,12 @@ export function termsFor(source, glossary, locale) {
   for (const term of Object.keys(glossary).sort((a, b) => b.length - a.length)) {
     if (!rest.includes(term)) continue;
     const entry = glossary[term];
+    const variants = (entry.variants?.[locale] ?? []).flatMap(variant => {
+      if (typeof variant === 'string') return [variant];
+      return source.includes(variant.source) ? [variant.translation] : [];
+    });
     result.push({ term, translation: entry[locale] ?? entry[locale.split('-')[0]] ?? null,
-      variants: entry.variants?.[locale] ?? [], disallowed: entry.disallowed?.[locale] ?? [] });
+      variants, disallowed: entry.disallowed?.[locale] ?? [] });
     rest = rest.replaceAll(term, '');
   }
   return result;
