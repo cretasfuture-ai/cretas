@@ -205,28 +205,40 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
     @Transactional
     void previewFollowsSameFactoryTransferChildrenWithoutAttributingWholeMultiSourceTransfer() throws Exception {
         var batch = production("PB-TRANSFER");
+        var first = production("PB-MULTI-FIRST");
+        first.setQuantity(new BigDecimal("4"));
         var multi = production("PB-MULTI");
+        multi.setQuantity(new BigDecimal("6"));
         var full = production("PB-FULL");
+        var inTransit = production("PB-IN-TRANSIT");
+        var crossFactory = production("PB-CROSS-FACTORY");
         var source = stock("fg-source", batch.getBatchNumber(), FACTORY, "WH-SRC", "2", "2");
         var child = stock("fg-child", "TRF-FG-CHILD", FACTORY, "WH-MID", "3", "3");
         var last = stock("fg-last", "TRF-FG-LAST", FACTORY, "WH-END", "5", "1");
-        stock("fg-multi", multi.getBatchNumber(), FACTORY, "WH-SRC", "0", "0");
+        var firstLot = stock("fg-first", first.getBatchNumber(), FACTORY, "WH-MULTI", "0", "0");
+        stock("fg-multi", multi.getBatchNumber(), FACTORY, "WH-MULTI", "0", "0");
+        var mixed = stock("fg-mixed", "TRF-FG-MIXED", FACTORY, "WH-MIXED", "10", "0");
         var fullSource = stock("fg-full", full.getBatchNumber(), FACTORY, "WH-FULL", "0", "0");
         var fullChild = stock("fg-full-child", "TRF-FG-FULL", FACTORY, "WH-DEST", "10", "0");
-        var foreign = stock("fg-foreign", "TRF-FG-FOREIGN", OTHER, "WH-END", "9", "0");
+        var transitSource = stock("fg-transit", inTransit.getBatchNumber(), FACTORY, "WH-TRANSIT", "8", "0");
+        var crossSource = stock("fg-cross-source", crossFactory.getBatchNumber(), FACTORY, "WH-CROSS", "10", "6");
+        var foreign = stock("fg-foreign", "TRF-FG-FOREIGN", OTHER, "WH-FOREIGN", "6", "0");
         transfer("MOVE-8", "WH-SRC", source, child, FACTORY, "8", TransferStatus.CONFIRMED);
         transfer("MOVE-5", "WH-MID", child, last, FACTORY, "5", TransferStatus.CONFIRMED);
+        // The two source lots contributed 4 and 6. Storage retains only the first reference.
+        transfer("MOVE-MIXED", "WH-MULTI", firstLot, mixed, FACTORY, "10", TransferStatus.CONFIRMED);
         transfer("MOVE-ALL", "WH-FULL", fullSource, fullChild, FACTORY, "10", TransferStatus.CONFIRMED);
-        transfer("X-FACTORY", "WH-SRC", source, foreign, OTHER, "8", TransferStatus.CONFIRMED);
-        transfer("SHIPPED", "WH-SRC", source, null, FACTORY, "1", TransferStatus.SHIPPED);
-        transfer("RECEIVED", "WH-SRC", source, null, FACTORY, "1", TransferStatus.RECEIVED);
-        transfer("CANCELLED", "WH-SRC", source, null, FACTORY, "1", TransferStatus.CANCELLED);
-        transfer("REJECTED", "WH-SRC", source, null, FACTORY, "1", TransferStatus.REJECTED);
+        transfer("X-FACTORY", "WH-CROSS", crossSource, foreign, OTHER, "6", TransferStatus.CONFIRMED);
+        transfer("SHIPPED", "WH-TRANSIT", transitSource, null, FACTORY, "1", TransferStatus.SHIPPED);
+        transfer("RECEIVED", "WH-TRANSIT", transitSource, null, FACTORY, "1", TransferStatus.RECEIVED);
+        transfer("CANCELLED", "WH-TRANSIT", transitSource, null, FACTORY, "1", TransferStatus.CANCELLED);
+        transfer("REJECTED", "WH-TRANSIT", transitSource, null, FACTORY, "1", TransferStatus.REJECTED);
         delivery("ROOT-SALE", FACTORY, source.getId(), "kg", "2", SalesDeliveryStatus.SHIPPED);
         var split = delivery("CHILD-SALE", FACTORY, child.getId(), "千克", "30", SalesDeliveryStatus.SHIPPED);
         allocation(split, child.getId(), "3", "kg");
         delivery("LAST-SALE", FACTORY, last.getId(), "千克", "1", SalesDeliveryStatus.RETURNED);
-        delivery("FOREIGN-SALE", OTHER, child.getId(), "kg", "88", SalesDeliveryStatus.SHIPPED);
+        var foreignSale = delivery("FOREIGN-SALE", OTHER, child.getId(), "kg", "88", SalesDeliveryStatus.SHIPPED);
+        allocation(foreignSale, fullChild.getId(), "88", "kg").setFactoryId(OTHER);
         em.flush();
         em.clear();
 
@@ -236,11 +248,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.trace.status").value("PARTIAL"))
                 .andExpect(jsonPath("$.data.trace.remainingInventory").doesNotExist())
-                .andExpect(jsonPath("$.data.traceWarning").value("发现 4 单已记录的同厂成品调拨、0 单可能关联的调拨，召回追溯范围不全"))
-                .andExpect(jsonPath("$.data.trace.transfer.shippedWithoutChild").value(1))
-                .andExpect(jsonPath("$.data.trace.transfer.receivedWithoutChild").value(1))
-                .andExpect(jsonPath("$.data.trace.transfer.cancelledDocuments").value(1))
-                .andExpect(jsonPath("$.data.trace.transfer.rejectedDocuments").value(1))
+                .andExpect(jsonPath("$.data.traceWarning").value("发现 2 单已记录的同厂成品调拨、0 单可能关联的调拨，召回追溯范围不全"))
                 .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(3))
                 .andExpect(jsonPath("$.data.trace.finishedBatches[0].remainingInventory").value(0))
                 .andExpect(jsonPath("$.data.trace.finishedBatches[0].shipments[0].quantity").value(2))
@@ -259,7 +267,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.trace.status").value("PARTIAL"))
                 .andExpect(jsonPath("$.data.trace.transfer.linkedDocuments").value(0))
-                .andExpect(jsonPath("$.data.trace.transfer.possibleDocuments").value(3))
+                .andExpect(jsonPath("$.data.trace.transfer.possibleDocuments").value(1))
                 .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(1))
                 .andExpect(jsonPath("$.data.trace.finishedBatches[0].id").value("fg-multi"))
                 .andExpect(jsonPath("$.data.trace.finishedBatches[0].shipmentCoverage").value("INCOMPLETE"));
@@ -273,6 +281,25 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                 .andExpect(jsonPath("$.data.trace.finishedBatches[0].remainingInventory").value(0))
                 .andExpect(jsonPath("$.data.trace.finishedBatches[1].remainingInventory").value(10))
                 .andExpect(jsonPath("$.data.trace.finishedBatches[1].shipmentCoverage").value("COMPLETE"));
+
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
+                        .param("batchId", inTransit.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.status").value("PARTIAL"))
+                .andExpect(jsonPath("$.data.trace.transfer.linkedDocuments").value(2))
+                .andExpect(jsonPath("$.data.trace.transfer.shippedWithoutChild").value(1))
+                .andExpect(jsonPath("$.data.trace.transfer.receivedWithoutChild").value(1))
+                .andExpect(jsonPath("$.data.trace.transfer.cancelledDocuments").value(1))
+                .andExpect(jsonPath("$.data.trace.transfer.rejectedDocuments").value(1))
+                .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(1));
+
+        mvc.perform(get("/api/mobile/{factoryId}/quality-recalls/preview", FACTORY)
+                        .param("batchId", crossFactory.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.status").value("MATCHED"))
+                .andExpect(jsonPath("$.data.trace.transfer").doesNotExist())
+                .andExpect(jsonPath("$.data.trace.finishedBatches.length()").value(1))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[0].id").value("fg-cross-source"));
     }
 
     private FinishedGoodsBatch stock(String id, String number, String factory, String warehouse,
@@ -371,7 +398,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         return line;
     }
 
-    private void allocation(SalesDeliveryItem line, String fgId, String quantity, String unit) {
+    private SalesDeliveryItemBatchAllocation allocation(SalesDeliveryItem line, String fgId, String quantity, String unit) {
         SalesDeliveryItemBatchAllocation allocation = new SalesDeliveryItemBatchAllocation();
         allocation.setFactoryId(FACTORY);
         allocation.setDeliveryItemId(line.getId().toString());
@@ -380,6 +407,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         allocation.setAllocatedQty(new BigDecimal(quantity));
         allocation.setUnit(unit);
         em.persist(allocation);
+        return allocation;
     }
 
     private static String url() {
