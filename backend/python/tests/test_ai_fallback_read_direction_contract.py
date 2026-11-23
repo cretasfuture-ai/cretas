@@ -123,21 +123,27 @@ async def recognize(monkeypatch, egress_as_factory_request):
 READ_QUERIES = [
     "查看报工审批队列", "查询昨天入库采购单", "查尚未审批的订单", "看看完成入库的单子",
     "看一下入库单审批进度", "看下审批退回的采购单", "统计待审批单据", "汇总入库审批时长",
-    "对比两次审批用时", "分析审批流程完成率", "采购单审批状态", "昨日入库明细",
-    "采购入库记录", "本周审批清单", "最近完成的审批列表", "采购报工有多少条",
-    "今天有哪些订单已完成审批", "谁批准了这张入库申请", "入库审批通过了没", "报工审批完成了没有",
+    "对比两次审批用时", "分析审批流程完成率", "采购报工有多少条",
+    "今天有哪些订单已完成审批？", "谁批准了这张入库申请", "入库审批通过了没", "报工审批完成了没有",
     "查看已取消的领料申请", "查询三月份撤销的报工单", "查一下收货单的审批进度",
     "看看上一班作废的入库单", "看下未经确认的检验单", "看一下已经冻结的库存批号",
     "统计放行后抽查的通过率", "汇总本季度的出库审批数量", "对比冻结前后的可用库存",
-    "分析仓库的退料频次", "上周的安全巡检记录", "前天的出库行明细",
-    "冷库入库质检状态", "复核通过的报损清单", "上月已补录的消毒记录",
+    "分析仓库的退料频次",
     "哪些料号已出库", "有几份申请需要审批", "谁确认了冷库温度",
     "盐水批次冻结了没", "巡检记录登记过吗",
+    "看设备点检明细", "看柜台有几笔",
+]
+
+AMBIGUOUS_FRAGMENTS = [
+    "采购单审批状态", "昨日入库明细", "采购入库记录", "本周审批清单", "最近完成的审批列表",
+    "上周的安全巡检记录", "前天的出库行明细", "冷库入库质检状态", "复核通过的报损清单",
+    "上月已补录的消毒记录", "今天有哪些订单已完成审批",
 ]
 
 
 # CI uses -k "not e2e": pytest escapes 帮 as \u5e2e in default parameter IDs.
-@pytest.mark.parametrize("query", READ_QUERIES, ids=[f"read-{i + 1}" for i in range(len(READ_QUERIES))])
+@pytest.mark.parametrize("query", READ_QUERIES + [f"查询{query}" for query in AMBIGUOUS_FRAGMENTS],
+                         ids=[f"read-{i + 1}" for i in range(len(READ_QUERIES) + len(AMBIGUOUS_FRAGMENTS))])
 async def test_read_wording_holds_write_and_offers_related_read(recognize, query):
     post, _ = recognize
     data = await post(query)
@@ -150,6 +156,34 @@ async def test_read_wording_holds_write_and_offers_related_read(recognize, query
     assert data["timingMs"]["decisionClarify"] == 1
     assert "decisionNone" not in data["timingMs"]
     assert "fallbackWriteHeld" not in data["timingMs"]
+
+
+@pytest.mark.parametrize("query", [
+    *(pytest.param(query, id=f"ambiguous-{i + 1}") for i, query in enumerate(AMBIGUOUS_FRAGMENTS)),
+    pytest.param("谁这班有空就喊来搭手", id="interrogative-then-action"),
+    pytest.param("看一眼表格然后誊到白板", id="serial-lookup"),
+    pytest.param("请先看看箱码再抄三份", id="first-then"),
+    pytest.param("看看编号对应哪张卡，拿到玻璃房", id="multiple-clauses"),
+    pytest.param("查一下那份旧表格剪掉", id="result-complement"),
+    pytest.param("查一下牌号写进交接本", id="location-complement"),
+    pytest.param("看下轮到谁了把签到表递过去", id="disposal-clause"),
+    pytest.param("看看登记簿上的编号划了吧", id="imperative-ending"),
+    pytest.param("几张异常单核一下", id="quantifier-imperative"),
+    pytest.param("这份可以入档了吗？", id="modal-question"),
+    pytest.param("能誊过上周的温度表吗？", id="leading-modal"),
+    pytest.param("审批哪些已签字的申请？", id="question-shaped-command"),
+    pytest.param("看温控审批", id="ambiguous-bare-lookup"),
+])
+async def test_unclear_direction_preserves_original_ranking(recognize, query):
+    post, _ = recognize
+    original = await post(query, confirmationModes=None)
+    data = await post(query)
+    assert data["bestMatch"] == original["bestMatch"]
+    assert data["bestMatch"]["intentCode"] == WRITE
+    assert data["topCandidates"] == original["topCandidates"]
+    assert data["requiresConfirmation"] is original["requiresConfirmation"] is True
+    assert data["timingMs"]["fallbackWriteHeld"] == 1
+    assert "fallbackReadDirection" not in data["timingMs"]
 
 
 WRITE_REQUESTS = [
