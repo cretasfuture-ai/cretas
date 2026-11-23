@@ -22,6 +22,7 @@ import com.cretas.aims.service.inventory.FgQuantityUnitConverter;
 import com.cretas.aims.service.processsecret.ProcessSecretAggregateExclusions;
 import com.cretas.aims.service.quality.release.MaterialQcRejectionGuard;
 import com.cretas.aims.service.unit.UnitContractService;
+import com.cretas.aims.service.unit.UnitDisplayNames;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
@@ -129,7 +130,8 @@ public class QcSampleConsumptionService {
         repository.findInStatus(factoryId, request.sampleType(), request.sourceRecordId(), request.stockType(),
                 request.stockId(), List.of(Status.REGISTERED, Status.DEDUCTED)).ifPresent(active -> {
                     throw new BusinessException(409, "这条检验记录已登记过从批次 " + active.getStockBatchNumber()
-                            + " 取样 " + active.getQuantity().stripTrailingZeros().toPlainString() + active.getUnit())
+                            + " 取样 " + active.getQuantity().stripTrailingZeros().toPlainString()
+                            + UnitDisplayNames.display(active.getUnit()))
                             .withCode(CODE_DUPLICATE)
                             .withHint("请查看已有登记 #" + active.getId() + "；数量填错时先取消或冲销再重新登记")
                             .withHintTarget("stockId");
@@ -285,15 +287,17 @@ public class QcSampleConsumptionService {
         String unit = request.unit().trim();
         BigDecimal converted = sameUnit(factoryId, unit, locked.unit()) ? request.quantity()
                 : FgQuantityUnitConverter.convert(request.quantity(), unit, locked.unit(), null);
+        String batchUnitName = UnitDisplayNames.display(locked.unit());
         if (converted == null) {
-            throw new BusinessException(409, "实取单位「" + unit + "」和批次单位「" + locked.unit() + "」不能可靠换算")
+            throw new BusinessException(409, "实取单位「" + UnitDisplayNames.display(unit) + "」和批次单位「"
+                    + batchUnitName + "」不能可靠换算")
                     .withCode(CODE_UNIT)
-                    .withHint("请按批次单位「" + locked.unit() + "」填实取数量；系统不猜件、盒、公斤之间的换算")
+                    .withHint("请按批次单位「" + batchUnitName + "」填实取数量；系统不猜件、盒、公斤之间的换算")
                     .withHintTarget("unit");
         }
         if (converted.stripTrailingZeros().scale() > locked.scale()) {
             throw new BusinessException(409, "实取数量换成批次单位后是 " + converted.stripTrailingZeros().toPlainString()
-                    + locked.unit() + "，超出该库存账的精度（" + locked.scale() + " 位小数）")
+                    + batchUnitName + "，超出该库存账的精度（" + locked.scale() + " 位小数）")
                     .withCode(CODE_UNIT)
                     .withHint("请把实取数量填到该账能记的精度，不做四舍五入")
                     .withHintTarget("quantity");

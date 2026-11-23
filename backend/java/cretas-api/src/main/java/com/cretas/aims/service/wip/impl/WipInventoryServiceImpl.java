@@ -586,12 +586,13 @@ public class WipInventoryServiceImpl implements WipInventoryService {
                     .withHint("请先核对退回记录；需要修正时重新走已授权的报工流程")
                     .withHintTarget("WIP 退回记录");
         }
-        if (outstandingSample(wip).signum() > 0) {
-            throw new BusinessException(409, "该半成品已有抽样消耗，无法安全归属报工数量更正")
-                    .withCode("WIP_CORRECTION_SAMPLED")
-                    .withHint(SAMPLE_REMEDY);
-        }
         if (nz(wip.getAdjustmentQuantity()).signum() != 0) {
+            // 抽样也记在 adjustment 上: 要拒绝时才读流水, 把原因说成抽样而不是盘点
+            if (outstandingSample(wip).signum() > 0) {
+                throw new BusinessException(409, "该半成品已有抽样消耗，无法安全归属报工数量更正")
+                        .withCode("WIP_CORRECTION_SAMPLED")
+                        .withHint(SAMPLE_REMEDY);
+            }
             throw new BusinessException(409, "WIP 存在盘点调整，无法安全归属报工数量更正")
                     .withCode("WIP_CORRECTION_ADJUSTMENT_PRESENT")
                     .withHint("请先完成盘点调整归属核对，再提交报工数量更正")

@@ -601,7 +601,7 @@ public class DisposalRecordService implements IDisposalRecordService {
      */
     private DisposalReturnedException returnToApplicant(DisposalRecord record, BigDecimal requested,
                                                         BigDecimal remaining, BigDecimal sampled, String unit) {
-        String u = unit == null ? "" : unit;
+        String u = unit == null ? "" : com.cretas.aims.service.unit.UnitDisplayNames.display(unit);
         String left = remaining.max(BigDecimal.ZERO).stripTrailingZeros().toPlainString() + u;
         String message = "申请报损 " + requested.stripTrailingZeros().toPlainString() + u + " 超过剩余实物 " + left
                 + "（已抽样消耗 " + sampled.stripTrailingZeros().toPlainString() + u + "），已退回申请人改量重提";
@@ -868,7 +868,8 @@ public class DisposalRecordService implements IDisposalRecordService {
                 .orElseThrow(() -> new BusinessException(404, "报损批次不存在"));
         if (record.getDisposalQuantity().compareTo(batch.getCurrentQuantity()) > 0) {
             throw new BusinessException(409, "报损数量超过批次剩余 "
-                    + batch.getCurrentQuantity().stripTrailingZeros().toPlainString() + batch.getQuantityUnit())
+                    + batch.getCurrentQuantity().stripTrailingZeros().toPlainString()
+                    + com.cretas.aims.service.unit.UnitDisplayNames.display(batch.getQuantityUnit()))
                     .withHint("请改到剩余数量以内再提交")
                     .withHintTarget("disposalQuantity");
         }

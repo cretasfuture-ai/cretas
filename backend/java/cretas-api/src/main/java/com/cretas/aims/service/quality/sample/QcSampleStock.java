@@ -401,13 +401,17 @@ class QcSampleStock {
 
     private static void assertEnough(Locked locked, BigDecimal available, BigDecimal quantity) {
         if (quantity.compareTo(available) > 0) {
-            String unit = locked.unit() == null ? "" : locked.unit();
-            throw new BusinessException(409, "批次 " + locked.batchNumber() + " 现在最多可取 " + plain(available) + unit
-                    + "，本次要取 " + plain(quantity) + unit)
+            String free = plain(available) + displayed(locked);
+            throw new BusinessException(409, "批次 " + locked.batchNumber() + " 现在最多可取 " + free
+                    + "，本次要取 " + plain(quantity) + displayed(locked))
                     .withCode(CODE_INSUFFICIENT)
-                    .withHint("请核对实取数量，或改选实际取样的批次（最多 " + plain(available) + unit + "）")
+                    .withHint("请核对实取数量，或改选实际取样的批次（最多 " + free + "）")
                     .withHintTarget("quantity");
         }
+    }
+
+    private static String displayed(Locked locked) {
+        return locked.unit() == null ? "" : com.cretas.aims.service.unit.UnitDisplayNames.display(locked.unit());
     }
 
     private static BusinessException returnBlocked(Locked locked, String why) {
