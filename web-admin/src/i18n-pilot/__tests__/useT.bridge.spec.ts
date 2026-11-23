@@ -84,7 +84,10 @@ describe('useT 读取正式 vue-i18n 实例', () => {
     expect(t('no.such.key')).toBe('no.such.key');
     expect(zh(BATCH_TITLE_KEY)).toBe('生产批次列表');
     // 含 "|" 的中文文案不能被当成复数语法截断
-    expect(t('sales.payment_requests_list.text_77827f2b8b31')).toBe('| 销售订单：');
+    const salesOrderPrefix = 'sales.payment_requests_list.text_77827f2b8b31';
+    await loadLocaleModule('sales');
+    expect(zh(salesOrderPrefix)).toBe('| 销售订单：');
+    expect(t(salesOrderPrefix)).toBe('| Ordine di vendita:');
   });
 
   it('computed 里的译文随语言切换重算，目录懒加载完成后也重算', async () => {

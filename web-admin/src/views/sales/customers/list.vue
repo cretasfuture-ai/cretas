@@ -5,7 +5,7 @@ import { CompatDatePicker, CompatDialog, CompatForm, CompatFormItem, CompatOptio
 import { useCompatMessages } from '@/components/compat/messages';
 const { ElMessage, ElMessageBox } = useCompatMessages();
 import { useT } from '@/i18n-pilot/useT';
-const { t } = useT();
+const { t, zh } = useT();
 
 import { ref, computed, nextTick, onMounted, reactive } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -58,14 +58,14 @@ import {
 
 // 客户扩展字段 — 添加新字段只需在此数组加一行
 const customerExtendedFields = computed<FieldConfig[]>(() => [
-  { key: 'taxNumber', label: t('sales.customers_list.label_d83963e77003'), type: 'text', group: t('sales.customers_list.text_2b9c04a3e38b'), order: 1 },
-  { key: 'billingAddress', label: t('sales.customers_list.label_75bd433efe79'), type: 'text', group: t('sales.customers_list.text_2b9c04a3e38b'), order: 2 },
-  { key: 'bankName', label: t('sales.customers_list.label_c74687bbb415'), type: 'text', group: t('sales.customers_list.text_2b9c04a3e38b'), order: 3 },
-  { key: 'bankAccount', label: t('sales.customers_list.label_0cc3f24453f3'), type: 'text', group: t('sales.customers_list.text_2b9c04a3e38b'), order: 4 },
-  { key: 'creditLimit', label: t('sales.customers_list.label_fbf10f214232'), type: 'decimal', group: t('sales.customers_list.text_1cb90b6ed074'), precision: 2, suffix: '元', order: 5 },
-  { key: 'paymentTerms', label: t('sales.customers_list.label_7f5aeeddec63'), type: 'text', group: t('sales.customers_list.text_1cb90b6ed074'), order: 6, placeholder: t('sales.customers_list.placeholder_f09b5c3d167e') },
+  { key: 'taxNumber', label: t('sales.customers_list.label_d83963e77003'), type: 'text', group: zh('sales.customers_list.text_2b9c04a3e38b'), order: 1 },
+  { key: 'billingAddress', label: t('sales.customers_list.label_75bd433efe79'), type: 'text', group: zh('sales.customers_list.text_2b9c04a3e38b'), order: 2 },
+  { key: 'bankName', label: t('sales.customers_list.label_c74687bbb415'), type: 'text', group: zh('sales.customers_list.text_2b9c04a3e38b'), order: 3 },
+  { key: 'bankAccount', label: t('sales.customers_list.label_0cc3f24453f3'), type: 'text', group: zh('sales.customers_list.text_2b9c04a3e38b'), order: 4 },
+  { key: 'creditLimit', label: t('sales.customers_list.label_fbf10f214232'), type: 'decimal', group: zh('sales.customers_list.text_1cb90b6ed074'), precision: 2, suffix: '元', order: 5 },
+  { key: 'paymentTerms', label: t('sales.customers_list.label_7f5aeeddec63'), type: 'text', group: zh('sales.customers_list.text_1cb90b6ed074'), order: 6, placeholder: t('sales.customers_list.placeholder_f09b5c3d167e') },
   // P1 #23 S-CREDIT-1: 信用账期天数 + 信用状态
-  { key: 'creditPeriodDays', label: t('sales.customers_list.label_a1c8e9f8f90b'), type: 'decimal', group: t('sales.customers_list.text_1cb90b6ed074'), precision: 0, suffix: '天', order: 7, placeholder: t('sales.customers_list.placeholder_1f86e08ac77b') },
+  { key: 'creditPeriodDays', label: t('sales.customers_list.label_a1c8e9f8f90b'), type: 'decimal', group: zh('sales.customers_list.text_1cb90b6ed074'), precision: 0, suffix: '天', order: 7, placeholder: t('sales.customers_list.placeholder_1f86e08ac77b') },
 ]);
 
 const authStore = useAuthStore();
