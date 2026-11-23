@@ -4,24 +4,28 @@ Real FastAPI route + real recommendation/engine/planner-rule code.  Only the
 data source (``sources.load`` rows) and the LLM chain are replaced.
 """
 import json
+from contextlib import asynccontextmanager
 from datetime import date
 
 import pandas as pd
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from common.smartbi_analysis_cache import fingerprint
+from common.smartbi_analysis_cache import AnalysisScope, fingerprint
+from smartbi import config
 from smartbi.api import financial_dashboard as api
 from smartbi.services import external_production as snapshots
-from smartbi.services.factory_charts import conversation, conversation_store, native_period, ranking, sources
+from smartbi.services.factory_charts import conversation, conversation_store, detail_store, native_period, ranking, sources
 from smartbi.services.factory_charts import finance_sources, operational_sources, captured_sources, trusted_business_sources
 from smartbi.services.factory_charts.engine import Dataset
 from .test_detail_api import app_for, clean_details  # noqa: F401  (autouse deterministic detail store)
+from tests.analysis_cache_fixtures import analysis_cache  # noqa: F401
 
 TODAY = date(2026, 11, 23)  # Monday; last week = 2026-11-16 .. 2026-11-22
 ROWS = [  # (day, quantity): before / inside last week / this week
     ("2026-11-10", 100), ("2026-11-16", 10), ("2026-11-18", 20), ("2026-11-22", 30), ("2026-11-23", 1000),
 ]
+STOCK_LOADERS = {module: module.load for module in (sources, operational_sources, trusted_business_sources)}
 
 
 @pytest.fixture(autouse=True)
@@ -41,9 +45,26 @@ def harness(monkeypatch):
         # No 日期 column (wip-flow shape) and a current snapshot dated today: neither is a daily record.
         datasets.append(Dataset(pd.DataFrame([{"产品": "演示产品A", "产量": 777, "单位": "袋"},
                                               {"产品": "演示产品B", "产量": 555, "单位": "袋"}]), "wip-flow · 已记录守恒流转"))
-        datasets.append(Dataset(pd.DataFrame([{"日期": "2026-11-23", "原料": "盐", "库存": 9000, "单位": "kg"},
-                                              {"日期": "2026-11-23", "原料": "糖", "库存": 8000, "单位": "kg"}]),
-                                "inventory · 物料批次可用库存快照"))
+        if request.period_type == "all" or request.include_current_stock:
+            datasets.append(Dataset(pd.DataFrame([{"日期": "2026-11-23", "原料": "盐", "库存数量": 9000, "单位": "kg"},
+                                                  {"日期": "2026-11-23", "原料": "糖", "库存数量": 8000, "单位": "kg"}]),
+                                    "inventory · 物料批次可用库存快照"))
+            finished, _ = trusted_business_sources.qualify_finished_goods_rows([
+                {"日期": "2026-11-23", "工厂ID": _factory, "成品批次ID": unit, "产品ID": "A", "产品": "演示产品A",
+                 "单位": unit, "已生产数量": qty + 3, "已发货数量": 2, "已预留数量": 1,
+                 "可用数量": qty, "状态": "AVAILABLE"}
+                for unit, qty in [("袋", 123), ("盒", 456)]
+            ], _factory)
+            datasets.extend([
+                Dataset(pd.DataFrame(finished), "finished-goods-inventory · 独立成品库存当前快照"),
+                Dataset(pd.DataFrame([
+                    {"产品ID": "A", "单位": "kg", "可用量": 52, "状态": "AVAILABLE"},
+                    {"产品ID": "A", "单位": "kg", "可用量": 321, "状态": "RETURNED"},
+                    {"产品ID": "A", "单位": "kg", "可用量": 0, "状态": "DEPLETED"},
+                ]), "wip-inventory · 半成品当前快照"),
+            ])
+        datasets.append(Dataset(pd.DataFrame([{"日期": "2026-11-23", "原料": "盐", "库存数量": 99888, "单位": "kg"}]),
+                                "historical-inventory · 已关账期间库存快照"))
         return datasets, [], []
 
     async def empty(*_a, **_k):
@@ -60,7 +81,10 @@ def harness(monkeypatch):
     async def provider(_slot, payload, **kwargs):
         state["model_calls"] += 1
         body = json.loads(payload["messages"][1]["content"])
-        content = json.dumps({"selected_ids": [body["catalog"][0]["id"]]})
+        candidates = body["catalog"]
+        candidate = next((item for item in candidates if item["familyId"] == "production.products"),
+                         candidates[0])
+        content = json.dumps({"selected_ids": [candidate["id"]]})
         return {"choices": [{"message": {"content": content}}]}
 
     monkeypatch.setattr("common.llm_router.call_chain", provider)
@@ -80,9 +104,10 @@ def harness(monkeypatch):
     conversation_store.set_store_for_tests(old)
 
 
-async def ask(question, **extra):
-    async with AsyncClient(transport=ASGITransport(app=app_for()), base_url="http://test") as client:
-        response = await client.post("/factory-analysis", json={"question": question, **extra})
+async def ask(question, *, locale="zh-CN", role="factory_super_admin", **extra):
+    async with AsyncClient(transport=ASGITransport(app=app_for(role=role)), base_url="http://test") as client:
+        response = await client.post("/factory-analysis", json={"question": question, **extra},
+                                     headers={"Accept-Language": locale})
     assert response.status_code == 200, response.text
     return response.json()["data"]
 
@@ -208,9 +233,249 @@ async def test_snapshot_dated_today_is_not_a_record_for_a_window_containing_toda
     harness["rows"] = [("2026-10-18", 880), ("2026-10-10", 534)]
     data = await ask("今天产量多少")  # inventory snapshot rows carry today's date but are not daily records
     assert data["status"] == "unavailable" and "该期间没有记录" in data["answer"], data
+    # A snapshot's query date never makes it a daily fact. Today-stock can
+    # still answer independently even when today's daily record count is zero.
     stock = await ask("今天库存多少")
-    assert stock["status"] == "unavailable" and "该期间没有记录" in stock["answer"], stock
-    assert "未计入：物料库存" in stock["answer"] and "inventory" not in stock["answer"]
+    assert stock["status"] == "answered", stock
+    assert "123袋" in stock["answer"] and "99,888" not in stock["answer"]
+    assert "统计期间" not in stock["answer"] and "该期间没有记录" not in stock["answer"]
+
+
+@pytest.mark.parametrize("question", ["库存多少", "现在库存多少", "目前库存多少", "当前库存多少", "今天还有多少在库"])
+async def test_today_and_current_stock_have_identical_balances(monkeypatch, question):
+    monkeypatch.setattr(native_period, "read_at", lambda: "2026-11-23 17:06")
+    today = await ask("今天库存多少")
+    current = await ask(question)
+    assert today["answer"].startswith("当前库存（读取于 2026-11-23 17:06，上海时间）")
+    assert today["facts"] == current["facts"]
+    assert {(fact["label"], fact["value"], fact["unit"]) for fact in today["facts"]} == {
+        ("物料库存", "17,000", "kg"), ("成品库存", "123", "袋"), ("成品库存", "456", "盒"),
+        ("半成品库存", "52", "kg"),
+    }
+    assert "1,000" not in today["answer"] and "99,888" not in today["answer"]
+
+
+@pytest.mark.parametrize("question", [
+    "昨天库存多少", "上周库存多少", "本月库存多少", "近7天库存多少", "近1天库存多少",
+    "本周库存多少", "今天历史库存多少", "历史库存多少", "去年库存多少",
+])
+async def test_other_windows_and_historical_stock_explain_the_daily_limit(question):
+    data = await ask(question)
+    assert data["status"] == "unavailable"
+    assert data["facts"] == [] and data["recommendations"] == []
+    assert data["followUpQuestions"] == ["现在库存多少"]
+    assert "系统没有保存按日库存，只能看当前库存" in data["answer"]
+    assert "该期间没有记录" not in data["answer"] and "99,888" not in data["answer"]
+
+
+@pytest.mark.parametrize(("locale", "question", "past", "heading", "production", "unit", "history_text"), [
+    ("zh-CN", "今天产量和库存", "昨天库存多少", "当前库存", "产量: 1,000袋", "456盒", "没有保存按日库存"),
+    ("en-US", "Today's production and stock", "Stock in the past 7 days", "Current stock", "Production quantity: 1,000 bags",
+     "456 boxes", "does not save daily stock balances"),
+    ("it-IT", "Produzione e giacenze di oggi", "Giacenze di ieri", "Giacenza attuale", "Quantità prodotta: 1.000 sacchetti",
+     "456 scatole", "non salva le giacenze giornaliere"),
+])
+async def test_mixed_stock_and_daily_production_are_reported_separately(locale, question, past, heading, production, unit, history_text):
+    result = await ask(question, locale=locale, role="viewer")
+    answer = result["answer"]
+    assert result["status"] == "answered" and answer.startswith(heading)
+    assert unit in answer and production in answer and answer.index(unit) < answer.index("2026-11-23", answer.index(unit))
+    assert not any(wrong in answer for wrong in ("inventory", "99,888", "1,160", "1,123", "CNY", "元"))
+    assert result["period"]["startDate"] == result["period"]["endDate"] == "2026-11-23"
+    assert len(result["facts"]) == 5
+    assert result["followUpQuestions"] == []
+    old = await ask(past, locale=locale, role="viewer")
+    assert old["status"] == "unavailable" and history_text in old["answer"]
+    recovered = await ask("现在库存多少", contextId=old["contextId"], role="viewer", periodType="all")
+    assert recovered["status"] == "answered" and "123袋" in recovered["answer"]
+
+
+async def test_recommendation_route_keeps_stock_out_of_window_record_counts(monkeypatch):
+    monkeypatch.setattr(native_period, "read_at", lambda: "2026-11-23 17:06")
+    original_register = detail_store.register_shared
+    periods = {}
+
+    async def register(items, datasets, request, owner, can_price):
+        for item, snapshot in detail_store._prepared(items, datasets, request, owner):
+            if snapshot:
+                periods[item["id"]] = snapshot["period"]
+        return await original_register(items, datasets, request, owner, can_price)
+
+    monkeypatch.setattr(detail_store, "register_shared", register)
+    payload = {"source": "business", "year": 2026, "period_type": "month_range", "start_month": 11, "end_month": 11,
+               "start_date": "2026-11-23", "end_date": "2026-11-23", "use_ai": False}
+    async with AsyncClient(transport=ASGITransport(app=app_for(role="viewer")), base_url="http://test") as client:
+        window = (await client.post("/factory-recommendations", json=payload)).json()["data"]
+        mixed_response = await client.post("/factory-recommendations", json={**payload, "include_current_stock": True})
+        assert mixed_response.status_code == 200, mixed_response.text
+        mixed = mixed_response.json()["data"]
+        historical = await client.post("/factory-recommendations", json={**payload, "include_current_stock": True,
+                                                                         "start_date": "2026-11-22"})
+        finished_chart = next(item for item in mixed["recommendations"]
+                              if item["id"].startswith("finished-goods-inventory.") and item["unit"] == "袋")
+        details_response = await client.post("/factory-details", json={"context_id": finished_chart["detailContext"]["id"]})
+        assert details_response.status_code == 200, details_response.text
+        assert details_response.json()["data"]["period"] == "当前库存快照"
+        plain = await client.post("/factory-analysis", json={"question": "现在库存多少"})
+        plain_card = next(item for item in plain.json()["data"]["recommendations"] if item["id"] == finished_chart["id"])
+        plain_detail = await client.post("/factory-details", json={"context_id": plain_card["detailContext"]["id"]})
+        assert plain_detail.status_code == 200
+        assert plain_detail.json()["data"]["period"] == "当前库存快照"
+    assert historical.status_code == 422
+    assert window["windowRecords"] == mixed["windowRecords"] == 2
+    assert "currentStock" not in window
+    assert mixed["currentStock"]["readAt"] == "2026-11-23 17:06"
+    assert mixed["currentStock"]["production"] == [{"value": "1,000", "unit": "袋"}]
+    assert {row["unit"] for row in mixed["currentStock"]["balances"]} == {"kg", "袋", "盒"}
+    assert {chart["unit"] for chart in mixed["recommendations"]
+            if chart["id"].startswith("finished-goods-inventory.")} == {"盒", "袋"}
+    assert periods[finished_chart["id"]] == "当前库存快照"
+    assert any(period == "2026-11-23 至 2026-11-23" for candidate, period in periods.items()
+               if candidate.startswith("production."))
+    assert all(chart["unit"] != "元" for chart in mixed["recommendations"])
+
+
+async def test_current_stock_discloses_sources_that_failed_or_could_not_be_verified(monkeypatch):
+    underlying_load = sources.load
+
+    async def load(*args, **kwargs):
+        data, errors, gaps = await underlying_load(*args, **kwargs)
+        for dataset in data:
+            if dataset.source.startswith("wip-inventory ·"):
+                dataset.frame.loc[dataset.frame["状态"].eq("AVAILABLE"), "可用量"] = None
+        return ([dataset for dataset in data if not dataset.source.startswith("inventory ·")],
+                [*errors, {"source": "inventory", "message": "fixture failure"}], gaps)
+
+    monkeypatch.setattr(sources, "load", load)
+    result = await ask("今天库存多少")
+    assert result["status"] == "answered" and "123袋" in result["answer"]
+    assert result["limitations"] == ["部分库存数量暂不可用或无法核验：物料库存、半成品库存。"]
+    assert result["limitations"][0] in result["answer"]
+    assert {fact["label"] for fact in result["facts"]} == {"成品库存"}
+
+
+async def test_failed_source_read_does_not_turn_today_stock_into_a_historical_question(monkeypatch):
+    async def unavailable(*args, **kwargs):
+        return [], [{"source": "inventory", "message": "fixture failure"}], []
+
+    monkeypatch.setattr(sources, "load", unavailable)
+    result = await ask("今天库存多少")
+    assert result["status"] == "unavailable"
+    assert result["answer"] == "当前库存暂不可用，来源读取失败，请稍后重试。"
+    assert result["sourceErrors"] and not result["facts"]
+
+
+async def test_recommendation_route_loads_only_current_stock_without_date_sql_arguments(monkeypatch):
+    queries = {}
+    statements = {sources.INVENTORY_SQL, operational_sources.WIP_INVENTORY_SQL,
+                  trusted_business_sources.FINISHED_GOODS_INVENTORY_SQL}
+
+    class Connection:
+        @asynccontextmanager
+        async def transaction(self):
+            self.factory = None
+            yield
+
+        async def execute(self, sql, factory):
+            assert "set_config" in sql
+            self.factory = factory
+
+        async def fetch(self, sql, *params):
+            assert params[0] == self.factory == "OTHER"
+            queries[sql] = params
+            return []
+
+    class Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield Connection()
+
+    async def pool():
+        return Pool()
+
+    async def empty_external(*args, **kwargs):
+        return None, None
+
+    async def empty_settled(*args, **kwargs):
+        return [], [], []
+
+    from smartbi.services.factory_charts import blacklake_production, settled_sources
+
+    monkeypatch.setattr(blacklake_production, "load", empty_external)
+    monkeypatch.setattr(settled_sources, "load", empty_settled)
+    monkeypatch.setattr(config, "get_pg_pool", pool)
+    monkeypatch.setattr(config, "get_cretas_pool", pool)
+    for module, load in STOCK_LOADERS.items():
+        monkeypatch.setattr(module, "load", load)
+    payload = {"source": "business", "year": 2026, "period_type": "month_range", "start_month": 11, "end_month": 11,
+               "start_date": "2026-11-23", "end_date": "2026-11-23", "use_ai": False}
+    async with AsyncClient(transport=ASGITransport(app=app_for(factory="OTHER", role="viewer")), base_url="http://test") as client:
+        for include_stock in (False, True):
+            queries.clear()
+            response = await client.post("/factory-recommendations", json={**payload, "include_current_stock": include_stock})
+            assert response.status_code == 200 and response.json()["data"]["sourceErrors"] == []
+            assert queries[sources.PRODUCTION_ID_SQL] == ("OTHER", date(2026, 11, 1), date(2026, 11, 30))
+            assert statements.intersection(queries) == (statements if include_stock else set())
+            if include_stock:
+                assert all(queries[sql] == ("OTHER",) for sql in statements)
+
+
+async def test_cached_legacy_window_plan_is_replaced(harness, monkeypatch, analysis_cache):
+    monkeypatch.setattr("common.smartbi_analysis_cache.request_scope", lambda _: AnalysisScope("F006", "admin"))
+    current_plan = conversation.plan
+
+    async def legacy_plan(*args, data_version, **kwargs):
+        data_version = {key: value for key, value in data_version.items() if key != "nativeWindowVersion"}
+        return await current_plan(*args, data_version=data_version, **kwargs)
+
+    monkeypatch.setattr(conversation, "plan", legacy_plan)
+    legacy = await ask("上周各产品产量多少")
+    assert legacy["status"] == "answered" and not legacy["cacheHit"]
+    monkeypatch.setattr(conversation, "plan", current_plan)
+    fresh = await ask("上周各产品产量多少")
+    repeated = await ask("上周各产品产量多少")
+    assert fresh["answer"] == repeated["answer"] == legacy["answer"]
+    assert not fresh["cacheHit"] and repeated["cacheHit"]
+    assert harness["model_calls"] == 2
+
+
+async def test_stock_fact_and_read_time_come_from_the_same_fresh_read(monkeypatch, analysis_cache):
+    monkeypatch.setattr("common.smartbi_analysis_cache.request_scope", lambda _: AnalysisScope("F006", "admin"))
+    underlying_load = sources.load
+    readings = iter([("17:01", 52), ("17:02", 53), ("17:03", 54), ("17:04", 55)])
+    read_time = ""
+
+    async def load(*args, **kwargs):
+        nonlocal read_time
+        data, errors, gaps = await underlying_load(*args, **kwargs)
+        read_time, wip_quantity = next(readings)
+        for dataset in data:
+            if dataset.source.startswith("wip-inventory ·"):
+                dataset.frame["可用量"] = wip_quantity
+        return data, errors, gaps
+
+    monkeypatch.setattr(sources, "load", load)
+    monkeypatch.setattr(native_period, "read_at", lambda: f"2026-11-23 {read_time}")
+    first = await ask("今天库存多少")
+    second = await ask("今天库存多少")
+    assert not first["cacheHit"] and not second["cacheHit"]
+    assert "读取于 2026-11-23 17:02" in first["answer"] and "53kg" in first["answer"]
+    assert "读取于 2026-11-23 17:04" in second["answer"] and "55kg" in second["answer"]
+
+
+async def test_daily_planner_cannot_select_current_stock_for_another_topic(monkeypatch):
+    calls = []
+    original_plan = conversation.plan
+
+    async def plan(question, catalog, *args, **kwargs):
+        calls.extend(item["sourceKey"] for item in catalog)
+        return await original_plan(question, catalog, *args, **kwargs)
+
+    monkeypatch.setattr(conversation, "plan", plan)
+    data = await ask("今天产量、质量和库存")
+    assert data["status"] == "answered" and calls
+    assert not {"inventory", "finished-goods-inventory", "wip-inventory"}.intersection(calls)
+    assert "123袋" not in data["answer"] and "456盒" not in data["answer"]
 
 
 @pytest.mark.asyncio
@@ -218,7 +483,8 @@ async def test_exclusion_notice_appears_for_stock_questions_in_business_language
     data = await ask("上周半成品库存和产量情况")
     assert data["status"] == "answered", data
     assert "未计入" in data["answer"]
-    assert "物料库存" in data["answer"] and "在制品流转" in data["answer"]
+    assert "系统没有保存按日库存，只能看当前库存" in data["answer"] and "在制品流转" in data["answer"]
+    assert data["followUpQuestions"] == ["现在库存多少"]
     for code in ("inventory", "wip-flow", "finished-goods"):
         assert code not in data["answer"], data["answer"]
     assert "777" not in data["answer"] and "9,000" not in data["answer"]
@@ -230,7 +496,7 @@ async def test_exclusion_notice_uses_the_callers_language(harness):
         response = await client.post("/factory-analysis", json={"question": "上周半成品库存和产量情况"},
                                      headers={"Accept-Language": "en-US"})
     answer = response.json()["data"]["answer"]
-    assert "material stock" in answer and "work-in-progress flow" in answer, answer
+    assert "does not save daily stock balances" in answer and "work-in-progress flow" in answer, answer
     assert "物料库存" not in answer and "inventory ·" not in answer
 
 
