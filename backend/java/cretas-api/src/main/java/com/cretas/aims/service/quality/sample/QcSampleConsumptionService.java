@@ -287,17 +287,16 @@ public class QcSampleConsumptionService {
         String unit = request.unit().trim();
         BigDecimal converted = sameUnit(factoryId, unit, locked.unit()) ? request.quantity()
                 : FgQuantityUnitConverter.convert(request.quantity(), unit, locked.unit(), null);
-        String batchUnitName = UnitDisplayNames.display(locked.unit());
         if (converted == null) {
             throw new BusinessException(409, "实取单位「" + UnitDisplayNames.display(unit) + "」和批次单位「"
-                    + batchUnitName + "」不能可靠换算")
+                    + UnitDisplayNames.display(locked.unit()) + "」不能可靠换算")
                     .withCode(CODE_UNIT)
-                    .withHint("请按批次单位「" + batchUnitName + "」填实取数量；系统不猜件、盒、公斤之间的换算")
+                    .withHint("请按批次单位「" + UnitDisplayNames.display(locked.unit()) + "」填实取数量；系统不猜件、盒、公斤之间的换算")
                     .withHintTarget("unit");
         }
         if (converted.stripTrailingZeros().scale() > locked.scale()) {
             throw new BusinessException(409, "实取数量换成批次单位后是 " + converted.stripTrailingZeros().toPlainString()
-                    + batchUnitName + "，超出该库存账的精度（" + locked.scale() + " 位小数）")
+                    + UnitDisplayNames.display(locked.unit()) + "，超出该库存账的精度（" + locked.scale() + " 位小数）")
                     .withCode(CODE_UNIT)
                     .withHint("请把实取数量填到该账能记的精度，不做四舍五入")
                     .withHintTarget("quantity");
