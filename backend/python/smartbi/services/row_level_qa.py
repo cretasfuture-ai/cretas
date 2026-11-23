@@ -1083,12 +1083,18 @@ _FOREIGN_TOTAL = {
     "it-IT": re.compile(
         r"^\s*(?:\*{1,2})?(?:in totale\s+(?:(?:sono stati (?:usati|prodotti|registrati)|sono|si contano)\s+)?"
         r"|il totale\s+(?:è\s+(?:di\s+)?|ammonta a\s+)|totale\s*:\s*)(?:\*{1,2})?"
-        r"(?P<number>[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?)(?!\d|[.,]\d)", re.I,
+        r"(?P<number>[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?)\s+(?P<unit>[a-z]+)\s*[.!?]?\s*$", re.I,
     ),
     "en-US": re.compile(
         r"^\s*(?:\*{1,2})?(?:in total\s+|(?:the )?total\s+(?:is\s+|was\s+|amounts to\s+)|total\s*:\s*)"
-        r"(?:\*{1,2})?(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|[.,]\d)", re.I,
+        r"(?:\*{1,2})?(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s+"
+        r"(?P<unit>[a-z]+)\s*[.!?]?\s*$", re.I,
     ),
+}
+_FOREIGN_TOTAL_UNITS = {
+    "kg": {"it-IT": {"kg", "chilogrammi"}, "en-US": {"kg", "kilograms"}},
+    "公斤": {"it-IT": {"kg", "chilogrammi"}, "en-US": {"kg", "kilograms"}},
+    "卷": {"it-IT": {"rotolo", "rotoli"}, "en-US": {"roll", "rolls"}},
 }
 
 
@@ -1097,20 +1103,20 @@ def _reconcile_foreign_total(answer: str, res: ExecResult, locale: str) -> tuple
         number = format(value, ".15g")
         return number.replace(".", ",") if locale == "it-IT" else number
 
-    sentences = _SENTENCE_SPLIT_RE.split(answer)
-    matches = [(i, match) for i, sentence in enumerate(sentences)
-               if (match := _FOREIGN_TOTAL[locale].match(sentence))]
-    if len(res.totals) == len(matches) == 1:
-        value = next(iter(res.totals.values()))
-        index, match = matches[0]
-        raw = match["number"]
-        normalized = raw.replace(".", "").replace(",", ".") if locale == "it-IT" else raw.replace(",", "")
-        expected = Decimal(formatted(value).replace(",", "."))
-        if Decimal(normalized) == expected:
-            return answer, False
-        start, end = match.span("number")
-        sentences[index] = f"{sentences[index][:start]}{formatted(value)}{sentences[index][end:]}"
-        return "".join(sentences), True
+    match = _FOREIGN_TOTAL[locale].fullmatch(answer)
+    if len(res.totals) == 1 and match and res.matched_rows == res.total_rows:
+        name, value = next(iter(res.totals.items()))
+        unit = _UNIT_RE.search(res.total_columns.get(name) or name)
+        source_unit = (unit[1] or unit[2]).casefold() if unit else ""
+        units = _FOREIGN_TOTAL_UNITS.get(source_unit, {}).get(locale, set())
+        if match["unit"].casefold() in units:
+            raw = match["number"]
+            normalized = raw.replace(".", "").replace(",", ".") if locale == "it-IT" else raw.replace(",", "")
+            expected = Decimal(formatted(value).replace(",", "."))
+            if Decimal(normalized) == expected:
+                return answer, False
+            start, end = match.span("number")
+            return f"{answer[:start]}{formatted(value)}{answer[end:]}", True
 
     prefix = {"en-US": "Source total", "it-IT": "Totale della fonte"}[locale]
     lines = [f"{prefix} ({name}) = {formatted(value)}." for name, value in res.totals.items()]
