@@ -3249,6 +3249,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _rl_active = False
             _rl_text_answer = None
             _rl_answer_charts = []
+            _upload_aggregate_answer = False
             _rl_result = None  # 已执行的精确计算，供最终正文核对。
             _rl_df = df
             _rl_fm = field_meta if 'field_meta' in locals() else None
@@ -3290,12 +3291,19 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         return value["answer"]
 
                     row_cache_fields = {}
-                    _rl_out = await _rl_answer(
-                        request.effective_query, _rl_df, _rl_names(_rl_fm, _rl_df), _rl_llm,
-                        field_meta=_rl_fm,
-                        upload_key=(trusted_factory_id, _question_chart_upload_id)
-                        if use_legacy_cache and _question_chart_upload_id is not None else None,
-                    )
+                    _rl_out = None
+                    if upload_grounding and full_source and not chat_session_parent:
+                        from smartbi.services.upload_daily_ask import answer_upload_aggregate
+
+                        _rl_out = answer_upload_aggregate(request.effective_query, _rl_df, _rl_fm, locale)
+                        _upload_aggregate_answer = _rl_out is not None
+                    if _rl_out is None:
+                        _rl_out = await _rl_answer(
+                            request.effective_query, _rl_df, _rl_names(_rl_fm, _rl_df), _rl_llm,
+                            field_meta=_rl_fm,
+                            upload_key=(trusted_factory_id, _question_chart_upload_id)
+                            if use_legacy_cache and _question_chart_upload_id is not None else None,
+                        )
                     if _rl_out.kind == "refuse":
                         for i in range(0, len(_rl_out.text), 60):
                             yield _sse_event("chunk", _rl_out.text[i:i + 60])
@@ -3442,7 +3450,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             if _rl_text_answer is not None or _llm_cache_hit:
                 if _rl_text_answer is not None:
                     _ready_text = _rl_text_answer
-                    _ready_meta = {"source": "row_level_text", "charts": _rl_answer_charts, **row_cache_fields}
+                    _ready_meta = {
+                        "source": "upload_daily_rollup" if _upload_aggregate_answer else "row_level_text",
+                        "charts": _rl_answer_charts, **row_cache_fields,
+                    }
                 else:
                     yield _sse_event("status", "正在读取近期分析结果...")
                     _ready_text = _llm_cache_hit["answer_text"]
@@ -3452,17 +3463,20 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         "warning": _llm_cache_hit.get("warning"),
                         "cache_hit_count": _llm_cache_hit["hit_count"],
                     }
-                _chunk_size = 80
-                for i in range(0, len(_ready_text), _chunk_size):
-                    yield _sse_event("chunk", _ready_text[i:i + _chunk_size])
-                if _ready_meta["charts"]:
-                    yield _sse_event("charts", _ready_meta["charts"])
-                yield _sse_event("done", {
+                ready_payload = {
                     "success": True,
                     "answer": _ready_text,
                     **_ready_meta,
                     "processingTimeMs": int((time.time() - start_time) * 1000),
-                })
+                }
+                native_foreign_answer = _upload_aggregate_answer and locale != DEFAULT_AI_LOCALE
+                if not native_foreign_answer:
+                    _chunk_size = 80
+                    for i in range(0, len(_ready_text), _chunk_size):
+                        yield _sse_event("chunk", _ready_text[i:i + _chunk_size])
+                    if _ready_meta["charts"]:
+                        yield _sse_event("charts", _ready_meta["charts"])
+                    yield _sse_event("done", ready_payload)
                 # 直接作答或命中缓存时也保留下一轮需要的会话上下文。
                 if _session_can_persist:
                     try:
@@ -3481,6 +3495,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             ))
                     except Exception as _e:
                         logger.warning(f"[chat-session] ready-answer writeback failed: {_e}")
+                if native_foreign_answer:
+                    yield _sse_event("verified-upload-answer", ready_payload)
                 return
 
             # ── Stream LLM response ──
