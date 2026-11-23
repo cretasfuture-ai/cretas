@@ -89,7 +89,7 @@ def _make_mock_llm_client(fake_answer: str, total_tokens: int = 450):
         return httpx.Response(
             200,
             json={
-                "choices": [{"message": {"content": fake_answer}}],
+                "choices": [{"message": {"content": fake_answer}, "finish_reason": "stop"}],
                 "usage": {"total_tokens": total_tokens},
             },
         )

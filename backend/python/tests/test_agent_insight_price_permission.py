@@ -34,7 +34,7 @@ async def dashboard(monkeypatch, analysis_cache):
     monkeypatch.setattr(api, "get_settings", lambda: SimpleNamespace(
         llm_base_url="http://fixture.invalid", llm_api_key="fixture", llm_insight_model="fixture",
     ))
-    state = SimpleNamespace(prompts=[], captures=[], results=[], finance={
+    state = SimpleNamespace(prompts=[], captures=[], results=[], unranked=False, finance={
         "total_revenue": REVENUE, "bill_count": 37, "store_count": 2, "day_count": 3,
         "avg_bill_value": 2669.34, "avg_per_capita": 123.45, "total_cost": 75001.86,
         "top_stores": [{"store_name": "示例门店", "bill_count": 24, "revenue": 78765.43}],
@@ -47,10 +47,12 @@ async def dashboard(monkeypatch, analysis_cache):
         return state.finance
 
     async def top_products(*_args, **_kwargs):
-        return {"items": [{"product_name": "示例商品", "revenue": 66823.79, "quantity": 19}]}
+        return {"items": [] if state.unranked else [
+            {"product_name": "示例商品", "revenue": 66823.79, "quantity": 19},
+        ]}
 
     async def discount_breakdown(*_args, **_kwargs):
-        return {"items": [{"discount_name": "示例优惠", "total_amount": 2291.55}]}
+        return {"items": [] if state.unranked else [{"discount_name": "示例优惠", "total_amount": 2291.55}]}
 
     def reply(payload):
         state.prompts.append(payload["messages"])
@@ -175,6 +177,57 @@ async def test_executive_price_cache_tracks_grant_and_revocation_for_the_same_ro
     assert hidden["cacheToken"] == hidden_hit["cacheToken"]
     assert granted["cacheToken"] == visible_hit["cacheToken"]
     assert hidden["cacheToken"] != granted["cacheToken"] and len(state.prompts) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(("locale", "amount", "rule", "safe"), [
+    ("en-US", "Revenue rose to 12,345", "Orders: 37", "Check the order activity at each store."),
+    ("en-US", "The revenue reached CNY 12,345.67.", "Orders: 37", "Check the order activity at each store."),
+    ("en-US", "The revenue reached 12,345.67 yuan.", "Orders: 37", "Check the order activity at each store."),
+    ("it-IT", "I ricavi sono saliti a € 12.345,67.", "Ordini: 37", "Controlla gli ordini nei negozi."),
+    ("it-IT", "Il fatturato è di 12.345,67 EUR.", "Ordini: 37", "Controlla gli ordini nei negozi."),
+    ("it-IT", "Il fatturato è di 12.345,67 euro.", "Ordini: 37", "Controlla gli ordini nei negozi."),
+])
+async def test_foreign_agent_amount_is_rejected_and_retried(dashboard, stream, locale, amount, rule, safe):
+    client, state = dashboard
+    headers = {**HEADERS, "Accept-Language": locale}
+    state.results[:] = [amount, amount, safe]
+    for _ in range(2):
+        response, answer, finance, result = await ask(client, stream, False, headers=headers)
+        assert amount not in response.text and rule in answer
+        assert not result["cacheHit"] and not result.get("cacheToken")
+        assert "revenue" not in str(finance)
+    _, answer, _, cold = await ask(client, stream, False, headers=headers)
+    _, warm_answer, _, warm = await ask(client, not stream, False, headers=headers)
+    assert answer == warm_answer == safe and warm["cacheHit"] and not cold["cacheHit"]
+    assert len(state.prompts) == 3
+    for system, user in state.prompts:
+        assert f"({locale})" in system["content"] and "98,765.43" not in user["content"]
+
+
+async def test_agent_cache_separates_locale_and_price_with_identical_projected_data(dashboard):
+    client, state = dashboard
+    state.finance = {"bill_count": 37, "store_count": 2, "day_count": 3}
+    # Keep both projections identical so only the explicit price tier can split the keys.
+    state.unranked = True
+    cases = [
+        ("en-US", False, "Check the order activity at each store."),
+        ("it-IT", False, "Controlla gli ordini nei negozi."),
+        ("en-US", True, "Review the staffing at each store."),
+        ("it-IT", True, "Controlla la copertura dei turni nei negozi."),
+    ]
+    state.results[:] = [answer for _, _, answer in cases]
+    tokens = {}
+    for stream in (False, True):
+        for locale, visible, expected in cases:
+            _, answer, _, result = await ask(client, stream, visible,
+                                             headers={**HEADERS, "Accept-Language": locale})
+            assert answer == expected and result["cacheHit"] is stream
+            if stream:
+                assert result["cacheToken"] == tokens[locale, visible]
+            else:
+                tokens[locale, visible] = result["cacheToken"]
+    assert len(state.prompts) == len(cases)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])

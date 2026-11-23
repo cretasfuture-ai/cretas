@@ -35,6 +35,8 @@ from smartbi.agent.orchestrator import (
 from smartbi.api.gold_reads import _apply_rbac_strip
 from smartbi.config import get_pg_pool, get_settings
 from common.smartbi_analysis_cache import analysis_result, normalize_question, request_scope, result_key
+from common.ai_output_language import DEFAULT_AI_LOCALE, request_ai_locale
+from smartbi.services.insights.answer_language import MESSAGES
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +51,6 @@ MODEL_VERSION = "insights-routing-v1"
 # POS sales visibility does not grant access to Gold's separate cost/profit facts.
 _OPERATIONAL_FIELDS = ("day_count", "store_count", "bill_count", "customer_count")
 _SALES_FIELDS = ("total_revenue", "avg_bill_value", "avg_per_capita", "top_stores")
-
 
 def _price_visible(request: Request) -> bool:
     # Only the secret-authenticated Java relay can attest its configured decision.
@@ -86,8 +87,16 @@ def _question(question: Optional[str], price_visible: bool) -> str:
     return normalize_question(question)
 
 
-def _cache_key(request: Request, price_visible: bool, question: str, period, data, model: str):
-    return result_key(request_scope(request), "dashboard-executive-insight", (period, data, model, price_visible),
+def _dashboard_cache_scope(request: Request):
+    scope = request_scope(request)
+    if (scope is None and getattr(request.state, "auth_method", None) == "internal"
+            and request_ai_locale(request) != DEFAULT_AI_LOCALE):
+        return request_scope(request, permission="internal:no-role")
+    return scope
+
+
+def _cache_key(scope, price_visible: bool, question: str, period, data, model: str):
+    return result_key(scope, "dashboard-executive-insight", (period, data, model, price_visible),
                       prompt_version=PROMPT_VERSION, model_version=MODEL_VERSION, question=question)
 
 
@@ -131,11 +140,15 @@ async def get_insights_custom(
         llm_api_key=settings.llm_api_key,
         llm_model=settings.llm_insight_model,
         price_visible=price_visible,
+        locale=request_ai_locale(request),
     )
+    cache_scope = _dashboard_cache_scope(request)
     started = monotonic()
     period = start, end
     data = _scope_data(await orch._gather_data(factory_id, period), price_visible)
-    async with analysis_result(_cache_key(request, price_visible, q, period, data, settings.llm_insight_model)) as cached:
+    async with analysis_result(
+        _cache_key(cache_scope, price_visible, q, period, data, settings.llm_insight_model),
+    ) as cached:
         if cached.entry.hit:
             budget = await orch._budget.check_budget(factory_id)
             result = InsightResponse(cached.entry.value["answer"], "cache", 0, budget.tokens_used,
@@ -173,6 +186,7 @@ async def get_insights_custom_stream(
 
     price_visible = _price_visible(request)
     q = _question(question, price_visible)
+    locale = request_ai_locale(request)
 
     settings = get_settings()
     if not settings.llm_api_key:
@@ -185,14 +199,18 @@ async def get_insights_custom_stream(
         llm_api_key=settings.llm_api_key,
         llm_model=settings.llm_insight_model,
         price_visible=price_visible,
+        locale=locale,
     )
 
     async def event_generator():
         try:
+            cache_scope = _dashboard_cache_scope(request)
             started = monotonic()
             period = start, end
             data = _scope_data(await orch._gather_data(factory_id, period), price_visible)
-            async with analysis_result(_cache_key(request, price_visible, q, period, data, settings.llm_insight_model)) as cached:
+            async with analysis_result(
+                _cache_key(cache_scope, price_visible, q, period, data, settings.llm_insight_model),
+            ) as cached:
                 if cached.entry.hit:
                     budget = await orch._budget.check_budget(factory_id)
                     events = [
@@ -215,7 +233,8 @@ async def get_insights_custom_stream(
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except Exception as e:
             logger.exception("stream_insight failed: %s", e)
-            err = {"type": "error", "message": "经营洞察生成失败，请重试。"}
+            message = MESSAGES.get(locale, {}).get("unavailable", "经营洞察生成失败，请重试。")
+            err = {"type": "error", "message": message}
             yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(

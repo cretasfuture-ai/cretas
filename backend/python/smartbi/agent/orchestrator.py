@@ -35,6 +35,9 @@ this module is never imported in the hot path.
 """
 from __future__ import annotations
 
+from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, valid_output
+from smartbi.services.insights.answer_language import MESSAGES
+
 import asyncio
 import json
 import logging
@@ -171,19 +174,32 @@ def is_unverified_numeric_text(text: str) -> bool:
     return any(character.isnumeric() or character in "两兩" for character in text)
 
 
-def _operations_rule_insight(data: Dict[str, Any]) -> str:
+def _operations_rule_insight(data: Dict[str, Any], locale: str) -> str:
     finance = data["finance"]
+    if locale == "en-US":
+        labels = ("Orders", "Open stores", "Trading days")
+        advice = "Compare order activity across stores and times of day before scheduling staff for peak hours."
+    elif locale == "it-IT":
+        labels = ("Ordini", "Negozi aperti", "Giorni di apertura")
+        advice = "Confronta gli ordini per negozio e fascia oraria prima di organizzare i turni nelle ore di punta."
+    else:
+        counts = [
+            f"{label}{finance[key]:,}{unit}"
+            for key, label, unit in (
+                ("bill_count", "订单", "单"),
+                ("store_count", "营业门店", "家"),
+                ("day_count", "营业", "天"),
+            )
+            if finance.get(key) is not None
+        ]
+        prefix = "本期" + "，".join(counts) + "。" if counts else ""
+        return prefix + "建议按门店和时段核对订单变化，再安排营业高峰的人手。"
     counts = [
-        f"{label}{finance[key]:,}{unit}"
-        for key, label, unit in (
-            ("bill_count", "订单", "单"),
-            ("store_count", "营业门店", "家"),
-            ("day_count", "营业", "天"),
-        )
+        f"{label}: {finance[key]}"
+        for key, label in zip(("bill_count", "store_count", "day_count"), labels)
         if finance.get(key) is not None
     ]
-    prefix = "本期" + "，".join(counts) + "。" if counts else ""
-    return prefix + "建议按门店和时段核对订单变化，再安排营业高峰的人手。"
+    return (". ".join(counts) + ". " if counts else "") + advice
 
 
 def compact_data_summary(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -234,6 +250,7 @@ class AgentOrchestrator:
         cache: Optional[NarrativeCacheService] = None,
         http_client: Optional[httpx.AsyncClient] = None,
         price_visible: bool = True,
+        locale: str = DEFAULT_AI_LOCALE,
     ):
         self._pool = pool
         # NOTE (Apr 25 2026, E2a): _llm_base_url / _llm_api_key / _llm_model /
@@ -248,7 +265,21 @@ class AgentOrchestrator:
         self._cache = cache or NarrativeCacheService(pool)
         self._http = http_client
         self._price_visible = price_visible
-        self._system_prompt = SYSTEM_PROMPT if price_visible else OPERATIONS_SYSTEM_PROMPT
+        self.locale = locale
+
+    @property
+    def _foreign(self) -> bool:
+        return self.locale != DEFAULT_AI_LOCALE
+
+    def _unavailable(self, default: str) -> str:
+        return MESSAGES[self.locale]["unavailable"] if self._foreign else default
+
+    def _output_prompt(self) -> str:
+        prompt = SYSTEM_PROMPT if self._price_visible else OPERATIONS_SYSTEM_PROMPT
+        return output_prompt(prompt, self.locale) if self._foreign else prompt
+
+    def _corpus_prompt(self, user_prompt: str) -> str:
+        return f"{self.locale}\n{user_prompt}" if self._foreign else user_prompt
 
     async def answer_insight(
         self,
@@ -268,7 +299,7 @@ class AgentOrchestrator:
 
         # 1. Narrative cache check (in-process, today's answer keyed by question+range+factory)
         q_hash = compute_question_hash(question, start_iso, end_iso, factory_id)
-        hit = await self._cache.get(factory_id, q_hash) if current_data is None else None
+        hit = await self._cache.get(factory_id, q_hash) if current_data is None and not self._foreign else None
         if hit is not None:
             budget = await self._budget.check_budget(factory_id)
             return InsightResponse(
@@ -301,7 +332,7 @@ class AgentOrchestrator:
         # factory_id is inside user_prompt (data + question text) so cross-tenant
         # collision is impossible (table has no RLS by design).
         corpus_hash = compute_input_hash(user_prompt)
-        corpus_hit = await self._read_corpus_cache(corpus_hash) if current_data is None else None
+        corpus_hit = await self._read_corpus_cache(corpus_hash) if current_data is None and not self._foreign else None
         if corpus_hit is not None:
             budget = await self._budget.check_budget(factory_id)
             logger.debug(
@@ -325,7 +356,7 @@ class AgentOrchestrator:
                 factory_id, budget.tokens_used, budget.tokens_cap, question,
             )
             return InsightResponse(
-                answer=DEGRADED_MESSAGE_BUDGET_EXHAUSTED,
+                answer=self._unavailable(DEGRADED_MESSAGE_BUDGET_EXHAUSTED),
                 source=RESULT_SOURCE_DEGRADED,
                 tokens=0,
                 tokens_used_today=budget.tokens_used,
@@ -345,7 +376,7 @@ class AgentOrchestrator:
         except Exception as e:
             logger.exception("LLM call failed: %s", e)
             return InsightResponse(
-                answer=DEGRADED_MESSAGE_LLM_UNAVAILABLE,
+                answer=self._unavailable(DEGRADED_MESSAGE_LLM_UNAVAILABLE),
                 source=RESULT_SOURCE_DEGRADED,
                 tokens=0,
                 tokens_used_today=budget.tokens_used,
@@ -358,7 +389,7 @@ class AgentOrchestrator:
         post_budget = await self._budget.consume(factory_id, tokens)
         if not self._price_visible and is_unverified_numeric_text(answer):
             return InsightResponse(
-                answer=_operations_rule_insight(data),
+                answer=_operations_rule_insight(data, self.locale),
                 source=RESULT_SOURCE_DEGRADED,
                 tokens=tokens,
                 tokens_used_today=post_budget.tokens_used,
@@ -367,7 +398,13 @@ class AgentOrchestrator:
                 data_summary=data,
             )
         completed = is_complete_finish_reason(finish_reason)
-        if completed and current_data is None:
+        if self._foreign and (not completed or not valid_output(answer, self.locale, names=_collect_sensitive_names(data))):
+            return InsightResponse(
+                answer=self._unavailable(DEGRADED_MESSAGE_LLM_UNAVAILABLE),
+                source=RESULT_SOURCE_DEGRADED, tokens=tokens, tokens_used_today=post_budget.tokens_used,
+                tokens_cap=post_budget.tokens_cap, elapsed_ms=int((time.monotonic() - t0) * 1000), data_summary=data,
+            )
+        if completed and current_data is None and not self._foreign:
             await self._cache.put(
                 factory_id, q_hash, answer, chart_config=None, tokens=tokens, ttl_hours=cache_ttl_hours,
             )
@@ -380,7 +417,7 @@ class AgentOrchestrator:
         # only occur while the data is unchanged → never stale (principle #1).
         if completed and self._price_visible:
             await _capture_insight_distillation(
-                user_prompt, answer, factory_id, tokens,
+                self._corpus_prompt(user_prompt), answer, factory_id, tokens,
                 teacher_model=resolved_model,
             )
 
@@ -505,7 +542,7 @@ class AgentOrchestrator:
         payload = {
             # `model` is overwritten per-provider by call_chain
             "messages": [
-                {"role": "system", "content": self._system_prompt},
+                {"role": "system", "content": self._output_prompt()},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.3,
@@ -553,7 +590,7 @@ class AgentOrchestrator:
 
         # 1. Narrative cache check
         q_hash = compute_question_hash(question, start_iso, end_iso, factory_id)
-        hit = await self._cache.get(factory_id, q_hash) if current_data is None else None
+        hit = await self._cache.get(factory_id, q_hash) if current_data is None and not self._foreign else None
         if hit is not None:
             budget = await self._budget.check_budget(factory_id)
             yield {"type": "meta", "source": RESULT_SOURCE_CACHE,
@@ -572,7 +609,7 @@ class AgentOrchestrator:
         # (sha256(user_prompt)).  Identical data → hit (0 LLM); changed data → miss
         # → stream a fresh answer.  Hit guarantees data unchanged → never stale.
         corpus_hash = compute_input_hash(user_prompt)
-        corpus_hit = await self._read_corpus_cache(corpus_hash) if current_data is None else None
+        corpus_hit = await self._read_corpus_cache(corpus_hash) if current_data is None and not self._foreign else None
         if corpus_hit is not None:
             budget = await self._budget.check_budget(factory_id)
             logger.debug(
@@ -590,7 +627,7 @@ class AgentOrchestrator:
         if budget.blocked:
             yield {"type": "meta", "source": RESULT_SOURCE_DEGRADED,
                    "tokens_used_today": budget.tokens_used, "tokens_cap": budget.tokens_cap}
-            yield {"type": "delta", "text": DEGRADED_MESSAGE_BUDGET_EXHAUSTED}
+            yield {"type": "delta", "text": self._unavailable(DEGRADED_MESSAGE_BUDGET_EXHAUSTED)}
             yield {"type": "done", "tokens": 0,
                    "elapsed_ms": int((time.monotonic() - t0) * 1000)}
             return
@@ -612,11 +649,12 @@ class AgentOrchestrator:
         full_text_parts = []
         total_tokens = 0
         completed = False
+        emit_live = self._price_visible and not self._foreign
         try:
             async for chunk in self._call_llm_stream(user_prompt, factory_id):
                 if chunk.get("text"):
                     full_text_parts.append(chunk["text"])
-                    if self._price_visible:
+                    if emit_live:
                         emitted = _restorer.push(chunk["text"])
                         if emitted:
                             yield {"type": "delta", "text": emitted}
@@ -625,12 +663,12 @@ class AgentOrchestrator:
                 if chunk.get("completed"):
                     completed = True
             tail = _restorer.flush()
-            if tail:
+            if tail and emit_live:
                 yield {"type": "delta", "text": tail}
         except Exception as e:
             logger.exception("LLM stream failed: %s", e)
             # Emit degraded tail so client gets a valid terminator
-            yield {"type": "delta", "text": "\n\n" + DEGRADED_MESSAGE_LLM_UNAVAILABLE}
+            yield {"type": "delta", "text": "\n\n" + self._unavailable(DEGRADED_MESSAGE_LLM_UNAVAILABLE)}
             yield {"type": "done", "tokens": 0, "incomplete": True,
                    "elapsed_ms": int((time.monotonic() - t0) * 1000)}
             return
@@ -638,18 +676,23 @@ class AgentOrchestrator:
         # Restore placeholders → real names in the cached answer (so future cache
         # hits show real 门店/菜品 names, not 门店A).
         answer = restore_text("".join(full_text_parts), _scope.placeholder_map).strip()
+        # Amounts can span provider chunks. Validate before emitting any restricted text.
+        if not self._price_visible and is_unverified_numeric_text(answer):
+            await self._budget.consume(factory_id, total_tokens)
+            yield {"type": "delta", "text": _operations_rule_insight(data, self.locale)}
+            yield {"type": "done", "tokens": total_tokens, "degraded": True,
+                   "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+            return
+        if self._foreign and (not completed or not valid_output(answer, self.locale, names=_collect_sensitive_names(data))):
+            if total_tokens:
+                await self._budget.consume(factory_id, total_tokens)
+            yield {"type": "error", "message": self._unavailable(DEGRADED_MESSAGE_LLM_UNAVAILABLE)}
+            return
+        if not emit_live and answer:
+            yield {"type": "delta", "text": answer}
         if answer:
             await self._budget.consume(factory_id, total_tokens)
-            if not self._price_visible:
-                # Text can split across provider chunks. Check the restored
-                # answer before the first restricted delta goes to the client.
-                if is_unverified_numeric_text(answer):
-                    yield {"type": "delta", "text": _operations_rule_insight(data)}
-                    yield {"type": "done", "tokens": total_tokens, "degraded": True,
-                           "elapsed_ms": int((time.monotonic() - t0) * 1000)}
-                    return
-                yield {"type": "delta", "text": answer}
-            if completed and current_data is None:
+            if completed and current_data is None and not self._foreign:
                 await self._cache.put(
                     factory_id, q_hash, answer,
                     chart_config=None, tokens=total_tokens, ttl_hours=cache_ttl_hours,
@@ -663,7 +706,7 @@ class AgentOrchestrator:
             # is unchanged (never serve stale — principle #1).
             if completed and self._price_visible:
                 await _capture_insight_distillation(
-                    user_prompt, answer, factory_id, total_tokens,
+                    self._corpus_prompt(user_prompt), answer, factory_id, total_tokens,
                     teacher_model="router:INSIGHTS",
                 )
         if not completed:
@@ -687,7 +730,7 @@ class AgentOrchestrator:
         payload = {
             # `model` is overwritten per-provider by call_chain_stream
             "messages": [
-                {"role": "system", "content": self._system_prompt},
+                {"role": "system", "content": self._output_prompt()},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.3,
