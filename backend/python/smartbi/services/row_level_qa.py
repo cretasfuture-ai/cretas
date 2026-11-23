@@ -490,6 +490,84 @@ _PLAN_QUESTION_RE = re.compile(
 )
 _PLAN_QTY_WORDS = ("产量", "数量", "kg", "公斤", "重量")
 
+_DAY_WITH_COMPANION = re.compile(
+    _MONTH_PREFIX + rf"哪(?:一)?天(?P<metric>[^，。？?]+?)(?P<rank>{_RANK_WORD})[？?，,]\s*"
+    r"(?:是?多少[？?，,]\s*)?(?:当天|当日|同一天)(?P<companion>[^，。？?]+?)"
+    r"(?:是?多少)(?P<unit>公斤|kg|千克|件|批|箱|吨|分钟|人)?[。？?]?", re.I,
+)
+_BATCH_TOTAL_QUESTION = re.compile(
+    _MONTH_PREFIX + r"(?:一共|总共|合计)?(?:生产|完成)了?多少批[？?，,、]\s*"
+    r"(?:总产量|良品(?:总)?产量)(?:是)?多少(?:公斤|kg|千克)?[。？?]?", re.I,
+)
+
+
+def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Optional[str]:
+    rank = _DAY_WITH_COMPANION.fullmatch(question.strip())
+    batches = _BATCH_TOTAL_QUESTION.fullmatch(question.strip())
+    match = rank or batches
+    if not match or not frame.columns.is_unique:
+        return None
+    _, dates = _date_column(frame, field_meta)
+    if dates is None or dates.duplicated().any() or (match["month"] and dates.dt.year.nunique() != 1):
+        return None
+    if match["month"]:
+        dates = dates[dates.dt.month.eq(int(match["month"]))]
+        frame = frame.loc[dates.index]
+    if frame.empty:
+        return None
+
+    def column(labels, unit=""):
+        if unit in {"公斤", "千克", "kg"}:
+            unit = "kg|公斤|千克"
+        candidates = [name for name in frame if _metric_base(name) in labels
+                      and (not unit or re.search(unit, name, re.I))]
+        return candidates[0] if len(candidates) == 1 else None
+
+    if rank:
+        metric = column({rank["metric"].strip()})
+        companion = column({rank["companion"].strip()}, (rank["unit"] or "").lower())
+        if not metric or not companion:
+            return None
+        values = _to_num(frame[metric]).replace([float("inf"), -float("inf")], float("nan"))
+        if not values.notna().any():
+            return None
+        target = values.min() if rank["rank"] in _LOW_WORDS else values.max()
+        winners = dates[values.eq(target)].sort_values()
+        paired = _to_num(frame[companion]).replace([float("inf"), -float("inf")], float("nan"))
+        metric_value = _fmt(float(target), pct=metric in _rate_cols(frame, [metric]))
+        lines = [f"{date:%Y-%m-%d}，{_metric_base(metric)}{rank['rank']}，为 {metric_value}。"
+                 + (f"当天{rank['companion']}为 {_fmt(float(paired.at[index]))} {rank['unit'] or ''}。"
+                    if pd.notna(paired.at[index]) else f"当天{rank['companion']}未记录。")
+                 for index, date in winners.head(MAX_TIE_ROWS).items()]
+        if len(winners) > MAX_TIE_ROWS:
+            lines.append(f"共有 {len(winners)} 天并列，仅列出前 {MAX_TIE_ROWS} 天。")
+        return "\n".join(lines)
+
+    count = column({"批次数", "生产批数", "生产批次", "生产批次数"})
+    good = column({"良品", "良品产量", "良品重量"}, "kg")
+    if not count or not good:
+        return None
+    counts = _to_num(frame[count])
+    weights = _to_num(frame[good])
+    if not (counts.notna() & counts.ge(0) & counts.mod(1).eq(0) & weights.ge(0)
+            & weights.lt(float("inf"))).all():
+        return None
+    calendar = dates.dt.isocalendar()
+    weeks = counts.groupby([calendar["year"], calendar["week"]]).sum()
+    highest = weeks.max()
+    leaders = "、".join(f"{year}-W{week:02d}" for year, week in weeks.index[weeks.eq(highest)])
+    text = (f"共生产 {_fmt(int(counts.sum()))} 批，良品总产量 {_fmt(float(weights.sum()))} kg。\n"
+            f"{len(weeks)} 个有记录的 ISO 周平均 {_fmt(float(weeks.mean()))} 批，"
+            f"最高单周 {_fmt(int(highest))} 批（{leaders}）。")
+    waste, seconds = column({"废品", "废品重量"}, "kg"), column({"次品", "次品重量"}, "kg")
+    if waste and seconds:
+        losses = [_to_num(frame[field]) for field in (waste, seconds)]
+        if all((series.ge(0) & series.lt(float("inf"))).all() for series in losses):
+            total = weights.sum() + sum(series.sum() for series in losses)
+            if total > 0:
+                text += f"\n整体加权出成率 {_fmt(float(weights.sum() / total), pct=True)}（良品 ÷ 良品、废品和次品总重量）。"
+    return text
+
 
 def rule_based_plan(question: str, df: pd.DataFrame) -> Optional[tuple]:
     """('refuse', 指标名) | ('plan', 原始计划 dict) | None。
@@ -1206,7 +1284,7 @@ def strip_code_separators(answer: str, res: Optional[ExecResult]) -> tuple:
 
 @dataclass
 class RowLevelOutcome:
-    kind: str                      # refuse | text_listing | computed | uncomputed | none
+    kind: str                      # refuse | text_listing | daily_rank | computed | uncomputed | none
     text: str = ""                 # refuse/text_listing: 完整答复; computed/uncomputed: 注入提示词的段落
     plan: Optional[dict] = None
     result: Optional[ExecResult] = None
@@ -1357,6 +1435,10 @@ async def answer_row_level(
     """
     if not (question or "").strip() or df is None or df.empty:
         return RowLevelOutcome("none")
+    daily_answer = _daily_source_answer(question, df, field_meta)
+    if daily_answer is not None:
+        kind = "daily_rank" if _DAY_WITH_COMPANION.fullmatch(question.strip()) else "text_listing"
+        return RowLevelOutcome(kind, daily_answer)
 
     text_listing = _text_listing_answer(question, df, field_meta)
     if text_listing is not None:

@@ -3306,7 +3306,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             "processingTimeMs": int((time.time() - start_time) * 1000),
                         })
                         return
-                    if _rl_out.kind == "text_listing":
+                    if _rl_out.kind == "daily_rank":
+                        _rl_text_answer = _rl_out.text
+                        _rl_answer_charts = _build_charts_for_query(
+                            request.effective_query, df, data, _rl_fm, upload_grounding=upload_grounding,
+                        )
+                    elif _rl_out.kind == "text_listing":
                         _rl_text_answer = _rl_out.text
                     elif _rl_out.answer is not None:
                         _rl_text_answer = _rl_out.answer
@@ -3490,6 +3495,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # case is caught by post-loop safety net below.
             key = result_key(cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
+                              *(("upload-grounding-v2",) if upload_grounding else ()),
                               trusted_session_user_id if chat_session_parent else None,
                               *(("upload-language-v3",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
                              prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
@@ -3564,7 +3570,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     )
                     break
                 full_text += chunk
-                yield _sse_event("chunk", chunk)
+                if not upload_grounding:
+                    yield _sse_event("chunk", chunk)
 
             if locale != DEFAULT_AI_LOCALE:
                 try:
@@ -3575,6 +3582,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 except AnswerLanguageError:
                     yield verified_upload_fallback()
                     return
+            elif upload_grounding and (_llm_truncated or not completion.completed):
+                notice = "本次未能生成完整答复。请缩小日期范围或明确要核对的指标后重试。"
+                yield _sse_event("chunk", notice)
+                yield _sse_event("done", _upload_grounding_fallback(notice, incomplete=True))
+                return
 
             # v5 safety net (Apr 26 2026): detect silent 0-chunk LLM completion
             # — happens when call_chain_stream silently returns due to all
@@ -3792,6 +3804,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 if locale != DEFAULT_AI_LOCALE and upload_grounding:
                     yield verified_upload_fallback()
                     return
+                if upload_grounding:
+                    yield _sse_event("chunk", original_answer)
                 yield _sse_event("done", {
                     **_upload_grounding_fallback(original_answer, _llm_truncated),
                     **cached.response_fields,
@@ -3993,6 +4007,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             }
             if full_text.strip() and completion.completed and not _llm_truncated and not _guard_warning:
                 await cached.store({key: value for key, value in final.items() if key != "log_id"})
+            if upload_grounding and locale == DEFAULT_AI_LOCALE:
+                yield _sse_event("chunk", full_text)
             event = "verified-upload-answer" if upload_grounding and locale != DEFAULT_AI_LOCALE else "done"
             yield _sse_event(event, {**final, **cached.response_fields,
                                      "processingTimeMs": int((time.time() - start_time) * 1000)})

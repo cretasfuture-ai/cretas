@@ -28,7 +28,7 @@ _MEASUREMENT_FAMILIES = (
 )
 _JUDGMENT = re.compile(
     r"(?:(?:处于|保持在|均在|在|未超出|超出)(?:合理|正常|标准|可接受)范围(?:内|外)?|没有问题|"
-    r"未见明显异常波动|未见明显异常|不?符合(?:工艺)?标准|"
+    r"未见明显异常波动|未见明显异常|不?符合(?:工艺)?标准|偏离(?:工艺|正常|合理|标准)区间|"
     r"(?:均|都)?(?:无异常|正常|异常值|异常|未达标|达标|未超标|超标|不?合格)(?!率|品|件数|批次|人数|记录)|"
     r"\b(?:within|outside|in) (?:the )?(?:(?:normal|acceptable|specified|expected) )?(?:range|limits?)\b|"
     r"\b(?:no (?:significant )?(?:anomal(?:y|ies)|abnormalities)|abnormal|normal|anomalous|"
@@ -84,6 +84,13 @@ _USER_RANGE = re.compile(
     r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%)?\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*"
     r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%|分钟|小时|minutes|ore|minuti)", re.I,
 )
+_THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
+_PROPOSED_BOUND = re.compile(
+    rf"(?:[<>≤≥]|高于|低于|超过|below|above|oltre|sotto)\s*{_THRESHOLD_NUMBER}\s*"
+    r"(?:℃|°[CF]|%|％|度|分钟|minutes?|minuti)", re.I,
+)
+_VAGUE_SHARE = re.compile(r"近一半|接近一半|约一半|将近一半|差不多一半|\b(?:nearly|almost|about) half\b|"
+                          r"\b(?:quasi|circa) la metà\b", re.I)
 _AGGREGATE = re.compile(r"(?:合计|总计|共计|一共|总共|小计|共|累计|\b(?:total(?:led|ed)?|subtotal|in tutto|totale)\b)", re.I)
 _EXPLICIT_COUNT_TOTAL = re.compile(r"^\s*\**\s*(?:共有|共计|一共|总计|\btotal\s*[:=]|\bin tutto\b)\s*\**", re.I)
 _ROLLUP = re.compile(rf"(?P<n>{_NUMBER})\s*\**\s*(?P<unit>kg|公斤|吨|分钟|小时|元|欧元|"
@@ -108,7 +115,6 @@ _UNCONFIRMED_VERDICT = {
 
 _MISSING_VALUES = {"", "-", "—", "n/a", "nan", "none", "null", "tbd", "无", "未知", "未设置", "未提供",
                    "未设定", "无数据", "不适用", "unknown", "ignoto"}
-_THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
 _BOUND_UNIT = r"(?:℃|°[CF]|摄氏度|度|[%％]|分钟|小时|秒|kg|g|ppm|min|ms|ore|minuti)?"
 _VALID_BOUND = re.compile(rf"\s*(?:<=|>=|[<>=≤≥]|不超过|至少|至多)?\s*{_THRESHOLD_NUMBER}\s*{_BOUND_UNIT}"
                           rf"(?:\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*{_THRESHOLD_NUMBER}\s*{_BOUND_UNIT})?\s*", re.I)
@@ -172,6 +178,7 @@ class _JudgmentAudit:
                 generic = not _THRESHOLD_FIELD.sub("", name).strip(" _-:：")
                 self.thresholds.update(explicit or (set(self.labels) if generic and len(self.labels) == 1 else set()))
         assessment = _QUOTED.sub("", query)
+        self.asks_verdict = bool(_JUDGMENT.search(assessment))
         self.asked = self.mentioned(assessment)
         self.supplied = set()
         for part in _CLAUSES.split(assessment):
@@ -198,13 +205,30 @@ class _JudgmentAudit:
         return any(_names_column(text, value) for value in self.category_values if len(value) <= len(text))
 
     def rewrite(self, sentence: str, advice_section: bool) -> tuple[str, bool]:
-        if not _JUDGMENT.search(sentence) or _NO_BASIS.search(sentence):
+        bound = _PROPOSED_BOUND.search(sentence)
+        if not (_JUDGMENT.search(sentence) or bound) or _NO_BASIS.search(sentence):
             return sentence, False
         metrics = self.mentioned(_QUOTED.sub("", sentence)) or self.asked
         missing = metrics - self.thresholds - self.supplied
+        if bound and self.asks_verdict and missing == metrics and missing:
+            return "", True
         if not missing or self.protected(sentence, advice_section):
             return sentence, False
-        return (_strip_judgment(sentence) if missing == metrics else sentence), True
+        if missing != metrics:
+            return sentence, True
+        stripped = _strip_judgment(sentence)
+        if stripped != sentence or not self.asks_verdict:
+            return stripped, True
+        # Keep other clauses, including measured ranges, when a stand-alone
+        # assessment has no source threshold. Split on punctuation, not decimals.
+        clauses = _CLAUSES.split(sentence)
+        kept = [clause for clause in clauses if not _JUDGMENT.search(clause)]
+        if not kept:
+            return "", True
+        cleaned = ("，" if re.search(r"[\u3400-\u9fff]", sentence) else ",").join(kept).strip()
+        if cleaned and sentence[-1] in "。.!！?？" and cleaned[-1] not in "。.!！?？":
+            cleaned += sentence[-1]
+        return cleaned, True
 
 
 def _number(match: re.Match) -> Decimal:
@@ -457,6 +481,23 @@ def _correct_explicit_count_total(sentence: str, result: ExecResult | None, quer
     return f"{sentence[:start]}{int(total)}{sentence[end:]}"
 
 
+def _rewrite_vague_share(sentence: str, result: ExecResult | None, locale: str) -> str:
+    if (not result or result.mode != "grouped" or len(result.group_by) != 1
+            or len(result.columns) != 2 or not _VAGUE_SHARE.search(sentence)):
+        return sentence
+    field = result.columns[1]
+    total = result.totals.get(field)
+    if result.metric_functions.get(field) != "sum" or not total or total <= 0:
+        return sentence
+    matched = [value for label, value in result.rows if _names_column(sentence, str(label))]
+    if len(matched) != 1 or matched[0] is None or not 0 <= matched[0] <= total:
+        return sentence
+    if not _SHARE.search(sentence):
+        return sentence
+    share = f"{matched[0] / total:.1%}"
+    return _VAGUE_SHARE.sub(share.replace(".", ",") if locale == "it-IT" else share, sentence)
+
+
 def _rewrite_deadlines(text: str, deadlines: set[str], day_deadlines: set[str], locale: str, *,
                        deadline_section: bool = False) -> str:
     original = text
@@ -510,7 +551,7 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
     deadlines = {value for _, values in deadline_values for value in values.unique()}
     day_deadlines = {value.removesuffix(".0") for name, values in deadline_values
                      if re.search(r"天数|days|giorni", name, re.I) for value in values.unique()}
-    judgment = _JudgmentAudit(frame, query) if _JUDGMENT.search(answer) else None
+    judgment = _JudgmentAudit(frame, query) if _JUDGMENT.search(answer) or _PROPOSED_BOUND.search(answer) else None
     audit = _GroupClaimAudit(frame, result, query, full_source) if group_claim_present(answer) else None
     parts = []
     needs_threshold_note = corrected_group = corrected_total = in_advice = deadline_section = advice_section = False
@@ -534,6 +575,7 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
         if audit and not line.lstrip().startswith("|"):
             audit.table = None
         for sentence in _SENTENCES.findall(line):
+            sentence = _rewrite_vague_share(sentence, result, locale)
             corrected = _correct_explicit_count_total(sentence, result, query)
             corrected_total |= corrected != sentence
             sentence = corrected

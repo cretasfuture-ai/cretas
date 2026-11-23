@@ -43,7 +43,7 @@ async def test_threshold_judgment_needs_source_threshold(monkeypatch, locale, me
     if locale == "zh-CN":
         assert done["answer"].startswith(measurement + "。") and judgment not in done["answer"]
     else:
-        assert done["answer"].startswith(answer + "\n\n")  # Standalone sentence is inseparable under 打回 2 B1.
+        assert done["answer"].startswith(measurement + "\n\n") and judgment not in done["answer"]
     assert notice in done["answer"]
 
 
@@ -162,7 +162,7 @@ async def test_explicit_plan_actual_comparison_keeps_both_axes_measures(monkeypa
      [{"日期": "2024-11-05", "批次数": 42, "良品kg": 91010.1},
       {"日期": "2024-11-06", "批次数": 54, "良品kg": 226263.2}],
      "11月共 96 批，良品合计 317,273.3 kg。"),
-    ("11月哪天出成率最低？当天废品多少公斤？",
+    ("11月哪天出成率最低？当天废品多少公斤？请用一句话回答。",
      [{"日期": "2024-11-05", "出成率": 0.902, "废品kg": 1381},
       {"日期": "2024-11-06", "出成率": 0.973, "废品kg": 800}],
      "2024-11-05 的出成率最低，为 90.20%，当天废品 1,381 kg。"),
@@ -381,10 +381,10 @@ async def test_review_synthesis_fallback_with_upload_keeps_original(monkeypatch,
 
 
 @pytest.mark.parametrize(("locale", "query", "observation", "judgments", "note"), [
-    ("zh-CN", "温湿度是否正常？", "温度最高 43℃。", "温度没有问题。湿度在可接受范围。", "无法确认相关判定"),
-    ("en-US", "Is temperature normal?", "The temperature reached 43 °C.", "Temperature has no issues. Humidity is acceptable.", "cannot be confirmed"),
+    ("zh-CN", "温湿度是否正常？", "温度最高 43℃。", "温度没有问题。湿度在可接受范围。", "没有该指标的阈值"),
+    ("en-US", "Is temperature normal?", "The temperature reached 43 °C.", "Temperature has no issues. Humidity is acceptable.", "has no threshold"),
     ("it-IT", "La temperatura è nella norma?", "La temperatura raggiunge 43 °C.",
-     "La temperatura non presenta problemi. L'umidità è accettabile.", "non può essere confermata"),
+     "La temperatura non presenta problemi. L'umidità è accettabile.", "non indica soglie"),
 ])
 async def test_review_judgment_synonyms_and_unusable_thresholds(monkeypatch, locale, query, observation, judgments, note):
     from tests import test_weimei_retest_r4 as fixture
@@ -392,7 +392,7 @@ async def test_review_judgment_synonyms_and_unusable_thresholds(monkeypatch, loc
     monkeypatch.setattr(fixture._Request, "headers", {"Accept-Language": locale}, raising=False)
     rows = [{"温度℃": 43, "湿度%": 80, "温度标准": "未知", "湿度标准": ""}]
     done, _ = await run(monkeypatch, query, rows, f"{observation}\n{judgments}")
-    assert done["answer"].startswith(f"{observation}\n{judgments}\n\n")
+    assert done["answer"].startswith(f"{observation}\n\n") and judgments not in done["answer"]
     assert note in done["answer"]
 
 

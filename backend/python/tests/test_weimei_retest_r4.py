@@ -106,7 +106,7 @@ def _parse_sse(body: str):
 
 
 async def ask(monkeypatch, question, tables, *, answer="（桩）", plans=None, candidates=None,
-              sheet_id=None, computed_blocks=None, request_options=None):
+              sheet_id=None, computed_blocks=None, request_options=None, complete=True):
     """plans: 规划器依次返回的计划 (最后一个重复); 返回 (events, done, 注入 LLM 的提示词列表, 规划器调用次数)。"""
     from tests.analysis_cache_fixtures import configured_price_grant
 
@@ -120,7 +120,7 @@ async def ask(monkeypatch, question, tables, *, answer="（桩）", plans=None, 
     async def _stream(self, prompt, system_role="", **kw):
         prompts.append(prompt)
         yield answer
-        kw["completion"].completed = True
+        kw["completion"].completed = complete
 
     async def _call(self, prompt, system_role="", **kw):
         calls.append(prompt)
