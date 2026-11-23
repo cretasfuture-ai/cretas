@@ -63,5 +63,5 @@
   "production.materialBalance.sampleConsumption": "Sample consumption",
   "production.materialBalance.MATERIAL_BATCH": "Material/in process",
   "production.materialBalance.SEMI_FINISHED": "Semi-finished",
-  "production.materialBalance.FINISHED_GOODS": "Finished goods"
+  "production.materialBalance.FINISHED_GOODS": "Finished product"
 }

@@ -115,7 +115,7 @@
   "quality.sampleConsumption.recordNumber": "Numero del controllo",
   "quality.sampleConsumption.loadSources": "Cerca lotti di origine",
   "quality.sampleConsumption.noRecords": "Nessun controllo trovato. Verificare il lotto",
-  "quality.sampleConsumption.noSources": "Nessun lotto di origine dimostrabile. Completare prima prelievi, produzione o ingressi",
+  "quality.sampleConsumption.noSources": "Nessun lotto di origine dimostrabile. Completare prima i prelievi, la registrazione della produzione o gli ingressi",
   "quality.sampleConsumption.source": "Prelevato da",
   "quality.sampleConsumption.sourceOption": "{form} {item} · {batch} {portion} · {available} {unit} disponibili",
   "quality.sampleConsumption.takenQuantity": "Quantità prelevata",
