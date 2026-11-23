@@ -105,6 +105,15 @@ ASK_PREDICATE_RULES = (
 # 就交确认卡 (确认卡本身就是确认); 只有缺了无法默认的关键信息才问。保守档仍用上面的 ASK_PREDICATE_RULES。
 # 档位与门槛见 ai/ask_policy.py; 读数见 Documents/Cretas意图蒸馏-20261111/steve300-calibrate-20261114.md。
 WRITE_ACTION_EXAMPLES = ("登记", "录入", "新建", "审批", "放行", "冻结", "入库", "发货", "退货", "赔付", "调整")
+
+# Keep the calibrated prompt examples fixed. Local direction checks also need
+# ordinary command verbs; neither vocabulary determines tool access or approval.
+WRITE_ACTION_VERBS = (
+    *WRITE_ACTION_EXAMPLES,
+    "新增", "添加", "修改", "更新", "更正", "删除", "删掉", "撤销", "作废", "取消", "关闭",
+    "填写", "补录", "保存", "导入", "生成", "发布", "提交", "确认", "通过", "完成", "批准",
+    "出库", "报废", "派工", "领用", "请假", "通知", "发给", "记上", "关单",
+)
 ASK_PREDICATE_RULES_AGGRESSIVE = (
     "判断食品厂业务系统这一轮是否必须先问用户一句才能办理。只有下面几种情形是 true，其余一律 false："
     "①查看类的话用“这批/这个/这家/这款/那个/上次那单”指一个具体对象，却没有给编号、名字，也没有原料或产品名，上文也对不上——不知道查哪一个，必须先问（如“这批发到哪了”“这家报价多少”“看看这批检验结果”）。“这批+原料或产品名”（如“看下这批白砂糖”）不用问，列出这种东西的批次即可；"

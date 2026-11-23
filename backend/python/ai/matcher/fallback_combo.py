@@ -24,7 +24,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from ai.matcher.decision import (
     CLARIFY_KEY, LETTERS, NONE_KEY, SPECIAL_OPTIONS, STRICT_SYSTEM, history_block, intent_text, letter_probs,
@@ -144,6 +144,10 @@ class FallbackDecision:
     clarify_p: Optional[float] = None
     failures: Dict[str, str] = field(default_factory=dict)         # 哪一边、为什么失败 (计数用)
     timing: Dict[str, int] = field(default_factory=dict)
+
+    def button_codes(self, by_code: Mapping[str, Any]) -> List[str]:
+        ordered = ([self.intent] if self.intent else []) + list(self.top)
+        return list(dict.fromkeys(code for code in ordered if code in by_code))[:5]
 
 
 def _state_text(query: str, role: Optional[str], history, options: List[Dict[str, Any]], notes: str = '') -> str:

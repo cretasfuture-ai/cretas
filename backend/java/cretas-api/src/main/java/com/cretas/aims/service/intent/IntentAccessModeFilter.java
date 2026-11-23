@@ -111,15 +111,21 @@ public class IntentAccessModeFilter {
         }
     }
 
-    /** Confirmation policy for the internal matcher, keyed by config ID and version. */
+    /** Confirmation policy by config ID and version, or null if the projection fails. */
     public Map<String, ToolExecutor.AccessMode> matcherConfirmationModes(String factoryId) {
         Map<String, ToolExecutor.AccessMode> modes = new HashMap<>();
-        for (AIIntentConfig cfg : configService.getAllIntents(factoryId)) {
-            if (cfg.getId() == null) continue;
-            ToolExecutor.AccessMode mode = matcherConfirmationMode(cfg);
-            if (mode != null) {
-                modes.put(cfg.getId() + ":" + cfg.getConfigVersion(), mode);
+        try {
+            for (AIIntentConfig cfg : configService.getAllIntents(factoryId)) {
+                if (cfg.getId() == null) continue;
+                ToolExecutor.AccessMode mode = matcherConfirmationMode(cfg);
+                if (mode != null) {
+                    modes.put(cfg.getId() + ":" + cfg.getConfigVersion(), mode);
+                }
             }
+        } catch (RuntimeException e) {
+            log.warn("Intent confirmation projection unavailable for factoryId={}: {}",
+                    factoryId, e.getClass().getSimpleName());
+            return null;
         }
         return modes;
     }

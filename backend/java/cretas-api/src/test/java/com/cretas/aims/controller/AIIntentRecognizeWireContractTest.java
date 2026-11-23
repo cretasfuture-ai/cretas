@@ -30,6 +30,8 @@ import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.client.MockClientHttpRequest;
@@ -90,6 +92,7 @@ class AIIntentRecognizeWireContractTest {
     private final List<String> pythonBodies = new ArrayList<>();
     /** 桩按 pydantic 规则回了几次 422 (请求体缺 userId)。 */
     private int python422Count;
+    private boolean pythonHasMatch;
 
     private AIIntentServiceImpl intentService;
     private IntentRecognitionPipelineService pipeline;
@@ -117,10 +120,10 @@ class AIIntentRecognizeWireContractTest {
                         r.getHeaders().setContentType(MediaType.APPLICATION_JSON);
                         return r;
                     }
-                    // 合法请求: 回「没匹配上」, 让流程继续落到 legacy (mock)。
-                    MockClientHttpResponse r = new MockClientHttpResponse(
-                            "{\"success\":true,\"data\":{\"userInput\":\"q\"},\"message\":\"OK\"}"
-                                    .getBytes(StandardCharsets.UTF_8),
+                    String payload = pythonHasMatch
+                            ? "{\"success\":true,\"data\":{\"bestMatch\":{\"intentCode\":\"INVENTORY_QUERY\"},\"confidence\":0.9}}"
+                            : "{\"success\":true,\"data\":{\"userInput\":\"q\"},\"message\":\"OK\"}";
+                    MockClientHttpResponse r = new MockClientHttpResponse(payload.getBytes(StandardCharsets.UTF_8),
                             HttpStatus.OK);
                     r.getHeaders().setContentType(MediaType.APPLICATION_JSON);
                     return r;
@@ -200,6 +203,40 @@ class AIIntentRecognizeWireContractTest {
         assertEquals("READ", modes.path("demand:2").asText());
         assertEquals("READ", modes.path("diagnose:3").asText());
         assertEquals("WRITE", modes.path("use:4").asText());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void projectionFailureStillReturnsPythonMatch(boolean failCatalogLookup) throws Exception {
+        pythonHasMatch = true;
+        ToolRegistry tools = mock(ToolRegistry.class);
+        if (failCatalogLookup) {
+            when(configService.getAllIntents(FACTORY)).thenThrow(new IllegalStateException("catalog unavailable"));
+        } else {
+            when(configService.getAllIntents(FACTORY)).thenReturn(List.of(
+                    AIIntentConfig.builder().id("approval").intentCode("FOOD_SAFETY_RECALL")
+                            .requiresApproval(true).configVersion(1).build(),
+                    AIIntentConfig.builder().id("read").intentCode("PRODUCTION_DEMAND_QUERY")
+                            .sensitivityLevel("LOW").toolName("production_demand_query").configVersion(1).build()));
+            when(tools.getExecutor("production_demand_query"))
+                    .thenThrow(new IllegalStateException("tool registry unavailable"));
+        }
+        ReflectionTestUtils.setField(intentService, "accessModeFilter",
+                new IntentAccessModeFilter(configService, new WriteGuardService(), tools));
+
+        mvc.perform(post("/api/mobile/{f}/ai-intents/recognize", FACTORY)
+                        .header("Authorization", "Bearer jwt-token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userInput\":\"查库存\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.intentCode").value("INVENTORY_QUERY"));
+
+        assertFalse(soleSentBody().has("confirmationModes"));
+        verify(configService).getAllIntents(FACTORY);
+        if (!failCatalogLookup) {
+            verify(tools).getExecutor("production_demand_query");
+        }
+        verify(pipeline, never()).recognizeIntentWithConfidence(anyString(), any(), anyInt(), any(), any(), any());
     }
 
     @Test

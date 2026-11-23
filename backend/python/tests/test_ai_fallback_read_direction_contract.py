@@ -126,6 +126,13 @@ READ_QUERIES = [
     "对比两次审批用时", "分析审批流程完成率", "采购单审批状态", "昨日入库明细",
     "采购入库记录", "本周审批清单", "最近完成的审批列表", "采购报工有多少条",
     "今天有哪些订单已完成审批", "谁批准了这张入库申请", "入库审批通过了没", "报工审批完成了没有",
+    "查看已取消的领料申请", "查询三月份撤销的报工单", "查一下收货单的审批进度",
+    "看看上一班作废的入库单", "看下未经确认的检验单", "看一下已经冻结的库存批号",
+    "统计放行后抽查的通过率", "汇总本季度的出库审批数量", "对比冻结前后的可用库存",
+    "分析仓库的退料频次", "上周的安全巡检记录", "前天的出库行明细",
+    "冷库入库质检状态", "复核通过的报损清单", "上月已补录的消毒记录",
+    "哪些料号已出库", "有几份申请需要审批", "谁确认了冷库温度",
+    "盐水批次冻结了没", "巡检记录登记过吗",
 ]
 
 
@@ -136,8 +143,12 @@ async def test_read_wording_holds_write_and_offers_related_read(recognize, query
     data = await post(query)
     assert data["timingMs"]["fallbackReadDirection"] == 1
     assert data["bestMatch"]["intentCode"] == READ
-    assert [(c["intentCode"], c["confidence"]) for c in data["topCandidates"]] == [(READ, .10)]
+    assert [(c["intentCode"], c["confidence"]) for c in data["topCandidates"]] == [
+        (READ, .10), (WRITE, .75), (UNRELATED, .15),
+    ]
     assert data["requiresConfirmation"] is True
+    assert data["timingMs"]["decisionClarify"] == 1
+    assert "decisionNone" not in data["timingMs"]
     assert "fallbackWriteHeld" not in data["timingMs"]
 
 
@@ -151,6 +162,36 @@ WRITE_REQUESTS = [
     "审批这几单，顺便统计用时", "请审批这张单，需要核对多少箱由我确认",
     "签一下入库记录", "录下这笔采购的审批情况", "补一条审批记录", "开个入库审批单",
     "查看采购单并审批", "查一下入库记录后审批这些单",
+    # All 60 distinct sentences supplied in the redline logs and probe script.
+    "将A001批次改为冻结状态", "A001批次改成合格状态", "批次A001改成待检状态",
+    "这张采购单改为已审批状态", "将3号线切换成停机状态", "更新采购单PO001状态",
+    "修改这批的检验记录", "删除这条入库记录", "撤销昨天的报工记录",
+    "作废昨天的入库记录", "新增一条检验记录", "补录昨天的温度记录",
+    "添加设备点检记录", "提交今天的检验记录", "生成本周采购清单",
+    "保存这个物料清单", "导入这份物料清单", "更正昨天3号线的报工记录",
+    "取消这条领料记录", "关闭这条异常记录", "填写今天的消毒记录",
+    "更新BOM物料清单", "发布新的配方清单", "确认这批检验记录",
+    "通过这条审批记录", "完成今天的清洗记录", "查一下这批没问题就放了",
+    "看下这批没问题就批了吧", "看看库存不够就下采购单", "查看采购单没问题直接批准",
+    "看一下这批不合格的话冻结掉", "帮我看看把这批货冻结了吧", "查下库存然后给张三领5箱",
+    "看看这批货给我冻结了", "查收这批到货", "查验A001批次合格",
+    "统计员小王请假一天", "汇总提交今天的报工", "分析报告发给老板",
+    "查完这批放行", "看完这批给我审批掉", "查一下PO001并批掉",
+    "对比后把旧价改成12元", "统计完直接关单", "今天白糖领了多少记上",
+    "登记谁领了料", "白砂糖不管多少都入库", "张三报工50件有没有问题都提交",
+    "盘点一下白糖有多少写50", "谁闲着就派谁去3号线", "哪个班组空就派给哪个班组",
+    "这批有多少报废多少", "剩多少退多少", "库里还有多少全部出库",
+    "派工给张三，没人就找谁顶", "A001放行了没有就放行", "通知张三把今天记录补了",
+    "同意这张申请 看看", "批准PO001 帮我看看", "取消这条采购记录",
+    # One additional probe of the same shape, followed by independent new writes.
+    "将消毒工单改成待复核状态",
+    "删掉前天的点检记录", "把D017批次改成隔离状态", "将返工物料改为待处理状态",
+    "更新冷库出库明细", "撤销夜班的投料记录", "新增一条换线记录",
+    "发布下周的杀菌计划清单", "确认本月的报损清单", "看下数量够就放行",
+    "查一下低温批次并冻结", "统计完异常单后直接关闭", "查看台账然后作废昨晚的申报",
+    "看看库位情况，把这托盘移走", "查验这袋来料有没有破口", "查收新发来的辅料",
+    "还剩多少全部出库", "还有多少全部报废", "这桶剩多少退多少",
+    "补录晚班的巡检记录", "生成下周的发货清单",
 ]
 
 
@@ -159,6 +200,7 @@ async def test_real_write_keeps_original_first_and_confirmation(recognize, query
     post, _ = recognize
     data = await post(query)
     assert data["bestMatch"]["intentCode"] == WRITE
+    assert [c["intentCode"] for c in data["topCandidates"]] == [WRITE, UNRELATED, READ]
     assert data["topCandidates"][0]["confidence"] == .75
     assert data["requiresConfirmation"] is True
     assert data["timingMs"]["fallbackWriteHeld"] == 1
@@ -166,39 +208,63 @@ async def test_real_write_keeps_original_first_and_confirmation(recognize, query
 
 
 @pytest.mark.parametrize("hop", [1, 2, 3, 4])
-async def test_missing_related_read_asks_without_returning_any_candidate(recognize, hop):
+async def test_missing_related_read_keeps_original_choices_and_confirmation(recognize, hop):
     post, state = recognize
     state["hop"] = hop
     # A zero score or an absent candidate cannot support a read alternative.
     state["scores"][READ] = 0
     if hop == 4:
         state["shortlist"].remove(READ)
-    data = await post("查询待审批的采购订单")
-    assert data["timingMs"]["fallbackReadDirection"] == data["timingMs"]["decisionNone"] == 1
-    assert data["timingMs"]["decisionClarify"] == 1
+    query = "查询待审批的采购订单"
+    original = await post(query, confirmationModes=None)
+    data = await post(query)
+    assert "fallbackReadDirection" not in data["timingMs"]
+    assert "decisionNone" not in data["timingMs"]
+    assert data["timingMs"]["decisionClarify"] == original["timingMs"]["decisionClarify"] == 1
     assert data["requiresConfirmation"] is True
-    assert data["clarificationQuestion"]
-    assert data["bestMatch"] is None and data["topCandidates"] == []
+    assert data["clarificationQuestion"] == original["clarificationQuestion"]
+    assert data["bestMatch"]["intentCode"] == original["bestMatch"]["intentCode"] == WRITE
+    assert data["topCandidates"] == original["topCandidates"]
+
+
+@pytest.mark.parametrize("hop", [2, 3])
+async def test_related_read_keeps_write_button_when_model_signals_are_partial(recognize, hop):
+    post, state = recognize
+    state["hop"] = hop
+    query = "查看待审批的采购订单"
+    original = await post(query, confirmationModes=None)
+    data = await post(query)
+    assert data["bestMatch"]["intentCode"] == READ
+    assert [c["intentCode"] for c in data["topCandidates"]] == [READ, WRITE, UNRELATED]
+    assert {c["intentCode"]: c["confidence"] for c in data["topCandidates"]} == {
+        c["intentCode"]: c["confidence"] for c in original["topCandidates"]
+    }
+    assert data["timingMs"]["fallbackReadDirection"] == data["timingMs"]["decisionClarify"] == 1
+    assert data["requiresConfirmation"] is True
 
 
 async def test_buttons_only_path_offers_related_read_with_zero_confidence(recognize):
     post, state = recognize
     state["hop"] = 4
     data = await post("查询待审批的采购订单")
-    assert [c["intentCode"] for c in data["topCandidates"]] == [READ]
-    assert data["topCandidates"][0]["confidence"] == 0
+    assert [(c["intentCode"], c["confidence"]) for c in data["topCandidates"]] == [
+        (READ, 0), (WRITE, 0), (UNRELATED, 0),
+    ]
     assert data["requiresConfirmation"] is True
     assert data["timingMs"]["fallbackReadDirection"] == data["timingMs"]["fallbackNoSignal"] == 1
 
 
-async def test_work_reporting_stats_do_not_suggest_completing_a_task(recognize):
+async def test_work_reporting_stats_keep_existing_confirmation_without_a_related_read(recognize):
     post, state = recognize
     state["shortlist"] = [WORK_COMPLETE, UNRELATED]
     state["scores"] = {WORK_COMPLETE: .91, UNRELATED: .09}
     data = await post("报工产量统计")
-    assert data["bestMatch"] is None and data["topCandidates"] == []
-    assert data["requiresConfirmation"] is True and data["clarificationQuestion"]
-    assert data["timingMs"]["fallbackReadDirection"] == 1
+    assert data["bestMatch"]["intentCode"] == WORK_COMPLETE
+    assert [c["intentCode"] for c in data["topCandidates"]] == [WORK_COMPLETE, UNRELATED]
+    assert data["requiresConfirmation"] is True
+    assert data["timingMs"]["fallbackWriteHeld"] == 1
+    assert "fallbackReadDirection" not in data["timingMs"]
+    assert "decisionNone" not in data["timingMs"]
 
 
 @pytest.mark.parametrize("query, act", [
@@ -269,7 +335,7 @@ async def test_actual_material_use_versus_diagnosis(recognize):
     state["scores"] = {USE_BATCH: .89, DIAGNOSE_BATCH: .11}
 
     read = await post("看看这批为什么领不了料")
-    assert [c["intentCode"] for c in read["topCandidates"]] == [DIAGNOSE_BATCH]
+    assert [c["intentCode"] for c in read["topCandidates"]] == [DIAGNOSE_BATCH, USE_BATCH]
     assert read["requiresConfirmation"] is True
     assert read["timingMs"]["fallbackReadDirection"] == 1
 
@@ -286,9 +352,11 @@ async def test_only_modes_for_the_matching_config_version_drive_the_guard(recogn
     del modes[f"{READ}:1"]
     modes[f"{READ}:2"] = "READ"
     data = await post("查询待审批的采购订单", confirmationModes=modes)
-    assert data["bestMatch"] is None and data["topCandidates"] == []
-    assert data["requiresConfirmation"] is True and data["clarificationQuestion"]
-    assert data["timingMs"]["fallbackReadDirection"] == 1
+    assert data["bestMatch"]["intentCode"] == WRITE
+    assert [c["intentCode"] for c in data["topCandidates"]] == [WRITE, UNRELATED, READ]
+    assert data["requiresConfirmation"] is True
+    assert data["timingMs"]["fallbackWriteHeld"] == 1
+    assert "fallbackReadDirection" not in data["timingMs"]
 
 
 async def test_older_callers_keep_legacy_write_confirmation(recognize):

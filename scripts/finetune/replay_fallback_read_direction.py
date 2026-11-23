@@ -3,8 +3,9 @@
 
 The recording contains the final first choice and fallback stage, but omits the
 other candidates and their scores. Use a separate export of Java confirmation
-modes for the guard. Score the same replays against both the original evaluation
-catalog and reviewed corrections. Never credit unrecorded candidates.
+modes and score against both the original evaluation catalog and reviewed
+corrections. A recorded write remains first when the recording cannot supply a
+related read. Count those possible conflicts without crediting a promotion.
 """
 import argparse
 import json
@@ -17,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend" / "python
 
 from ai.matcher.decision import DIALOGUE_ACTS
 from ai.matcher.fallback_combo import FallbackDecision, HOPS
-from ai.matcher.read_direction import READ_DIRECTION, guard_read_direction
+from ai.matcher.read_direction import guard_read_direction, is_explicit_read
 
 
 def rows(path, split):
@@ -77,7 +78,7 @@ def replay(results, manifest, catalog_path, confirmation_modes_path, correction_
     corrected_modes = modes | corrections
     by_code = {code: {"confirmation_mode": mode} for code, mode in product_modes.items()}
     before, after, old_before, old_after, coverage = (Counter() for _ in range(5))
-    changes = []
+    missing_alternatives = []
     seen = set()
     for row in rows(results, split):
         row_key = key(row)
@@ -113,12 +114,12 @@ def replay(results, manifest, catalog_path, confirmation_modes_path, correction_
                 act=None if act is None else DIALOGUE_ACTS[act],
             )
             guarded = guard_read_direction(recorded, query, by_code)
-            if guarded.reason == READ_DIRECTION:
-                if guarded.intent is not None or guarded.top:
-                    raise AssertionError("replay invented an unrecorded candidate")
-                changes.append({"case": row["case"], "id": row["id"], "before": first,
-                                "gold_mode": gold_mode, "old_gold_mode": row["mode"], "hop": hop})
-                first = None
+            if guarded != recorded:
+                raise AssertionError("guard changed a recorded decision without a related candidate")
+            if product_modes.get(first) == "WRITE" and is_explicit_read(query):
+                missing_alternatives.append({"case": row["case"], "id": row["id"], "first": first,
+                                             "gold_mode": gold_mode, "old_gold_mode": row["mode"], "hop": hop})
+            first = guarded.intent
         record_metrics(old_after, row["codes"], row["mode"], first, modes.get(first))
         record_metrics(after, row["codes"], gold_mode, first, corrected_modes.get(first))
     if not coverage["fallback_scored"] or seen != texts.keys():
@@ -131,8 +132,10 @@ def replay(results, manifest, catalog_path, confirmation_modes_path, correction_
         "after": ratios(after),
         "old_catalog": {"before": ratios(old_before), "after": ratios(old_after)},
         "catalog_corrections": {code: [modes[code], mode] for code, mode in corrections.items()},
-        "clarified_by_gold_mode": dict(Counter(change["gold_mode"] or "unlabeled" for change in changes)),
-        "changes": changes,
+        "unmeasured_promotions_by_gold_mode": dict(Counter(
+            item["gold_mode"] or "unlabeled" for item in missing_alternatives
+        )),
+        "unmeasured_promotions": missing_alternatives,
         "input_sha256": {path.name: sha256(path.read_bytes()).hexdigest()
                          for path in (results, manifest, catalog_path, confirmation_modes_path)},
     }
@@ -153,7 +156,8 @@ def main():
     print(json.dumps(result, ensure_ascii=False, indent=2))
     before, after = result["before"], result["after"]
     old_before, old_after = result["old_catalog"]["before"], result["old_catalog"]["after"]
-    return int(after["read_to_write"][0] >= before["read_to_write"][0]
+    return int(not result["unmeasured_promotions"]
+               or after["read_to_write"][0] > before["read_to_write"][0]
                or after["write_to_read"][0] > before["write_to_read"][0]
                or after["first_hit"][0] < before["first_hit"][0]
                or old_after["read_to_write"][0] > old_before["read_to_write"][0]

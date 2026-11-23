@@ -600,14 +600,6 @@ class Orchestrator:
             return self._none_result(query, timing, t0, CANCEL_REPLY if fb.reason == "act_cancel" else NONE_REPLY)
         if fb.reason == READ_DIRECTION:
             timing["fallbackReadDirection"] = 1
-            if not fb.top:
-                # Java treats decisionNone as terminal even when bestMatch is absent.
-                timing["decisionClarify"] = 1
-                result = self._none_result(query, timing, t0)
-                result.conversationMessage = None
-                result.requiresConfirmation = True
-                result.clarificationQuestion = "您想查询哪项记录或统计？请再说明一下。"
-                return result
         if fb.outcome == "EXECUTE" and fb.intent in by_code and self._fallback_mode(by_code[fb.intent]) == "READ":
             row = by_code[fb.intent]
             cand = CandidateIntentDto(
@@ -623,12 +615,8 @@ class Orchestrator:
             timing["fallbackWriteHeld"] = 1
         if fb.hop == "buttons":
             timing["fallbackNoSignal"] = 1  # 置信度一律 0: 没有任何模型给出概率, ⛔ 不编
-        codes: List[str] = []
-        for c in ([fb.intent] if fb.intent else []) + list(fb.top):
-            if c in by_code and c not in codes:
-                codes.append(c)
         candidates = []
-        for c in codes[:5]:
+        for c in fb.button_codes(by_code):
             row = by_code[c]
             candidates.append(CandidateIntentDto(
                 intentCode=c, intentName=row.get("intent_name") or c, intentCategory=row.get("intent_category"),
