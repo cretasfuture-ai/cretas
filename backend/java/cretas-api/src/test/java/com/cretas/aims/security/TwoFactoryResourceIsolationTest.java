@@ -649,7 +649,7 @@ class TwoFactoryResourceIsolationTest {
         assertThat(own.body()).contains("SO-" + a.factory).contains("客户-" + a.factory);
 
         String create = "{\"returnType\":\"SALES_RETURN\",\"counterpartyId\":\"%s\",\"sourceOrderId\":\"%s\","
-                + "\"returnDate\":\"2026-11-23\",\"withGoods\":false,\"reason\":\"退款\","
+                + "\"returnDate\":\"" + LocalDate.now() + "\",\"withGoods\":false,\"reason\":\"退款\","
                 + "\"items\":[{\"productTypeId\":\"%s\",\"itemName\":\"产品\",\"quantity\":1,\"unit\":\"box\",\"unitPrice\":100}]}";
         Reply cross = send(HttpMethod.POST, a.path("/return-orders"), a.token,
                 String.format(create, a.customer, b.salesOrder, a.product));
