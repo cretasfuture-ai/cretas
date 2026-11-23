@@ -164,6 +164,10 @@ function openCreateDialog() {
 
 async function handleCreateUser() {
   if (!factoryId.value) return;
+  if (createForm.password && !/[^\s\u001c-\u001f]/.test(createForm.password)) {
+    ElMessage.warning('密码不能全为空白字符');
+    return;
+  }
   const valid = await createFormRef.value?.validate().catch(() => false);
   if (!valid) return;
 
@@ -174,7 +178,8 @@ async function handleCreateUser() {
       password: createForm.password,
       fullName: createForm.fullName || undefined,
       phone: createForm.phone || undefined,
-      roleCode: createForm.roleCode
+      roleCode: createForm.roleCode,
+      isActive: true
     });
     if (response.success) {
       ElMessage.success('用户创建成功');
