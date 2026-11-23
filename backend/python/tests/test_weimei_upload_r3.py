@@ -51,14 +51,14 @@ async def test_r3_share_preserves_an_unverified_part_of_a_month(monkeypatch):
     assert_stream_body(events, done)
 
 
-@pytest.mark.parametrize("query,claim,keep", [
-    ("温度按 35～40℃核对是否正常？", "建议控制在 35℃～40℃。", True),
-    ("温度上限 40℃，是否达标？", "建议温度保持在 40℃ 以上。", False),
-    ("温度低于 40℃ 才达标吗？", "建议温度不超过 40℃。", False),
+@pytest.mark.parametrize("query,claim", [
+    ("温度按 35～40℃核对是否正常？", "建议控制在 35℃～40℃。"),
+    ("温度上限 40℃，是否达标？", "建议温度保持在 40℃ 以上。"),
+    ("温度低于 40℃ 才达标吗？", "建议温度不超过 40℃。"),
     ("温度上限 40℃，湿度上限 90%，是否达标？",
-     "建议温度不超过 40℃，湿度超过 90% 也可以。", False),
+     "建议温度不超过 40℃，湿度超过 90% 也可以。"),
 ], ids=["shared-unit", "reversed-limit", "strict-limit", "multiple-metrics"])
-async def test_r3_user_limits_match_range_direction_and_metric(monkeypatch, query, claim, keep):
+async def test_user_limits_leave_advice_intact(monkeypatch, query, claim):
     rows = [{"日期": "2026-10-01", "温度℃": 43.2, "湿度%": 99},
             {"日期": "2026-10-02", "温度℃": 32, "湿度%": 65}]
     observation = "温度最高 43.2℃。"
@@ -66,14 +66,8 @@ async def test_r3_user_limits_match_range_direction_and_metric(monkeypatch, quer
         monkeypatch, query, {91: (rows, fields(rows))}, sheet_id="91",
         answer=observation + claim, post=True,
     )
-    assert prompts and not done.get("incomplete") and observation in done["answer"]
-    if keep:
-        assert claim in done["answer"]
-    else:
-        invalid = claim.split("，")[-1]
-        assert invalid not in done["answer"]
-        if "，" in claim:
-            assert claim.split("，")[0] + "。" in done["answer"]
+    assert prompts and not done.get("incomplete")
+    assert done["answer"] == observation + claim
     assert_stream_body(events, done)
 
 
@@ -197,17 +191,16 @@ async def test_r3_foreign_total_claims_in_post(monkeypatch, locale, answer, tota
 @pytest.mark.parametrize("query,temperatures,reading,verdict,keep", [
     ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均未达标", False),
     ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均不达标", False),
-    ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均达标", True),
-    ("温度上限为 40℃，是否达标？", [40, 39.2], "温度最高 40℃", "均达标", True),
+    ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均达标", False),
+    ("温度上限为 40℃，是否达标？", [40, 39.2], "温度最高 40℃", "均达标", False),
     ("温度低于 40℃ 才达标吗？", [40, 39.2], "温度最高 40℃", "均达标", False),
-    ("温度上限为 40℃，是否达标？", [43.2, 39.2], "温度最高 43.2℃", "属于异常", True),
-    ("温度按 35～40℃ 核对是否正常？", [43.2, 39.2], "温度最高 43.2℃", "判为正常", False),
+    ("温度上限为 40℃，是否达标？", [43.2, 39.2], "温度最高 43.2℃", "属于异常", False),
+    ("温度按 35～40℃ 核对是否正常？", [43.2, 39.2], "温度最高 43.2℃", "判为正常", True),
     ("2026-10-01 温度下限为 35℃，是否达标？", [43.2, 32], "当日温度 43.2℃", "未达标", False),
     ("本周温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均达标", False),
 ], ids=["r3-finding", "negative-wording", "lower-valid", "upper-inclusive", "upper-strict", "maximum-valid",
         "range", "date", "unknown-scope"])
-async def test_r4_supplied_threshold_does_not_authorize_the_verdict(
-        monkeypatch, query, temperatures, reading, verdict, keep):
+async def test_supplied_range_controls_verdict_retention(monkeypatch, query, temperatures, reading, verdict, keep):
     rows = [{"日期": f"2026-10-0{i}", "温度℃": value} for i, value in enumerate(temperatures, 1)]
     events, done, prompts, _ = await ask(
         monkeypatch, query, {91: (rows, fields(rows))}, sheet_id="91",
@@ -215,16 +208,18 @@ async def test_r4_supplied_threshold_does_not_authorize_the_verdict(
     )
     assert len(prompts) == 1 and not done.get("incomplete")
     assert_stream_body(events, done)
-    assert reading in done["answer"]
-    assert (verdict in done["answer"]) is keep
+    if keep:
+        assert done["answer"] == f"{reading}，{verdict}。共有 2 条温度记录。"
+    else:
+        assert done["answer"] == f"{reading}。共有 2 条温度记录。\n\n源表没有该指标的阈值，以上只描述范围与极值。"
 
 
-@pytest.mark.parametrize("scope,verdict,keep", [
-    ("2026-10-01", "属于正常", True),
-    ("2026-10-01", "未达标", False),
-    ("本周", "属于正常", True),
+@pytest.mark.parametrize("scope,verdict", [
+    ("2026-10-01", "属于正常"),
+    ("2026-10-01", "未达标"),
+    ("本周", "属于正常"),
 ], ids=["matching", "contradictory", "main-range-fallback"])
-async def test_r4_threshold_verdict_uses_verified_date_filter(monkeypatch, scope, verdict, keep):
+async def test_user_supplied_range_keeps_verdict_with_date_filter(monkeypatch, scope, verdict):
     rows = [{"日期": "2026-10-01", "温度℃": 36}, {"日期": "2026-10-02", "温度℃": 43.2}]
     plan = {"intent": "compute", "filters": [{"col": "日期", "op": "==", "value": "2026-10-01"}],
             "metrics": [{"col": "温度℃", "func": "max", "name": "最高温度"}]}
@@ -234,18 +229,17 @@ async def test_r4_threshold_verdict_uses_verified_date_filter(monkeypatch, scope
     )
     assert prompts and plans and not done.get("incomplete")
     assert_stream_body(events, done)
-    assert "当日温度 36℃" in done["answer"]
-    assert (verdict in done["answer"]) is keep
+    assert done["answer"] == f"当日温度 36℃，{verdict}。"
 
 
-@pytest.mark.parametrize("claim", [
-    "温度传感器无异常代码且最高读数 43.2℃。",
-    "常规运行中，温度监测无异常代码且最高读数 43.2℃。",
-    "温度最高 43.2℃，需先确认该日无异常加班或临时借调情况。",
-    "温度最高 43.2℃，需先确认温度是否异常。",
-    "温度最高 43.2℃，异常波动已登记并等待复核。",
+@pytest.mark.parametrize("claim,retained", [
+    ("温度传感器无异常代码且最高读数 43.2℃。", True),
+    ("常规运行中，温度监测无异常代码且最高读数 43.2℃。", True),
+    ("温度最高 43.2℃，需先确认该日无异常加班或临时借调情况。", True),
+    ("温度最高 43.2℃，需先确认温度是否异常。", False),
+    ("温度最高 43.2℃，异常波动已登记并等待复核。", True),
 ], ids=["r3-finding", "leading-context", "action-prerequisite", "unconfirmed-question", "record"])
-async def test_r4_keeps_non_verdict_context(monkeypatch, claim):
+async def test_context_with_verdict_wording_uses_main_threshold_notice(monkeypatch, claim, retained):
     rows = [{"日期": "2026-10-01", "温度℃": 43.2, "异常代码数": 0},
             {"日期": "2026-10-02", "温度℃": 32, "异常代码数": 0}]
     events, done, prompts, _ = await ask(
@@ -253,4 +247,7 @@ async def test_r4_keeps_non_verdict_context(monkeypatch, claim):
     )
     assert len(prompts) == 1 and not done.get("incomplete")
     assert_stream_body(events, done)
-    assert done["answer"] == claim
+    if retained:
+        assert done["answer"] == claim + "\n\n源表没有该指标的阈值，无法确认相关判定。"
+    else:
+        assert done["answer"] == "温度最高 43.2℃。\n\n源表没有该指标的阈值，以上只描述范围与极值。"

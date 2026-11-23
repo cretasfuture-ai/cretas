@@ -43,7 +43,7 @@ async def test_threshold_judgment_needs_source_threshold(monkeypatch, locale, me
     if locale == "zh-CN":
         assert done["answer"].startswith(measurement + "。") and judgment not in done["answer"]
     else:
-        assert done["answer"].startswith(measurement + "\n\n") and judgment not in done["answer"]
+        assert done["answer"].startswith(answer + "\n\n")  # Standalone sentence is inseparable under 打回 2 B1.
     assert notice in done["answer"]
 
 
@@ -250,7 +250,7 @@ def test_non_stream_http_answer_and_insights_are_verified(monkeypatch):
     body = post_upload(monkeypatch, "温度有无异常？", rows, "温度范围 31–43.2℃，全部正常。", [{"text": "温度正常。"}])
     assert "31–43.2℃" in body["answer"] and "阈值" in body["answer"]
     assert "正常" not in body["answer"]
-    assert body["insights"][0]["text"] == "源表没有该指标的阈值，无法确认相关判定。"
+    assert body["insights"][0]["text"] == "温度正常。\n\n源表没有该指标的阈值，无法确认相关判定。"
 
 
 def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False, auto=False,
@@ -381,10 +381,10 @@ async def test_review_synthesis_fallback_with_upload_keeps_original(monkeypatch,
 
 
 @pytest.mark.parametrize(("locale", "query", "observation", "judgments", "note"), [
-    ("zh-CN", "温湿度是否正常？", "温度最高 43℃。", "温度没有问题。湿度在可接受范围。", "没有该指标的阈值"),
-    ("en-US", "Is temperature normal?", "The temperature reached 43 °C.", "Temperature has no issues. Humidity is acceptable.", "has no threshold"),
+    ("zh-CN", "温湿度是否正常？", "温度最高 43℃。", "温度没有问题。湿度在可接受范围。", "无法确认相关判定"),
+    ("en-US", "Is temperature normal?", "The temperature reached 43 °C.", "Temperature has no issues. Humidity is acceptable.", "cannot be confirmed"),
     ("it-IT", "La temperatura è nella norma?", "La temperatura raggiunge 43 °C.",
-     "La temperatura non presenta problemi. L'umidità è accettabile.", "non indica soglie"),
+     "La temperatura non presenta problemi. L'umidità è accettabile.", "non può essere confermata"),
 ])
 async def test_review_judgment_synonyms_and_unusable_thresholds(monkeypatch, locale, query, observation, judgments, note):
     from tests import test_weimei_retest_r4 as fixture
@@ -392,7 +392,7 @@ async def test_review_judgment_synonyms_and_unusable_thresholds(monkeypatch, loc
     monkeypatch.setattr(fixture._Request, "headers", {"Accept-Language": locale}, raising=False)
     rows = [{"温度℃": 43, "湿度%": 80, "温度标准": "未知", "湿度标准": ""}]
     done, _ = await run(monkeypatch, query, rows, f"{observation}\n{judgments}")
-    assert done["answer"].startswith(f"{observation}\n\n") and judgments not in done["answer"]
+    assert done["answer"].startswith(f"{observation}\n{judgments}\n\n")
     assert note in done["answer"]
 
 
@@ -456,6 +456,7 @@ async def test_review_standalone_advice_keeps_complete_text_and_markdown(monkeyp
 @pytest.mark.parametrize(("text", "query"), [
     ("缺陷类别为异常。", "请列出压片线的缺陷类别。"),
     ("建议复核**温度异常**原因并检查传感器。", "温度是否正常？"),
+    ("## 改进\n\n温度异常。", "温度是否正常？"),
     ("温度最高 43℃，缺陷类别为异常。", "温度是否正常？"),
     ("温度最高 43℃，按返工口径判断为异常。", "温度是否正常？"),
     ("温度最高 43℃，结论是「正常」。", "温度是否正常？"),
@@ -613,14 +614,14 @@ async def test_r2_removed_deadline_section_does_not_leave_its_heading(monkeypatc
 
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize("heading", ["**建议**", "**行动建议**", "**Recommendations**", "**Raccomandazioni**", "建议："])
-async def test_r3_advice_heading_does_not_authorize_unsupported_verdict(monkeypatch, stream, heading):
+async def test_r3_advice_heading_protects_verdict_only_until_next_title(monkeypatch, stream, heading):
     query = "冷库设定温度是否正常？"
     rows = [{"冷库设定温度℃": 9}]
     advice = f"{heading}\n- 下次复核冷库设定温度 9℃，正常。\n- 下周整理记录。"
     answer = f"{advice}\n\n**测量结果**\n冷库设定温度为 9℃，正常。"
     result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
     assert result["answer"] == (
-        advice.replace("，正常", "").replace("下周", "按实际安排")
+        advice.replace("下周", "按实际安排")
         + "\n\n**测量结果**\n冷库设定温度为 9℃。\n\n源表没有该指标的阈值，以上只描述范围与极值。"
     )
 

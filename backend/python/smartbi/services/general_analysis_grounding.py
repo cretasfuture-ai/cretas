@@ -32,8 +32,7 @@ _MEASUREMENT_FAMILIES = (
 _JUDGMENT = re.compile(
     r"(?:(?:处于|保持在|均在|在|未超出|超出)(?:合理|正常|标准|可接受)范围(?:内|外)?|没有问题|"
     r"未见明显异常波动|未见明显异常|不?符合(?:工艺)?标准|"
-    r"(?:偏离|超出)(?:工艺(?:正常|合理|标准)?|正常|合理|标准)(?:区间|范围)|"
-    r"(?:均|都)?(?:无异常|正常|异常值|异常|[未不]?达标|未超标|超标|不?合格)(?!率|品|件数|批次|人数|记录)|"
+    r"(?:均|都)?(?:无异常|正常|异常值|异常|未达标|达标|未超标|超标|不?合格)(?!率|品|件数|批次|人数|记录)|"
     r"\b(?:within|outside|in) (?:the )?(?:(?:normal|acceptable|specified|expected) )?(?:range|limits?)\b|"
     r"\b(?:no (?:significant )?(?:anomal(?:y|ies)|abnormalities)|abnormal|normal|anomalous|"
     r"(?:meets?|misses?|exceeds?|below|above) (?:the )?(?:target|standard|limit)|"
@@ -91,63 +90,6 @@ _USER_RANGE = re.compile(
     r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%)?\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*"
     r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%|分钟|小时|minutes|ore|minuti)", re.I,
 )
-_THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
-_PROPOSED_UNIT = r"(?:℃|°[CF]|摄氏度|%|％|度|分钟|小时|minutes?|minuti|hours?|ore)"
-_BOUND_PREFIXES = {
-    "<=": ("<=", "≤", "不超过", "不高于", "不得超过", "不得高于", "不能高于", "未超过", "未高于", "没有超过", "不大于", "上限", "至多",
-           "at most", "no more than", "not exceed", "upper limit", "non oltre", "al massimo", "limite massimo"),
-    ">=": (">=", "≥", "不低于", "不得低于", "未低于", "不小于", "下限", "至少", "at least", "no less than", "lower limit", "almeno", "limite minimo"),
-    "<": ("<", "低于", "小于", "below", "less than", "sotto", "inferiore a"),
-    ">": (">", "高于", "大于", "超过", "above", "greater than", "exceed", "exceeds", "oltre", "sopra", "superiore a", "maggiore di"),
-    "=": ("控制在", "保持在", "应在", "应保持在", "must be", "should be", "deve essere"),
-}
-_BOUND_OP = {word: op for op, words in _BOUND_PREFIXES.items() for word in words}
-_BOUND_SUFFIXES = {"以上": ">=", "以下": "<=", "以内": "<=", "左右": "approx", "为上限": "<=", "为下限": ">="}
-_PREFIX_PATTERN = "|".join(re.escape(word) for word in sorted(_BOUND_OP, key=len, reverse=True))
-_SUFFIX_PATTERN = "|".join(_BOUND_SUFFIXES)
-_POINT_PATTERN = "|".join(_BOUND_PREFIXES["="])
-_PROPOSED_BOUND = re.compile(
-    rf"(?:(?:{_POINT_PATTERN})\s*)?(?P<lower>{_THRESHOLD_NUMBER})\s*(?P<lower_unit>{_PROPOSED_UNIT})?"
-    rf"\s*(?:[-–—~～至到]|\b(?:to|and|e)\b)\s*"
-    rf"(?P<upper>{_THRESHOLD_NUMBER})\s*(?P<upper_unit>{_PROPOSED_UNIT})|"
-    rf"(?:(?P<prefix>{_PREFIX_PATTERN})\s*(?:[:：为是]\s*)?)?"
-    rf"(?P<value>{_THRESHOLD_NUMBER})\s*(?P<unit>{_PROPOSED_UNIT})\s*"
-    rf"(?(prefix)|(?={_SUFFIX_PATTERN}))(?P<suffix>{_SUFFIX_PATTERN})?", re.I,
-)
-_AUTHORED_BOUND = re.compile(
-    r"建议|应当|应该|控制在|应在|应保持|需保持|也可以|允许|阈值|限值|标准|(?:常规|合理|正常|理想)(?:温度|区间|范围)|"
-    r"\b(?:should|must|threshold|standard|normal range|keep|soglia|standard|"
-    r"deve|mantenere|consiglia|intervallo normale)\b", re.I,
-)
-_OBSERVED_COUNT = re.compile(
-    rf"(?:的(?:共)?有|共(?:计)?|共有)\s*{_THRESHOLD_NUMBER}\s*(?:天|次|批|趟|条)"
-    rf"|\b(?:on|for|in|per)\s+{_THRESHOLD_NUMBER}\s+(?:days?|times?|batches|giorn[oi]|volte|lotti)\b", re.I,
-)
-_DAY_COUNT = re.compile(r"(?:的\s*(?:共\s*)?有|共(?:计|有)?)\s*(?P<zh>\d+)\s*天"
-                        r"|\b(?:on|for|in|per)\s+(?P<foreign>\d+)\s+(?:days?|giorn[oi])\b", re.I)
-_COMPARISONS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
-_COUNT_QUALIFIER = re.compile(
-    r"且|或|以及|其中|连续|累计|各|每|约|平均|最高|最低|峰值|\b(?:and|or|consecutive|per|average|"
-    r"maximum|minimum|approx\w*|e|o|consecutiv\w*)\b", re.I,
-)
-_CALENDAR_WINDOW = re.compile(
-    r"(?<!\d)(?:(?P<iso_year>\d{4})-(?P<iso_month>0[1-9]|1[0-2])(?:-(?P<iso_day>0[1-9]|[12]\d|3[01]))?(?![\d-])"
-    r"|(?:(?P<year>\d{4})\s*年\s*)?(?P<month>0?[1-9]|1[0-2])\s*月(?:\s*(?P<day>0?[1-9]|[12]\d|3[01])\s*[日号])?)",
-)
-_OTHER_DATE_WINDOW = re.compile(
-    r"(?:最近|过去|未来|[上下本当近前后今去同])\s*[一二两三四五六七八九十半\d]*\s*(?:周|个?月|季度|年|天)|"
-    r"\d{4}\s*年|\d{4}[-/]\d|\d+\s*[日号]|[上中下]旬|[前后]半(?:段|月)|季度|星期|周[一二三四五六日末]|(?:当|同|今|昨|明)天|"
-    r"(?:之前|之后|以来|起至|截至|截止|按周|每周|哪周)|\b(?:last|this|next|past)\s+(?:\d+\s+)?(?:days?|weeks?|months?|years?)\b|"
-    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|"
-    r"gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre|"
-    r"today|yesterday|tomorrow|weekly|ieri|oggi|domani)\b", re.I,
-)
-_VERDICT_WORDING = re.compile(
-    rf"[ \t]*(?:(?P<link>属于|(?:被)?判定为|判为|判断为|是|为|已|存在|\b(?:is|was|è)\b)\s*)?"
-    rf"(?P<all>全部)?(?:(?:明显|显著|严重|完全)\s*)?(?P<verdict>{_JUDGMENT.pattern})$", re.I,
-)
-_PASS_VERDICTS = {"达标", "未超标", "正常", "无异常", "合格", "符合标准", "符合工艺标准"}
-_FAIL_VERDICTS = {"未达标", "不达标", "超标", "异常", "不合格", "不符合标准", "不符合工艺标准"}
 _VAGUE_SHARE = re.compile(r"大约一半|差不多一半|接近一半|将近一半|(?:不|未)?超过一半|一半以上|近一半|约一半|"
                           r"近五成|近半(?![年月日天周])|(?:未)?过半|\b(?:nearly|almost|about|(?:not )?more than) half\b|"
                           r"\b(?:quasi|circa|oltre|non oltre) la metà\b", re.I)
@@ -188,11 +130,58 @@ _UNCONFIRMED_VERDICT = {
 
 _MISSING_VALUES = {"", "-", "—", "n/a", "nan", "none", "null", "tbd", "无", "未知", "未设置", "未提供",
                    "未设定", "无数据", "不适用", "unknown", "ignoto"}
+_THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
 _BOUND_UNIT = r"(?:℃|°[CF]|摄氏度|度|[%％]|分钟|小时|秒|kg|g|ppm|min|ms|ore|minuti)?"
 _VALID_BOUND = re.compile(rf"\s*(?:<=|>=|[<>=≤≥]|不超过|至少|至多)?\s*{_THRESHOLD_NUMBER}\s*{_BOUND_UNIT}"
                           rf"(?:\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*{_THRESHOLD_NUMBER}\s*{_BOUND_UNIT})?\s*", re.I)
 _MEASURE_UNIT = re.compile(r"(?:\s*[（(](?:℃|°[CF]|%|％|kg|g|分钟|小时|秒)[）)]|\s*(?:℃|°[CF]|%|％|kg|分钟|小时|秒))$", re.I)
 _CATEGORY_NAME = re.compile(r"类别|分类|状态|编码|编号|班组|车间|产线|\b(?:category|status|code|identifier)\b", re.I)
+
+_SCREENING_UNIT = r"(?:℃|°[CF]|摄氏度|%|％|度|分钟|小时|minutes?|minuti|hours?|ore)"
+_BOUND_PREFIXES = {
+    "<=": ("<=", "≤", "不超过", "不高于", "不得超过", "不得高于", "不能高于", "未超过", "未高于", "没有超过", "不大于", "上限", "至多",
+           "at most", "no more than", "not exceed", "upper limit", "non oltre", "al massimo", "limite massimo"),
+    ">=": (">=", "≥", "不低于", "不得低于", "未低于", "不小于", "下限", "至少", "at least", "no less than", "lower limit", "almeno", "limite minimo"),
+    "<": ("<", "低于", "小于", "below", "less than", "sotto", "inferiore a"),
+    ">": (">", "高于", "大于", "超过", "above", "greater than", "exceed", "exceeds", "oltre", "sopra", "superiore a", "maggiore di"),
+    "=": ("控制在", "保持在", "应在", "应保持在", "must be", "should be", "deve essere"),
+}
+_BOUND_OP = {word: op for op, words in _BOUND_PREFIXES.items() for word in words}
+_BOUND_SUFFIXES = {"以上": ">=", "以下": "<=", "以内": "<=", "左右": "approx", "为上限": "<=", "为下限": ">="}
+_PREFIX_PATTERN = "|".join(re.escape(word) for word in sorted(_BOUND_OP, key=len, reverse=True))
+_SUFFIX_PATTERN = "|".join(_BOUND_SUFFIXES)
+_POINT_PATTERN = "|".join(_BOUND_PREFIXES["="])
+_SCREENING_BOUND = re.compile(
+    rf"(?:(?:{_POINT_PATTERN})\s*)?(?P<lower>{_THRESHOLD_NUMBER})\s*(?P<lower_unit>{_SCREENING_UNIT})?"
+    rf"\s*(?:[-–—~～至到]|\b(?:to|and|e)\b)\s*"
+    rf"(?P<upper>{_THRESHOLD_NUMBER})\s*(?P<upper_unit>{_SCREENING_UNIT})|"
+    rf"(?:(?P<prefix>{_PREFIX_PATTERN})\s*(?:[:：为是]\s*)?)?"
+    rf"(?P<value>{_THRESHOLD_NUMBER})\s*(?P<unit>{_SCREENING_UNIT})\s*"
+    rf"(?(prefix)|(?={_SUFFIX_PATTERN}))(?P<suffix>{_SUFFIX_PATTERN})?", re.I,
+)
+_OBSERVED_COUNT = re.compile(
+    rf"(?:的(?:共)?有|共(?:计)?|共有)\s*{_THRESHOLD_NUMBER}\s*(?:天|次|批|趟|条)"
+    rf"|\b(?:on|for|in|per)\s+{_THRESHOLD_NUMBER}\s+(?:days?|times?|batches|giorn[oi]|volte|lotti)\b", re.I,
+)
+_DAY_COUNT = re.compile(r"(?:的\s*(?:共\s*)?有|共(?:计|有)?)\s*(?P<zh>\d+)\s*天"
+                        r"|\b(?:on|for|in|per)\s+(?P<foreign>\d+)\s+(?:days?|giorn[oi])\b", re.I)
+_COMPARISONS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+_COUNT_QUALIFIER = re.compile(
+    r"且|或|以及|其中|连续|累计|各|每|约|平均|最高|最低|峰值|\b(?:and|or|consecutive|per|average|"
+    r"maximum|minimum|approx\w*|e|o|consecutiv\w*)\b", re.I,
+)
+_CALENDAR_WINDOW = re.compile(
+    r"(?<!\d)(?:(?P<iso_year>\d{4})-(?P<iso_month>0[1-9]|1[0-2])(?:-(?P<iso_day>0[1-9]|[12]\d|3[01]))?(?![\d-])"
+    r"|(?:(?P<year>\d{4})\s*年\s*)?(?P<month>0?[1-9]|1[0-2])\s*月(?:\s*(?P<day>0?[1-9]|[12]\d|3[01])\s*[日号])?)",
+)
+_OTHER_DATE_WINDOW = re.compile(
+    r"(?:最近|过去|未来|[上下本当近前后今去同])\s*[一二两三四五六七八九十半\d]*\s*(?:周|个?月|季度|年|天)|"
+    r"\d{4}\s*年|\d{4}[-/]\d|\d+\s*[日号]|[上中下]旬|[前后]半(?:段|月)|季度|星期|周[一二三四五六日末]|(?:当|同|今|昨|明)天|"
+    r"(?:之前|之后|以来|起至|截至|截止|按周|每周|哪周)|\b(?:last|this|next|past)\s+(?:\d+\s+)?(?:days?|weeks?|months?|years?)\b|"
+    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre|"
+    r"today|yesterday|tomorrow|weekly|ieri|oggi|domani)\b", re.I,
+)
 
 
 def _source_values(frame: pd.DataFrame, pattern: re.Pattern):
@@ -209,6 +198,83 @@ def _numeric_measure(series: pd.Series) -> bool:
     return not values.empty and _to_num(values).notna().all()
 
 
+def _strip_judgment(sentence: str) -> str:
+    """Remove only trailing, separable verdict clauses after a measured observation."""
+    if re.search(r"[（(][^（）()]*[）)]", sentence):
+        return sentence  # The parenthesis may also contain an action or another measurement.
+    terminal = re.search(r"[。.!！?？；;]$", sentence)
+    end = terminal.start() if terminal else len(sentence)
+    text = sentence[:end]
+    cuts = [match.end() for match in _CLAUSES.finditer(text)]
+    for start in reversed(cuts):
+        clause = text[start:].strip()
+        verdict = _JUDGMENT.search(clause)
+        if not verdict or verdict.end() != len(clause) or re.search(r"\d", clause) or _ADVICE_START.match(clause):
+            break
+        previous = text[:start - 1].rstrip()
+        if not re.search(r"\d", previous):
+            break
+        text = previous
+    return text + (terminal[0] if terminal else "") if text != sentence[:end] else sentence
+
+
+class _JudgmentAudit:
+    def __init__(self, frame: pd.DataFrame, query: str):
+        self.labels = {}
+        self.category_names = set()
+        self.category_columns = []
+        self.category_values = None
+        for name, series in frame.items():
+            name = str(name)
+            if _THRESHOLD_FIELD.search(name):
+                continue
+            if not _CATEGORY_NAME.search(name) and _numeric_measure(series):
+                self.labels[name] = _MEASURE_UNIT.sub("", name).strip()
+            else:
+                self.category_names.add(name)
+                self.category_columns.append(series)
+        self.thresholds = set()
+        for name, values in _source_values(frame, _THRESHOLD_FIELD):
+            if values.str.fullmatch(_VALID_BOUND).any():
+                explicit = self.mentioned(name)
+                generic = not _THRESHOLD_FIELD.sub("", name).strip(" _-:：")
+                self.thresholds.update(explicit or (set(self.labels) if generic and len(self.labels) == 1 else set()))
+        assessment = _QUOTED.sub("", query)
+        self.asked = self.mentioned(assessment)
+        self.supplied = set()
+        for part in _CLAUSES.split(assessment):
+            if _USER_RANGE.search(part):
+                self.supplied.update(self.mentioned(part) or (self.asked if len(self.asked) == 1 else set()))
+
+    def mentioned(self, text: str) -> set[str]:
+        named = {name for name, label in self.labels.items() if _names_column(text, name) or _names_column(text, label)}
+        for family in _MEASUREMENT_FAMILIES:
+            if family.search(text):
+                related = {name for name in self.labels if family.search(name)}
+                if len(related) == 1:
+                    named.update(related)
+        return named
+
+    def protected(self, text: str, advice_section: bool) -> bool:
+        if (advice_section or _ADVICE_START.match(text) or text.lstrip().startswith("#")
+                or any(_JUDGMENT.search(quote[0]) for quote in _QUOTED.finditer(text))
+                or any(_names_column(text, name) for name in self.category_names)):
+            return True
+        if self.category_values is None:
+            self.category_values = {str(value).strip() for series in self.category_columns for value in series.dropna().unique()
+                                    if str(value).strip()}
+        return any(_names_column(text, value) for value in self.category_values if len(value) <= len(text))
+
+    def rewrite(self, sentence: str, advice_section: bool) -> tuple[str, bool]:
+        if not _JUDGMENT.search(sentence) or _NO_BASIS.search(sentence):
+            return sentence, False
+        metrics = self.mentioned(_QUOTED.sub("", sentence)) or self.asked
+        missing = metrics - self.thresholds - self.supplied
+        if not missing or self.protected(sentence, advice_section):
+            return sentence, False
+        return (_strip_judgment(sentence) if missing == metrics else sentence), True
+
+
 def _bound_unit(unit: str) -> str:
     aliases = {"°c": "℃", "摄氏度": "℃", "％": "%", "minutes": "分钟", "minute": "分钟", "minuti": "分钟",
                "hour": "小时", "hours": "小时", "ore": "小时"}
@@ -222,7 +288,7 @@ def _bound_number(value: str) -> Decimal:
 
 def _bound_specs(text: str) -> list[tuple]:
     specs = []
-    for match in _PROPOSED_BOUND.finditer(text):
+    for match in _SCREENING_BOUND.finditer(text):
         if match["lower"] is not None:
             upper_unit = _bound_unit(match["upper_unit"])
             specs.append(("range", _bound_number(match["lower"]), _bound_unit(match["lower_unit"] or upper_unit),
@@ -295,230 +361,63 @@ def _verified_query_window(frame, field_meta, query, result, full_source) -> tup
     return (year, month, day) if sorted(result.filters_desc) in [sorted(filters) for filters in allowed] else None
 
 
-class _JudgmentAudit:
-    def __init__(self, frame: pd.DataFrame, query: str, full_source: bool, field_meta, result: ExecResult | None):
-        self.labels = {}
-        self.category_names = set()
-        self.category_columns = []
-        self.category_values = None
-        for name, series in frame.items():
-            name = str(name)
-            if _THRESHOLD_FIELD.search(name):
-                continue
-            if not _CATEGORY_NAME.search(name) and _numeric_measure(series):
-                self.labels[name] = _MEASURE_UNIT.sub("", name).strip()
-            else:
-                self.category_names.add(name)
-                self.category_columns.append(series)
-        self.thresholds = set()
-        for name, values in _source_values(frame, _THRESHOLD_FIELD):
-            if values.str.fullmatch(_VALID_BOUND).any():
-                explicit = self.mentioned(name)
-                generic = not _THRESHOLD_FIELD.sub("", name).strip(" _-:：")
-                self.thresholds.update(explicit or (set(self.labels) if generic and len(self.labels) == 1 else set()))
-        assessment = _QUOTED.sub("", query)
-        self.asked = self.mentioned(assessment)
-        self.main_supplied_ranges = set()
-        for part in _CLAUSES.split(assessment):
-            if _USER_RANGE.search(part):
-                self.main_supplied_ranges.update(
-                    self.mentioned(part) or (self.asked if len(self.asked) == 1 else set())
-                )
-        self.supplied: dict[str, set[tuple]] = {}
-        self.count_frame = frame if full_source and not (result and result.filters_desc) else None
-        self.count_window = _calendar_window(assessment)
-        self.count_field_meta = field_meta
-        previous = set()
-        for sentence in _SENTENCES.findall(assessment):
-            for part in _CLAUSES.split(sentence):
-                named = self.mentioned(part)
-                bounds = _bound_specs(part)
-                metrics = named or previous or self.asked
-                if bounds and len(metrics) == 1:
-                    self.supplied.setdefault(next(iter(metrics)), set()).update(bounds)
-                previous = named or previous
-        self.verdict_frame = self.count_frame
-        if (self.supplied and self.verdict_frame is None
-                and _verified_query_window(frame, field_meta, assessment, result, full_source) is not None):
-            self.verdict_frame = frame
+class _ScreeningDayCount:
+    def __init__(self, frame: pd.DataFrame, query: str, field_meta, audit: _JudgmentAudit):
+        self.frame = frame
+        self.window = _calendar_window(_QUOTED.sub("", query))
+        self.field_meta = field_meta
+        self.audit = audit
 
-    def mentioned(self, text: str) -> set[str]:
-        named = {name for name, label in self.labels.items() if _names_column(text, name) or _names_column(text, label)}
-        for family in _MEASUREMENT_FAMILIES:
-            if family.search(text):
-                related = {name for name in self.labels if family.search(name)}
-                if len(related) == 1:
-                    named.update(related)
-        return named
-
-    def protected(self, text: str, *, protect_advice: bool = True) -> bool:
-        if ((protect_advice and _ADVICE_START.match(text)) or text.lstrip().startswith("#")
-                or (not protect_advice and any(_PROPOSED_BOUND.search(quote[0]) for quote in _QUOTED.finditer(text)))
-                or any(_JUDGMENT.search(quote[0]) for quote in _QUOTED.finditer(text))
-                or any(_names_column(text, name) for name in self.category_names)):
+    def protected(self, text: str) -> bool:
+        if (text.lstrip().startswith("#")
+                or any(_SCREENING_BOUND.search(quote[0]) or _JUDGMENT.search(quote[0])
+                       for quote in _QUOTED.finditer(text))
+                or any(_names_column(text, name) for name in self.audit.category_names)):
             return True
-        if self.category_values is None:
-            self.category_values = {str(value).strip() for series in self.category_columns for value in series.dropna().unique()
-                                    if str(value).strip()}
-        return any(_names_column(text, value) for value in self.category_values if len(value) <= len(text))
+        if self.audit.category_values is None:
+            self.audit.category_values = {str(value).strip() for series in self.audit.category_columns
+                                          for value in series.dropna().unique() if str(value).strip()}
+        return any(_names_column(text, value) for value in self.audit.category_values if len(value) <= len(text))
 
     def correct_day_count(self, clause: str, metrics: set[str], bounds: list[tuple]) -> str:
-        if self.count_frame is None or len(metrics) != 1 or len(bounds) != 1 or self.count_window is None:
+        if len(metrics) != 1 or len(bounds) != 1 or self.window is None:
             return clause
         claim = _DAY_COUNT.search(clause)
-        if claim is None or _COUNT_QUALIFIER.search(clause) or self.protected(clause, protect_advice=False):
+        if claim is None or _COUNT_QUALIFIER.search(clause) or self.protected(clause):
             return clause
         op, limit, unit = bounds[0][:3]
         metric = next(iter(metrics))
-        measure_unit = re.search(rf"({_PROPOSED_UNIT})\s*[)）]?\s*$", metric, re.I)
+        measure_unit = re.search(rf"({_SCREENING_UNIT})\s*[)）]?\s*$", metric, re.I)
         if op not in _COMPARISONS or measure_unit is None or _bound_unit(measure_unit[1]) != unit:
             return clause
         window = _calendar_window(clause)
-        if window is None or (window and self.count_window and window != self.count_window):
+        if window is None or (window and self.window and window != self.window):
             return clause
-        _, dates = _date_column(self.count_frame, self.count_field_meta)
-        if dates is None or (mask := _rows_in_window(dates, window or self.count_window)) is None or not mask.any():
+        _, dates = _date_column(self.frame, self.field_meta)
+        if dates is None or (mask := _rows_in_window(dates, window or self.window)) is None or not mask.any():
             return clause
-        values = _to_num(self.count_frame.loc[mask, metric])
+        values = _to_num(self.frame.loc[mask, metric])
         if not values.abs().lt(float("inf")).all():
             return clause
         count = dates[mask][_COMPARISONS[op](values, float(limit))].nunique()
         start, end = claim.span(claim.lastgroup)
         return clause if count == int(claim[claim.lastgroup]) else f"{clause[:start]}{count}{clause[end:]}"
 
-    def terminal_verdict(self, clause: str) -> re.Match | None:
-        """Recognize a predicate at the end of a clause, outside descriptions and preconditions."""
-        body = clause.rstrip().rstrip("。.!！?？；;")
-        verdict = _VERDICT_WORDING.search(body)
-        if verdict is None:
-            return None
-        subject = _CONDITION_START.sub("", body[:verdict.start()]).strip(" \t-*•")
-        subject = (subject.casefold().removeprefix("the ").removeprefix("la ").removeprefix("l'")
-                   .removesuffix(" has"))
-        labels = {label.casefold() for label in self.labels.values()}
-        if (not subject or subject in {"i valori sono", "valori sono"}
-                or subject in labels
-                or any(family.fullmatch(subject) for family in _MEASUREMENT_FAMILIES)):
-            return verdict
-        if subject.startswith("表明") and verdict["verdict"].startswith(("偏离", "超出")):
-            return verdict
-        if verdict["link"] not in {"属于", "判定为", "被判定为", "判为", "判断为"}:
-            return None
-        # An inline explicit verdict can follow a numeric observation of a named metric.
-        observation = _CALENDAR_WINDOW.sub("", subject).strip().removeprefix("实测").strip()
-        value = re.search(_THRESHOLD_NUMBER, observation)
-        if value is None or not _VALID_BOUND.fullmatch(observation[value.start():]):
-            return None
-        label = observation[:value.start()].strip().removesuffix("为").removesuffix("达到")
-        for extremum in ("最高", "最低", "峰值"):
-            label = label.removeprefix(extremum).removesuffix(extremum)
-        label = label.removesuffix("重量").strip()
-        if label in labels or any(family.fullmatch(label) for family in _MEASUREMENT_FAMILIES):
-            return verdict
-        return None
-
-    def verify_supplied_verdict(self, metrics: set[str], match: re.Match, observation: str) -> bool | None:
-        """Check an explicit verdict with a single comparable bound and a verified row scope."""
-        if len(metrics) != 1 or self.verdict_frame is None or self.count_window is None:
-            return None
-        metric, = metrics
-        bounds = self.supplied.get(metric, set())
-        if len(bounds) != 1:
-            return None
-        verdict = match["verdict"]
-        qualified = verdict.startswith(("均", "都"))
-        all_rows = qualified or bool(match["all"])
-        verdict = verdict[1:] if qualified else verdict
-        if verdict not in _PASS_VERDICTS and verdict not in _FAIL_VERDICTS:
-            return None
-        bound, = bounds
-        op, limit, unit = bound[:3]
-        measure_unit = re.search(rf"({_PROPOSED_UNIT})\s*[)）]?\s*$", metric, re.I)
-        if measure_unit is None or _bound_unit(measure_unit[1]) != unit:
-            return None
-        window = _calendar_window(observation)
-        if window is None or (window and self.count_window and window != self.count_window):
-            return None
-        values = _to_num(self.verdict_frame[metric])
-        if window or self.count_window:
-            _, dates = _date_column(self.verdict_frame, self.count_field_meta)
-            if dates is None or (mask := _rows_in_window(dates, window or self.count_window)) is None:
-                return None
-            values = values[mask]
-        if values.empty or not values.abs().lt(float("inf")).all():
-            return None
-        if not all_rows:
-            maximum = "最高" in observation or "峰值" in observation
-            minimum = "最低" in observation
-            if maximum != minimum:
-                values = pd.Series([values.max() if maximum else values.min()])
-            elif len(values) != 1:
-                return None
-        if op == "range":
-            _, _, _, upper, upper_unit = bound
-            if unit != upper_unit or limit > upper:
-                return None
-            passed = values.between(float(limit), float(upper))
-        elif op in _COMPARISONS:
-            passed = _COMPARISONS[op](values, float(limit))
-        else:
-            return None
-        return bool(passed.all() if verdict in _PASS_VERDICTS else not passed.any())
-
-    def rewrite(self, sentence: str, advice_section: bool) -> tuple[str, bool]:
-        bound = _PROPOSED_BOUND.search(sentence)
-        if not (_JUDGMENT.search(sentence) or bound):
-            return sentence, False
-
+    def rewrite(self, sentence: str) -> str:
+        if not _DAY_COUNT.search(sentence) or _CONDITION_START.match(sentence):
+            return sentence
         previous = set()
-        previous_clause = ""
-        conditional = bool(_CONDITION_START.match(sentence))
-        threshold_changed = False
-        unconfirmed_verdict = False
 
-        def reconcile_clause(clause):
-            nonlocal previous, previous_clause, threshold_changed, unconfirmed_verdict
-            named = self.mentioned(_QUOTED.sub("", clause))
-            metrics = named or previous or self.asked
-            prior_observation = previous_clause if metrics == previous else ""
+        def correct_clause(clause):
+            nonlocal previous
+            named = self.audit.mentioned(_QUOTED.sub("", clause))
+            metrics = named or previous or self.audit.asked
             previous = named or previous
-            previous_clause = clause
-            observed_count = _OBSERVED_COUNT.search(clause)
-            bounds = _bound_specs(clause)
-            if observed_count and not conditional:
-                clause = self.correct_day_count(clause, metrics, bounds)
-            if bounds and metrics and not observed_count and (
-                    advice_section or conditional or _AUTHORED_BOUND.search(clause)):
-                unsupported = any(not self.supplied.get(metric, set()).issuperset(bounds)
-                                  for metric in metrics - self.thresholds)
-                if unsupported and not self.protected(clause, protect_advice=False):
-                    threshold_changed = True
-                    return ""
-            if (metrics and not _NO_BASIS.search(clause) and (verdict := self.terminal_verdict(clause))
-                    and not self.protected(clause)):
-                unsupported = bool(metrics - self.thresholds)
-                if metrics & self.supplied.keys():
-                    observation = clause[:verdict.start()]
-                    if not re.search(r"\d", observation):
-                        observation = f"{prior_observation} {observation}"
-                    checked = self.verify_supplied_verdict(metrics, verdict, observation)
-                    if checked is None:
-                        # Keep main's range handling when a more precise comparison is inconclusive.
-                        unsupported = bool(metrics - self.thresholds - self.main_supplied_ranges)
-                        if unsupported and (not re.search(r"\d", prior_observation) or re.search(r"\d", clause)):
-                            unconfirmed_verdict = True
-                            return clause
-                    else:
-                        unsupported = not checked
-                if unsupported:
-                    threshold_changed = True
-                    return clause[:verdict.start()] + clause[verdict.end():] if re.search(r"\d", clause) else ""
+            if _OBSERVED_COUNT.search(clause):
+                return self.correct_day_count(clause, metrics, _bound_specs(clause))
             return clause
 
-        cleaned = _rewrite_clauses(sentence, reconcile_clause)
-        if conditional and threshold_changed:
-            return "", True
-        return cleaned, threshold_changed or unconfirmed_verdict
+        return _rewrite_clauses(sentence, correct_clause)
 
 
 def _rewrite_clauses(sentence: str, rewrite) -> str:
@@ -910,8 +809,10 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
     deadlines = {value for _, values in deadline_values for value in values.unique()}
     day_deadlines = {value.removesuffix(".0") for name, values in deadline_values
                      if re.search(r"天数|days|giorni", name, re.I) for value in values.unique()}
-    judgment = (_JudgmentAudit(frame, query, full_source, field_meta, result)
-                if _JUDGMENT.search(answer) or _PROPOSED_BOUND.search(answer) else None)
+    judgment = _JudgmentAudit(frame, query) if _JUDGMENT.search(answer) else None
+    screening = None
+    if full_source and not (result and result.filters_desc) and _DAY_COUNT.search(answer):
+        screening = _ScreeningDayCount(frame, query, field_meta, judgment or _JudgmentAudit(frame, query))
     audit = _GroupClaimAudit(frame, result, query, full_source) if group_claim_present(answer) else None
     share_window = (_verified_query_window(frame, field_meta, query, result, full_source)
                     if _VAGUE_SHARE.search(answer) else None)
@@ -945,6 +846,8 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
                 checked = audit.rewrite(sentence)
                 corrected_group |= checked != sentence
                 sentence = checked
+            if screening is not None:
+                sentence = screening.rewrite(sentence)
             if judgment is not None:
                 sentence, missing = judgment.rewrite(sentence, advice_section)
                 needs_threshold_note |= missing
@@ -956,7 +859,7 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
                          "", cleaned)
     if not include_notes:
         return cleaned, cleaned != answer
-    if retained_verdict or (needs_threshold_note and not cleaned.strip()):
+    if retained_verdict:
         threshold_note = _UNCONFIRMED_VERDICT[locale]
     if needs_threshold_note and threshold_note not in cleaned:
         cleaned = f"{cleaned.rstrip()}\n\n{threshold_note}".lstrip()

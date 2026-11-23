@@ -86,51 +86,48 @@ async def test_share_requires_the_executed_group_and_whole_table_denominator(mon
     assert "占 FIL 系列的近一半" in done["answer"] and "近半年总用量" in done["answer"]
 
 
-async def test_judgment_and_invented_thresholds_are_removed_without_source_limits(monkeypatch):
+async def test_unseparated_judgments_get_an_unconfirmed_notice(monkeypatch):
     rows = [{"日期": "2026-10-01", "平均醒发分钟": 53.35, "温度℃": 43.2, "湿度%": 99}]
+    answer = ("醒发平均 53.35 分钟；温湿度存在显著异常，温度最高 43.2℃，湿度最高 99%。"
+              "表明部分批次严重偏离标准区间。\n醒发平均仍为 53.35 分钟，建议温度控制在 35～40℃。"
+              "\n湿度超过 90% 的有 1 天。\n\n## 行动建议\n- 筛查温度 <35℃ 或 >40℃、湿度 <60% 或 >90%，核对日期。")
     events, done, _, _ = await ask(
         monkeypatch, "10月醒发平均多少分钟？温湿度有无异常？", {5336: (rows, fields(rows))}, sheet_id="5336",
-        answer="醒发平均 53.35 分钟；温湿度存在显著异常，温度最高 43.2℃，湿度最高 99%。"
-               "表明部分批次严重偏离标准区间。\n醒发平均仍为 53.35 分钟，建议温度控制在 35～40℃。"
-               "\n湿度超过 90% 的有 1 天。\n\n## 行动建议\n- 筛查温度 <35℃ 或 >40℃、湿度 <60% 或 >90%，核对日期。",
+        answer=answer,
     )
-    assert "53.35" in done["answer"] and "43.2℃" in done["answer"] and "99%" in done["answer"]
-    assert "源表没有该指标的阈值" in done["answer"]
-    assert "醒发平均仍为 53.35 分钟" in done["answer"] and "湿度超过 90% 的有 1 天" in done["answer"]
-    assert "核对日期" in done["answer"]
-    assert not any(claim in done["answer"] for claim in ("显著异常", "偏离标准", "35℃", "40℃", "60%", ">90%"))
+    assert done["answer"] == answer + "\n\n源表没有该指标的阈值，无法确认相关判定。"
     assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
 
 
-async def test_source_bound_for_duration_does_not_authorize_temperature_limit(monkeypatch):
+async def test_mixed_verdict_gets_a_notice_for_an_uncovered_metric(monkeypatch):
     rows = [{"日期": "2026-10-03", "醒发分钟": 53.35, "醒发分钟标准": 60, "温度℃": 43.2}]
+    answer = ("醒发分钟符合标准，温度没有问题。源表缺少温度阈值，建议温度控制在 35 到 40℃。"
+              "温度常规区间为 35℃～40℃。\n## 行动建议\n- 温度严重异常，筛查温度 >=40℃。")
     _, done, _, _ = await ask(
         monkeypatch, "请说明醒发时长和温度表现", {5336: (rows, fields(rows))}, sheet_id="5336",
-        answer="醒发分钟符合标准，温度没有问题。源表缺少温度阈值，建议温度控制在 35 到 40℃。"
-               "温度常规区间为 35℃～40℃。\n## 行动建议\n- 温度严重异常，筛查温度 >=40℃。",
+        answer=answer,
     )
-    assert "醒发分钟符合标准" in done["answer"]
-    assert all(text not in done["answer"] for text in ("没有问题", "35 到 40", "35℃～40℃", "严重异常", ">=40℃"))
+    assert done["answer"] == answer + "\n\n源表没有该指标的阈值，无法确认相关判定。"
 
 
-@pytest.mark.parametrize("query,answer,kept,removed", [
+@pytest.mark.parametrize("query,answer,expected", [
     ("醒发表温湿度情况如何？", "筛查发现湿度超过 90% 的有 1 天。建议湿度控制在 85% 以下。",
-     "筛查发现湿度超过 90% 的有 1 天。", "85%"),
+     "筛查发现湿度超过 90% 的有 1 天。建议湿度控制在 85% 以下。"),
     ("温度是否正常，上限 40℃？湿度是否正常？",
      "温度超过 40℃ 的有 1 天，建议控制在不超过 40℃。湿度最高 99%，属于异常。",
-     "温度超过 40℃ 的有 1 天，建议控制在不超过 40℃。", "属于异常"),
+     "温度超过 40℃ 的有 1 天，建议控制在不超过 40℃。湿度最高 99%。\n\n源表没有该指标的阈值，以上只描述范围与极值。"),
     ("温度是否正常？", "温度最高 43.2℃ 属于异常。",
-     "温度最高 43.2℃。", "属于异常"),
+     "温度最高 43.2℃ 属于异常。\n\n源表没有该指标的阈值，无法确认相关判定。"),
     ("良品重量是否正常？", "良品重量最高 52 kg 属于异常。",
-     "良品重量最高 52 kg。", "属于异常"),
+     "良品重量最高 52 kg 属于异常。\n\n源表没有该指标的阈值，无法确认相关判定。"),
 ], ids=["observed-count", "user-limit", "measured-maximum", "measured-weight"])
-async def test_post_keeps_measurements_and_scopes_thresholds(monkeypatch, query, answer, kept, removed):
+async def test_post_keeps_measurements_and_checks_verdicts(monkeypatch, query, answer, expected):
     rows = [{"日期": "2026-10-01", "温度℃": 43.2, "湿度%": 99, "良品kg": 52},
             {"日期": "2026-10-02", "温度℃": 32, "湿度%": 65, "良品kg": 45}]
     events, done, prompts, _ = await ask(monkeypatch, query, {91: (rows, fields(rows))}, sheet_id="91",
                                          answer=answer, post=True)
     assert len(prompts) == 1 and not done.get("incomplete")
-    assert kept in done["answer"] and removed not in done["answer"]
+    assert done["answer"] == expected
     assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
 
 
@@ -181,27 +178,29 @@ async def test_r3_share_preserves_a_different_or_wrong_denominator(monkeypatch, 
     assert prompts and not done.get("incomplete") and done["answer"] == answer
 
 
-@pytest.mark.parametrize("locale,observed,unsupported", [
-    ("zh-CN", "温度最高 43.2℃。", "建议温度控制在 40℃ 左右。"),
-    ("zh-CN", "温度最高 43.2℃。", "温度应在 38℃。"),
-    ("en-US", "The temperature reached 43.2 °C.", "The temperature must be 4 °C."),
-    ("it-IT", "La temperatura raggiunge 43,2 °C.", "La temperatura deve essere 4 °C."),
-    ("zh-CN", "温度最高 43.2℃。", "温度偏离工艺区间。"),
-    ("zh-CN", "温度最高 43.2℃。", "温度超出工艺范围。"),
-    ("zh-CN", "温度最高 43.2℃。", "若温度异常，立即停机检查。"),
-    ("zh-CN", "温度最高 43.2℃。", "如果温度超过 40℃，立即停机检查。"),
-    ("en-US", "The temperature reached 43.2 °C.", "If the temperature is abnormal, stop production."),
-    ("it-IT", "La temperatura raggiunge 43,2 °C.", "Se la temperatura è anomala, fermare la produzione."),
+@pytest.mark.parametrize("locale,observed,claim,note", [
+    ("zh-CN", "温度最高 43.2℃。", "建议温度控制在 40℃ 左右。", ""),
+    ("zh-CN", "温度最高 43.2℃。", "温度应在 38℃。", ""),
+    ("en-US", "The temperature reached 43.2 °C.", "The temperature must be 4 °C.", ""),
+    ("it-IT", "La temperatura raggiunge 43,2 °C.", "La temperatura deve essere 4 °C.", ""),
+    ("zh-CN", "温度最高 43.2℃。", "温度偏离工艺区间。", ""),
+    ("zh-CN", "温度最高 43.2℃。", "温度超出工艺范围。", ""),
+    ("zh-CN", "温度最高 43.2℃。", "若温度异常，立即停机检查。", "源表没有该指标的阈值，无法确认相关判定。"),
+    ("zh-CN", "温度最高 43.2℃。", "如果温度超过 40℃，立即停机检查。", ""),
+    ("en-US", "The temperature reached 43.2 °C.", "If the temperature is abnormal, stop production.",
+     "The source has no threshold for this metric. The assessment cannot be confirmed."),
+    ("it-IT", "La temperatura raggiunge 43,2 °C.", "Se la temperatura è anomala, fermare la produzione.",
+     "La fonte non indica soglie per questa metrica. La valutazione non può essere confermata."),
 ])
-async def test_r3_unsupported_bounds_verdicts_and_actions_do_not_escape(monkeypatch, locale, observed, unsupported):
+async def test_standalone_threshold_text_and_actions_use_main_notice(monkeypatch, locale, observed, claim, note):
     rows = [{"日期": "2026-10-01", "温度℃": 43.2}, {"日期": "2026-10-02", "温度℃": 31}]
+    answer = f"{observed}\n{claim}"
     _, done, prompts, _ = await ask(
         monkeypatch, "温度情况如何？", {91: (rows, fields(rows))}, sheet_id="91",
-        answer=f"{observed}\n{unsupported}", post=True, locale=locale,
+        answer=answer, post=True, locale=locale,
     )
-    assert prompts and not done.get("incomplete") and observed in done["answer"]
-    assert unsupported not in done["answer"]
-    assert all(action not in done["answer"] for action in ("停机检查", "stop production", "fermare la produzione"))
+    assert prompts and not done.get("incomplete")
+    assert done["answer"] == (f"{answer}\n\n{note}" if note else answer)
 
 
 async def test_r3_observed_range_survives_without_a_user_or_source_limit(monkeypatch):
@@ -220,7 +219,7 @@ async def test_post_streams_verified_sentences_before_model_finishes(monkeypatch
 
     async def fragments():
         yield "温度最高 43."
-        yield "2℃ 属于异常。湿度"
+        yield "2℃，属于异常。湿度"
         observed_while_model_running.extend(streamed)
         yield "最高 99%。建议复核记录。"
 
