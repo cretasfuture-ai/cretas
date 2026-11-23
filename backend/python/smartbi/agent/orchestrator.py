@@ -41,6 +41,7 @@ from smartbi.services.insights.answer_language import MESSAGES
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -167,11 +168,20 @@ OPERATIONS_SYSTEM_PROMPT = (
     "数据不足时，说明还需要哪些运营记录。"
 )
 
+_SPELLED_NUMBERS = re.compile(
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
+    r"|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundreds?|thousands?|millions?|billions?"
+    r"|uno|due|tre|quattro|cinque|sei|sette|otto|nove|dieci|undici|dodici|tredici|quattordici|quindici"
+    r"|sedici|diciassette|diciotto|diciannove|vent\w*|trent\w*|quarant\w*|cinquant\w*|sessant\w*"
+    r"|settant\w*|ottant\w*|novant\w*|cento\w*|mille\w*|\w+mila|milion[ei]|miliard[oi])\b",
+    re.IGNORECASE,
+)
+
 
 def is_unverified_numeric_text(text: str) -> bool:
     # Free-form numbers have no provenance. This also catches full-width,
     # Chinese and other Unicode numerals, including amounts with no currency unit.
-    return any(character.isnumeric() or character in "两兩" for character in text)
+    return any(character.isnumeric() or character in "两兩" for character in text) or bool(_SPELLED_NUMBERS.search(text))
 
 
 def _operations_rule_insight(data: Dict[str, Any], locale: str) -> str:

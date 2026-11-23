@@ -184,9 +184,11 @@ async def test_executive_price_cache_tracks_grant_and_revocation_for_the_same_ro
     ("en-US", "Revenue rose to 12,345", "Orders: 37", "Check the order activity at each store."),
     ("en-US", "The revenue reached CNY 12,345.67.", "Orders: 37", "Check the order activity at each store."),
     ("en-US", "The revenue reached 12,345.67 yuan.", "Orders: 37", "Check the order activity at each store."),
+    ("en-US", "The revenue reached twelve thousand yuan.", "Orders: 37", "Check the order activity at each store."),
     ("it-IT", "I ricavi sono saliti a € 12.345,67.", "Ordini: 37", "Controlla gli ordini nei negozi."),
     ("it-IT", "Il fatturato è di 12.345,67 EUR.", "Ordini: 37", "Controlla gli ordini nei negozi."),
     ("it-IT", "Il fatturato è di 12.345,67 euro.", "Ordini: 37", "Controlla gli ordini nei negozi."),
+    ("it-IT", "Il fatturato è di dodicimila euro.", "Ordini: 37", "Controlla gli ordini nei negozi."),
 ])
 async def test_foreign_agent_amount_is_rejected_and_retried(dashboard, stream, locale, amount, rule, safe):
     client, state = dashboard
