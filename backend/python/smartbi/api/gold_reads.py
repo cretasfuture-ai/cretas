@@ -24,6 +24,10 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from smartbi.config import get_pg_pool
+from smartbi.services.materialized_analytics.hooks import schedule_stale_template_refresh
+from smartbi.services.materialized_analytics.tenant_profile import (
+    is_current_template_narrative, materialization_tenant_type,
+)
 from smartbi.gold import (
     channel_breakdown,
     daily_trend,
@@ -520,7 +524,7 @@ async def _query_analysis_results_batch(
                 """
                 SELECT r.upload_id, r.template_code, r.domain, r.analysis_type,
                        r.analysis_result, r.chart_configs, r.kpi_values,
-                       r.insights, r.created_at,
+                       r.insights, r.schema_version, r.created_at,
                        u.file_name  AS upload_label,
                        u.created_at AS upload_created_at
                   FROM smart_bi_pg_analysis_results r
@@ -558,7 +562,7 @@ async def _query_analysis_results_batch(
             SELECT DISTINCT ON (r.template_code)
                    r.upload_id, r.template_code, r.domain, r.analysis_type,
                    r.analysis_result, r.chart_configs, r.kpi_values,
-                   r.insights, r.created_at,
+                   r.insights, r.schema_version, r.created_at,
                    u.file_name  AS upload_label,
                    u.created_at AS upload_created_at
               FROM smart_bi_pg_analysis_results r
@@ -584,6 +588,20 @@ async def _project_template_items(result: dict, request: Request) -> dict:
     if not await can_view_insight_prices(request):
         result["items"] = [restrict_stored_item(item, request) for item in result["items"]]
     return _apply_rbac_strip(result, _get_role(request))
+
+
+async def _refresh_stale_template_narratives(result: dict, factory_id: str) -> None:
+    if not result["items"]:
+        return
+    tenant_type = await materialization_tenant_type(factory_id)
+    stale_uploads = set()
+    for item in result["items"]:
+        version = item.pop("schema_version")
+        if not is_current_template_narrative(tenant_type, item["domain"], version):
+            item["insights"] = []
+            stale_uploads.add(item["upload_id"])
+    for upload_id in sorted(stale_uploads):
+        schedule_stale_template_refresh(factory_id, upload_id)
 
 
 @router.get("/analysis-results")
@@ -632,6 +650,7 @@ async def get_analysis_results(
             result = await _query_analysis_results_batch(
                 pool, fid, codes_list, upload_id,
             )
+            await _refresh_stale_template_narratives(result, fid)
             return await _project_template_items(result, request)
         except HTTPException:
             raise
@@ -652,7 +671,7 @@ async def get_analysis_results(
                 SELECT DISTINCT ON (r.template_code)
                        r.upload_id, r.template_code, r.domain, r.analysis_type,
                        r.analysis_result, r.chart_configs, r.kpi_values,
-                       r.insights, r.created_at,
+                       r.insights, r.schema_version, r.created_at,
                        u.file_name AS upload_label, u.created_at AS upload_created_at
                   FROM smart_bi_pg_analysis_results r
                   JOIN smart_bi_pg_excel_uploads u ON u.id = r.upload_id
@@ -663,7 +682,9 @@ async def get_analysis_results(
                 """,
                 fid, upload_id,
             )
-        return await _project_template_items({"items": [_row_to_result(r) for r in rows]}, request)
+        result = {"items": [_row_to_result(r) for r in rows]}
+        await _refresh_stale_template_narratives(result, fid)
+        return await _project_template_items(result, request)
     except Exception as e:
         logger.exception("analysis-results by-upload failed: %s", e)
         raise HTTPException(status_code=500, detail=f"Analysis read failed: {e}")
@@ -690,6 +711,7 @@ def _row_to_result(row) -> dict:
         "upload_id": int(row["upload_id"]),
         "template_code": row["template_code"],
         "domain": row["domain"],
+        "schema_version": row["schema_version"],
         "analysis_type": row["analysis_type"],
         "analysis_result": _j(row["analysis_result"]),
         "chart_configs": _j(row["chart_configs"]),

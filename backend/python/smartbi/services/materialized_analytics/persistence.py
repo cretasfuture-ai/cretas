@@ -10,6 +10,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
+from .tenant_profile import TEMPLATE_SCHEMA_VERSION
 from .templates.base import TemplateResult
 from .templates.registry import get_registry
 
@@ -47,7 +48,9 @@ async def save_materialization_results(
     factory_id: str,
     domain: str,
     results: List[TemplateResult],
-    schema_version: int = 1,
+    schema_version: int = TEMPLATE_SCHEMA_VERSION,
+    *,
+    refresh_stale: bool = False,
 ) -> int:
     """Upsert template results, filtering out skipped/errored ones.
 
@@ -72,8 +75,10 @@ async def save_materialization_results(
             if codes_to_remove:
                 deleted = await conn.execute(
                     """DELETE FROM smart_bi_pg_analysis_results
-                       WHERE upload_id = $1 AND template_code = ANY($2::text[])""",
-                    upload_id, codes_to_remove,
+                       WHERE upload_id = $1 AND template_code = ANY($2::text[])
+                         AND factory_id = $3
+                         AND (NOT $4 OR domain IS DISTINCT FROM $5 OR COALESCE(schema_version, 0) < $6)""",
+                    upload_id, codes_to_remove, factory_id, refresh_stale, domain, schema_version,
                 )
                 if deleted and deleted != 'DELETE 0':
                     logger.info(
@@ -83,7 +88,7 @@ async def save_materialization_results(
             for r in rows_to_write:
                 fields = _result_to_row_fields(r)
                 # Upsert on (upload_id, template_code). analysis_type index matches.
-                await conn.execute(
+                written = await conn.execute(
                     """INSERT INTO smart_bi_pg_analysis_results
                         (upload_id, factory_id, analysis_type, analysis_result,
                          chart_configs, kpi_values, insights, domain,
@@ -98,16 +103,18 @@ async def save_materialization_results(
                            insights        = EXCLUDED.insights,
                            domain          = EXCLUDED.domain,
                            schema_version  = EXCLUDED.schema_version,
-                           created_at      = NOW()""",
+                           created_at      = CASE WHEN $11 THEN smart_bi_pg_analysis_results.created_at ELSE NOW() END
+                       WHERE NOT $11 OR smart_bi_pg_analysis_results.domain IS DISTINCT FROM EXCLUDED.domain
+                           OR COALESCE(smart_bi_pg_analysis_results.schema_version, 0) < EXCLUDED.schema_version""",
                     upload_id, factory_id,
                     fields["analysis_type"],
                     json.dumps(fields["analysis_result"], ensure_ascii=False, default=str),
                     json.dumps(fields["chart_configs"], ensure_ascii=False, default=str),
                     json.dumps(fields["kpi_values"], ensure_ascii=False, default=str),
                     json.dumps(fields["insights"], ensure_ascii=False, default=str),
-                    domain, fields["template_code"], schema_version,
+                    domain, fields["template_code"], schema_version, refresh_stale,
                 )
-                count += 1
+                count += int(written == "INSERT 0 1")
     logger.info(
         f"[persistence] upload {upload_id}: saved {count}/{len(results)} "
         f"templates (domain={domain}, factory={factory_id})"

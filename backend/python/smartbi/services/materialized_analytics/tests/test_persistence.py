@@ -10,6 +10,7 @@ from smartbi.services.materialized_analytics.persistence import (
     load_materialization_results,
 )
 from smartbi.services.materialized_analytics.templates.base import TemplateResult
+from smartbi.services.materialized_analytics.tenant_profile import TEMPLATE_SCHEMA_VERSION
 
 
 # ── Unit tests (no DB) ──
@@ -65,10 +66,9 @@ async def test_persistence_roundtrip_real_db():
     except ImportError:
         pytest.skip("asyncpg not installed")
 
-    dsn = os.environ.get(
-        "TEST_SMARTBI_DSN",
-        "postgresql://smartbi_user:smartbi_secure_password_2025@47.100.235.168:5432/smartbi_db"
-    )
+    dsn = os.environ.get("TEST_SMARTBI_DSN")
+    if not dsn:
+        pytest.skip("TEST_SMARTBI_DSN must point to an isolated test database")
     try:
         pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2, timeout=5.0)
     except Exception as e:
@@ -122,7 +122,7 @@ async def test_persistence_roundtrip_real_db():
         assert top_n["kpis"]["top_value"] == 999
         assert top_n["insight_text"] == "X 独占 100%"
         assert top_n["domain"] == "restaurant"
-        assert top_n["schema_version"] == 1
+        assert top_n["schema_version"] == TEMPLATE_SCHEMA_VERSION
 
         # Find the anomaly one (chart_config = None)
         anomaly = next(r for r in loaded if r["code"] == "anomaly_detection")
@@ -142,6 +142,24 @@ async def test_persistence_roundtrip_real_db():
         loaded2 = await load_materialization_results(pool, TEST_UPLOAD, TEST_FACTORY)
         top_n2 = next(r for r in loaded2 if r["code"] == "top_n_by_dim")
         assert top_n2["kpis"]["top_value"] == 1500, "Upsert should update not insert new"
+
+        # A read-triggered refresh repairs the old domain without promoting the
+        # upload to latest or replacing an already refreshed candidate.
+        results[0].llm_insight = "核对各产品客户订单"
+        assert await save_materialization_results(
+            pool, TEST_UPLOAD, TEST_FACTORY, "unknown", results, refresh_stale=True,
+        ) == 2
+        refreshed = await load_materialization_results(pool, TEST_UPLOAD, TEST_FACTORY)
+        top_n3 = next(r for r in refreshed if r["code"] == "top_n_by_dim")
+        assert top_n3["domain"] == "unknown"
+        assert top_n3["insight_text"] == "核对各产品客户订单"
+        assert top_n3["created_at"] == top_n2["created_at"]
+
+        results[0].llm_insight = "older concurrent worker"
+        assert await save_materialization_results(
+            pool, TEST_UPLOAD, TEST_FACTORY, "unknown", results, refresh_stale=True,
+        ) == 0
+        assert await load_materialization_results(pool, TEST_UPLOAD, TEST_FACTORY) == refreshed
 
     finally:
         # Cleanup test rows

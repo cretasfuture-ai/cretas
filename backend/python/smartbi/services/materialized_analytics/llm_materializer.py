@@ -33,6 +33,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
+from .tenant_profile import TEMPLATE_SCHEMA_VERSION
 from .templates.base import TemplateResult
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,7 @@ _JARGON_BAN = (
     "不要编造数据里没有的数字, 只解读给定的数字。"
 )
 
-# 历史餐饮上传 (Domain.RESTAURANT) 才用门店口吻。
+# 餐饮租户使用门店经营口吻。
 _SYSTEM_ROLE_RESTAURANT = (
     "你是资深的餐饮经营分析顾问, 但要像跟门店老板面对面口头汇报一样说人话。"
     "基于下面每个分析模块已经算好的 KPI 和关键数据, 为每个模块写一句自然、有归因、"
@@ -73,7 +74,9 @@ _SYSTEM_ROLE_FACTORY = (
     "你是资深的食品工厂经营分析顾问, 要像跟工厂老板、生产主管面对面口头汇报一样说人话。"
     "基于下面每个分析模块已经算好的 KPI 和关键数据, 为每个模块写一句自然、有归因、"
     "可落地的经营洞察 (说清「现状 → 为什么 → 怎么办」), 再写一段跨模块的总览。"
-    "建议围绕生产、排产、原料、质量、成本、订单来写; 这是工厂数据, 不是餐厅, "
+    "用食品制造和批发销售场景解读，围绕产品、客户、渠道、订单和交付。生产建议须有产量、"
+    "排产、原料或质量数据支持。销售波动的原因须有数据支持，可以建议核对客户订单、"
+    "交付批次或渠道销售记录。 "
     "不许出现「" + "」「".join(FACTORY_FORBIDDEN_WORDS) + "」这类餐饮用语。"
     "必须用大白话、口语化, 车间主任一看就懂; " + _JARGON_BAN
 )
@@ -134,6 +137,11 @@ def _build_prompt(
 ) -> str:
     """Build the single aggregated user prompt."""
     blocks = json.dumps(payload, ensure_ascii=False, default=str, indent=None)
+    restaurant = is_restaurant_domain(domain)
+    attribution = (
+        "每条都要有具体归因和下一步动作"
+        if restaurant else "每条都要有下一步动作，证据不足时给出核查方向"
+    )
     return (
         f"业态领域: {domain}\n"
         f"下面是 {len(payload)} 个分析模块的预计算结果 (JSON 数组, 每个含 code / title / "
@@ -147,7 +155,7 @@ def _build_prompt(
         f'    ...\n'
         f'  }}\n'
         f'}}\n'
-        f"要求: insights 的 key 必须严格用上面给定的 code; 每条都要有具体归因和下一步动作; "
+        f"要求: insights 的 key 必须严格用上面给定的 code; {attribution}; "
         f"必须用大白话口语化、{'店长' if is_restaurant_domain(domain) else '车间主任'}一看就懂, "
         f"{'' if is_restaurant_domain(domain) else '这是工厂数据, 禁用门店/套餐/会员等餐饮用语; '}"
         f"严禁咨询黑话/抽象术语 (如「外溢效应」"
@@ -162,6 +170,7 @@ async def generate_llm_insights(
     factory_id: Optional[str] = None,
     *,
     cache_scope: AnalysisScope | None = None,
+    tenant_type: str | None = None,
     data_version=None,
     cache_fields: dict | None = None,
 ) -> Optional[str]:
@@ -198,8 +207,12 @@ async def generate_llm_insights(
     ]
     prompt = _build_prompt(prompt_payload, domain)
     system_role = system_role_for(domain)
-    key = result_key(cache_scope, "materialized-summary", (data_version, prompt_payload, domain, system_role),
-                     prompt_version="materialized-summary-v1", model_version="insights-routing-v1")
+    key = result_key(
+        cache_scope, "materialized-summary",
+        (data_version, tenant_type, domain, prompt_payload, system_role),
+        prompt_version=f"materialized-summary-v{TEMPLATE_SCHEMA_VERSION}",
+        model_version="insights-routing-v1",
+    )
     async with analysis_result(key) as cached:
         if cached.entry.hit:
             value = cached.entry.value

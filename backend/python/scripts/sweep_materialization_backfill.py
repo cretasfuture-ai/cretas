@@ -182,9 +182,7 @@ async def _rematerialize_upload(
     tenant_token = None
     try:
         from smartbi.tenant_ctx import set_factory_id, reset_factory_id
-        from smartbi.services.materialized_analytics.materializer import (
-            build_schema, materialize_upload,
-        )
+        from smartbi.services.materialized_analytics.materializer import materialize_upload
         from smartbi.services.materialized_analytics.persistence import (
             save_materialization_results,
         )
@@ -199,30 +197,16 @@ async def _rematerialize_upload(
         materialize_ctx: dict = {}
         results = await materialize_upload(pool, upload_id, _out_ctx=materialize_ctx)
 
-        # Derive domain from field_defs (mirrors hooks logic)
-        async with pool.acquire() as conn:
-            field_rows = await conn.fetch(
-                """SELECT original_name, is_measure, is_dimension, is_time
-                   FROM smart_bi_pg_field_definitions WHERE upload_id = $1
-                   ORDER BY display_order""",
-                upload_id,
-            )
-            upload_row = await conn.fetchrow(
-                "SELECT row_count FROM smart_bi_pg_excel_uploads WHERE id = $1",
-                upload_id,
-            )
-        field_meta = [dict(r) for r in field_rows]
-        row_count = (upload_row["row_count"] or 0) if upload_row else 0
-        if field_meta:
-            schema = build_schema(upload_id, factory_id, field_meta, row_count)
-            domain_value = schema.domain.value
-        else:
-            domain_value = Domain.UNKNOWN.value
+        schema = materialize_ctx.get("schema")
+        domain_value = schema.domain.value if schema else Domain.UNKNOWN.value
 
         # LLM insight materialization — this is where distillation samples are written
         applied = 0
         try:
-            exec_summary = await generate_llm_insights(results, domain_value, factory_id=factory_id)
+            exec_summary = await generate_llm_insights(
+                results, domain_value, factory_id=factory_id,
+                tenant_type=materialize_ctx["tenant_type"].value if schema else None,
+            )
             applied = sum(1 for r in results if r.llm_insight)
             logger.info(
                 f"[mat] upload {upload_id}: LLM insights applied={applied},"
