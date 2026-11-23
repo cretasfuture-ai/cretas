@@ -3,6 +3,7 @@ package com.cretas.aims.ai.tool.impl.material;
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.ai.tool.SameNameMatches;
 import com.cretas.aims.config.BusinessQueryPhrases;
+import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.common.PageRequest;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.material.MaterialBatchDTO;
@@ -171,9 +172,6 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
     }
 
     private FactoryEntityResolver.Resolution resolveMaterialName(String factoryId, String name) {
-        if (name.isBlank()) {
-            throw new IllegalArgumentException("请提供要查询的物料名称。");
-        }
         return entityResolver.resolve(factoryId, EntityKind.MATERIAL, name);
     }
 
@@ -181,15 +179,16 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
     protected Map<String, Object> doExecute(String factoryId, Map<String, Object> params, Map<String, Object> context) throws Exception {
         log.info("执行原料批次查询 - 工厂ID: {}, 参数: {}", factoryId, params);
 
-        String input = getString(params, "originalUserInput", getString(params, "userInput"));
-        Optional<String> archiveName = BusinessQueryPhrases.materialArchiveName(input);
-        if (archiveName.isPresent()) {
+        String input = context.get("request") instanceof IntentExecuteRequest request
+                ? request.getUserInput() : getString(params, "originalUserInput", getString(params, "userInput"));
+        if (BusinessQueryPhrases.mentionsMaterialArchive(input)) {
+            Optional<String> archiveName = BusinessQueryPhrases.materialArchiveName(input).filter(name -> !name.isBlank());
+            if (archiveName.isEmpty()) {
+                return SameNameMatches.archiveNameRequired("物料");
+            }
             var resolution = resolveMaterialName(factoryId, archiveName.get());
             var matches = resolution.matches().stream().map(candidate -> SameNameMatches.matchOf(candidate, null)).toList();
             return SameNameMatches.archiveResult("物料", resolution, matches);
-        }
-        if (BusinessQueryPhrases.mentionsMaterialArchive(input)) {
-            throw new IllegalArgumentException("请说清要查询的物料名称，一次查询一种物料。");
         }
 
         // 解析分页参数

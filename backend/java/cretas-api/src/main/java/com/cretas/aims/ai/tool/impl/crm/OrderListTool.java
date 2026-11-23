@@ -5,6 +5,7 @@ import java.time.LocalDate;
 import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.ai.tool.StatusFilter;
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.entity.enums.SalesOrderStatus;
 import com.cretas.aims.entity.inventory.SalesOrder;
@@ -95,6 +96,22 @@ public class OrderListTool extends AbstractBusinessTool {
 
         boolean byCustomer = wantsCustomerSummary(params);
         boolean defaultWindow = Boolean.TRUE.equals(params.get(TimeRangeFilter.DEFAULT_WINDOW));
+        String input = context.get("request") instanceof IntentExecuteRequest request
+                ? request.getUserInput() : getString(params, "originalUserInput");
+        try {
+            var explicit = TimeRangeFilter.explicitCalendarRange(input, LocalDate.now());
+            if (explicit != null) {
+                from = explicit.getStartDate();
+                to = explicit.getEndDate();
+                if (from.isAfter(to)) {
+                    throw new IllegalArgumentException("订单开始日期不能晚于结束日期。");
+                }
+                defaultWindow = false;
+                params.put(TimeRangeFilter.SAID, from + "~" + to);
+            }
+        } catch (java.time.format.DateTimeParseException invalidDate) {
+            throw new IllegalArgumentException("订单日期无效，请核对开始和结束日期。");
+        }
         SalesOrderStatus status = null;
         if (statusValue != null && !statusValue.isBlank()) {
             try {

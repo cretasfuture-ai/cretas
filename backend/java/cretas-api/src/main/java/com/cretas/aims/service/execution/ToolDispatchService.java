@@ -21,7 +21,6 @@ import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.ai.tool.impl.foodsafety.BatchTraceByCustomerDateTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialExpiringAlertTool;
 import com.cretas.aims.ai.tool.impl.report.ReportBatchYieldRankTool;
-import com.cretas.aims.config.BusinessQueryPhrases;
 import com.cretas.aims.config.IntentKnowledgeBase;
 import com.cretas.aims.config.TimeNormalizationRules;
 import com.cretas.aims.dev.faultinjection.ToolExecutionFaultInjector;
@@ -218,15 +217,6 @@ public class ToolDispatchService {
         }
         if (com.cretas.aims.ai.tool.OwnFactoryDataOnlyGuard.refuses(tool.getToolName(), request.getUserInput())) {
             return readTurnRefusal(intent, com.cretas.aims.ai.tool.OwnFactoryDataOnlyGuard.STATUS, com.cretas.aims.ai.tool.OwnFactoryDataOnlyGuard.MESSAGE);
-        }
-        String input = request.getUserInput();
-        if ("material_batch_query".equals(tool.getToolName()) && BusinessQueryPhrases.mentionsMaterialArchive(input)
-                && BusinessQueryPhrases.materialArchiveName(input).filter(name -> !name.isBlank()).isEmpty()) {
-            return readTurnRefusal(intent, "NEED_CLARIFICATION", "请说清要查询的物料名称，一次查询一种物料。");
-        }
-        if ("customer_search".equals(tool.getToolName()) && BusinessQueryPhrases.mentionsCustomerArchive(input)
-                && BusinessQueryPhrases.customerArchiveName(input).filter(name -> !name.isBlank()).isEmpty()) {
-            return readTurnRefusal(intent, "NEED_CLARIFICATION", "请说清要查询的客户名称。");
         }
         if (request.getContext() != null) {
             request.getContext().keySet().forEach(key -> {
@@ -681,25 +671,6 @@ public class ToolDispatchService {
                     && tool instanceof ReportBatchYieldRankTool candidate ? candidate : null;
             var explicitLossWindow = lossAnomalyTool == null
                     ? null : PhraseShortcutEligibility.explicitLossAnomalyWindow(originalInput);
-            com.cretas.aims.util.DateRangeUtils.DateRange orderWindow = null;
-            if (!writeOperation && !boundConfirmation && "order_list".equals(tool.getToolName())) {
-                try {
-                    orderWindow = TimeRangeFilter.explicitCalendarRange(originalInput, LocalDate.now());
-                } catch (java.time.format.DateTimeParseException invalidDate) {
-                    return readTurnRefusal(intent, "NEED_CLARIFICATION", "订单日期无效，请核对开始和结束日期。");
-                }
-                if (orderWindow != null) {
-                    LocalDate from = orderWindow.getStartDate();
-                    LocalDate to = orderWindow.getEndDate();
-                    if (from.isAfter(to)) {
-                        return readTurnRefusal(intent, "NEED_CLARIFICATION", "订单开始日期不能晚于结束日期。");
-                    }
-                    params.put("startDate", from.toString());
-                    params.put("endDate", to.toString());
-                    params.put(TimeRangeFilter.SAID, from + "~" + to);
-                    params.remove(TimeRangeFilter.DEFAULT_WINDOW);
-                }
-            }
             if (explicitLossWindow != null) {
                 LocalDate from = explicitLossWindow.getStartDate();
                 LocalDate to = explicitLossWindow.getEndDate();
@@ -767,7 +738,7 @@ public class ToolDispatchService {
 
                 // 2.6. 从预处理结果中提取时间范围
                 // 用户原话里根本没说时间 (预处理按上下文补出的日期不算「你说的」): 不带时间参数, 也不出「不能按时间筛选」提示
-                if (traceDay == null && !expiryWindowBound && explicitLossWindow == null && orderWindow == null && pq.hasTimeRange()
+                if (traceDay == null && !expiryWindowBound && explicitLossWindow == null && pq.hasTimeRange()
                         && com.cretas.aims.ai.tool.TimeRangeFilter.mentionsTime(request.getUserInput())) {
                     TimeNormalizationRules.TimeRange timeRange = pq.getPrimaryTimeRange();
                     if (timeRange != null && timeRange.isValid()) {
@@ -892,19 +863,7 @@ public class ToolDispatchService {
 
             // 4. 冗余检查 (ET-Agent 行为校准)
             String sessionId = request.getSessionId() != null ? request.getSessionId() : "default";
-            boolean boundName = switch (tool.getToolName()) {
-                case "customer_search" -> BusinessQueryPhrases.mentionsCustomerArchive(originalInput)
-                        || !blank(params.get("keyword"));
-                case "material_batch_query" -> BusinessQueryPhrases.mentionsMaterialArchive(originalInput)
-                        || BusinessQueryPhrases.materialBatchName(originalInput).isPresent()
-                        || !blank(params.get("materialName"));
-                case null, default -> false;
-            };
-            // Re-resolve named lookups against the current factory directory: an old cached reply may
-            // contain an unfiltered list or may omit other exact matches in the current directory.
-            boolean cacheableRead = !writeOperation && !boundName
-                    && !SupplierComparisonReadIntent.TOOL.equals(tool.getToolName());
-            if (cacheableRead
+            if (!writeOperation && !SupplierComparisonReadIntent.TOOL.equals(tool.getToolName())
                     && redundancyService.isRedundant(sessionId, tool.getToolName(), params)) {
                 log.info("检测到冗余调用，跳过执行: tool={}, session={}", tool.getToolName(), sessionId);
                 Optional<String> cachedResult = redundancyService.getCachedResult(sessionId, tool.getToolName(), params);
@@ -933,9 +892,8 @@ public class ToolDispatchService {
             }
 
             // 5. 执行 Tool（带自动重试）
-            // A write may already have committed. A model correction must also never replace or drop
-            // the factory entity name or exact date window the caller supplied.
-            final int MAX_RETRIES = writeOperation || orderWindow != null || boundName ? 1 : 3;
+            // A write may have committed before a transport/verification error. Never retry it.
+            final int MAX_RETRIES = writeOperation ? 1 : 3;
             String resultJson = null;
             // 工具里按口径判定为可见、已写出的价格属性 (响应层对这一份结果不再按键名剥, 见 PriceSensitiveContext)
             java.util.Set<String> visiblePriceKeys = java.util.Set.of();
@@ -999,7 +957,8 @@ public class ToolDispatchService {
                                 .recovered(attempt > 1)
                                 .build();
                         ToolCallRecord savedRecord = redundancyService.recordToolCall(record);
-                        if (cacheableRead && toolSucceeded && savedRecord != null && resultJson != null) {
+                        if (!writeOperation && toolSucceeded && savedRecord != null && resultJson != null
+                                && !SupplierComparisonReadIntent.TOOL.equals(tool.getToolName())) {
                             // cacheResult stores into tool_call_cache.cached_result (JSONB).
                             // Don't substring-truncate — that splits tokens and produces
                             // invalid JSON like `{..."previous` which PG rejects at INSERT.

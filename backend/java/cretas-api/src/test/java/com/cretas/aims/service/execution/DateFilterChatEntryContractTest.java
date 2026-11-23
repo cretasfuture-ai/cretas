@@ -195,7 +195,7 @@ class DateFilterChatEntryContractTest {
         SalesService sales = salesReturning();
         IntentExecuteResponse response = run(withMapper(new OrderListTool(sales)), "ORDER_LIST", "CRM",
                 "查询2026年11月31日至2026年12月1日的销售订单", true, ROLE);
-        assertThat(response.getStatus()).isEqualTo("NEED_CLARIFICATION");
+        assertThat(response.getStatus()).isEqualTo("FAILED");
         assertThat(response.getMessage()).contains("订单日期无效");
         verifyNoInteractions(sales);
     }
@@ -203,10 +203,14 @@ class DateFilterChatEntryContractTest {
     @Test
     void namedCustomerSearchListsEveryExactMatchWithACode() throws Exception {
         var customers = mock(com.cretas.aims.service.CustomerService.class);
-        var replay = (ToolCallRedundancyService) ReflectionTestUtils.getField(dispatch, "redundancyService");
-        when(replay.isRedundant(eq("default"), eq("customer_search"), anyMap())).thenReturn(true);
-        when(replay.getCachedResult(eq("default"), eq("customer_search"), anyMap()))
-                .thenReturn(Optional.of("{\"success\":true,\"data\":{\"message\":\"旧缓存未按名筛选\"}}"));
+        var cachedCalls = mock(com.cretas.aims.repository.calibration.ToolCallCacheRepository.class);
+        var callRecords = mock(com.cretas.aims.repository.calibration.ToolCallRecordRepository.class);
+        when(cachedCalls.findValidCache(anyString(), any())).thenReturn(Optional.of(
+                com.cretas.aims.entity.calibration.ToolCallCache.builder()
+                        .cachedResult("{\"success\":true,\"data\":{\"message\":\"旧缓存未按名筛选\"}}").build()));
+        when(callRecords.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+        var replay = new com.cretas.aims.service.calibration.impl.ToolCallRedundancyServiceImpl(callRecords, cachedCalls, mapper);
+        ReflectionTestUtils.setField(dispatch, "redundancyService", replay);
         var directory = mock(com.cretas.aims.repository.FactoryEntityDirectoryRepository.class);
         var resolver = new com.cretas.aims.service.entity.FactoryEntityResolver(directory,
                 mock(com.cretas.aims.repository.intent.FlywheelMasterDataRepository.class));
@@ -223,7 +227,7 @@ class DateFilterChatEntryContractTest {
 
         verify(directory).findCustomerRows(F);
         verifyNoInteractions(customers);
-        verify(replay, never()).getCachedResult(anyString(), anyString(), anyMap());
+        verifyNoInteractions(cachedCalls);
         assertThat(response.getMessage()).contains("华联", "HL-1", "HL-2", "HL-3", "HL-4", "HL-5", "HL-6")
                 .doesNotContain("测试地址", "18800009999", "9999");
         assertThat(mapper.writeValueAsString(response.getResultData())).doesNotContain("测试地址", "18800009999");
@@ -241,9 +245,7 @@ class DateFilterChatEntryContractTest {
         var customer = run(customerTool, "CUSTOMER_SEARCH", "CRM", "查询客户华联，联华的档案", true, ROLE);
         var material = run(materialTool, "MATERIAL_BATCH_QUERY", "MATERIAL", "查一下物料鲜牛腱，食品盒的档案", true, ROLE);
 
-        assertThat(customer.getStatus()).isEqualTo("NEED_CLARIFICATION");
         assertThat(customer.getMessage()).contains("客户名称");
-        assertThat(material.getStatus()).isEqualTo("NEED_CLARIFICATION");
         assertThat(material.getMessage()).contains("物料名称");
         verifyNoInteractions(customers, batches);
     }

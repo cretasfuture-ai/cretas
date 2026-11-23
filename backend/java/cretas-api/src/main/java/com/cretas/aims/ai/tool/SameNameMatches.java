@@ -94,6 +94,11 @@ public final class SameNameMatches {
         return result;
     }
 
+    public static Map<String, Object> archiveNameRequired(String kind) {
+        String question = "请说清要查询的" + kind + "名称，一次查询一个名称。";
+        return Map.of(KEY, Map.of("clarification", question), "message", question);
+    }
+
     /**
      * 全名零命中、但有候选 (称呼核心 / 包含): 记 total=0 + 候选 (前 {@link #LIST_LIMIT} 个, 带区分字段)。
      * 没有候选时返回 false, 结果不动 (工具走它原来的「没找到」)。
@@ -145,6 +150,9 @@ public final class SameNameMatches {
         resultData = TimeRangeFilter.toolResultOf(resultData);
         if (!(resultData instanceof Map<?, ?> data) || !(data.get(KEY) instanceof Map<?, ?> marker)) {
             return null;
+        }
+        if (marker.get("clarification") instanceof String question) {
+            return question;
         }
         int total = marker.get("total") instanceof Number n ? n.intValue() : -1;
         String kind = String.valueOf(marker.get("kind"));

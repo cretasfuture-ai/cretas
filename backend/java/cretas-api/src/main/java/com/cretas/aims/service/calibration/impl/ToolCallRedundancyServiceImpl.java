@@ -1,5 +1,6 @@
 package com.cretas.aims.service.calibration.impl;
 
+import com.cretas.aims.config.BusinessQueryPhrases;
 import com.cretas.aims.entity.calibration.ToolCallCache;
 import com.cretas.aims.entity.calibration.ToolCallRecord;
 import com.cretas.aims.repository.calibration.ToolCallCacheRepository;
@@ -68,9 +69,24 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
     @Value("${cretas.calibration.redundancy.memory-cache-enabled:true}")
     private boolean memoryCacheEnabled;
 
+    private static boolean needsCurrentDirectory(String toolName, Map<String, Object> parameters) {
+        Object rawInput = parameters.get("originalUserInput");
+        String input = rawInput instanceof String text ? text : null;
+        return switch (toolName) {
+            case "customer_search" -> BusinessQueryPhrases.mentionsCustomerArchive(input)
+                    || BusinessQueryPhrases.customerArchiveName(input).isPresent();
+            case "material_batch_query" -> BusinessQueryPhrases.mentionsMaterialArchive(input)
+                    || BusinessQueryPhrases.materialBatchName(input).isPresent();
+            default -> false;
+        };
+    }
+
     @Override
     public boolean isRedundant(String sessionId, String toolName, Map<String, Object> parameters) {
         if (sessionId == null || toolName == null || parameters == null) {
+            return false;
+        }
+        if (needsCurrentDirectory(toolName, parameters)) {
             return false;
         }
 
@@ -166,6 +182,9 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
         if (sessionId == null || toolName == null || parameters == null) {
             return Optional.empty();
         }
+        if (needsCurrentDirectory(toolName, parameters)) {
+            return Optional.empty();
+        }
 
         String parametersHash = computeParametersHash(parameters);
         String cacheKey = ToolCallCache.generateCacheKey(sessionId, toolName, parametersHash);
@@ -220,6 +239,9 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
                             String result, Long originalCallId, int ttlMinutes) {
         if (sessionId == null || toolName == null || parameters == null) {
             log.warn("Cannot cache result: missing required parameters");
+            return;
+        }
+        if (needsCurrentDirectory(toolName, parameters)) {
             return;
         }
 
