@@ -1,7 +1,8 @@
 """Parse explicit calendar dates and validate current-report cutoff claims."""
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 import re
+from types import SimpleNamespace
 
 
 _FULL_MONTHS = {
@@ -19,6 +20,16 @@ _TOKEN = re.compile(r"[0-9]+|[A-Za-z]+|[^\s]")
 _MAX_DATE_TOKENS = 7  # e.g. 29th of Feb., 2024
 _ORDINAL = {"st", "nd", "rd", "th", "°"}
 _DAY_UNIT = {"日", "号"}
+_ISO_DAY = re.compile(r"(?<![\w-])\d{4}-\d{2}-\d{2}(?![\d-])", re.ASCII)
+_ISO_MONTH = re.compile(r"(?<![\d-])(20\d{2})-(\d{2})(?![\d-])")
+_NAMED_MONTH = re.compile(rf"\b({'|'.join(_MONTHS)})\.?\s+(20\d{{2}})\b", re.I)
+_RELATIVE_ALIASES = {
+    "last week": "上周", "this week": "本周", "last month": "上个月",
+    "this month": "本月", "yesterday": "昨天", "today": "今天",
+    "settimana scorsa": "上周", "questa settimana": "本周", "mese scorso": "上个月",
+    "questo mese": "本月", "ieri": "昨天", "oggi": "今天",
+}
+_LOCAL_PERIOD = re.compile(rf"\b({'|'.join(_RELATIVE_ALIASES)})\b", re.I)
 
 # Cutoff claims are clause openings followed immediately by an explicit date.
 # zh: 报告/分析期间截至（截止/结束于）, 实际数据统计截至, 统计截至.
@@ -149,3 +160,41 @@ def narrative_date_error(text: str, window: tuple[date, date], locale: str) -> s
             return "cutoff"
         index += mention.token_count
     return None
+
+
+def factory_window(question: str, today: date) -> tuple[date, date]:
+    """Adapt date spelling to the factory ask resolver's Shanghai calendar."""
+    from smartbi.services.factory_charts import conversation, native_period, sources
+
+    exact_days = _ISO_DAY.findall(question)
+    text = _ISO_DAY.sub(" ", question)
+
+    def normalize_month(match):
+        month = date(int(match[1]), int(match[2]), 1)
+        return f"{month.year}年{month.month}月"
+
+    text = _ISO_MONTH.sub(normalize_month, text)
+    text = _NAMED_MONTH.sub(lambda match: f"{match[2]}年{_MONTHS[match[1].lower()]}月", text)
+    text = _LOCAL_PERIOD.sub(lambda match: _RELATIVE_ALIASES[match[0].lower()], text)
+    base = {"year": today.year, "period_type": "all", "start_month": 1, "end_month": 12}
+    day_scope, error = native_period.resolve(text, base, today=today)
+    if error:
+        raise ValueError(error)
+    scope, error = conversation.resolve_period(native_period.strip(text), day_scope)
+    if error:
+        raise ValueError(error)
+    scope, error = native_period.finish(text, day_scope, scope)
+    if error or len(exact_days) > 2 or (exact_days and scope != base):
+        raise ValueError(error or native_period.MULTIPLE)
+    if exact_days:
+        start, end = map(date.fromisoformat, (exact_days[0], exact_days[-1]))
+        if start > end:
+            raise ValueError("开始日期不能晚于结束日期")
+        return start, end
+    day_window = native_period.window_of(scope)
+    if day_window:
+        return day_window
+    if scope["period_type"] != "all":
+        start, end = sources.dates(SimpleNamespace(**scope))
+        return start, end
+    return today - timedelta(days=365), today

@@ -59,6 +59,7 @@ async def route(monkeypatch, analysis_cache):
                 "usage": {"total_tokens": 5}}
 
     monkeypatch.setattr(synthesis, "get_pg_pool", AsyncMock(return_value=object()))
+    monkeypatch.setattr(synthesis, "is_factory_synthesis", AsyncMock(return_value=False))
     monkeypatch.setattr(synthesis, "_lookup_conversation_history", AsyncMock(return_value=None))
     monkeypatch.setattr(synthesis, "_write_conversation_turn", AsyncMock())
     monkeypatch.setattr(engine, "finance_summary", finance_summary)

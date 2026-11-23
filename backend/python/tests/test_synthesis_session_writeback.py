@@ -4,6 +4,7 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
+from unittest.mock import AsyncMock
 
 import smartbi.api.synthesis as syn
 
@@ -65,6 +66,7 @@ class _FakeEngine:
 
 @pytest.fixture
 def synthesis_mocks(monkeypatch):
+    monkeypatch.setattr(syn, "is_factory_synthesis", AsyncMock(return_value=False))
     calls = []
     lookup_calls = []
     _FakeEngine.calls = []
