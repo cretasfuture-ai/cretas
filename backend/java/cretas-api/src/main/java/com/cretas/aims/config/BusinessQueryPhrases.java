@@ -33,21 +33,59 @@ public final class BusinessQueryPhrases {
     private static final Pattern EXPIRY_DISPOSAL = Pattern.compile(
             WEEK_EXPIRY + "[？?，,。\\h]+(?:该|应该|要)?怎么处理" + END);
     private static final String LOOKUP = "(?:(?:请(?:帮我)?|帮我|给我)\\h*)?(?:(?:查询|查看|查一下|看一下|查|看)\\h*)?";
+    private static final String NAMED_LOOKUP =
+            "(?:(?:请问|请帮我|请|帮我|给我)\\h*)?(?:(?:查询|查看|搜索|查一下|看一下|查|看)\\h*)?";
     private static final String MATERIAL_WORD = "(?:原材料|物料|原料)";
     private static final String ARCHIVE_NAME = "([^\\r\\n，,。？?；;]{0,120}?)";
+    private static final String QUESTION_END = "(?:是什么|呢)?" + END;
+    private static final String MATERIAL_ARCHIVE_END = "档案" + QUESTION_END;
     private static final Pattern MATERIAL_ARCHIVE = Pattern.compile(
-            LOOKUP + MATERIAL_WORD + "\\h*" + ARCHIVE_NAME + "(?:的)?\\h*档案" + END);
+            NAMED_LOOKUP + MATERIAL_WORD + "\\h*" + ARCHIVE_NAME + "(?:的)?\\h*" + MATERIAL_ARCHIVE_END);
+    private static final Pattern MATERIAL_ARCHIVE_NAME_FIRST = Pattern.compile(
+            NAMED_LOOKUP + ARCHIVE_NAME + "(?:的)?\\h*" + MATERIAL_WORD + "(?:的)?\\h*" + MATERIAL_ARCHIVE_END);
     private static final Pattern MATERIAL_BATCH_NAME = Pattern.compile(
-            LOOKUP + MATERIAL_WORD + "\\h*" + ARCHIVE_NAME + "(?:的)?\\h*(?:库存|批次)(?:还有多少|有多少|有哪些)?" + END);
-    private static final Pattern MATERIAL_ARCHIVE_CUE = Pattern.compile("^" + LOOKUP + MATERIAL_WORD + "[^。？?]{0,512}档案");
-    private static final String CUSTOMER_ARCHIVE_END = "(?:\\h*[,，]\\h*(?:有同名的)?(?:请)?(?:全部|都)列出(?:来)?)?" + END;
+            NAMED_LOOKUP + MATERIAL_WORD + "\\h*" + ARCHIVE_NAME + "(?:的)?\\h*(?:库存|批次)(?:还有多少|有多少|有哪些)?" + END);
+    private static final Pattern MATERIAL_BATCH_NAME_FIRST = Pattern.compile(
+            NAMED_LOOKUP + ARCHIVE_NAME + "(?:的)?\\h*" + MATERIAL_WORD
+                    + "(?:的)?\\h*(?:库存|批次)(?:还有多少|有多少|有哪些)?" + END);
+    private static final String STOCK_READING = "(?:的|还有多少|还剩多少)\\h*库存(?:还有多少|有多少|有哪些)?";
+    private static final Pattern MATERIAL_STOCK_NAME = Pattern.compile(
+            NAMED_LOOKUP + "(?:现在\\h*)?" + ARCHIVE_NAME + STOCK_READING + END);
+    private static final Pattern MATERIAL_ARCHIVE_CUE = Pattern.compile(MATERIAL_WORD + "[^。？?]{0,512}档案");
+    private static final Pattern LOOKUP_PREFIX = Pattern.compile("^" + NAMED_LOOKUP);
+    private static final Pattern MATERIAL_BATCH_TARGET_CUE = Pattern.compile(
+            "^(?:" + MATERIAL_WORD + "\\h*([^。？?]{1,120}?)(?:的)?\\h*(?:库存|批次)"
+                    + "|([^。？?]{1,120}?)(?:的)?\\h*" + MATERIAL_WORD + "(?:的)?\\h*(?:库存|批次)"
+                    + "|(?:现在\\h*)?([^。？?]{1,120}?)" + STOCK_READING + ")");
+    private static final Pattern GENERAL_MATERIAL_TARGET = Pattern.compile(
+            "(?:(?:的|库存|全部|所有|哪些|各|当前|现有|本厂|仓库(?:里|内)?|现在|目前)?"
+                    + MATERIAL_WORD + "|的|库存|全部|所有|哪些|各|当前|现有|本厂|仓库(?:里|内)?|现在|目前|(?:本|上|这|下)(?:个)?[月周年]"
+                    + "|今天|昨天|前天|最近|近期|(?:今年|去年|[０-９0-9]{4}年)?[０-９0-9一二三四五六七八九十]+月"
+                    + "(?:[０-９0-9一二三四五六七八九十]+[日号])?|[０-９0-9]{4}[-/][０-９0-9]{1,2}(?:[-/][０-９0-9]{1,2})?)(?:的)?");
+    private static final String CUSTOMER_ARCHIVE_END =
+            "(?:\\h*[,，]\\h*(?:有同名的)?(?:请)?(?:全部|都)列出(?:来)?)?" + QUESTION_END;
     private static final Pattern NAMED_CUSTOMER_ARCHIVE = Pattern.compile(
-            LOOKUP + "(?:名叫|名称为|叫做)\\h*" + ARCHIVE_NAME + "(?:的)?\\h*客户(?:档案|资料)?" + CUSTOMER_ARCHIVE_END);
+            NAMED_LOOKUP + "(?:名叫|名称为|叫做)\\h*" + ARCHIVE_NAME + "(?:的)?\\h*客户(?:档案|资料)?" + CUSTOMER_ARCHIVE_END);
     private static final Pattern CUSTOMER_ARCHIVE = Pattern.compile(
-            LOOKUP + "客户\\h*(?:名叫|名称为|叫做)?\\h*" + ARCHIVE_NAME + "(?:的)?\\h*(?:档案|资料)" + CUSTOMER_ARCHIVE_END);
+            NAMED_LOOKUP + "客户\\h*(?:名叫|名称为|叫做)?\\h*" + ARCHIVE_NAME + "(?:的)?\\h*(?:档案|资料)" + CUSTOMER_ARCHIVE_END);
+    private static final Pattern CUSTOMER_ARCHIVE_NAME_FIRST = Pattern.compile(
+            NAMED_LOOKUP + ARCHIVE_NAME + "(?:的)?\\h*客户(?:的)?\\h*(?:档案|资料)" + CUSTOMER_ARCHIVE_END);
     private static final Pattern CUSTOMER_ARCHIVE_CUE = Pattern.compile(
-            "^" + LOOKUP + "(?:名叫|名称为|叫做|客户)[^。？?]{0,512}(?:档案|资料)");
-    private static final Pattern NAME_HAS_OTHER_REQUEST = Pattern.compile("顺便|另外|然后|并且|同时|以及|再查|再列");
+            "(?:名叫|名称为|叫做|客户)[^。？?]{0,512}(?:档案|资料)");
+    private static final Pattern CUSTOMER_SEARCH_NAME = Pattern.compile(
+            NAMED_LOOKUP + "客户\\h*(?:名叫|名称为|叫做)?\\h*" + ARCHIVE_NAME + END);
+    private static final Pattern CUSTOMER_LIST = Pattern.compile(
+            "(?:" + NAMED_LOOKUP + "(?:所有|全部|本厂)?\\h*客户(?:名单|列表)?(?:有哪些)?"
+                    + "|(?:有哪些|列出)(?:全部|所有)?客户(?:名单|列表)?)" + END);
+    private static final Pattern NAME_HAS_OTHER_REQUEST = Pattern.compile(
+            "顺便|另外|然后|并且|同时|以及|再查|再列|[、:：]|(?<=.)[和与跟及](?=.)"
+                    + "|新增|新建|创建|添加|更新|修改|编辑|删除|移除|录入|导入|导出|停用|启用|维护"
+                    + "|提交|发送|审核|审批|合并|归档|同步|打印"
+                    + "|报废|风险|应收|应付|账款|余额|信用|成本|毛利|库存|批次|价格|报价|采购|销售|订单"
+                    + "|统计|分析|质检|排产|对账|跟进|发货|退货|预警|付款|收款|盘点"
+                    + "|查询|查看|查找|搜索|列出|对比|比较|[？?!！\\r\\n]");
+    private static final Pattern QUOTED_NAME = Pattern.compile("“([^“”]+)”|「([^「」]+)」|\"([^\"]+)\"");
+    private static final Pattern QUOTE = Pattern.compile("[“”「」\"]");
     private static final Pattern QUANTITY_RANKING = Pattern.compile(
             LOOKUP + "(?:(?:本月|上个月|上月|这个月|当月|本周|这周|上周|今年|去年|近\\h*\\d+\\h*天)的?\\h*)?"
                     + "产品销售(?:排行|排名)\\h*[,，]?\\h*按(?:销售)?(?:数量|销量|件数)(?:排序|排)"
@@ -71,12 +109,26 @@ public final class BusinessQueryPhrases {
     }
 
     public static Optional<String> materialArchiveName(String input) {
-        return archiveName(MATERIAL_ARCHIVE, input);
+        return archiveName(MATERIAL_ARCHIVE, input).or(() -> archiveName(MATERIAL_ARCHIVE_NAME_FIRST, input));
     }
 
     public static Optional<String> materialBatchName(String input) {
-        return archiveName(MATERIAL_BATCH_NAME, input)
-                .filter(name -> !name.isBlank() && !java.util.Set.of("库存", "全部", "所有", "所有的").contains(name));
+        return materialBatchTarget(input).flatMap(BusinessQueryPhrases::singleName);
+    }
+
+    /** Before validation, so batch tools can distinguish a status-only request from a material name. */
+    public static Optional<String> materialBatchTarget(String input) {
+        return argument(MATERIAL_BATCH_NAME, input).filter(BusinessQueryPhrases::specificMaterialTarget)
+                .or(() -> argument(MATERIAL_BATCH_NAME_FIRST, input).filter(BusinessQueryPhrases::specificMaterialTarget))
+                .or(() -> argument(MATERIAL_STOCK_NAME, input).filter(BusinessQueryPhrases::specificMaterialTarget));
+    }
+
+    public static boolean mentionsNamedMaterialBatch(String input) {
+        if (input == null) return false;
+        Matcher matcher = MATERIAL_BATCH_TARGET_CUE.matcher(LOOKUP_PREFIX.matcher(input.strip()).replaceFirst(""));
+        if (!matcher.find()) return false;
+        String target = matcher.group(1) != null ? matcher.group(1) : matcher.group(2);
+        return specificMaterialTarget(target != null ? target : matcher.group(3));
     }
 
     public static boolean mentionsMaterialArchive(String input) {
@@ -84,15 +136,39 @@ public final class BusinessQueryPhrases {
     }
 
     public static Optional<String> customerArchiveName(String input) {
-        return archiveName(NAMED_CUSTOMER_ARCHIVE, input).or(() -> archiveName(CUSTOMER_ARCHIVE, input));
+        return archiveName(NAMED_CUSTOMER_ARCHIVE, input).or(() -> archiveName(CUSTOMER_ARCHIVE, input))
+                .or(() -> archiveName(CUSTOMER_ARCHIVE_NAME_FIRST, input));
     }
 
     public static boolean mentionsCustomerArchive(String input) {
         return input != null && CUSTOMER_ARCHIVE_CUE.matcher(input.strip()).find();
     }
 
+    public static Optional<String> customerSearchName(String input) {
+        return archiveName(CUSTOMER_SEARCH_NAME, input)
+                .filter(name -> !isCustomerListQuestion(input));
+    }
+
+    public static boolean isCustomerListQuestion(String input) {
+        return input != null && CUSTOMER_LIST.matcher(input.strip()).matches();
+    }
+
+    private static boolean specificMaterialTarget(String name) {
+        return !name.isBlank() && !GENERAL_MATERIAL_TARGET.matcher(name.strip()).matches();
+    }
+
     private static Optional<String> archiveName(Pattern pattern, String input) {
-        return argument(pattern, input).filter(name -> !NAME_HAS_OTHER_REQUEST.matcher(name).find());
+        return argument(pattern, input).flatMap(BusinessQueryPhrases::singleName);
+    }
+
+    private static Optional<String> singleName(String value) {
+        Matcher quoted = QUOTED_NAME.matcher(value);
+        if (quoted.matches()) {
+            int group = quoted.group(1) != null ? 1 : quoted.group(2) != null ? 2 : 3;
+            return Optional.of(quoted.group(group).strip()).filter(name -> !name.isBlank());
+        }
+        return Optional.of(value).filter(name -> !name.isBlank() && !NAME_HAS_OTHER_REQUEST.matcher(name).find()
+                && !QUOTE.matcher(name).find());
     }
 
     public static Optional<String> salesOrderNumber(String input) {

@@ -1,5 +1,6 @@
 package com.cretas.aims.service.entity;
 
+import com.cretas.aims.dto.customer.CustomerDTO;
 import com.cretas.aims.repository.FactoryEntityDirectoryRepository;
 import com.cretas.aims.repository.intent.FlywheelMasterDataRepository;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -114,13 +115,28 @@ public class FactoryEntityResolver {
         if (factoryId == null || factoryId.isBlank()) {
             throw new IllegalArgumentException("实体解析必须带 factoryId");
         }
+        if (fullKey(name).isEmpty()) {
+            return new Resolution(kind, "", List.of(), List.of(), SuggestionBasis.NONE);
+        }
+        return resolveRows(kind, name, purpose, rows(factoryId, kind));
+    }
+
+    /** Applies the same name matching to a directory already restricted by the caller's customer DataScope. */
+    public Resolution resolveScopedCustomers(String name, List<CustomerDTO> customers) {
+        List<Object[]> rows = customers.stream().map(customer -> new Object[]{
+                customer.getId(), customer.getName(), customer.getCustomerCode(),
+                null, null, null, customer.getIsActive()}).toList();
+        return resolveRows(EntityKind.CUSTOMER, name, Purpose.READ, rows);
+    }
+
+    private Resolution resolveRows(EntityKind kind, String name, Purpose purpose, List<Object[]> source) {
         String query = name == null ? "" : name.trim();
         String full = fullKey(query);
         if (full.isEmpty()) {
             return new Resolution(kind, query, List.of(), List.of(), SuggestionBasis.NONE);
         }
         List<Row> rows = new ArrayList<>();
-        for (Object[] raw : rows(factoryId, kind)) {
+        for (Object[] raw : source) {
             Row r = row(kind, raw);
             if (r.active || purpose == Purpose.READ) {
                 rows.add(r);

@@ -113,6 +113,108 @@ class IntentRetest1124EntryContractTest {
         verify(batches).getMaterialBatchList(eq(FACTORY), any(PageRequest.class), eq(filter));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"查一下青豆的物料档案", "请问物料青豆的档案是什么", "查询青豆物料的库存",
+            "现在青豆还有多少库存", "查询青豆、玉米物料的库存"})
+    void namedMaterialQueriesNeverReadUnfilteredBatches(String input) throws Exception {
+        var h = harness();
+        var directory = mock(FactoryEntityDirectoryRepository.class);
+        when(directory.findMaterialRows(FACTORY)).thenReturn(List.<Object[]>of(
+                new Object[]{"M1", "青豆", "BEAN-12", "蔬菜", "kg", true}));
+        var batches = mock(MaterialBatchService.class);
+        when(batches.getMaterialBatchList(eq(FACTORY), any(PageRequest.class), any(MaterialBatchListFilter.class)))
+                .thenReturn(PageResponse.of(List.of(), 1, 20, 0L));
+        var tool = new MaterialBatchQueryTool();
+        ReflectionTestUtils.setField(tool, "entityResolver",
+                new FactoryEntityResolver(directory, mock(FlywheelMasterDataRepository.class)));
+        ReflectionTestUtils.setField(tool, "materialBatchService", batches);
+        var intent = register(h, "MATERIAL_BATCH_QUERY", "原料批次查询", tool);
+        h.recognizerAnswers(IntentMatchResult.builder().userInput(input).bestMatch(intent)
+                .matchMethod(IntentMatchResult.MatchMethod.LLM).confidence(0.99)
+                .questionType(QuestionType.OPERATIONAL_COMMAND).build());
+
+        var response = h.send(request(input));
+
+        if (input.contains("、")) {
+            assertThat(response.getMessage()).contains("物料名称");
+            verifyNoInteractions(batches, directory);
+        } else if (input.contains("库存")) {
+            verify(batches).getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
+                    eq(new MaterialBatchListFilter("M1", null, null)));
+        } else {
+            assertThat(response.getMessage()).contains("青豆", "BEAN-12");
+            verifyNoInteractions(batches);
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource(value = {
+            "查询物料的库存|", "查询过期的原料批次|EXPIRED"
+    }, delimiter = '|')
+    void inventoryAndStatusQueriesWithoutAMaterialNameKeepTheirFilters(String input, String status) throws Exception {
+        var h = harness();
+        var directory = mock(FactoryEntityDirectoryRepository.class);
+        var batches = mock(MaterialBatchService.class);
+        when(batches.getMaterialBatchList(eq(FACTORY), any(PageRequest.class), any(MaterialBatchListFilter.class)))
+                .thenReturn(PageResponse.of(List.of(), 1, 20, 0L));
+        var tool = new MaterialBatchQueryTool();
+        ReflectionTestUtils.setField(tool, "entityResolver",
+                new FactoryEntityResolver(directory, mock(FlywheelMasterDataRepository.class)));
+        ReflectionTestUtils.setField(tool, "materialBatchService", batches);
+        var intent = register(h, "MATERIAL_BATCH_QUERY", "原料批次查询", tool);
+        h.recognizerAnswers(IntentMatchResult.builder().userInput(input).bestMatch(intent)
+                .matchMethod(IntentMatchResult.MatchMethod.LLM).confidence(0.99)
+                .questionType(QuestionType.OPERATIONAL_COMMAND).build());
+
+        var response = h.send(request(input));
+
+        assertThat(response.getStatus()).isEqualTo("SUCCESS");
+        var request = org.mockito.ArgumentCaptor.forClass(PageRequest.class);
+        verify(batches).getMaterialBatchList(eq(FACTORY), request.capture(), eq(new MaterialBatchListFilter(null, null, null)));
+        assertThat(request.getValue().getStatus()).isEqualTo(status);
+        verifyNoInteractions(directory);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"物料青豆更新档案", "客户青禾新增资料", "查询物料青豆的报废风险档案",
+            "查询客户青禾的应收风险资料", "查询物料青豆以及查看花生的档案"})
+    void writeOtherDomainAndCompoundQuestionsReachNormalRecognition(String input) throws Exception {
+        var h = harness();
+        var material = mock(MaterialBatchQueryTool.class);
+        when(material.getToolName()).thenReturn("material_batch_query");
+        var customer = mock(com.cretas.aims.ai.tool.impl.crm.CustomerSearchTool.class);
+        when(customer.getToolName()).thenReturn("customer_search");
+        h.intent("MATERIAL_BATCH_QUERY", "物料批次查询", material.getToolName(), ToolExecutor.AccessMode.READ);
+        h.intent("CUSTOMER_SEARCH", "客户查询", customer.getToolName(), ToolExecutor.AccessMode.READ);
+        h.recognizerAnswers(IntentMatchResult.builder().userInput(input).confidence(0.0)
+                .matchMethod(IntentMatchResult.MatchMethod.NONE).questionType(QuestionType.OPERATIONAL_COMMAND).build());
+
+        var response = h.send(request(input));
+
+        verify(h.recognizer).recognizeIntentWithConfidence(eq(input), eq(FACTORY), eq(3), any(), any(),
+                any(), any(), any(), any());
+        verify(h.toolRegistry, org.mockito.Mockito.never()).getExecutor("material_batch_query");
+        verify(h.toolRegistry, org.mockito.Mockito.never()).getExecutor("customer_search");
+        assertThat(response.getIntentCode()).isNotIn("MATERIAL_BATCH_QUERY", "CUSTOMER_SEARCH");
+    }
+
+    @Test
+    void aQuotedFullNameWithAConjunctionIsOneLookupTarget() throws Exception {
+        var h = harness();
+        var directory = mock(FactoryEntityDirectoryRepository.class);
+        when(directory.findMaterialRows(FACTORY)).thenReturn(List.<Object[]>of(
+                new Object[]{"M9", "研发以及试验用-42", "TEST-42", "配料", "kg", true}));
+        var tool = new MaterialBatchQueryTool();
+        ReflectionTestUtils.setField(tool, "entityResolver",
+                new FactoryEntityResolver(directory, mock(FlywheelMasterDataRepository.class)));
+        register(h, "MATERIAL_BATCH_QUERY", "物料批次查询", tool);
+
+        var response = h.send(request("查一下物料“研发以及试验用-42”的档案"));
+
+        assertThat(response.getMessage()).contains("研发以及试验用-42", "TEST-42");
+        verify(directory).findMaterialRows(FACTORY);
+    }
+
     @Test
     void quantityRankingOffersTheAmountRankingForTheSamePeriod() throws Exception {
         var h = harness();
@@ -172,6 +274,135 @@ class IntentRetest1124EntryContractTest {
             String body = mapper.writeValueAsString(terminalBodies);
             assertThat(body).contains("超时", "fullContent").doesNotContain("销售额 ¥", "MINI_TIMEOUT");
             assertThat(h.llmChatCalls()).isZero();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"call-timeout", "upstream-timeout", "cancelled", "disconnect", "servlet-timeout", "servlet-race"})
+    void terminalEventsFollowTheStreamTransportLifecycle(String scenario) throws Exception {
+        var h = harness();
+        long userId = 1707L;
+        String role = "factory_super_admin";
+        String question = "为什么利润下降";
+        String session = "timeout-test-session";
+        var actor = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, userId, FACTORY, role);
+        h.streamMemory = h.memory;
+        when(h.memory.getOrCreateContext(FACTORY, userId, session)).thenReturn(
+                ConversationContext.builder().factoryId(FACTORY).userId(userId).sessionId(session).build());
+        doReturn(QuestionType.OPERATIONAL_COMMAND).when(h.knowledgeBase).detectQuestionType(question);
+        h.recognizerAnswers(IntentMatchResult.builder().userInput(question).confidence(0.0)
+                .matchMethod(IntentMatchResult.MatchMethod.NONE).questionType(QuestionType.GENERAL_QUESTION).build());
+
+        try (var upstream = new MockWebServer()) {
+            String upstreamError = "data: {\"type\":\"error\",\"code\":\"MINI_TIMEOUT\"}\n\n";
+            var upstreamResponse = new MockResponse().setHeader("Content-Type", "text/event-stream");
+            if ("upstream-timeout".equals(scenario)) {
+                upstreamResponse.setBody("""
+                        data: {"type":"meta","provider":"mac-mini","model":"test","thinking":false,"correlationId":"0123456789abcdef0123456789abcdef"}
+
+                        data: {"type":"delta","content":"销售额 ¥876543219"}
+
+                        """ + upstreamError);
+            } else {
+                upstreamResponse.setHeadersDelay("servlet-race".equals(scenario) ? 3 : 1,
+                        java.util.concurrent.TimeUnit.SECONDS).setBody(upstreamError);
+            }
+            upstream.enqueue(upstreamResponse);
+            h.miniClient = new F006BossQuestionClient(upstream.url("/").toString(), "test-only", true,
+                    new OkHttpClient(), mapper);
+            ReflectionTestUtils.setField(h.miniClient, "http", new OkHttpClient.Builder()
+                    .callTimeout("call-timeout".equals(scenario) ? 300 : 5_000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .build());
+            h.build();
+            var emitter = mock(SseEmitter.class);
+            var frames = new ArrayList<String>();
+            var attempts = new ArrayList<String>();
+            doAnswer(call -> {
+                SseEmitter.SseEventBuilder frame = call.getArgument(0);
+                String wire = frame.build().stream().map(part -> String.valueOf(part.getData()))
+                        .collect(java.util.stream.Collectors.joining());
+                attempts.add(wire);
+                if ("disconnect".equals(scenario) && wire.contains("event:progress") && wire.contains("generating")) {
+                    throw new java.io.IOException("client disconnected");
+                }
+                frames.add(wire);
+                return null;
+            }).when(emitter).send(any(SseEmitter.SseEventBuilder.class));
+            var input = IntentExecuteRequest.builder().userInput(question).sessionId(session).build();
+            if (scenario.startsWith("servlet-")) {
+                var executor = mock(java.util.concurrent.ExecutorService.class);
+                ReflectionTestUtils.setField(h.sse, "sseExecutor", executor);
+                var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
+                        .standaloneSetup(new TestStreamController(h.sse)).build();
+                var exchange = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                                .post("/test-intents/execute/stream").contentType("application/json")
+                                .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor)
+                                .content(mapper.writeValueAsString(input)))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.request().asyncStarted())
+                        .andReturn();
+                var servletAsync = (org.springframework.mock.web.MockAsyncContext) exchange.getRequest().getAsyncContext();
+                var worker = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+                verify(executor).execute(worker.capture());
+                if ("servlet-race".equals(scenario)) {
+                    var activeWorker = new java.util.concurrent.FutureTask<Void>(worker.getValue(), null);
+                    Thread.ofVirtual().start(activeWorker);
+                    try {
+                        assertThat(upstream.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS)).isNotNull();
+                        fireServletTimeout(servletAsync);
+                        activeWorker.get(2, java.util.concurrent.TimeUnit.SECONDS);
+                    } finally {
+                        activeWorker.cancel(true);
+                    }
+                } else {
+                    fireServletTimeout(servletAsync);
+                    worker.getValue().run();
+                }
+                fireServletTimeout(servletAsync);
+                frames.add(exchange.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+            } else {
+                var cancellation = new F006BossQuestionClient.Cancellation();
+                if ("cancelled".equals(scenario)) cancellation.cancel();
+                try (var ignored = AuthenticatedActor.trustedAsyncScope(actor)) {
+                    h.sse.executeStreamAsync(emitter, FACTORY, input, userId, role, cancellation);
+                }
+            }
+            String wire = String.join("", frames);
+            if (scenario.endsWith("timeout") || "servlet-race".equals(scenario)) {
+                assertThat(wire).containsOnlyOnce("event:result").containsOnlyOnce("event:complete")
+                        .contains("超时", "fullContent", "FAILED")
+                        .doesNotContain("event:error", "event:token", "MINI_TIMEOUT", "876543219");
+            } else if ("cancelled".equals(scenario)) {
+                assertThat(attempts).isEmpty();
+            } else {
+                assertThat(attempts).isNotEmpty();
+                assertThat(attempts.getLast()).contains("generating");
+                assertThat(String.join("", attempts)).doesNotContain("event:result", "event:error", "event:complete");
+            }
+            assertThat(upstream.getRequestCount()).isEqualTo(
+                    List.of("call-timeout", "upstream-timeout", "servlet-race").contains(scenario) ? 1 : 0);
+        }
+    }
+
+    private static void fireServletTimeout(org.springframework.mock.web.MockAsyncContext context) throws java.io.IOException {
+        for (var listener : context.getListeners()) {
+            listener.onTimeout(new jakarta.servlet.AsyncEvent(context));
+        }
+    }
+
+    @org.springframework.web.bind.annotation.RestController
+    static class TestStreamController {
+        private final SseStreamingService service;
+
+        TestStreamController(SseStreamingService service) {
+            this.service = service;
+        }
+
+        @org.springframework.web.bind.annotation.PostMapping(value = "/test-intents/execute/stream",
+                produces = "text/event-stream")
+        SseEmitter stream(@org.springframework.web.bind.annotation.RequestBody IntentExecuteRequest request,
+                          jakarta.servlet.http.HttpServletRequest servletRequest) {
+            var actor = AuthenticatedActor.current(servletRequest).orElseThrow();
+            return service.executeStream(actor.factoryId(), request, actor.id(), actor.role());
         }
     }
 

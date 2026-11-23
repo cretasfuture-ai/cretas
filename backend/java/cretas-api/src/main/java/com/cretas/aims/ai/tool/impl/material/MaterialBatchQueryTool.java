@@ -198,7 +198,15 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         // 解析筛选参数
         String batchNumber = getString(params, "batchNumber");
         String materialTypeId = getString(params, "materialTypeId");
-        String materialName = BusinessQueryPhrases.materialBatchName(input).orElse(getString(params, "materialName"));
+        String status = getString(params, "status");
+        boolean statusOnly = status != null && BusinessQueryPhrases.materialBatchTarget(input)
+                .map(target -> MaterialBatchStatusPhrase.normalizeParam(target.replaceFirst("状态$", "").strip()))
+                .filter(status::equals).isPresent();
+        Optional<String> spokenMaterial = statusOnly ? Optional.empty() : BusinessQueryPhrases.materialBatchName(input);
+        if (!statusOnly && spokenMaterial.isEmpty() && BusinessQueryPhrases.mentionsNamedMaterialBatch(input)) {
+            return SameNameMatches.archiveNameRequired("物料");
+        }
+        String materialName = spokenMaterial.orElse(getString(params, "materialName"));
         // 说了原料名: 解析成本厂原料类型再筛。唯一命中 → 按它筛; 多个 / 只有包含候选 → 列出来让人选;
         // 一个都没有 → 说没有这种原料。⛔ 都不退回「不筛」(那就是把全部批次当成这一种原料的库存报出去)
         if (materialName != null && !materialName.isBlank()) {
@@ -227,7 +235,6 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         }
         // ERP-S6-10: 对话里说的状态 (「已用完」) 已由 AbstractBusinessTool 按 status 词表认成代码放进 params;
         // 说了却认不出的在那里就 400 了, 不会静默变成「不限状态」。
-        String status = getString(params, "status");
         String startDateStr = getString(params, "startDate");
         String endDateStr = getString(params, "endDate");
 

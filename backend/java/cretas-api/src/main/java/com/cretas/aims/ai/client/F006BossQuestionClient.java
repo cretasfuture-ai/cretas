@@ -50,6 +50,10 @@ public class F006BossQuestionClient {
             if (call != null) call.cancel();
         }
 
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+
         private void attach(Call call) {
             active.set(call);
             if (cancelled.get()) call.cancel();

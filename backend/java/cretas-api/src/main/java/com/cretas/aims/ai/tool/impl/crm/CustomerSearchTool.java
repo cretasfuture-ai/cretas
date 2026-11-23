@@ -5,7 +5,6 @@ import com.cretas.aims.ai.tool.SameNameMatches;
 import com.cretas.aims.config.BusinessQueryPhrases;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.customer.CustomerDTO;
-import com.cretas.aims.service.entity.EntityKind;
 import com.cretas.aims.service.entity.FactoryEntityResolver;
 import com.cretas.aims.service.CustomerService;
 import lombok.extern.slf4j.Slf4j;
@@ -88,7 +87,8 @@ public class CustomerSearchTool extends AbstractBusinessTool {
             if (archiveName.isEmpty()) {
                 return SameNameMatches.archiveNameRequired("客户");
             }
-            var resolution = entityResolver.resolve(factoryId, EntityKind.CUSTOMER, archiveName.get());
+            var resolution = entityResolver.resolveScopedCustomers(archiveName.get(),
+                    customerService.searchCustomersInActorScope(factoryId, null));
             var matches = resolution.matches().stream().map(candidate -> {
                 String code = candidate.fields().get("customerCode");
                 String label = code == null || code.isBlank() ? "客户ID " + candidate.id() : "客户编码 " + code;
@@ -100,25 +100,16 @@ public class CustomerSearchTool extends AbstractBusinessTool {
             return SameNameMatches.archiveResult("客户", resolution, matches);
         }
 
-        String keyword = getString(params, "keyword", "");
-        Integer limit = getInteger(params, "limit", 20);
-
-        List<CustomerDTO> customers = customerService.searchCustomersByName(factoryId, keyword);
-
-        // 应用数量限制
-        if (customers != null && customers.size() > limit) {
-            customers = customers.subList(0, limit);
+        String keyword = BusinessQueryPhrases.customerSearchName(input).orElse(getString(params, "keyword", "")).strip();
+        if (keyword.isBlank() && input != null && !input.isBlank() && !BusinessQueryPhrases.isCustomerListQuestion(input)) {
+            return SameNameMatches.archiveNameRequired("客户");
         }
+        int limit = Math.clamp(getInteger(params, "limit", 20), 1, 100);
+        List<CustomerDTO> customers = customerService.searchCustomersInActorScope(factoryId, keyword.isBlank() ? null : keyword)
+                .stream().limit(limit).toList();
 
-        Map<String, Object> result = new HashMap<>();
-        result.put("customers", customers != null ? customers : Collections.emptyList());
-        result.put("count", customers != null ? customers.size() : 0);
-        result.put("keyword", keyword);
-
-        log.info("客户搜索完成 - 关键词: {}, 找到: {} 条记录", keyword,
-                customers != null ? customers.size() : 0);
-
-        return result;
+        log.info("客户搜索完成 - 找到: {} 条记录", customers.size());
+        return Map.of("customers", customers, "count", customers.size(), "keyword", keyword);
     }
 
     /** spec §8.2 只读查询, 无副作用 */

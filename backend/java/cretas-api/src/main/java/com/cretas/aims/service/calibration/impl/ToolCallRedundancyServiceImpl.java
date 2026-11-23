@@ -1,6 +1,7 @@
 package com.cretas.aims.service.calibration.impl;
 
 import com.cretas.aims.config.BusinessQueryPhrases;
+import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.entity.calibration.ToolCallCache;
 import com.cretas.aims.entity.calibration.ToolCallRecord;
 import com.cretas.aims.repository.calibration.ToolCallCacheRepository;
@@ -69,14 +70,15 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
     @Value("${cretas.calibration.redundancy.memory-cache-enabled:true}")
     private boolean memoryCacheEnabled;
 
-    private static boolean needsCurrentDirectory(String toolName, Map<String, Object> parameters) {
+    private static boolean requiresFreshRead(String toolName, Map<String, Object> parameters) {
         Object rawInput = parameters.get("originalUserInput");
         String input = rawInput instanceof String text ? text : null;
         return switch (toolName) {
-            case "customer_search" -> BusinessQueryPhrases.mentionsCustomerArchive(input)
-                    || BusinessQueryPhrases.customerArchiveName(input).isPresent();
+            case "customer_search" -> true; // Every lookup must reapply the current actor's customer scope.
             case "material_batch_query" -> BusinessQueryPhrases.mentionsMaterialArchive(input)
-                    || BusinessQueryPhrases.materialBatchName(input).isPresent();
+                    || BusinessQueryPhrases.materialBatchName(input).isPresent()
+                    || BusinessQueryPhrases.mentionsNamedMaterialBatch(input);
+            case "order_list" -> TimeRangeFilter.mentionsOrderTime(input);
             default -> false;
         };
     }
@@ -86,7 +88,7 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
         if (sessionId == null || toolName == null || parameters == null) {
             return false;
         }
-        if (needsCurrentDirectory(toolName, parameters)) {
+        if (requiresFreshRead(toolName, parameters)) {
             return false;
         }
 
@@ -182,7 +184,7 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
         if (sessionId == null || toolName == null || parameters == null) {
             return Optional.empty();
         }
-        if (needsCurrentDirectory(toolName, parameters)) {
+        if (requiresFreshRead(toolName, parameters)) {
             return Optional.empty();
         }
 
@@ -241,7 +243,7 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
             log.warn("Cannot cache result: missing required parameters");
             return;
         }
-        if (needsCurrentDirectory(toolName, parameters)) {
+        if (requiresFreshRead(toolName, parameters)) {
             return;
         }
 
