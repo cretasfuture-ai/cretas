@@ -590,7 +590,7 @@ async def test_month_abbreviation_amount_is_not_replaced_at_http_entry(analysis_
     auth = {**headers(), "Accept-Language": locale}
     with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
         status, raw, calls, _ = request(
-            handle, method, path, body, data=40, auth=auth, generation=f"month-abbreviation-amount|{narrative}",
+            handle, method, path, body, data=40, auth=auth, generation=f"review-2064-r2-verbatim|{narrative}",
         )
     assert status == 200 and calls == 1
     if case == "synthesis-sse":
