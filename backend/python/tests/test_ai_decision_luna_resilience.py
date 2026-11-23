@@ -386,13 +386,11 @@ def test_warm_primary_latency_sample(monkeypatch):
 
 @pytest.mark.usefixtures("local_only")
 @pytest.mark.parametrize("policy", ["AGGRESSIVE", "CONSERVATIVE"])
-@pytest.mark.parametrize("blocked_by", ["busy", "pool_timeout", "cb_open"])
+@pytest.mark.parametrize("blocked_by", ["busy", "pool_timeout"])
 def test_unavailable_predicate_still_asks(monkeypatch, policy, blocked_by):
     async def run():
         async with routes(monkeypatch) as (supplier, client):
             supplier.predicate_probability = 0.95
-            clock = SimpleNamespace(monotonic=time.monotonic)
-            monkeypatch.setattr(llm_decision_guard, "time", clock)
             if blocked_by == "pool_timeout":
                 with monkeypatch.context() as pool_limit:
                     pool_limit.setitem(llm_decision_guard.DECISIONS_MAX_INFLIGHT, "decision_predicate", 1)
@@ -401,26 +399,18 @@ def test_unavailable_predicate_still_asks(monkeypatch, policy, blocked_by):
             baseline = await match_data(client, askPolicy=policy)
             assert baseline["requiresConfirmation"] is True
             assert baseline["timingMs"]["lunaAskP"] == 950
-            pending = []
-            if blocked_by == "cb_open":
-                supplier.mode = dict.fromkeys(supplier.mode, "429")
-                await match_data(client, askPolicy=policy)
-                assert supplier.calls["choice"] == supplier.calls["predicate"] == 2
-            else:
-                holder_count = 4 if blocked_by == "busy" else 1
-                supplier.mode["predicate"] = "hold"
-                pending = [asyncio.create_task(match_data(client, askPolicy=policy)) for _ in range(holder_count)]
-                await wait_for_calls(supplier, "predicate", 1 + holder_count)
-
+            holder_count = 4 if blocked_by == "busy" else 1
+            supplier.mode["predicate"] = "hold"
+            pending = [asyncio.create_task(match_data(client, askPolicy=policy)) for _ in range(holder_count)]
             try:
+                await wait_for_calls(supplier, "predicate", 1 + holder_count)
                 seen = supplier.calls.copy()
+                blocked_before = outcome("predicate", blocked_by)
                 during = await match_data(client, askPolicy=policy)
                 assert supplier.calls["predicate"] == seen["predicate"]
-                if blocked_by == "cb_open":
-                    assert supplier.calls["choice"] == seen["choice"]
-                else:
-                    assert supplier.calls["choice"] == seen["choice"] + 1
-                    assert during["bestMatch"]["intentCode"] == baseline["bestMatch"]["intentCode"]
+                assert outcome("predicate", blocked_by) == blocked_before + 1
+                assert supplier.calls["choice"] == seen["choice"] + 1
+                assert during["bestMatch"]["intentCode"] == baseline["bestMatch"]["intentCode"]
                 assert during["requiresConfirmation"] is True
                 assert during["timingMs"]["decisionClarify"] == 1
                 assert "lunaAskP" not in during["timingMs"]
@@ -430,11 +420,6 @@ def test_unavailable_predicate_still_asks(monkeypatch, policy, blocked_by):
                 await asyncio.gather(*pending)
 
             supplier.mode = dict.fromkeys(supplier.mode, "ok")
-            if blocked_by == "cb_open":
-                after_cooldown = time.monotonic() + llm_decision_guard.DECISIONS_COOLDOWN_SECONDS
-                clock.monotonic = lambda: after_cooldown
-                # Choice takes the single half-open probe. The next request can send both lanes.
-                await match_data(client, askPolicy=policy)
             recovered = await match_data(client, askPolicy=policy)
             assert recovered["requiresConfirmation"] is True
             assert recovered["timingMs"]["lunaAskP"] == 950
@@ -442,6 +427,117 @@ def test_unavailable_predicate_still_asks(monkeypatch, policy, blocked_by):
             healthy = await match_data(client, askPolicy=policy)
             assert healthy["requiresConfirmation"] is False
             assert healthy["timingMs"]["lunaReadWithDefaults"] == 1
+
+    asyncio.run(run())
+
+
+def assert_read_fallback(data):
+    assert data["bestMatch"]["intentCode"] == "ORDER_STATUS"
+    assert data["requiresConfirmation"] is False
+    assert [row["intentCode"] for row in data["topCandidates"]] == ["ORDER_STATUS"]
+    assert data["timingMs"]["fallbackHop"] == 2
+    assert "lunaPredicateUnavailable" not in data["timingMs"]
+    assert "lunaAskP" not in data["timingMs"]
+    assert "decisionClarify" not in data["timingMs"]
+
+
+@pytest.mark.usefixtures("local_only")
+@pytest.mark.parametrize("policy", ["AGGRESSIVE", "CONSERVATIVE"])
+def test_open_circuit_preserves_read_only_fallback(monkeypatch, policy):
+    async def run():
+        async with routes(monkeypatch) as (supplier, client):
+            supplier.predicate_probability = 0.95
+            clock = SimpleNamespace(monotonic=time.monotonic)
+            monkeypatch.setattr(llm_decision_guard, "time", clock)
+            baseline = await match_data(client, askPolicy=policy)
+            assert baseline["requiresConfirmation"] is True
+            assert baseline["timingMs"]["lunaAskP"] == 950
+
+            supplier.mode = dict.fromkeys(supplier.mode, "429")
+            await match_data(client, askPolicy=policy)
+            assert supplier.calls["choice"] == supplier.calls["predicate"] == 2
+            seen = supplier.calls.copy()
+            blocked_before = outcome("choice", "cb_open")
+            assert_read_fallback(await match_data(client, askPolicy=policy))
+            assert outcome("choice", "cb_open") == blocked_before + 1
+            assert supplier.calls == seen
+
+            supplier.mode = dict.fromkeys(supplier.mode, "ok")
+            after_cooldown = time.monotonic() + llm_decision_guard.DECISIONS_COOLDOWN_SECONDS
+            clock.monotonic = lambda: after_cooldown
+            predicate_blocked_before = outcome("predicate", "cb_open")
+            probe = await match_data(client, askPolicy=policy)
+            assert supplier.calls["choice"] == seen["choice"] + 1
+            assert supplier.calls["predicate"] == seen["predicate"]
+            assert outcome("predicate", "cb_open") == predicate_blocked_before + 1
+            assert probe["bestMatch"]["intentCode"] == "ORDER_LIST"
+            assert probe["requiresConfirmation"] is False
+            assert "lunaPredicateUnavailable" not in probe["timingMs"]
+            assert "lunaAskP" not in probe["timingMs"]
+
+            recovered = await match_data(client, askPolicy=policy)
+            assert recovered["requiresConfirmation"] is True
+            assert recovered["timingMs"]["lunaAskP"] == 950
+            supplier.predicate_probability = 0.05
+            healthy = await match_data(client, askPolicy=policy)
+            assert healthy["requiresConfirmation"] is False
+            assert healthy["timingMs"]["lunaReadWithDefaults"] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.usefixtures("local_only")
+@pytest.mark.parametrize("mode, reason", [("drop", "network_error"), ("slow", "timeout")])
+def test_provider_failure_preserves_read_only_fallback(monkeypatch, mode, reason):
+    async def run():
+        async with routes(monkeypatch) as (supplier, client):
+            supplier.mode = dict.fromkeys(supplier.mode, mode)
+            before = outcome("choice", reason)
+            assert_read_fallback(await match_data(client))
+            assert supplier.calls["choice"] == 1
+            assert outcome("choice", reason) == before + 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.usefixtures("local_only")
+def test_choice_failure_with_busy_predicate_preserves_read_only_fallback(monkeypatch):
+    async def run():
+        async with routes(monkeypatch) as (supplier, client):
+            # Use one live holder to saturate the Predicate lane without delaying Choice.
+            supplier.mode["predicate"] = "hold"
+            monkeypatch.setitem(llm_decision_guard.DECISIONS_MAX_INFLIGHT, "decision_predicate", 1)
+            holder = asyncio.create_task(match_data(client))
+            try:
+                await wait_for_calls(supplier, "predicate", 1)
+                await wait_for_calls(supplier, "choice", 1)
+                supplier.mode["choice"] = "429"
+                busy_before = outcome("predicate", "busy")
+                failed_before = outcome("choice", "rate_limited")
+                assert_read_fallback(await match_data(client))
+                assert supplier.calls["predicate"] == 1
+                assert outcome("predicate", "busy") == busy_before + 1
+                assert outcome("choice", "rate_limited") == failed_before + 1
+            finally:
+                supplier.release.set()
+                await holder
+
+    asyncio.run(run())
+
+
+@pytest.mark.usefixtures("local_only")
+def test_predicate_supplier_timeout_keeps_choice_on_v1(monkeypatch):
+    async def run():
+        async with routes(monkeypatch) as (supplier, client):
+            supplier.mode["predicate"] = "slow"
+            before = outcome("predicate", "timeout")
+            resolved = await match_data(client)
+            assert supplier.calls == {"choice": 1, "predicate": 1}
+            assert outcome("predicate", "timeout") == before + 1
+            assert resolved["bestMatch"]["intentCode"] == "ORDER_LIST"
+            assert resolved["requiresConfirmation"] is False
+            for key in ("lunaAskP", "lunaPredicateUnavailable", "lunaPolicyV3"):
+                assert key not in resolved["timingMs"]
 
     asyncio.run(run())
 

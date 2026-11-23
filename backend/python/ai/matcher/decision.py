@@ -549,7 +549,7 @@ class DecisionMatcher:
     async def ask_probability(self, query: str, role: Optional[str],
                               history: Optional[List[Dict[str, Any]]] = None,
                               rules: Optional[str] = None) -> Optional[float | _PredicateStatus]:
-        """返回实测概率，准入拦截单独标记，其余不可用情况保持 v1 退路。"""
+        """返回实测概率，准入拒绝和连接池等待超时单独标记，其余不可用情况保持 v1 规则。"""
         from ai import legacy_exit_metrics as exit_metrics
         from common.llm_metrics import llm_caller_context  # type: ignore
         from common.llm_decision_guard import record_decision_outcome
@@ -568,7 +568,7 @@ class DecisionMatcher:
             reason = exit_metrics.classify_exception(ex)
             if reason not in ("busy", "cb_open"):
                 logger.warning("decision ask predicate unavailable: %s", str(ex)[:300])
-            if reason in ("busy", "pool_timeout", "cb_open"):
+            if reason in ("busy", "pool_timeout"):
                 return _PredicateStatus.BACKPRESSURE
             return None
 
@@ -654,11 +654,11 @@ class DecisionMatcher:
                           history: Optional[List[Dict[str, Any]]] = None,
                           special_options: bool = False, ask: bool = False,
                           ask_rules: Optional[str] = None) -> Optional[Dict[str, float]]:
-        """只问 Luna (OpenAI Decisions)。没有 Choice 概率时通常返回 None；失败原因留在
+        """只问 Luna (OpenAI Decisions)。没有 Choice 概率时返回 None；失败原因留在
         ``legacy_exit_metrics.get_luna_failure_reason()`` (没启用时为 None), 由调用方决定下一跳。
 
-        ``ask=True`` 时与 Choice 并行问判断题。真实概率放进 ``ASK_KEY``，准入拦截用
-        ``ASK_UNAVAILABLE_KEY`` 传递，供 orchestrator 保守先问。没有 Choice 概率时也可以单独传这个键。"""
+        ``ask=True`` 时与 Choice 并行问判断题。有 Choice 概率时，判断题概率放进 ``ASK_KEY``，
+        判断题的准入拒绝或连接池等待超时用 ``ASK_UNAVAILABLE_KEY`` 传递，供 orchestrator 保守先问。"""
         from ai import legacy_exit_metrics as exit_metrics  # 只计数 (INTENT-DISTILL-20261111)
 
         exit_metrics.set_luna_failure_reason(None)
@@ -671,16 +671,6 @@ class DecisionMatcher:
         try:
             probs = await self._choose_native(messages, LETTERS[:len(opts)], opts)
             if probs is None:
-                if ask_task is not None:
-                    if ask_task.done():
-                        ask_blocked = (
-                            not ask_task.cancelled() and ask_task.result() is _PredicateStatus.BACKPRESSURE
-                        )
-                    else:
-                        # 已开断路器共享给两个槽。Choice 快速退出时无需等待 Predicate 任务。
-                        ask_blocked = exit_metrics.get_luna_failure_reason() == "cb_open"
-                    if ask_blocked:
-                        return {ASK_UNAVAILABLE_KEY: True}
                 return None
             exit_metrics.record_luna_outcome(None, None)  # 只有问了 Luna 且拿到概率才会走到这里
             out = self._by_code(probs, opts, n_special)

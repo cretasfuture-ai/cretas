@@ -582,7 +582,7 @@ class Orchestrator:
     def _result_from_fallback(self, fb: FallbackDecision, query: str, by_code: Dict[str, Any],
                               visible_intents: List[Dict[str, Any]], timing: Dict[str, int],
                               t0: float) -> IntentMatchResultDto:
-        """退路结论 -> 结果。允许直接办的只读 EXECUTE 交给 Java；需澄清时提供候选按钮。
+        """退路结论 -> 结果。只有「只读目标 + EXECUTE」交给 Java 直接办; 其余一律按钮 (requiresConfirmation)。
 
         写目标在退路上**一律不自动执行**: decide_v3 的 write_to_confirm 在这里也转成按钮 (首个按钮就是那个写意图,
         点了之后 Java 照常走写确认)。比 Luna 路径多一次点击, 换来退路上不存在「写意图直通 Java」这条路。
@@ -597,8 +597,7 @@ class Orchestrator:
             timing["fallbackAct"] = DIALOGUE_ACTS.index(fb.act)
         if fb.outcome == "NONE":
             return self._none_result(query, timing, t0, CANCEL_REPLY if fb.reason == "act_cancel" else NONE_REPLY)
-        read_execute = fb.outcome == "EXECUTE" and fb.intent in by_code and not _is_write_row(by_code[fb.intent])
-        if read_execute and not timing.get("lunaPredicateUnavailable"):
+        if fb.outcome == "EXECUTE" and fb.intent in by_code and not _is_write_row(by_code[fb.intent]):
             row = by_code[fb.intent]
             cand = CandidateIntentDto(
                 intentCode=fb.intent, intentName=row.get("intent_name") or fb.intent,
@@ -609,7 +608,7 @@ class Orchestrator:
             timing["totalMs"] = int((time.time() - t0) * 1000)
             return self._build_result(query=query, top_candidates=[cand], method=MatchMethod.LLM,
                                       visible_intents=visible_intents, min_confidence=0.0, timing=timing)
-        if fb.outcome == "EXECUTE" and not read_execute:
+        if fb.outcome == "EXECUTE":
             timing["fallbackWriteHeld"] = 1
         if fb.hop == "buttons":
             timing["fallbackNoSignal"] = 1  # 置信度一律 0: 没有任何模型给出概率, ⛔ 不编
