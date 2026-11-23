@@ -538,6 +538,8 @@ async def test_historical_product_requests_redirect_without_numbers(pg, monkeypa
     ("en-US", "Comprehensive analysis of output for product Turkey Cutlet in October 2026"),
     ("it-IT", "Analisi complessiva a ottobre 2026 del prodotto Delta"),
     ("zh-CN", "综合分析2026年10月 产品编码: OUT-9 产量"),
+    ("zh-CN", "综合分析 SKU2026-10 产量"),
+    ("zh-CN", "综合分析 SKU2026年10月 产量"),
 ])
 async def test_review_named_product_questions_redirect_without_numbers(pg, locale, question):
     client, admin = pg

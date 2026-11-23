@@ -191,6 +191,10 @@ def strip_factory_periods(question: str) -> str:
     """Remove recognized factory period expressions while preserving other text."""
     from smartbi.services.factory_charts import blacklake_ask, native_period
 
+    # A date-like substring inside an alphanumeric identifier is not a period
+    # token for the whitelist, even if it can supply a valid report window.
+    if re.search(r"[a-zà-öø-ÿ_]\d|\d[a-zà-öø-ÿ_]", question, re.I):
+        return question
     text = blacklake_ask.CHINESE_EXACT_DAY_RANGE.sub(" ", question)
     text = _ISO_DAY.sub(" ", text)
     try:
