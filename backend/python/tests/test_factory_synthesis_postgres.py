@@ -532,6 +532,7 @@ async def test_historical_product_requests_redirect_without_numbers(pg, monkeypa
 
 @pytest.mark.parametrize(("locale", "question"), [
     pytest.param("zh-CN", "综合分析 SKU: 2026-10 的产量", id="final-sku-date"),
+    pytest.param("zh-CN", "综合分析 SKU 2026-10 的产量", id="final-sku-date-without-colon"),
     pytest.param("zh-CN", "综合分析2026年10月 产品「生产」的产量", id="final-quoted-chinese"),
     pytest.param("en-US", "Comprehensive analysis of product 'Output' for October 2026", id="final-quoted-english"),
     ("it-IT", "Analisi complessiva della produzione dal 2026-10-01 – prodotto produzione"),

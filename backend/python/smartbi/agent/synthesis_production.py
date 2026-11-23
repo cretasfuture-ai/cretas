@@ -55,6 +55,7 @@ _EXPLICIT_PRODUCT = re.compile(
     rf"[\"'「」『』“”‘’„‟‚‛«»‹›〝〞＂＇]|{_PRODUCT_SEPARATOR}\s*{_PRODUCT_MARKER}"
     rf"|{_PRODUCT_MARKER}\s*{_PRODUCT_SEPARATOR}"
     r"|(?:产品|(?<![a-z0-9_])sku)(?=[a-z0-9_-]*\d)[a-z0-9_-]+"
+    r"|(?:产品|(?<![a-z0-9_])sku)[\s编码编号]{0,6}\d+(?:[-_‐‑–—－]\d+)+"
     r"|(?:产品|(?<![a-z0-9_])sku)[\s编码编号]{0,6}(?=[a-z0-9_-]*[a-z])(?=[a-z0-9_-]*\d)[a-z0-9_-]+",
     re.I,
 )
