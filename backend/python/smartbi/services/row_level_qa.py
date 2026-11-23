@@ -1082,6 +1082,13 @@ def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult], *, loca
     """Correct explicit totals with a uniquely identified metric."""
     if res is None or not res.asks_total or not res.totals or not answer:
         return answer, False
+
+    def formatted_total(value):
+        if locale == "zh-CN":
+            return _fmt(value)
+        number = format(value, ".15g")
+        return number.replace(".", ",") if locale == "it-IT" else number
+
     protected = _THOUSANDS_COMMA_RE.sub(_PROTECT, answer)
     group_topic = _group_total_topic(res.all_group_labels, answer)
     parts = []
@@ -1144,8 +1151,9 @@ def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult], *, loca
             left, right = match.span("number")
             if not _LOCAL_TOTAL_MARKER_RE.search(part[:claim_start + left]):
                 seen.add(name)
-                expected = _fmt(value)
-                if float(match["number"].replace(",", "")) != float(expected.replace(",", "")):
+                expected = formatted_total(value)
+                baseline = float(expected.replace(",", "")) if locale == "zh-CN" else float(value)
+                if float(match["number"].replace(",", "")) != baseline:
                     part = part[:claim_start + left] + expected + part[claim_start + right:]
         updated.append(part)
     out = "".join(updated)
@@ -1160,10 +1168,7 @@ def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult], *, loca
             for name, value in res.totals.items():
                 if name in seen:
                     continue
-                number = f"{value:.2f}".rstrip("0").rstrip(".")
-                if locale == "it-IT":
-                    number = number.replace(".", ",")
-                lines.append(f"{prefix} ({name}) = {number}.")
+                lines.append(f"{prefix} ({name}) = {formatted_total(value)}.")
             out = append_program_correction(out, "\n".join(lines), locale)
     return out, out != answer
 

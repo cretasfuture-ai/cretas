@@ -240,6 +240,9 @@ async def test_wrong_language_chat_is_neither_emitted_nor_cached(entry, monkeypa
     ("温度的范围是多少？", "advice"),
     ("温度的范围是多少？", "names"),
     ("温度的范围是多少？", "mixed"),
+    ("温度的范围是多少？", "grounding"),
+    ("温度的范围是多少？", "numeric"),
+    ("温度的范围是多少？", "recheck"),
 ])
 async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, query, finish):
     from tests.analysis_cache_fixtures import text_with_stop
@@ -259,9 +262,13 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
         return '{"intent":"none"}'
 
     async def stream(self, user, system, *, completion, **kwargs):
-        assert "Italian (it-IT)" in system
         calls.append(user)
-        if finish in {"stop", "advice", "names"}:
+        if "English (en-US)" in system:
+            yield "The temperature ranged from 31 to 43.2 °C."
+            completion.completed = True
+            return
+        assert "Italian (it-IT)" in system
+        if finish not in {"length", "mixed"}:
             yield "La temperatura va da **31** a **43,2** °C."
             if finish == "advice":
                 yield "\n\n**Azioni**\n- Ridurre la temperatura entro 7 giorni."
@@ -277,10 +284,21 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
     monkeypatch.setattr(chat, "text_with_finish_reason", text_with_stop)
     monkeypatch.setattr(chat.InsightGenerator, "_call_llm", plan)
     monkeypatch.setattr(chat.InsightGenerator, "_call_llm_stream_text", stream)
+    if finish == "grounding":
+        from smartbi.services import general_analysis_grounding
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("forced grounding failure")
+
+        monkeypatch.setattr(general_analysis_grounding, "reconcile_free_answer", unavailable)
+    if finish == "numeric":
+        monkeypatch.setattr(chat, "detect_numeric_hallucination", lambda *args: "forced numeric guard")
+    if finish == "recheck":
+        monkeypatch.setattr(chat, "localize_answer", AsyncMock(side_effect=chat.AnswerLanguageError))
     auth = {**headers(FACTORY), "Accept-Language": "it-IT"}
-    response = await client.post("/api/chat/general-analysis-stream", headers=auth, json={
-        "query": query, "sheet_id": "5336",
-    })
+    path = "/api/chat/general-analysis-stream"
+    payload = {"query": query, "sheet_id": "5336"}
+    response = await client.post(path, headers=auth, json=payload)
     events = _events(response)
     assert len(calls) == 1 and "error" not in events, response.text
     assert response.headers["Content-Language"] == "it-IT"
@@ -292,6 +310,11 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
             assert "7 giorni" not in events["chunk"]
         if finish == "names":
             assert "手工菠菜芝士馅团" in events["chunk"]
+            english = _events(await client.post(path, headers={**auth, "Accept-Language": "en-US"}, json=payload))
+            assert not english["done"]["cacheHit"] and "43.2 °C" in english["chunk"]
+            repeated = _events(await client.post(path, headers=auth, json=payload))
+            assert repeated["done"]["cacheHit"] and repeated["chunk"] == events["chunk"]
+            assert len(calls) == 2
     else:
         assert events["done"]["incomplete"] and "verificare la risposta completa" in events["chunk"]
         if finish == "mixed":
@@ -299,17 +322,28 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
         else:
             assert "31" in events["chunk"] and "43,2" in events["chunk"]
         assert "999" not in response.text
+        assert "La temperatura va" not in response.text and "charts" not in events
+        assert not events["done"].get("cacheHit")
         chat._capture_qa_distillation.assert_not_awaited()
 
 
 def test_italian_total_correction_uses_decimal_comma_without_grouping():
-    from smartbi.services.row_level_qa import ExecResult, reconcile_answer_with_totals
+    import pandas as pd
 
-    result = ExecResult(columns=["Peso kg"], rows=[[1234.25]], total_rows=1, matched_rows=1,
-                        totals={"Peso kg": 1234.25}, asks_total=True)
-    rendered, changed = reconcile_answer_with_totals("Il peso del lotto è stato misurato.", result, locale="it-IT")
+    from smartbi.services import row_level_qa as rowqa
+    from tests.test_weimei_retest_r3b import FILM_PLAN, FILM_Q, film_rows
+
+    result = rowqa.ExecResult(columns=["Peso kg"], rows=[[1234.25]], total_rows=1, matched_rows=1,
+                              totals={"Peso kg": 1234.25}, asks_total=True)
+    rendered, changed = rowqa.reconcile_answer_with_totals("Il peso del lotto è stato misurato.", result, locale="it-IT")
     assert changed and "Totale della fonte (Peso kg) = 1234,25." in rendered
     assert "1,234" not in rendered
+
+    frame = pd.DataFrame(film_rows())
+    result = rowqa.execute_plan(frame, rowqa.validate_plan(FILM_PLAN, frame), FILM_Q)
+    result.totals["总用量"] = 1234.25
+    revised, changed = rowqa.reconcile_answer_with_totals("全月一共用了 52 卷。", result, locale="it-IT")
+    assert changed and revised == "全月一共用了 1234,25 卷。"
 
 
 @pytest.mark.parametrize(("locale", "valid", "invented", "wrong_terminology"), [
