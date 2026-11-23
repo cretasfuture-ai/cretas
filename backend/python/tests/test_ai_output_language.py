@@ -317,6 +317,7 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
             assert len(calls) == 2
     else:
         assert events["done"]["incomplete"] and "verificare la risposta completa" in events["chunk"]
+        assert "Intera tabella, senza filtro per le date richieste" in events["chunk"]
         if finish == "mixed":
             assert "Massimo osservato" not in events["chunk"]
         else:
@@ -363,14 +364,40 @@ def test_foreign_total_does_not_rewrite_ambiguous_numbers(locale, text):
     ("en-US", 1234, "1,234", "1,234"),
 ])
 async def test_upload_total_correction_uses_the_stream_locale(entry, monkeypatch, locale, total, claim, expected):
+    line = "Il totale è di {} rotoli." if locale == "it-IT" else "The total was {} rolls."
+    events = await _post_film_total(entry, monkeypatch, locale, total, line.format(claim))
+    assert events["chunk"] == line.format(expected)
+
+
+@pytest.mark.parametrize("locale,claim,correct_total", [
+    ("it-IT", "In totale 52 rotoli di FIL20-C.", False),
+    ("it-IT", "In totale sono stati registrati 8 codici.", False),
+    ("en-US", "In total 31 days.", False),
+    ("en-US", "In total 8 film codes were used, 133 rolls altogether.", True),
+    ("it-IT", "Sono stati usati 133 rotoli in totale.", True),
+])
+async def test_upload_total_preserves_different_quantities(entry, monkeypatch, locale, claim, correct_total):
+    events = await _post_film_total(entry, monkeypatch, locale, 133, claim)
+    if correct_total:
+        assert events["chunk"] == claim
+    else:
+        assert events["chunk"].startswith(claim + "\n\n")
+        label = "Totale della fonte" if locale == "it-IT" else "Source total"
+        assert label in events["chunk"] and "= 133." in events["chunk"]
+
+
+async def _post_film_total(entry, monkeypatch, locale, total, answer):
     from tests.analysis_cache_fixtures import text_with_stop
     from tests.test_weimei_retest_r3b import FILM_FIELDS, FILM_PLAN, FILM_Q
     from tests.test_weimei_retest_r4 import FakeConn, _Pool
 
     client, calls, _, _ = entry
-    rows = [{"日期": "2026-10-01", "周": "2026-W40", "卷膜编码": "A", "用量(卷)": total - 100},
-            {"日期": "2026-10-02", "周": "2026-W40", "卷膜编码": "B", "用量(卷)": 100}]
-    line = "Il totale è di {} rotoli." if locale == "it-IT" else "The total was {} rolls."
+    quantities = [52, 31, 8, 8, 8, 8, 8, 10] if total == 133 else [total - 100, 100]
+    rows = [{"日期": f"2026-10-{day:02}", "周": "2026-W40", "卷膜编码": "FIL20-C" if day == 1 else f"FIL{day}",
+             "用量(卷)": quantity} for day, quantity in enumerate(quantities, 1)]
+    if total == 133:
+        rows.extend({"日期": f"2026-10-{day:02}", "周": "2026-W40", "卷膜编码": "FIL20-C", "用量(卷)": 0}
+                    for day in range(9, 32))
 
     async def pool():
         return _Pool(FakeConn({5321: (rows, FILM_FIELDS)}, []))
@@ -378,7 +405,7 @@ async def test_upload_total_correction_uses_the_stream_locale(entry, monkeypatch
     async def stream(self, user, system, *, completion, **kwargs):
         assert f"({locale})" in system
         calls.append(user)
-        yield line.format(claim)
+        yield answer
         completion.completed = True
 
     monkeypatch.setattr("smartbi.config.get_pg_pool", pool)
@@ -391,7 +418,8 @@ async def test_upload_total_correction_uses_the_stream_locale(entry, monkeypatch
                                  headers={**headers(FACTORY), "Accept-Language": locale})
     events = _events(response)
     assert len(calls) == 1 and "error" not in events, response.text
-    assert events["chunk"] == events["done"]["answer"] == line.format(expected)
+    assert events["chunk"] == events["done"]["answer"]
+    return events
 
 
 @pytest.mark.parametrize(("locale", "valid", "invented", "wrong_terminology"), [
