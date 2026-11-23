@@ -122,7 +122,21 @@ async def test_dashboard_rejects_old_narrative_and_reuses_refreshed_row(monkeypa
         assert result["items"][0]["insights"] == [refreshed]
     schedule.assert_called_once_with("F006", 5306)
 
+    # Even a current cache cannot establish its tenant type during an outage.
+    gold_reads.materialization_tenant_type.side_effect = ConnectionRefusedError
+    projection = gold_reads.can_view_insight_prices
+    projection.reset_mock()
+    result = await gold_reads.get_analysis_results(request, **params)
+    item, = result["items"]
+    assert item["insights"] == []
+    assert item["analysis_result"] == rows[0]["analysis_result"]
+    assert item["kpi_values"] == rows[0]["kpi_values"]
+    assert item["chart_configs"] == rows[0]["chart_configs"]
+    projection.assert_awaited_once_with(request)
+    schedule.assert_called_once_with("F006", 5306)
+
     # Identical v1 cached restaurant row remains valid for restaurant tenants.
+    gold_reads.materialization_tenant_type.side_effect = None
     gold_reads.materialization_tenant_type.return_value = TenantType.RESTAURANT
     rows[:] = [_stored_row("restaurant", 1, old_insight)]
     result = await gold_reads.get_analysis_results(request, **params)

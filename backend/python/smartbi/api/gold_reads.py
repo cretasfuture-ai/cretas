@@ -593,11 +593,20 @@ async def _project_template_items(result: dict, request: Request) -> dict:
 async def _refresh_stale_template_narratives(result: dict, factory_id: str) -> None:
     if not result["items"]:
         return
-    tenant_type = await materialization_tenant_type(factory_id)
+    try:
+        tenant_type = await materialization_tenant_type(factory_id)
+    except Exception as exc:
+        # Only the narrative depends on tenant metadata. Charts and KPIs still
+        # go through the normal price projection, including during an outage.
+        logger.warning("Template tenant type unavailable for %s: %s", factory_id, type(exc).__name__)
+        tenant_type = None
+
     stale_uploads = set()
     for item in result["items"]:
         version = item.pop("schema_version")
-        if not is_current_template_narrative(tenant_type, item["domain"], version):
+        if tenant_type is None:
+            item["insights"] = []
+        elif not is_current_template_narrative(tenant_type, item["domain"], version):
             item["insights"] = []
             stale_uploads.add(item["upload_id"])
     for upload_id in sorted(stale_uploads):
