@@ -360,7 +360,7 @@ async def test_factory_production_requires_analytics_role_before_all_routes(pg, 
 
 
 @pytest.mark.parametrize(("question", "locale"), [
-    ("10月1日至10月15日", "zh-CN"), ("上半年", "zh-CN"), ("2026/10", "zh-CN"),
+    ("上半年", "zh-CN"), ("2026/10", "zh-CN"),
     ("2026/10/01到2026/10/15", "zh-CN"), ("12月到1月", "zh-CN"), ("10月5号", "zh-CN"),
     ("last 7 days", "en-US"), ("October", "en-US"), ("last quarter", "en-US"),
     ("October 1, 2026 to October 15, 2026", "en-US"),
@@ -441,7 +441,7 @@ async def test_caller_owned_chat_data_and_restricted_restaurant_keep_old_route(p
 
 async def test_unsupported_dimensions_and_product_scope(pg):
     client, _ = pg
-    for question in ("综合分析客户应收", "综合分析销售和成本", "综合分析库存", "综合分析上个月生产和工序转化率"):
+    for question in ("综合分析客户应收", "综合分析销售和成本", "综合分析库存", "综合分析生产和工序转化率"):
         body = {"question": question + " 2026-10"}
         answer = (await client.post(PATH, headers=headers(), json=body)).json()["answer"]
         assert answer == FACTORY_REDIRECT["zh-CN"]
@@ -455,7 +455,7 @@ async def test_unsupported_dimensions_and_product_scope(pg):
     assert "Product ranking (top 5)" in general["answer"]
     general = (await client.post(PATH, headers=headers(locale="en-US"),
                                  json={"question": "Comprehensive analysis SKU: ranking in October 2026"})).json()
-    assert "1,300 kg" in general["answer"]
+    assert general["answer"] == FACTORY_REDIRECT["en-US"]
 
 
 async def test_distinct_native_empty_states_and_source_errors(pg, monkeypatch):
@@ -531,6 +531,11 @@ async def test_historical_product_requests_redirect_without_numbers(pg, monkeypa
 
 
 @pytest.mark.parametrize(("locale", "question"), [
+    pytest.param("zh-CN", "综合分析 SKU: 2026-10 的产量", id="final-sku-date"),
+    pytest.param("zh-CN", "综合分析2026年10月 产品「生产」的产量", id="final-quoted-chinese"),
+    pytest.param("en-US", "Comprehensive analysis of product 'Output' for October 2026", id="final-quoted-english"),
+    ("it-IT", "Analisi complessiva della produzione dal 2026-10-01 – prodotto produzione"),
+    ("zh-CN", "综合分析2026年10月产品编号 A1 的产量"),
     ("zh-CN", "综合分析2026年10月 产品 火鸡排 产量"),
     ("zh-CN", "综合分析2026年10月 SKU: BB-22 与 SKU: BC-33 的产量"),
     ("zh-CN", "综合分析2026年10月 SKU: BB-22 牛肉丸 的产量"),
@@ -553,10 +558,65 @@ async def test_review_named_product_questions_redirect_without_numbers(pg, local
         (FACTORY, "old-label", "RE-88", "香辣鸡排", 81, date(2026, 10, 5)),
         (FACTORY, "new-label", "RE-88", "原味鸡排", 93, date(2026, 11, 5)),
         (FACTORY, "delta", "DL-44", "Delta", 73, date(2026, 10, 5)),
+        (FACTORY, "date-sku", "2026-10", "Dated item", 111, date(2026, 10, 5)),
+        (FACTORY, "literal-zh", "FC-22", "生产", 111, date(2026, 10, 5)),
+        (FACTORY, "literal-en", "FC-23", "Output", 112, date(2026, 10, 5)),
         (OTHER, "other-product", "OUT-9", "外厂产品", 616161, date(2026, 10, 5)),
     ])
     async for answer in factory_answers(client, question, locale):
         assert answer == FACTORY_REDIRECT[locale] and not re.search(r"\d", answer)
+
+
+@pytest.mark.parametrize(("locale", "question", "hint"), [
+    pytest.param("zh-CN", "综合分析2026年10月和12月的产量", "请换一种说法", id="final-separated-months"),
+    ("zh-CN", "综合分析2026年10月和最近1个月产量", "请换一种说法"),
+    ("en-US", "Comprehensive analysis of output on 2026-10-01 and 2026-10-03", "Please rephrase"),
+    ("it-IT", "Analisi complessiva della produzione ottobre 2026 e dicembre 2026", "Indica un solo periodo"),
+    ("zh-CN", "综合分析2026年10月上旬生产", "请换一种说法"),
+    pytest.param("zh-CN", "综合分析2026年10月产量 123", "请换一种说法", id="final-residual-digits"),
+])
+async def test_final_period_refusals(pg, monkeypatch, locale, question, hint):
+    client, _ = pg
+    reader = AsyncMock(wraps=production.read_production)
+    monkeypatch.setattr(production, "read_production", reader)
+    for factory in (FACTORY, BLACKLAKE):
+        for path, field in ((PATH, "question"), (PATH + "-stream", "question"), (CHAT, "query")):
+            response = await client.post(path, headers=headers(factory, locale), json={field: question})
+            assert response.status_code == 400, response.text
+            assert hint in response.json()["detail"]
+        selected = {"question": question, "start_date": "2026-10-01", "end_date": "2026-10-31"}
+        assert (await client.post(PATH, headers=headers(factory, locale), json=selected)).status_code == 400
+    reader.assert_not_called()
+
+
+@pytest.mark.parametrize(("question", "span", "amount"), [
+    ("综合分析这个月", "2026-11-01 至 2026-11-23", "67 kg"),
+    ("综合分析本月", "2026-11-01 至 2026-11-23", "67 kg"),
+    ("综合分析最近两个星期", "2026-11-10 至 2026-11-23", None),
+    ("综合分析最近7天", "2026-11-17 至 2026-11-23", None),
+    ("综合分析2026年10月1日至10月2日良品量", "2026-10-01 至 2026-10-02", "120 kg"),
+])
+async def test_final_blacklake_periods_use_exact_window(pg, question, span, amount):
+    client, admin = pg
+    await admin.execute("""
+        INSERT INTO fact_external_production_daily VALUES
+        ($1, 'blacklake', '2026-07-02', 'OLD', 'Past', '成品入库', 'kg', 177, 0, 1),
+        ($1, 'blacklake', '2026-11-02', 'A', 'Alpha', '成品入库', 'kg', 67, 0, 1)
+    """, BLACKLAKE)
+    async for answer in factory_answers(client, question, factory=BLACKLAKE):
+        assert span in answer
+        assert "全部历史" not in answer and "544 kg" not in answer and "177 kg" not in answer
+        if amount:
+            assert amount in answer.splitlines()[0]
+        else:
+            assert "该期间没有生产记录" in answer
+
+
+async def test_native_explicit_date_range_uses_the_shared_window(pg):
+    client, _ = pg
+    async for answer in factory_answers(client, "综合分析2026年10月1日至10月2日"):
+        assert "2026-10-01 至 2026-10-02" in answer.splitlines()[0]
+        assert "1,000 kg" in answer.splitlines()[0] and "1,300 kg" not in answer
 
 
 @pytest.mark.parametrize("factory", [FACTORY, BLACKLAKE])

@@ -49,7 +49,24 @@ _SUMMARY_TOKEN = re.compile(
 )
 
 
+_PRODUCT_MARKER = r"(?:产品(?:编码|编号)?|\b(?:sku|product|prodotto)\b)"
+_PRODUCT_SEPARATOR = r"[:：\-‐‑‒–—―−－]"
+_EXPLICIT_PRODUCT = re.compile(
+    rf"[\"'「」『』“”‘’„‟‚‛«»‹›〝〞＂＇]|{_PRODUCT_SEPARATOR}\s*{_PRODUCT_MARKER}"
+    rf"|{_PRODUCT_MARKER}\s*{_PRODUCT_SEPARATOR}"
+    r"|(?:产品|(?<![a-z0-9_])sku)(?=[a-z0-9_-]*\d)[a-z0-9_-]+"
+    r"|(?:产品|(?<![a-z0-9_])sku)[\s编码编号]{0,6}(?=[a-z0-9_-]*[a-z])(?=[a-z0-9_-]*\d)[a-z0-9_-]+",
+    re.I,
+)
+
+
+def has_explicit_factory_product(question: str) -> bool:
+    return bool(_EXPLICIT_PRODUCT.search(question))
+
+
 def is_factory_output_summary(question: str) -> bool:
+    if has_explicit_factory_product(question):
+        return False
     text = strip_factory_periods(question).casefold()
     return all(token in _SUMMARY_WORDS or category(token[0]).startswith("P") and len(token) == 1
                for token in _SUMMARY_TOKEN.findall(text))

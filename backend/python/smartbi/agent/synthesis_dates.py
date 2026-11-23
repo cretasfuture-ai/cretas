@@ -44,6 +44,15 @@ _UNRESOLVED_PERIOD = re.compile(
     rf"\b(?:{'|'.join(_MONTHS)})\b", re.I
 )
 _CHINESE_MONTH = re.compile(r"(?<!\d)(1[0-2]|[1-9])\s*月")
+_RANGE_JOIN = r"\s*(?:至|到|[-–—~～]|\b(?:to|through|al)\b)\s*"
+_ISO_DAY_RANGE = re.compile(rf"{_ISO_DAY.pattern}{_RANGE_JOIN}{_ISO_DAY.pattern}", re.I | re.ASCII)
+_MONTH_PART = r"(?:1[0-2]|[1-9])\s*月"
+_FACTORY_YEAR_MONTH = re.compile(
+    rf"(?<!\d)(?:20\d{{2}}(?:年度|年)(?:\s*{_MONTH_PART})?|{_MONTH_PART})"
+    rf"(?:{_RANGE_JOIN}(?:20\d{{2}}年\s*)?{_MONTH_PART})?", re.I,
+)
+# 成本 is an existing out-of-scope dimension; its 本 is not a period marker.
+_PERIOD_RESIDUE = re.compile(r"\d|[年月日周季上下这]|(?<!成)本|星期|礼拜|最近|过去")
 
 # Cutoff claims are clause openings followed immediately by an explicit date.
 # zh: 报告/分析期间截至（截止/结束于）, 实际数据统计截至, 统计截至.
@@ -184,37 +193,47 @@ def _normalize_factory_periods(text: str) -> str:
     text = _ISO_MONTH.sub(normalize_month, text)
     text = _NAMED_MONTH.sub(lambda match: f"{match[2]}年{_MONTHS[match[1].lower()]}月", text)
     text = _YEAR_NAMED_MONTH.sub(lambda match: f"{match[1]}年{_MONTHS[match[2].lower()]}月", text)
-    return _LOCAL_PERIOD.sub(lambda match: _RELATIVE_ALIASES[match[0].lower()], text)
+    return _LOCAL_PERIOD.sub(lambda match: _RELATIVE_ALIASES[match[0].lower()], text).replace("这个月", "本月")
+
+
+def _factory_period_remainder(question: str) -> tuple[str, int]:
+    from smartbi.services.factory_charts import blacklake_ask, native_period
+
+    text, chinese_ranges = blacklake_ask.CHINESE_EXACT_DAY_RANGE.subn(" ", question)
+    text, iso_ranges = _ISO_DAY_RANGE.subn(" ", text)
+    text, days = _ISO_DAY.subn(" ", text)
+    text = _normalize_factory_periods(text)
+    relative, recent = native_period._ours(text, "business")
+    text, months = _FACTORY_YEAR_MONTH.subn(" ", native_period.strip(text))
+    return text, chinese_ranges + iso_ranges + days + len(relative) + len(recent) + months
+
+
+def _factory_period_count(question: str) -> int:
+    remainder, periods = _factory_period_remainder(question)
+    if periods > 1 or _PERIOD_RESIDUE.search(remainder) or _UNRESOLVED_PERIOD.search(remainder):
+        raise ValueError("Unsupported or multiple factory periods")
+    return periods
 
 
 def strip_factory_periods(question: str) -> str:
     """Remove recognized factory period expressions while preserving other text."""
-    from smartbi.services.factory_charts import blacklake_ask, native_period
-
     # A date-like substring inside an alphanumeric identifier is not a period
     # token for the whitelist, even if it can supply a valid report window.
     if re.search(r"[a-zà-öø-ÿ_]\d|\d[a-zà-öø-ÿ_]", question, re.I):
         return question
-    text = blacklake_ask.CHINESE_EXACT_DAY_RANGE.sub(" ", question)
-    text = _ISO_DAY.sub(" ", text)
     try:
-        text = _normalize_factory_periods(text)
+        return _factory_period_remainder(question)[0]
     except ValueError:
         # Explicit date fields can take precedence over invalid text. Keep that text.
         return question
-    text = native_period.strip(text)
-    return re.sub(
-        r"(?<!\d)(?:20\d{2}(?:年度|年)(?:\s*(?:1[0-2]|[1-9])\s*月)?|(?:1[0-2]|[1-9])\s*月)"
-        r"|(?:最近|近)\s*[一二两三四五六七八九十\d]+\s*个月|今年|去年|前年",
-        " ", text,
-    )
 
 
-def factory_window(question: str, today: date, *, blacklake=False, locale="zh-CN") -> tuple[date | None, date | None]:
+def factory_window(question: str, today: date, *, locale="zh-CN") -> tuple[date | None, date | None]:
     """Adapt date spelling to the factory ask resolver's Shanghai calendar."""
     from functools import partial
     from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation, native_period, sources
 
+    period_count = _factory_period_count(question)
     tr = partial(blacklake_ask.localized_text, locale)
     day_ranges = list(blacklake_ask.CHINESE_EXACT_DAY_RANGE.finditer(question))
     exact_days = _ISO_DAY.findall(question)
@@ -234,16 +253,13 @@ def factory_window(question: str, today: date, *, blacklake=False, locale="zh-CN
     if _UNRESOLVED_PERIOD.search(text):
         raise ValueError(native_period._unsupported_message("当前期间"))
     base = {"year": today.year, "period_type": "all", "start_month": 1, "end_month": 12}
-    if blacklake:
-        # Pass the actual day tokens through the configured ask path.
-        period_text = question if day_ranges or exact_days else text
+    if day_ranges:
+        # Both sources use the same validation for an explicit Chinese date range.
         _, _, start, end = configured_blacklake_ask._period(
             SimpleNamespace(period_type=None, year=None, start_month=None, end_month=None),
-            base, None, period_text, tr, today=today,
+            base, None, question, tr, today=today,
         )
         return start, end
-    if day_ranges:
-        raise ValueError(native_period._unsupported_message("按日日期区间"))
     day_scope, error = native_period.resolve(text, base, today=today)
     if error:
         raise ValueError(error)
@@ -264,4 +280,6 @@ def factory_window(question: str, today: date, *, blacklake=False, locale="zh-CN
     if scope["period_type"] != "all":
         start, end = sources.dates(SimpleNamespace(**scope))
         return start, end
+    if period_count:
+        raise ValueError("Factory period did not resolve to a window")
     return None, None

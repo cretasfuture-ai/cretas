@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field
 from smartbi.agent.synthesis_engine import ComprehensiveSynthesisEngine
 from smartbi.agent.synthesis_dates import factory_window
 from smartbi.agent.synthesis_production import (
-    BLACKLAKE_SOURCE, is_factory_synthesis, localized, production_source, require_factory_analytics,
+    has_explicit_factory_product, is_factory_synthesis, localized, production_source, require_factory_analytics,
 )
 from common.ai_output_language import request_ai_locale
 from common.smartbi_analysis_cache import request_scope
@@ -95,21 +95,23 @@ def _parse_date(s: str, field: str) -> date:
         raise HTTPException(status_code=400, detail=f"{field} must be YYYY-MM-DD, got {s!r}")
 
 
-def _resolve_factory_window(question, locale, start_date=None, end_date=None, *, source=None):
-    if start_date and end_date:
-        start, end = _parse_date(start_date, "start_date"), _parse_date(end_date, "end_date")
-        if start <= end:
-            return start, end
-    elif not start_date and not end_date:
-        try:
-            return factory_window(question, business_today(), blacklake=source == BLACKLAKE_SOURCE, locale=locale)
-        except ValueError as exc:
-            if locale == "zh-CN":
-                raise HTTPException(400, str(exc)) from None
+def _resolve_factory_window(question, locale, start_date=None, end_date=None):
+    if has_explicit_factory_product(question):
+        return None, None  # The shared synthesis gate refers the user before reading any facts.
+    try:
+        window = factory_window(question, business_today(), locale=locale)
+        if start_date and end_date:
+            start, end = _parse_date(start_date, "start_date"), _parse_date(end_date, "end_date")
+            if start <= end:
+                return start, end
+        elif not start_date and not end_date:
+            return window
+    except ValueError:
+        pass
     raise HTTPException(400, localized(
-        locale, "请指定一个有效的生产日期范围。",
-        "Specify one valid production date range.",
-        "Indica un solo intervallo di produzione valido.",
+        locale, "请换一种说法，只指定一个期间，例如「2026年10月」「上周」「本月」或「最近7天」。",
+        "Please rephrase with one period, such as October 2026, last week, this month, or 最近7天 (the last seven days).",
+        "Indica un solo periodo, ad esempio ottobre 2026, settimana scorsa, questo mese o 最近7天 (gli ultimi sette giorni).",
     ))
 
 
@@ -123,7 +125,7 @@ async def _factory_inputs(factory_id, question, locale, start_date=None, end_dat
             "The production source is unavailable. Please try again.",
             "La fonte di produzione non è disponibile. Riprova.",
         )) from None
-    return source, _resolve_factory_window(question, locale, start_date, end_date, source=source)
+    return source, _resolve_factory_window(question, locale, start_date, end_date)
 
 
 def _production_progress(locale):
