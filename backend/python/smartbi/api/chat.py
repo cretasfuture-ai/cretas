@@ -53,6 +53,7 @@ from smartbi.services.insight_price_visibility import (
 )
 from smartbi.services.insights.answer_language import (
     AnswerLanguageError, MESSAGES, business_names, collect_plain_answer, localize_answer, require_language,
+    plain_model_answer, verified_source_summary,
 )
 from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, request_ai_locale
 from common.locale import CONTENT_LANGUAGE
@@ -3489,7 +3490,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # case is caught by post-loop safety net below.
             key = result_key(cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
-                              trusted_session_user_id if chat_session_parent else None),
+                              trusted_session_user_id if chat_session_parent else None,
+                              *(("upload-language-v2",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
                              prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
                              model_version="insights-routing-v1",
                              question=request.effective_query)
@@ -3514,6 +3516,22 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             if locale != DEFAULT_AI_LOCALE:
                 system_role = output_prompt(system_role, locale)
 
+            def verified_upload_fallback():
+                if locale == DEFAULT_AI_LOCALE or not upload_grounding or not full_source:
+                    raise AnswerLanguageError
+                requested = explicitly_requested_metrics(query, _rl_df.columns)
+                named = {field for field in _rl_df.columns if str(field).casefold() in query.casefold()}
+                available = [field["original_name"] for field in _rl_fm or []
+                             if field.get("is_measure") and field["original_name"] in df
+                             and field["original_name"] in _rl_df]
+                fields = [field for field in available if field in (requested | named)]
+                if not fields and len(available) == 1:
+                    fields = available
+                return _sse_event("verified-upload-summary", {
+                    "success": True, "answer": verified_source_summary(locale, _rl_df, fields[:4]),
+                    "incomplete": True, "charts": [], "source": "verified_upload_summary",
+                })
+
             # Apr 28 2026: max_tokens 400 → 380. Initial reduction to 320
             # truncated real answers mid-sentence (verified prod test cut
             # at "(约 **170"). p95 of well-formed 3-段 answer is ~340 tokens
@@ -3521,7 +3539,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # while still capping rambling models at ~50% of prior 800-token
             # ceiling.
             async for chunk in insight_gen._call_llm_stream_text(
-                prompt, system_role, max_tokens=380, temperature=0.2, completion=completion,
+                prompt, system_role, max_tokens=650 if upload_grounding and locale != DEFAULT_AI_LOCALE else 380,
+                temperature=0.2, completion=completion,
             ):
                 if await http_request.is_disconnected():
                     logger.info("[stream] Client disconnected, stopping")
@@ -3545,11 +3564,16 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 full_text += chunk
                 yield _sse_event("chunk", chunk)
 
-            if locale != DEFAULT_AI_LOCALE and (
-                _llm_truncated or not completion.completed
-            ):
-                raise AnswerLanguageError
-            require_language(full_text, locale, names=business_names(data))
+            if locale != DEFAULT_AI_LOCALE:
+                if upload_grounding:
+                    full_text = plain_model_answer(full_text)
+                try:
+                    if _llm_truncated or not completion.completed:
+                        raise AnswerLanguageError
+                    require_language(full_text, locale, names=business_names(data))
+                except AnswerLanguageError:
+                    yield verified_upload_fallback()
+                    return
 
             # v5 safety net (Apr 26 2026): detect silent 0-chunk LLM completion
             # — happens when call_chain_stream silently returns due to all
@@ -3861,6 +3885,17 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             # A translated stream only publishes verified text, including to the
             # conversation history and training-sample sink.
+            if locale != DEFAULT_AI_LOCALE and upload_grounding:
+                try:
+                    if _guard_warning:
+                        raise AnswerLanguageError
+                    full_text = await localize_answer(
+                        full_text, locale, cache_scope, insight_gen._call_llm_stream_text,
+                        names=business_names(data),
+                    )
+                except AnswerLanguageError:
+                    yield verified_upload_fallback()
+                    return
             if locale != DEFAULT_AI_LOCALE:
                 if _guard_warning:
                     raise AnswerLanguageError
@@ -4016,6 +4051,11 @@ async def _localized_chat_events(events, locale, scope, names):
                 continue
             if kind == "error":
                 raise AnswerLanguageError
+            if kind == "verified-upload-summary":
+                payload = _json.loads(data_line.removeprefix("data: "))
+                yield _sse_event("chunk", payload["answer"])
+                yield _sse_event("done", payload)
+                return
             if kind != "done":
                 yield raw
                 continue

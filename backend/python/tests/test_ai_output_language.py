@@ -233,6 +233,59 @@ async def test_wrong_language_chat_is_neither_emitted_nor_cached(entry, monkeypa
     chat._capture_qa_distillation.assert_not_awaited()
 
 
+@pytest.mark.parametrize("query,finish", [
+    ("Qual è l'intervallo della temperatura?", "stop"),
+    ("温度的范围是多少？", "stop"),
+    ("温度的范围是多少？", "length"),
+])
+async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, query, finish):
+    from tests.analysis_cache_fixtures import text_with_stop
+    from tests.test_weimei_retest_r4 import FakeConn, _Pool
+
+    client, calls, _, _ = entry
+    rows = [{"日期": f"2026-10-{day:02}", "温度℃": temperature}
+            for day, temperature in enumerate((31, 42, 43.2), 1)]
+    fields = [("日期", False, True, True), ("温度℃", True, False, False)]
+
+    async def pool():
+        return _Pool(FakeConn({5336: (rows, fields)}, []))
+
+    async def plan(self, *args, **kwargs):
+        return '{"intent":"none"}'
+
+    async def stream(self, user, system, *, completion, **kwargs):
+        assert "Italian (it-IT)" in system
+        calls.append(user)
+        if finish == "stop":
+            yield "La temperatura va da **31** a **43,2** °C."
+            completion.completed = True
+        else:
+            yield "La temperatura è di 999 °C."
+
+    monkeypatch.setattr("smartbi.config.get_pg_pool", pool)
+    monkeypatch.setattr("smartbi.services.template_rag.cosine_topk", AsyncMock(return_value=[]))
+    monkeypatch.setattr(chat, "can_view_insight_prices", AsyncMock(return_value=True))
+    monkeypatch.setattr(chat, "text_with_finish_reason", text_with_stop)
+    monkeypatch.setattr(chat.InsightGenerator, "_call_llm", plan)
+    monkeypatch.setattr(chat.InsightGenerator, "_call_llm_stream_text", stream)
+    auth = {**headers(FACTORY), "Accept-Language": "it-IT"}
+    response = await client.post("/api/chat/general-analysis-stream", headers=auth, json={
+        "query": query, "sheet_id": "5336",
+    })
+    events = _events(response)
+    assert len(calls) == 1 and "error" not in events, response.text
+    assert response.headers["Content-Language"] == "it-IT"
+    assert events["chunk"] == events["done"]["answer"]
+    if finish == "stop":
+        assert "La temperatura va da 31 a 43,2 °C." in events["chunk"]
+        assert not events["done"].get("incomplete")
+    else:
+        assert events["done"]["incomplete"] and "verificare la risposta completa" in events["chunk"]
+        assert "31" in events["chunk"] and "43,2" in events["chunk"]
+        assert "999" not in response.text
+        chat._capture_qa_distillation.assert_not_awaited()
+
+
 @pytest.mark.parametrize(("locale", "valid", "invented", "wrong_terminology"), [
     ("en-US", "On 2026-11-17 the share of BCP2026100003 was 73.0%.", "The total was 991,234 kg.",
      "The share was 73.0%. Check the ordine di lavoro."),

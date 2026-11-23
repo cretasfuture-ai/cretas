@@ -50,6 +50,42 @@ def require_language(text: str, locale: str, *, names=()) -> str:
     return text
 
 
+def plain_model_answer(text: str) -> str:
+    """Remove presentation markers without changing wording or numeric literals."""
+    text = re.sub(r"(?m)^([ \t]*)#{1,6}[ \t]+", r"\1", text)
+    text = re.sub(r"(?m)^([ \t]*)\*[ \t]+", r"\1- ", text)
+    return re.sub(r"\*\*([^*\n]+)\*\*|`([^`\n]+)`", lambda m: m[1] or m[2], text)
+
+
+def verified_source_summary(locale: str, frame, fields) -> str:
+    """Show only full-source observations when generated prose fails verification."""
+    from math import isfinite
+
+    import pandas as pd
+
+    if locale == "it-IT":
+        intro = "Non è stato possibile verificare la risposta completa. Righe nella fonte:"
+        heading = "Colonna della fonte | Minimo osservato | Massimo osservato"
+    else:
+        intro = "The complete answer could not be verified. Rows in the source:"
+        heading = "Source column | Observed minimum | Observed maximum"
+
+    def display(number):
+        text = format(number, ".15g")
+        return text.replace(".", ",") if locale == "it-IT" else text
+
+    points = []
+    for field in fields:
+        values = pd.to_numeric(frame[field], errors="coerce").dropna()
+        if not values.empty and isfinite(values.min()) and isfinite(values.max()):
+            label = re.sub(r"[\r\n|<>`*]", " ", field)
+            points.append(f"| {label} | {display(values.min())} | {display(values.max())} |")
+    summary = f"{intro} {len(frame)}."
+    if points:
+        summary += "\n\n| " + heading + " |\n| --- | ---: | ---: |\n" + "\n".join(points)
+    return summary
+
+
 async def collect_plain_answer(stream, text, instructions, *, max_tokens):
     completion = StreamCompletion()
     chunks = [chunk async for chunk in stream(
