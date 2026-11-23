@@ -1,5 +1,7 @@
 package com.cretas.aims.service;
 
+import com.cretas.aims.i18n.AiOutputLanguage;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.client.PythonSmartBIClient;
 import com.cretas.aims.dto.MobileDTO;
 import com.cretas.aims.dto.AIRequestDTO;
@@ -142,11 +144,13 @@ public class AIEnterpriseService {
         String tier = view.tier();
         if (tier.isEmpty()) return legacy.get();
         if (cacheService == null) return Optional.empty();
-        Long reportId = cacheService.getSecrecyTierIndex(factoryId, cacheKey, tier);
+        String language = RequestLocaleContext.currentLanguage();
+        Long reportId = cacheService.getSecrecyTierIndex(factoryId, localizedCacheKey(cacheKey, language), tier);
         if (reportId == null) return Optional.empty();
         return analysisResultRepository.findById(reportId)
                 .filter(r -> factoryId.equals(r.getFactoryId()))
                 .filter(r -> r.getExpiresAt() != null && r.getExpiresAt().isAfter(LocalDateTime.now()))
+                .filter(r -> language.equals(r.getOutputLocale()))
                 .filter(matches);
     }
 
@@ -155,7 +159,12 @@ public class AIEnterpriseService {
         if (saved == null || saved.getId() == null || cacheService == null) return;
         String tier = view.tier();
         if (tier.isEmpty()) return;
-        cacheService.putSecrecyTierIndex(factoryId, cacheKey, tier, saved.getId(), ttlOf(saved));
+        cacheService.putSecrecyTierIndex(factoryId, localizedCacheKey(cacheKey, saved.getOutputLocale()),
+                tier, saved.getId(), ttlOf(saved));
+    }
+
+    private static String localizedCacheKey(String key, String language) {
+        return AiOutputLanguage.foreign(language) ? key + ":locale:" + language : key;
     }
 
     private static java.time.Duration ttlOf(AIAnalysisResult saved) {
@@ -451,6 +460,7 @@ public class AIEnterpriseService {
                     .factoryId(factoryId)
                     .reportType("weekly")
                     .analysisText(weeklyAnalysis)
+                    .outputLocale(RequestLocaleContext.currentLanguage())
                     .periodStart(weekStart.atStartOfDay())
                     .periodEnd(weekEnd.atTime(23, 59, 59))
                     .expiresAt(LocalDateTime.now().plusDays(30))
@@ -498,6 +508,7 @@ public class AIEnterpriseService {
                     .factoryId(factoryId)
                     .reportType("monthly")
                     .analysisText(monthlyAnalysis)
+                    .outputLocale(RequestLocaleContext.currentLanguage())
                     .periodStart(monthStart.atStartOfDay())
                     .periodEnd(monthEnd.atTime(23, 59, 59))
                     .expiresAt(LocalDateTime.now().plusDays(90))
@@ -584,6 +595,7 @@ public class AIEnterpriseService {
                     .factoryId(factoryId)
                     .reportType("daily")
                     .analysisText(dailyAnalysis)
+                    .outputLocale(RequestLocaleContext.currentLanguage())
                     .periodStart(dayStart)
                     .periodEnd(dayEnd)
                     .dimension("daily")
@@ -635,13 +647,7 @@ public class AIEnterpriseService {
             dailyData.put("periodEnd", reportDate.atTime(23, 59, 59));
 
             // 3. 调用AI分析
-            Map<String, Object> aiResult = basicAIService.analyzeCost(
-                    factoryId,
-                    null,  // 日报告没有单一batchId
-                    dailyData,
-                    null,  // 新会话
-                    promptMessage
-            );
+            Map<String, Object> aiResult = basicAIService.analyzeScheduledCostReport(factoryId, dailyData, promptMessage);
 
             // 4. 返回AI分析文本
             if (aiResult != null && Boolean.TRUE.equals(aiResult.get("success"))) {
@@ -818,7 +824,8 @@ public class AIEnterpriseService {
                 .filter(r -> legacyContract || request.getStartDate() == null || (r.getPeriodStart() != null && !r.getPeriodStart().isBefore(request.getStartDate())))
                 .filter(r -> legacyContract || request.getEndDate() == null || (r.getPeriodEnd() != null && !r.getPeriodEnd().isAfter(request.getEndDate())))
                 .map(r -> !readableBy(reader, r) ? withheldSummary(r)
-                        : legacyContract ? toReportSummary(r) : operatingProjection.summary(r, canViewPrices))
+                        : legacyContract && (canViewPrices || !isScheduledReport(r)) ? toReportSummary(r)
+                        : operatingProjection.summary(r, canViewPrices))
                 .collect(Collectors.toList());
 
         return MobileDTO.AIReportListResponse.builder()
@@ -885,8 +892,8 @@ public class AIEnterpriseService {
                     .generatedAt(report.getCreatedAt()).expiresAt(report.getExpiresAt()).build();
         }
         // 5. 构建响应
-        return operatingReports.usesLegacyReportContract(factoryId)
-                ? buildResponseFromCache(report, factoryId) : operatingProjection.detail(report, canViewPrices);
+        return operatingReports.usesLegacyReportContract(factoryId) && (canViewPrices || !isScheduledReport(report))
+                ? buildLegacyReportResponse(report, factoryId) : operatingProjection.detail(report, canViewPrices);
     }
 
     /**
@@ -931,8 +938,10 @@ public class AIEnterpriseService {
             // 1. 检查缓存（基于时间范围和维度，仅在无question时）
             String actualDimension = dimension != null ? dimension : "overall";
             String timeRangeKey = "time_range:" + startDate + ":" + endDate + ":" + actualDimension;
+            String language = RequestLocaleContext.currentLanguage();
             com.cretas.aims.service.processsecret.ProcessSecretLlmCostScope.ReaderView secretView = llmCostScope.readerView(factoryId);
             java.util.function.Predicate<AIAnalysisResult> sameRange = r -> "time_range".equals(r.getReportType())
+                    && language.equals(r.getOutputLocale())
                     && r.getPeriodStart() != null && r.getPeriodEnd() != null
                     && r.getPeriodStart().equals(startDate) && r.getPeriodEnd().equals(endDate)
                     && actualDimension.equals(r.getDimension() != null ? r.getDimension() : "overall");
@@ -1030,6 +1039,7 @@ public class AIEnterpriseService {
                     .periodStart(startDate)
                     .periodEnd(endDate)
                     .dimension(actualDimension)
+                    .outputLocale(language)
                     .expiresAt(LocalDateTime.now().plusDays(7))
                     .isAutoGenerated(false)
                     .build();
@@ -1208,7 +1218,7 @@ public class AIEnterpriseService {
         // 工艺保密按调用者裁剪: 把请求线程上的调用者带进流式工作线程 (取不到 = 按无权处理)
         com.cretas.aims.security.AuthenticatedActor streamCaller =
                 com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution().orElse(null);
-        sseExecutor.execute(() -> {
+        sseExecutor.execute(RequestLocaleContext.capture(() -> {
           try (com.cretas.aims.security.AuthenticatedActor.ActorScope callerScope =
                        com.cretas.aims.security.AuthenticatedActor.trustedAsyncScope(streamCaller);
                // 流式在执行线程上跑, 不在请求里: 这一次流式分析结束时写一条 (调用者已带进来)
@@ -1359,7 +1369,7 @@ public class AIEnterpriseService {
                 }
             }
           }
-        });
+        }));
 
         // 设置超时和完成回调
         emitter.onTimeout(() -> {
@@ -1850,8 +1860,10 @@ public class AIEnterpriseService {
             com.cretas.aims.service.processsecret.ProcessSecretLlmCostScope.ReaderView secretView = llmCostScope.readerView(factoryId);
             if (question == null || question.trim().isEmpty()) {
                 String cacheKey = String.join(",", batchIds);
+                String language = RequestLocaleContext.currentLanguage();
                 java.util.function.Predicate<AIAnalysisResult> sameBatches =
-                        r -> "comparison".equals(r.getReportType()) && cacheKey.equals(r.getBatchId());
+                        r -> "comparison".equals(r.getReportType()) && cacheKey.equals(r.getBatchId())
+                                && language.equals(r.getOutputLocale());
                 Optional<AIAnalysisResult> cachedResult = cachedForCaller(factoryId, secretView, "comparison:" + cacheKey, sameBatches,
                         () -> analysisResultRepository
                                 .findByFactoryIdAndExpiresAtAfterOrderByCreatedAtDesc(factoryId, LocalDateTime.now())
@@ -1907,6 +1919,7 @@ public class AIEnterpriseService {
             AIAnalysisResult result = AIAnalysisResult.builder()
                     .factoryId(factoryId)
                     .batchId(cacheKey)  // 使用批次ID组合作为key
+                    .outputLocale(RequestLocaleContext.currentLanguage())
                     .reportType("comparison")
                     .analysisText(aiAnalysis)
                     .sessionId(sessionId)
@@ -2104,8 +2117,8 @@ public class AIEnterpriseService {
     private AIAnalysisResult checkCache(String factoryId, String batchId, String type, String question) {
         if ("default".equals(type)) {
             return analysisResultRepository
-                    .findFirstByFactoryIdAndBatchIdAndReportTypeOrderByCreatedAtDesc(
-                            factoryId, batchId, "batch")
+                    .findFirstByFactoryIdAndBatchIdAndReportTypeAndOutputLocaleOrderByCreatedAtDesc(
+                            factoryId, batchId, "batch", RequestLocaleContext.currentLanguage())
                     .filter(r -> r.getExpiresAt().isAfter(LocalDateTime.now()))
                     .orElse(null);
         }
@@ -2250,13 +2263,7 @@ public class AIEnterpriseService {
             weeklyData.put("periodEnd", weekEnd.atTime(23, 59, 59));
 
             // 3. 调用AI分析
-            Map<String, Object> aiResult = basicAIService.analyzeCost(
-                    factoryId,
-                    null,  // 周报告没有单一batchId
-                    weeklyData,
-                    null,  // 新会话
-                    promptMessage
-            );
+            Map<String, Object> aiResult = basicAIService.analyzeScheduledCostReport(factoryId, weeklyData, promptMessage);
 
             // 4. 返回AI分析文本
             if (aiResult != null && Boolean.TRUE.equals(aiResult.get("success"))) {
@@ -2293,13 +2300,7 @@ public class AIEnterpriseService {
             monthlyData.put("periodEnd", monthEnd.atTime(23, 59, 59));
 
             // 3. 调用AI分析
-            Map<String, Object> aiResult = basicAIService.analyzeCost(
-                    factoryId,
-                    null,  // 月报告没有单一batchId
-                    monthlyData,
-                    null,  // 新会话
-                    promptMessage
-            );
+            Map<String, Object> aiResult = basicAIService.analyzeScheduledCostReport(factoryId, monthlyData, promptMessage);
 
             // 4. 返回AI分析文本
             if (aiResult != null && Boolean.TRUE.equals(aiResult.get("success"))) {
@@ -2327,6 +2328,7 @@ public class AIEnterpriseService {
                 .batchId(batchId)
                 .reportType(type)
                 .analysisText(analysis)
+                .outputLocale(RequestLocaleContext.currentLanguage())
                 .sessionId(sessionId)
                 .expiresAt(LocalDateTime.now().plusDays(expireDays))
                 .isAutoGenerated(false)
@@ -2367,6 +2369,13 @@ public class AIEnterpriseService {
         if (!operatingReports.usesLegacyReportContract(factoryId) && operatingCodec.decode(cached.getAnalysisText()).isPresent()) {
             return operatingProjection.detail(cached, operatingReadAccess.current(factoryId));
         }
+        if (isScheduledReport(cached) && !operatingReadAccess.current(factoryId)) {
+            return operatingProjection.detail(cached, false);
+        }
+        return buildLegacyReportResponse(cached, factoryId);
+    }
+
+    private MobileDTO.AICostAnalysisResponse buildLegacyReportResponse(AIAnalysisResult cached, String factoryId) {
         return MobileDTO.AICostAnalysisResponse.builder()
                 .success(true)
                 .analysis(cached.getAnalysisText())
@@ -2377,6 +2386,10 @@ public class AIEnterpriseService {
                 .generatedAt(cached.getCreatedAt())
                 .expiresAt(cached.getExpiresAt())
                 .build();
+    }
+
+    private boolean isScheduledReport(AIAnalysisResult report) {
+        return Boolean.TRUE.equals(report.getIsAutoGenerated());
     }
 
     /**
@@ -2806,6 +2819,7 @@ public class AIEnterpriseService {
             HttpURLConnection connection = (HttpURLConnection) urlObj.openConnection();
             connection.setRequestMethod("POST");
             connection.setRequestProperty("Content-Type", "application/json");
+            connection.setRequestProperty("Accept-Language", RequestLocaleContext.currentLanguage());
             connection.setDoOutput(true);
             connection.setConnectTimeout(30_000);  // 30秒连接超时
             connection.setReadTimeout(120_000);    // 2分钟读取超时（AI生成较慢）

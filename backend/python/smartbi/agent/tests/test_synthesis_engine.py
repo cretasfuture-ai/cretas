@@ -502,7 +502,7 @@ class TestSynthesize:
         assert "总营业额占折扣金额合计" in factory_summary
 
     def test_contract_version_invalidates_pre_guard_narrative_cache(self):
-        assert se.SYNTHESIS_CONTRACT_VERSION == "factory-dimensions-v1"
+        assert se.SYNTHESIS_CONTRACT_VERSION == "factory-dimensions-v3"
 
 
 class TestNarrativeGroundingGate:
@@ -676,7 +676,7 @@ class TestSynthesisCapture:
         captured = []
 
         async def fake_call_chain(slot, payload, chain=None, timeout=30.0):
-            return {"choices": [{"message": {"content": "门店表现平稳。"}}],
+            return {"choices": [{"message": {"content": "门店表现平稳。"}, "finish_reason": "stop"}],
                     "usage": {"total_tokens": 200}}
 
         monkeypatch.setattr(se, "call_chain", fake_call_chain)

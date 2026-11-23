@@ -1,5 +1,6 @@
 """Financial Dashboard API — Chart generation, batch, analysis, PPT/PDF/Excel export."""
 import logging
+from common.ai_output_language import request_ai_locale
 from common.process_secret_harness import with_process_secret_harness
 import json
 import copy
@@ -16,7 +17,7 @@ from smartbi.services.financial.base import _sanitize_for_json
 from smartbi.services.financial.export_conclusions import conclusion_rows as _conclusion_rows
 from smartbi.services.factory_charts.export_guard import ExportGuardRoute, validate_export
 from smartbi.services.factory_charts.details import canonical_period_label
-from smartbi.services.factory_charts import blacklake_ask, conversation
+from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation
 from smartbi.services.factory_charts.cost_authorization import is_manufacturing_cost_column, row_product_ids
 
 logger = logging.getLogger(__name__)
@@ -382,6 +383,23 @@ def _analysis_response(data: dict[str, Any], *, factory_id: str, source: str,
     }, 'message': answer if status != 'answered' else '工厂分析完成'})
 
 
+def _configured_blacklake_response(request, factory_id, context, result):
+    ids = [chart['id'] for chart in result.charts]
+    catalog = conversation.semantic_catalog(result.catalog_charts)
+    conversation.touch_context(context, request.question, ids, scope=result.scope,
+                               unresolved_product=result.subject_pending,
+                               unresolved_period=bool(result.period_error), period_error=result.period_error)
+    return _analysis_response(
+        {'sourceLabel': result.source_label, 'period': result.period,
+         'analysisSubject': result.scope.get('analysis_subject'), 'analysisScopeLabel': result.subject_label},
+        factory_id=factory_id, source=context.source, question=request.question,
+        status=result.status, answer=result.text, selected_ids=ids, recommendations=result.charts,
+        catalog=catalog, facts=conversation.facts_for(result.charts),
+        limitations=conversation.limitations_for(result.charts, catalog, request.question), context_id=context.context_id,
+        subjects=result.subjects or [], follow_up_questions=[], planner_mode={'mode': 'rule'},
+    )
+
+
 @router.post('/factory-analysis')
 async def factory_analysis(request: FactoryAnalysisRequest, http_request: Request):
     """Grounded free-question chart planning for the authenticated factory."""
@@ -435,6 +453,20 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
     if scope_error:
         raise HTTPException(422, scope_error)
     scope = explicit_scope
+    result = await configured_blacklake_ask.answer(request, http_request, factory_id, scope, source)
+    if result is not None:
+        context = None
+        try:
+            context = await conversation.create_shared_context(owner, source, upload_id, result.scope)
+            response = _configured_blacklake_response(request, factory_id, context, result)
+            await conversation.save_shared_context(context)
+            return response
+        except Exception as exc:
+            if context is not None:
+                await conversation.release_shared_context(context)
+            if hasattr(exc, 'status_code') and hasattr(exc, 'detail'):
+                raise HTTPException(exc.status_code, exc.detail) from None
+            raise
     rec_request = _recommendation_request(source, upload_id, factory_id, scope, guided=True,
                                            inspection_upload_id=request.inspection_upload_id,
                                            cost_upload_id=request.cost_upload_id)
@@ -521,6 +553,18 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
     # price permission, source errors, and changed business data are rechecked.
     base_scope = dict(context.scope)
     base_scope['guided'] = True
+    explicit_scope, scope_error, _ = conversation.apply_explicit_period(
+        base_scope, year=request.year, period_type=request.period_type,
+        start_month=request.start_month, end_month=request.end_month)
+    if not scope_error or base_scope.get('configuredExternalSource'):
+        result = await configured_blacklake_ask.answer(
+            request, http_request, factory_id, explicit_scope, context.source,
+            require_subject=context.unresolved_product,
+            pending_period=context.period_error if context.unresolved_period else None,
+            scope_error=scope_error,
+        )
+        if result is not None:
+            return _configured_blacklake_response(request, factory_id, context, result)
     base_request = _recommendation_request(context.source, context.upload_id, factory_id, base_scope,
                                            guided=True, analysis_subject=base_scope.get('analysis_subject'))
     recommendation_data = _recommendation_body(await factory_recommendations(base_request, http_request))['data']
@@ -649,19 +693,27 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
             # catalogue only contains other products.
             if product and not any(item['id'] == subject_id for item in subjects):
                 subjects = [*subjects, {'id': subject_id, 'label': product, 'sku': product}]
-            period = blacklake_ask.period_name(recommendation_data['period'])
+            locale = request_ai_locale(http_request)
+            period = blacklake_ask.period_name(recommendation_data['period'], locale)
             stages = set() if absent_code else set(report['stages'])
-            answer = blacklake_ask.limited_answer(intent, period, stages, product or (explicit_code if absent_code else None))
+            answer = blacklake_ask.limited_answer(
+                intent, period, stages, product or (explicit_code if absent_code else None), locale,
+            )
             selected_ids = [] if answer else intent.select(catalog)
             by_id = conversation._catalog_by_id(recommendation_data['recommendations'])
             selected = [by_id[item_id] for item_id in selected_ids]
             if not answer:
-                answer = blacklake_ask.render(request.question, intent, selected, list(by_id.values()), period)
+                answer = blacklake_ask.render(request.question, intent, selected, list(by_id.values()), period, locale)
             status = 'answered' if answer else 'unavailable'
-            answer = answer or f'{period}黑湖没有可用于回答本问题的报工数据。'
+            answer = answer or blacklake_ask.no_data_answer(period, locale)
             if intent.kind == 'compare':
                 selected, selected_ids = [], []
             facts = conversation.facts_for(selected) if intent.metric in {'good', 'defects'} else []
+            limitations = conversation.limitations_for(selected, catalog, request.question)
+            notice = blacklake_ask.day_range_notice(request.question, locale)
+            if notice:
+                answer = f'{notice}\n{answer}'
+                limitations.insert(0, notice)
             conversation.touch_context(context, request.question, selected_ids, scope=scope,
                                        unresolved_product=bool(absent_code), unresolved_period=False,
                                        period_error=None)
@@ -669,7 +721,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 recommendation_data, factory_id=factory_id, source=context.source,
                 question=request.question, status=status, answer=answer, selected_ids=selected_ids,
                 recommendations=selected, catalog=catalog, facts=facts,
-                limitations=conversation.limitations_for(selected, catalog, request.question),
+                limitations=limitations,
                 context_id=context.context_id, subjects=subjects, follow_up_questions=[],
                 planner_mode={'mode': 'rule'},
             )
@@ -803,7 +855,9 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 missing = gap.get('missing') if isinstance(gap.get('missing'), list) else []
                 limitations.extend(str(item) for item in missing[:8] if item)
         limitations = list(dict.fromkeys(limitations))[:16]
-    answer = conversation.render_answer(request.question, selected, facts, limitations)
+    answer = conversation.render_answer(
+        request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
+    )
     conversation.touch_context(context, request.question, selected_ids, unresolved_product=False,
                                unresolved_period=False, period_error=None, scope=scope)
     return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,

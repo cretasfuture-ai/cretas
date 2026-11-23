@@ -6,6 +6,8 @@ import com.cretas.aims.service.consent.LlmEgressRedactor;
 import com.cretas.aims.ai.dto.ChatCompletionRequest;
 import com.cretas.aims.ai.dto.ChatCompletionResponse;
 import com.cretas.aims.ai.dto.ChatMessage;
+import com.cretas.aims.client.PythonAnalysisIdentity;
+import com.cretas.aims.security.InsightPriceAccess;
 import com.cretas.aims.dto.conversation.ConversationMessage;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.dto.smartbi.*;
@@ -23,6 +25,7 @@ import com.cretas.aims.service.smartbi.*;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -37,7 +40,10 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import com.cretas.aims.i18n.AiOutputLanguage;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
@@ -107,6 +113,12 @@ public class SmartBIServiceImpl implements SmartBIService {
      */
     @Autowired(required = false)
     private PythonLLMClient pythonLLMClient;
+
+    @Autowired
+    private VersionedAiResultCache versionedAiResultCache;
+
+    @Autowired
+    private InsightPriceAccess insightPrices;
 
     /** LLM 洞察发给模型前脱敏; 单测直接 new 本类时用默认实例。 */
     @Autowired
@@ -195,11 +207,11 @@ public class SmartBIServiceImpl implements SmartBIService {
     // ==================== 经营驾驶舱 ====================
 
     /** Shared thread pool for parallel dashboard queries (bounded to avoid connection pool exhaustion) */
-    private static final ExecutorService DASHBOARD_EXECUTOR = Executors.newFixedThreadPool(4);
+    private final ExecutorService dashboardExecutor = Executors.newFixedThreadPool(4);
 
     @PreDestroy
     public void shutdownExecutor() {
-        DASHBOARD_EXECUTOR.shutdown();
+        dashboardExecutor.shutdown();
     }
 
     @Override
@@ -234,10 +246,20 @@ public class SmartBIServiceImpl implements SmartBIService {
             }
         }
 
-        // 3. 并行获取各维度数据 (每个 service 方法有自己的 @Transactional)
+        DashboardResponse response = buildExecutiveDashboard(factoryId, range);
+        saveToCache(factoryId, cacheKey, response, calculateCacheTtl(period));
+
+        long elapsed = System.currentTimeMillis() - startTime;
+        log.info("驾驶舱数据生成完成: factoryId={}, period={}, elapsed={}ms", factoryId, period, elapsed);
+        recordUsage(factoryId, null, ActionType.DASHBOARD.name(), 0, false);
+        return response;
+    }
+
+    private DashboardResponse buildExecutiveDashboard(String factoryId, DateRange range) {
+        // 并行获取各维度数据 (每个 service 方法有自己的 @Transactional)
         //
         // RBAC FIX (Jun 2026): RequestContextHolder is thread-local. The child
-        // threads spawned by DASHBOARD_EXECUTOR cannot see the caller's request
+        // threads spawned by dashboardExecutor cannot see the caller's request
         // context, so GoldFinanceClient.currentUserRole() returns null in those
         // threads → Python _apply_rbac_strip nulls all revenue → factory
         // dashboards show ¥0. Fix: capture the RequestAttributes on the request
@@ -246,6 +268,7 @@ public class SmartBIServiceImpl implements SmartBIService {
         final RequestAttributes capturedAttrs = RequestContextHolder.getRequestAttributes();
 
         final DateRange finalRange = range;
+        Executor localizedDashboardExecutor = task -> dashboardExecutor.execute(RequestLocaleContext.capture(task));
         CompletableFuture<DashboardResponse> salesFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -255,7 +278,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                DASHBOARD_EXECUTOR);
+                localizedDashboardExecutor);
         CompletableFuture<List<RankingItem>> deptRankingFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -265,7 +288,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                DASHBOARD_EXECUTOR);
+                localizedDashboardExecutor);
         CompletableFuture<List<RankingItem>> regionRankingFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -275,7 +298,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                DASHBOARD_EXECUTOR);
+                localizedDashboardExecutor);
         CompletableFuture<ChartConfig> deptTrendFuture = CompletableFuture.supplyAsync(
                 () -> {
                     if (capturedAttrs != null) RequestContextHolder.setRequestAttributes(capturedAttrs, true);
@@ -285,7 +308,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                         if (capturedAttrs != null) RequestContextHolder.resetRequestAttributes();
                     }
                 },
-                DASHBOARD_EXECUTOR);
+                localizedDashboardExecutor);
 
         // 等待所有查询完成 (join+get wrapped in try-catch for serial fallback)
         DashboardResponse salesDashboard;
@@ -338,7 +361,7 @@ public class SmartBIServiceImpl implements SmartBIService {
         }
 
         // 6. 组装最终响应
-        DashboardResponse response = DashboardResponse.builder()
+        return DashboardResponse.builder()
                 .kpiCards(salesDashboard.getKpiCards())
                 .charts(chartMap)
                 .rankings(rankingMap)
@@ -347,16 +370,6 @@ public class SmartBIServiceImpl implements SmartBIService {
                 .lastUpdated(LocalDateTime.now())
                 .build();
 
-        // 7. 保存缓存
-        Duration ttl = calculateCacheTtl(period);
-        saveToCache(factoryId, cacheKey, response, ttl);
-
-        // 8. 记录使用
-        long elapsed = System.currentTimeMillis() - startTime;
-        log.info("驾驶舱数据生成完成: factoryId={}, period={}, elapsed={}ms", factoryId, period, elapsed);
-        recordUsage(factoryId, null, ActionType.DASHBOARD.name(), 0, false);
-
-        return response;
     }
 
     @Override
@@ -366,41 +379,18 @@ public class SmartBIServiceImpl implements SmartBIService {
 
         // Resolve actual date range (mirrors getDashboard auto-range logic)
         DateRange range = calculateDateRange(period);
-        String effectivePeriod = period;
         Long dataCount = salesDataRepository.countByFactoryIdAndDateRange(
                 factoryId, range.getStartDate(), range.getEndDate());
         if (dataCount == null || dataCount == 0) {
             DateRange dataRange = getDataDateRange(factoryId);
             if (dataRange != null && dataRange.isValid()) {
                 range = dataRange;
-                effectivePeriod = "auto_" + range.getStartDate() + "_" + range.getEndDate();
             }
         }
 
-        // Try cache with effective period (matches dashboard cache key pattern)
-        String insightCacheKey = buildCacheKey("dashboard_llm_insights", effectivePeriod);
-        Optional<Object> cached = getFromCache(factoryId, insightCacheKey);
-        if (cached.isPresent()) {
-            log.info("命中 LLM 洞察缓存: factoryId={}", factoryId);
-            return (List<AIInsight>) cached.get();
-        }
-
-        // Try dashboard cache with effective period
-        String dashboardCacheKey = buildCacheKey("dashboard", effectivePeriod);
-        Optional<Object> dashboardCached = getFromCache(factoryId, dashboardCacheKey);
-        DashboardResponse dashboard;
-        if (dashboardCached.isPresent()) {
-            dashboard = (DashboardResponse) dashboardCached.get();
-        } else {
-            dashboard = salesService.getSalesOverview(factoryId, range.getStartDate(), range.getEndDate());
-        }
-
-        // 生成 LLM 洞察
-        List<AIInsight> llmInsights = generateAIInsights(factoryId, dashboard);
-
-        // 缓存 LLM 洞察
-        Duration ttl = calculateCacheTtl(period);
-        saveToCache(factoryId, insightCacheKey, llmInsights, ttl);
+        // Read current, caller-scoped facts instead of the presentation cache.
+        DashboardResponse dashboard = buildExecutiveDashboard(factoryId, range);
+        List<AIInsight> llmInsights = generateAIInsights(factoryId, dashboard, range);
 
         long elapsed = System.currentTimeMillis() - startTime;
         log.info("LLM 洞察生成完成: factoryId={}, count={}, elapsed={}ms", factoryId, llmInsights.size(), elapsed);
@@ -757,11 +747,6 @@ public class SmartBIServiceImpl implements SmartBIService {
                 DashboardResponse response = objectMapper.readValue(cache.getKpiData(), DashboardResponse.class);
                 return Optional.of(response);
             }
-            if (cacheKey.startsWith("dashboard_llm_insights:")) {
-                List<AIInsight> insights = objectMapper.readValue(cache.getKpiData(),
-                        new TypeReference<List<AIInsight>>() {});
-                return Optional.of(insights);
-            }
             // 其他类型的缓存反序列化
             return Optional.of(cache.getKpiData());
         } catch (JsonProcessingException e) {
@@ -896,22 +881,27 @@ public class SmartBIServiceImpl implements SmartBIService {
 
     @Override
     public List<AIInsight> generateAIInsights(String factoryId, DashboardResponse dashboard) {
+        return generateAIInsights(factoryId, dashboard, null);
+    }
+
+    private List<AIInsight> generateAIInsights(String factoryId, DashboardResponse dashboard, DateRange range) {
         List<AIInsight> insights = new ArrayList<>();
 
         if (dashboard == null || dashboard.getKpiCards() == null) {
             return insights;
         }
 
-        // 1. 从推荐服务获取规则引擎洞察
-        List<AIInsight> recommendationInsights = recommendationService.generateInsightSummary(dashboard);
+        boolean canViewPrices = insightPrices != null && insightPrices.current(factoryId);
+        // Restricted rules and model inputs use the same explicit set of operating counts.
+        List<AIInsight> recommendationInsights = canViewPrices ? recommendationService.generateInsightSummary(dashboard) : List.of();
         if (recommendationInsights != null) {
             insights.addAll(recommendationInsights);
         }
 
         // 2. LLM 生成洞察（复用 PythonLLMClient）
-        if (llmInsightEnabled && pythonLLMClient != null && checkQuota(factoryId)) {
+        if (llmInsightEnabled && pythonLLMClient != null) {
             try {
-                List<AIInsight> llmInsights = generateLLMInsights(factoryId, dashboard);
+                List<AIInsight> llmInsights = generateLLMInsights(factoryId, dashboard, range, canViewPrices);
                 if (llmInsights != null && !llmInsights.isEmpty()) {
                     insights.addAll(llmInsights);
                     log.info("LLM 洞察生成成功: factoryId={}, count={}", factoryId, llmInsights.size());
@@ -919,6 +909,10 @@ public class SmartBIServiceImpl implements SmartBIService {
             } catch (Exception e) {
                 log.warn("LLM 洞察生成失败: factoryId={}, error={}", factoryId, e.getMessage());
             }
+        }
+
+        if (!canViewPrices && insights.isEmpty()) {
+            return DashboardInsightProjection.rules(dashboard);
         }
 
         // 3. 去重、限制返回数量，按级别排序
@@ -938,30 +932,36 @@ public class SmartBIServiceImpl implements SmartBIService {
      * @param dashboard 仪表盘数据
      * @return LLM 生成的洞察列表
      */
-    private List<AIInsight> generateLLMInsights(String factoryId, DashboardResponse dashboard) {
-        if (pythonLLMClient == null) {
-            return Collections.emptyList();
-        }
-
+    private List<AIInsight> generateLLMInsights(String factoryId, DashboardResponse dashboard, DateRange range,
+                                                boolean canViewPrices) {
         try {
             // 构建分析提示词
-            String dataJson = objectMapper.writeValueAsString(dashboard.getKpiCards());
+            var counts = DashboardInsightProjection.operatingCounts(dashboard);
+            if (!canViewPrices && counts.isEmpty()) {
+                return List.of();
+            }
+            String dataPrompt = canViewPrices
+                    ? buildInsightPrompt(dashboard, objectMapper.writeValueAsString(dashboard.getKpiCards()))
+                    : "请仅分析以下非金额经营计数，不推测任何价格、金额或成本：\n"
+                            + objectMapper.writeValueAsString(counts);
             // 排名里的业务员 / 欠款客户 / 供应商名是已知名字, 换代号再发; 洞察解析前换回; 脱敏不了就不出 LLM 洞察
             LlmEgressRedactor.Result redacted = llmEgressGuard.texts(INSIGHT_EGRESS_SITE, factoryId,
-                    rankingPartyNames(dashboard), List.of(buildInsightPrompt(dashboard, dataJson)));
+                    canViewPrices ? rankingPartyNames(dashboard) : Map.of(), List.of(dataPrompt));
             if (redacted.refused()) {
                 return Collections.emptyList();
             }
             String prompt = redacted.text(0);
 
             // 系统提示词
-            String systemPrompt = "你是一位专业的BI分析师，请基于给定的业务数据生成3-5条关键洞察。\n" +
+            String baseSystemPrompt = "你是一位专业的BI分析师，请基于给定的业务数据生成3-5条关键洞察。\n" +
                     "要求：\n" +
                     "1. 每条洞察包含：level（级别）、category（分类）、message（洞察内容）、relatedEntity（相关实体）、actionSuggestion（建议）\n" +
                     "2. level取值: RED（严重警告）, YELLOW（注意）, GREEN（良好）, INFO（信息）\n" +
                     "3. 优先发现异常和风险（用RED/YELLOW标记）\n" +
                     "4. 提供可操作的行动建议\n" +
                     "5. 返回JSON数组格式：[{\"level\":\"YELLOW\",\"category\":\"销售分析\",\"message\":\"华东区销售增长放缓\",\"relatedEntity\":\"华东区\",\"actionSuggestion\":\"建议加强华东区促销力度\"}]";
+
+            String systemPrompt = AiOutputLanguage.prompt(baseSystemPrompt, RequestLocaleContext.currentLanguage());
 
             // 调用 LLM — enableThinking(false) 避免 qwen3.5-plus 的 reasoning tokens
             // 撑爆 30s readTimeout (历史事故 2026-04-15: 驾驶舱洞察每次 93s 3x 重试失败)
@@ -975,17 +975,40 @@ public class SmartBIServiceImpl implements SmartBIService {
                     .enableThinking(false)
                     .build();
 
-            ChatCompletionResponse response = pythonLLMClient.chatCompletion(request);
-
-            if (response != null && response.getChoices() != null && !response.getChoices().isEmpty()) {
-                String content = response.getChoices().get(0).getMessage().getContent();
-                return parseLLMInsights(redacted.restoreJsonText(content));
+            if (range == null) {
+                return requestDashboardInsights(factoryId, request, redacted, null, canViewPrices);
             }
+            var identity = PythonAnalysisIdentity.forFactory(factoryId);
+            // Include the original prompt in the digest so aliases cannot hide a name change.
+            return versionedAiResultCache.reuse("dashboard-insights", identity,
+                    List.of(range.getStartDate().toString(), range.getEndDate().toString(),
+                            canViewPrices, systemPrompt, dataPrompt, prompt),
+                    new TypeReference<List<AIInsight>>() {},
+                    () -> requestDashboardInsights(factoryId, request, redacted, identity, canViewPrices));
         } catch (Exception e) {
             log.error("LLM 洞察生成异常: {}", e.getMessage(), e);
         }
 
         return Collections.emptyList();
+    }
+
+    private List<AIInsight> requestDashboardInsights(String factoryId, ChatCompletionRequest request,
+                                                     LlmEgressRedactor.Result redacted,
+                                                     PythonAnalysisIdentity identity, boolean canViewPrices) {
+        if (!checkQuota(factoryId)) {
+            return null;
+        }
+        ChatCompletionResponse response = identity == null
+                ? pythonLLMClient.chatCompletion(request)
+                : pythonLLMClient.chatCompletionForAnalysis(request, identity);
+        if (response == null || !response.isCompleteText()) {
+            return null;
+        }
+        List<AIInsight> insights = parseLLMInsights(redacted.restoreJsonText(response.getContent()));
+        if (!canViewPrices && insights.stream().anyMatch(DashboardInsightProjection::hasUnverifiedAmount)) {
+            return null;
+        }
+        return insights.isEmpty() ? null : insights;
     }
 
     /** 排名表的键说明了名字是谁: salesperson → 人, *customer* / *store* → 客户, *supplier* → 供应商。 */
@@ -1028,7 +1051,7 @@ public class SmartBIServiceImpl implements SmartBIService {
         // 排名数据
         if (dashboard.getRankings() != null && !dashboard.getRankings().isEmpty()) {
             prompt.append("【排名数据】\n");
-            dashboard.getRankings().forEach((key, rankings) -> {
+            new TreeMap<>(dashboard.getRankings()).forEach((key, rankings) -> {
                 prompt.append(key).append(": ");
                 if (rankings != null && !rankings.isEmpty()) {
                     prompt.append(rankings.stream()
@@ -1056,17 +1079,20 @@ public class SmartBIServiceImpl implements SmartBIService {
             if (jsonContent.contains("```json")) {
                 jsonContent = jsonContent.substring(jsonContent.indexOf("```json") + 7);
                 int closeIdx = jsonContent.indexOf("```");
-                jsonContent = jsonContent.substring(0, closeIdx >= 0 ? closeIdx : jsonContent.length());
+                if (closeIdx < 0) return List.of();
+                jsonContent = jsonContent.substring(0, closeIdx);
             } else if (jsonContent.contains("```")) {
                 jsonContent = jsonContent.substring(jsonContent.indexOf("```") + 3);
                 int closeIdx = jsonContent.indexOf("```");
-                jsonContent = jsonContent.substring(0, closeIdx >= 0 ? closeIdx : jsonContent.length());
+                if (closeIdx < 0) return List.of();
+                jsonContent = jsonContent.substring(0, closeIdx);
             }
             jsonContent = jsonContent.trim();
 
             // 解析 JSON 数组
-            List<Map<String, Object>> insightMaps = objectMapper.readValue(
-                    jsonContent, new TypeReference<List<Map<String, Object>>>() {});
+            List<Map<String, Object>> insightMaps = objectMapper
+                    .readerFor(new TypeReference<List<Map<String, Object>>>() {})
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(jsonContent);
 
             for (Map<String, Object> map : insightMaps) {
                 // AIInsight 字段: level, category, message, relatedEntity, actionSuggestion
@@ -1080,10 +1106,12 @@ public class SmartBIServiceImpl implements SmartBIService {
                         .actionSuggestion((String) map.getOrDefault("actionSuggestion",
                                 (String) map.getOrDefault("suggestion", "")))
                         .build();
+                if (insight.getMessage() == null || insight.getMessage().isBlank()) return List.of();
                 insights.add(insight);
             }
         } catch (Exception e) {
             log.warn("解析 LLM 洞察响应失败: {}", e.getMessage());
+            return List.of();
         }
 
         return insights;

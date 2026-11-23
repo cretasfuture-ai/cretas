@@ -72,7 +72,6 @@ public class FactorySettingsDTO {
     // ==================== 显示设置 ====================
 
     @Schema(description = "语言", example = "zh-CN")
-    @Pattern(regexp = "^(zh-CN|en-US)$", message = "语言格式不正确")
     private String language;
 
     @Schema(description = "时区", example = "Asia/Shanghai")
@@ -284,7 +283,10 @@ public class FactorySettingsDTO {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
-    @com.fasterxml.jackson.annotation.JsonIgnoreProperties("shippedRevenueBasis")
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties({"shippedRevenueBasis",
+            com.cretas.aims.service.inventory.TradeCaliberSettings.LEDGER_KEY,
+            com.cretas.aims.service.inventory.TradeCaliberSettings.PURCHASE_PRICE_KEY,
+            com.cretas.aims.service.inventory.TradeCaliberSettings.CUSTOMER_AVERAGE_KEY})
     public static class ProductionSettings {
         @Schema(description = "默认批次大小", example = "100")
         private Integer defaultBatchSize;

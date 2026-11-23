@@ -62,6 +62,25 @@ public class ChatCompletionResponse {
         return error != null;
     }
 
+    /** A cache write requires an explicit normal provider finish. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public boolean isCompleteText() {
+        if (hasError() || choices == null || choices.isEmpty() || choices.getFirst() == null) {
+            return false;
+        }
+        Choice choice = choices.getFirst();
+        return choice.getMessage() != null
+                && isCompleteText(choice.getFinishReason(), choice.getMessage().getContent());
+    }
+
+    public static boolean isCompleteText(String finishReason, String content) {
+        return finishReason != null && content != null && !content.isBlank()
+                && switch (finishReason.trim().toLowerCase(java.util.Locale.ROOT)) {
+                    case "stop", "end_turn", "stop_sequence" -> true;
+                    default -> false;
+                };
+    }
+
     /**
      * 获取错误信息
      */
