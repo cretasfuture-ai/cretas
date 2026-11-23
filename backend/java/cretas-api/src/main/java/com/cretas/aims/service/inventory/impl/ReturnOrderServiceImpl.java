@@ -1,7 +1,6 @@
 package com.cretas.aims.service.inventory.impl;
 
 import com.cretas.aims.i18n.NotificationText;
-import com.cretas.aims.i18n.SupportedLocale;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.inventory.CreateReturnOrderRequest;
 import com.cretas.aims.entity.MaterialBatch;
@@ -1250,7 +1249,7 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
     private void remindFinanceOfShipmentPriceDifferences(String factoryId, ReturnOrder order,
                                                          List<CreateReturnOrderRequest.ReturnOrderItemDTO> dtos,
                                                          List<ResolvedReturnPrice> resolved) {
-        List<java.util.function.Function<String, String>> lines = new ArrayList<>();
+        List<ShipmentPriceDifference> differences = new ArrayList<>();
         for (int i = 0; i < resolved.size(); i++) {
             ResolvedReturnPrice r = resolved.get(i);
             if (!PRICE_SOURCE_SHIPMENT.equals(r.source()) || r.orderPrice() == null
@@ -1259,23 +1258,22 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
             }
             CreateReturnOrderRequest.ReturnOrderItemDTO dto = dtos.get(i);
             String product = dto.getItemName() != null ? dto.getItemName() : dto.getProductTypeId();
-            lines.add(NotificationText.lazy("return.priceDiff.line", product, r.unitPrice().toPlainString(),
-                    r.orderPrice().toPlainString(),
-                    r.deliveryNumbers() != null ? r.deliveryNumbers() : NotificationText.word("unknown")));
+            differences.add(new ShipmentPriceDifference(product, r.unitPrice(), r.orderPrice(), r.deliveryNumbers()));
         }
-        if (lines.isEmpty()) return;
-        NotificationText text = NotificationText.of("return.priceDiff", order.getReturnNumber(),
-                (java.util.function.Function<String, String>) lang -> lines.stream()
-                        .map(l -> l.apply(lang)).collect(java.util.stream.Collectors.joining("; ")));
+        if (differences.isEmpty()) return;
         log.warn("RETURN_PRICE_SOURCE_DIFF factoryId={} returnOrderId={} returnNumber={} detail={}",
-                factoryId, order.getId(), order.getReturnNumber(),
-                lines.stream().map(l -> l.apply(SupportedLocale.DEFAULT)).toList());
+                factoryId, order.getId(), order.getReturnNumber(), differences);
         Runnable send = () -> {
             if (notificationService == null) {
                 log.error("退货发货价提醒未发出(通知服务不可用), 仅有日志: returnNumber={}", order.getReturnNumber());
                 return;
             }
             try {
+                NotificationText text = NotificationText.of("return.priceDiff", order.getReturnNumber(),
+                        (java.util.function.Function<String, String>) lang -> differences.stream()
+                                .map(difference -> difference.localizedLine(lang))
+                                .collect(java.util.stream.Collectors.joining("; ")),
+                        differences);
                 if (transactionManager != null) {
                     org.springframework.transaction.support.TransactionTemplate tx =
                             new org.springframework.transaction.support.TransactionTemplate(transactionManager);
@@ -1299,6 +1297,15 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
                     });
         } else {
             send.run();
+        }
+    }
+
+    private record ShipmentPriceDifference(String product, BigDecimal shipmentPrice, BigDecimal orderPrice,
+                                           String deliveryNumbers) {
+        private String localizedLine(String language) {
+            return NotificationText.lazy("return.priceDiff.line", product, shipmentPrice.toPlainString(),
+                    orderPrice.toPlainString(), deliveryNumbers != null ? deliveryNumbers : NotificationText.word("unknown"))
+                    .apply(language);
         }
     }
 

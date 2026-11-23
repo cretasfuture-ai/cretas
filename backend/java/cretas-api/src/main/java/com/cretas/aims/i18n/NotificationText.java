@@ -21,11 +21,11 @@ public record NotificationText(String key, Object... args) {
 
     /** 按渲染语言延迟取一个公用词（{@code word.<name>}），用作其它文案的参数。 */
     public static java.util.function.Function<String, String> word(String name) {
-        return lang -> OutputMessages.render(BUNDLE, lang, "word." + name);
+        return lazy("word." + name);
     }
 
     /** 按渲染语言延迟渲染一个片段键，用作其它文案的参数。 */
     public static java.util.function.Function<String, String> lazy(String key, Object... args) {
-        return lang -> OutputMessages.render(BUNDLE, lang, key, args);
+        return lang -> OutputMessages.renderInLanguage(BUNDLE, lang, key, args);
     }
 }

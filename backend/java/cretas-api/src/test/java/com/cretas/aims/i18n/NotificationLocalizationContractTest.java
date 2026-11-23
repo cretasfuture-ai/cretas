@@ -1,5 +1,9 @@
 package com.cretas.aims.i18n;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.cretas.aims.entity.FactorySettings;
 import com.cretas.aims.entity.Notification;
 import com.cretas.aims.entity.User;
@@ -19,8 +23,10 @@ import com.cretas.aims.service.notification.impl.DbNotificationServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -63,6 +69,7 @@ class NotificationLocalizationContractTest {
 
     private NotificationRepository notificationRepository;
     private UserRepository userRepository;
+    private FactorySettingsRepository settings;
     private RecipientLocale recipientLocale;
     private DbNotificationServiceImpl db;
 
@@ -74,7 +81,7 @@ class NotificationLocalizationContractTest {
         saved.clear();
         notificationRepository = mock(NotificationRepository.class);
         userRepository = mock(UserRepository.class);
-        FactorySettingsRepository settings = mock(FactorySettingsRepository.class);
+        settings = mock(FactorySettingsRepository.class);
         when(settings.findByFactoryId(anyString())).thenAnswer(inv -> {
             String lang = factoryLanguage.get((String) inv.getArgument(0));
             if (lang == null) return Optional.empty();
@@ -100,7 +107,7 @@ class NotificationLocalizationContractTest {
             it.forEach(saved::add);
             return inv.getArgument(0);
         });
-        recipientLocale = new RecipientLocale(userRepository, settings);
+        recipientLocale = new RecipientLocale(userRepository, settings, mock(PlatformTransactionManager.class));
         db = new DbNotificationServiceImpl(notificationRepository, userRepository, recipientLocale);
     }
 
@@ -360,6 +367,126 @@ class NotificationLocalizationContractTest {
         assertThat(byUser.get(32L).getTitle()).isEqualTo("[Critico] Calo della resa");
         assertThat(byUser.get(31L).getContent()).isEqualTo("Resa linea 2 sotto soglia");
         assertThat(byUser.get(32L).getContent()).isEqualTo("Resa linea 2 sotto soglia");
+    }
+
+    @Test
+    void missingCatalogFallsBackToChineseBeforeUsingIndependentBody() {
+        assertThat(OutputMessages.render("output_fallback_test", "en-US", "order.body", "SO-17"))
+                .isEqualTo("订单 SO-17 待处理");
+        assertThat(OutputMessages.render("output_fallback_test", "it-IT", "order.body", "SO-17"))
+                .isEqualTo("订单 SO-17 待处理");
+        Logger logger = (Logger) LoggerFactory.getLogger(OutputMessages.class);
+        ListAppender<ILoggingEvent> events = new ListAppender<>();
+        events.start();
+        logger.addAppender(events);
+        try {
+            assertThat(OutputMessages.render("output_fallback_test", "it-IT", "order.unknown", "SO-17"))
+                    .contains("order.unknown", "SO-17");
+            assertThat(events.list).anySatisfy(event -> {
+                assertThat(event.getLevel()).isEqualTo(Level.WARN);
+                assertThat(event.getFormattedMessage()).contains("output_fallback_test", "order.unknown", "zh-CN");
+            });
+        } finally {
+            logger.detachAppender(events);
+            events.stop();
+        }
+    }
+
+    @Test
+    void invalidInterpolationFallsBackFromTargetToChineseAndThenToBusinessDetails() {
+        java.util.function.Function<String, String> value = language -> {
+            if ("it-IT".equals(language)) throw new IllegalArgumentException("broken translation");
+            return "SO-17";
+        };
+        assertThat(OutputMessages.render("output_fallback_test", "it-IT", "order.value", value))
+                .isEqualTo("订单 SO-17 待处理");
+        assertThat(OutputMessages.render("output_fallback_test", "it-IT", "order.broken", "SO-17"))
+                .contains("order.broken", "SO-17");
+    }
+
+    @Test
+    void userFromAnotherFactoryCannotSupplyPersonalLanguage() {
+        factoryLanguage.put("F-A", "it-IT");
+        assertThat(recipientLocale.forUser("F-A", user(21L, "F-B", "en-US"))).isEqualTo("it-IT");
+        assertThat(recipientLocale.forUser("F-A", user(21L, "F-A", "en-US"))).isEqualTo("en-US");
+        assertThat(recipientLocale.forUser(null, user(21L, null, "en-US"))).isEqualTo("zh-CN");
+    }
+
+    @Test
+    void fmrSendsToFaultingAndHealthyFactories() {
+        when(settings.findByFactoryId("F-A")).thenThrow(new IllegalStateException("language lookup failed"));
+        factoryLanguage.put("F-B", "it-IT");
+        FactoryMaterialRequisitionRepository requisitions = mock(FactoryMaterialRequisitionRepository.class);
+        FactoryMaterialRequisition first = new FactoryMaterialRequisition();
+        first.setFactoryId("F-A");
+        FactoryMaterialRequisition second = new FactoryMaterialRequisition();
+        second.setFactoryId("F-B");
+        when(requisitions.findByStatusInAndCreatedAtBeforeAndDeletedAtIsNull(anyList(), any()))
+                .thenReturn(List.of(first, second));
+
+        new FmrExpiryScanner(requisitions, db).scanUnclosedRequisitions();
+
+        assertThat(saved).hasSize(2);
+        assertThat(saved).filteredOn(n -> n.getFactoryId().equals("F-A")).singleElement()
+                .satisfies(n -> assertThat(n.getContent()).isEqualTo(
+                        NotificationText.of("fmr.stuck", 1).body("zh-CN")
+                                + "\n(原定接收岗位 WORKSHOP_SUPERVISOR 没有人, 已转发给厂长)"));
+        assertThat(saved).filteredOn(n -> n.getFactoryId().equals("F-B")).singleElement()
+                .satisfies(n -> assertThat(n.getTitle()).isEqualTo(NotificationText.of("fmr.stuck", 1).title("it-IT")));
+    }
+
+    @Test
+    void fmrContinuesWhenOneFactoryCannotPersistANotification() {
+        FactoryMaterialRequisitionRepository requisitions = mock(FactoryMaterialRequisitionRepository.class);
+        FactoryMaterialRequisition first = new FactoryMaterialRequisition();
+        first.setFactoryId("F-A");
+        FactoryMaterialRequisition next = new FactoryMaterialRequisition();
+        next.setFactoryId("F-B");
+        when(requisitions.findByStatusInAndCreatedAtBeforeAndDeletedAtIsNull(anyList(), any()))
+                .thenReturn(List.of(first, next));
+        when(notificationRepository.save(any(Notification.class))).thenAnswer(call -> {
+            Notification row = call.getArgument(0);
+            if ("F-A".equals(row.getFactoryId())) throw new IllegalStateException("factory A insert failed");
+            saved.add(row);
+            return row;
+        });
+
+        new FmrExpiryScanner(requisitions, db).scanUnclosedRequisitions();
+
+        assertThat(saved).extracting(Notification::getFactoryId).containsExactly("F-B");
+    }
+
+    @Test
+    void schedulingKeepsBothRecipientsWhenFactoryLanguageLookupFails() {
+        when(settings.findByFactoryId("F-A")).thenThrow(new IllegalStateException("language lookup failed"));
+        hire("F-A", "dispatcher", 21L, null);
+        hire("F-A", "factory_super_admin", 22L, "en-US");
+        NotificationServiceImpl service = new NotificationServiceImpl(
+                notificationRepository, userRepository, mock(ThresholdResolverService.class), recipientLocale);
+
+        service.notifyScheduleDelayed("F-A", "S-17", "Linea 3 ferma", 0.5);
+
+        assertThat(saved).extracting(Notification::getTitle)
+                .containsExactly("调度计划延期预警", "Schedule plan delay warning");
+        assertThat(saved).allSatisfy(n -> assertThat(n.getContent()).contains("S-17", "Linea 3 ferma"));
+    }
+
+    @Test
+    void alertListenerSavesBothRecipientsWhenFactoryLanguageLookupFails() {
+        when(settings.findByFactoryId("F-A")).thenThrow(new IllegalStateException("language lookup failed"));
+        hire("F-A", "factory_super_admin", 31L, null);
+        hire("F-A", "workshop_supervisor", 32L, "it-IT");
+        AlertNotificationListener listener = new AlertNotificationListener();
+        ReflectionTestUtils.setField(listener, "recipientLocale", recipientLocale);
+        ReflectionTestUtils.setField(listener, "notificationRepository", notificationRepository);
+        ReflectionTestUtils.setField(listener, "userRepository", userRepository);
+
+        listener.handleAlertEvent(new ProductionAlertEvent(this, 5L, "F-A",
+                "YIELD_DROP", "CRITICAL", "Resa linea 2 sotto soglia"));
+
+        assertThat(saved).extracting(Notification::getTitle)
+                .containsExactlyInAnyOrder("[严重] 良率下降", "[Critico] Calo della resa");
+        assertThat(saved).allSatisfy(n -> assertThat(n.getContent()).isEqualTo("Resa linea 2 sotto soglia"));
     }
 
     private static Set<String> placeholders(String template) {

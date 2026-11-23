@@ -15,6 +15,7 @@ import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.service.NotificationService;
 import com.cretas.aims.service.canvas.ThresholdKeys;
 import com.cretas.aims.service.canvas.ThresholdResolverService;
+import com.cretas.aims.service.notification.NotificationTitles;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
@@ -189,7 +190,7 @@ public class NotificationServiceImpl implements NotificationService {
                         body = body + "\n" + OutputMessages.render(NotificationText.BUNDLE, lang,
                                 "common.roleFallback", roleNames);
                     }
-                    return Notification.builder()
+                    Notification notification = Notification.builder()
                             .factoryId(factoryId)
                             .userId(user.getId())
                             .title(text.title(lang))
@@ -199,6 +200,7 @@ public class NotificationServiceImpl implements NotificationService {
                             .sourceId(sourceId)
                             .isRead(false)
                             .build();
+                    return NotificationTitles.fitForInsert(notification);
                 })
                 .collect(Collectors.toList());
         return notificationRepository.saveAll(notifications);
@@ -279,7 +281,8 @@ public class NotificationServiceImpl implements NotificationService {
     @Transactional
     public void notifyScheduleCreated(String factoryId, String scheduleId, Map<String, Object> planDetails) {
         NotificationText text = NotificationText.of("schedule.created",
-                (java.util.function.Function<String, String>) lang -> buildScheduleCreatedContent(planDetails, lang));
+                (java.util.function.Function<String, String>) lang -> buildScheduleCreatedContent(planDetails, lang),
+                scheduleId);
 
         // 默认调度员 + 厂长, 工厂可配置
         sendByPolicy(factoryId, ThresholdKeys.PRODUCTION_NOTIFY_SCHEDULE_CREATED,
@@ -418,8 +421,7 @@ public class NotificationServiceImpl implements NotificationService {
         StringBuilder sb = new StringBuilder();
         for (String field : List.of("planName", "productName", "quantity", "deadline", "probability")) {
             if (planDetails.containsKey(field)) {
-                sb.append(OutputMessages.render(NotificationText.BUNDLE, lang,
-                        "schedule.created." + field, planDetails.get(field)));
+                sb.append(NotificationText.lazy("schedule.created." + field, planDetails.get(field)).apply(lang));
             }
         }
         return sb.toString();

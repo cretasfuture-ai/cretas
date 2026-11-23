@@ -1,6 +1,7 @@
 package com.cretas.aims.service.inventory;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.NotificationTexts;
 import com.cretas.aims.entity.FactorySettings;
 import com.cretas.aims.entity.enums.FactoryUserRole;
 import com.cretas.aims.entity.enums.PurchaseInvoiceChaseLevel;
@@ -145,7 +146,7 @@ class PurchaseInvoiceChaseServiceTest {
         int pushed = service.scanFactory(FACTORY_ID, TODAY);
 
         assertEquals(0, pushed);
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        NotificationTexts.verifyNoRoleNotification(notificationService);
         verify(chaseLogRepository, never()).save(any());
     }
 
@@ -161,7 +162,7 @@ class PurchaseInvoiceChaseServiceTest {
         int pushed = service.scanFactory(FACTORY_ID, TODAY);
 
         assertEquals(0, pushed);
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        NotificationTexts.verifyNoRoleNotification(notificationService);
         verify(chaseLogRepository, never()).save(any());
     }
 

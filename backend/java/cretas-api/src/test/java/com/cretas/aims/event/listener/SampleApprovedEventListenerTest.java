@@ -1,6 +1,7 @@
 package com.cretas.aims.event.listener;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.NotificationTexts;
 import com.cretas.aims.dto.bom.CreateBomRecipeRequest;
 import com.cretas.aims.entity.RawMaterialType;
 import com.cretas.aims.entity.bom.BomRecipe;
@@ -100,7 +101,7 @@ class SampleApprovedEventListenerTest {
 
         verify(quotationTaskRepository, never()).save(any());
         verify(bomRecipeService, never()).createRecipe(any(), any());
-        verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     // =========================================================================

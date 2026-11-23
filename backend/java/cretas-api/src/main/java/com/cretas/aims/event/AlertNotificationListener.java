@@ -2,6 +2,7 @@ package com.cretas.aims.event;
 
 import com.cretas.aims.i18n.NotificationText;
 import com.cretas.aims.entity.Notification;
+import com.cretas.aims.service.notification.NotificationTitles;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.NotificationType;
 import com.cretas.aims.repository.NotificationRepository;
@@ -101,7 +102,7 @@ public class AlertNotificationListener {
                     alertWord("level", event.getLevel(), "CRITICAL", "WARNING", "INFO"),
                     alertWord("atype", event.getAlertType(),
                             "YIELD_DROP", "COST_SPIKE", "OEE_LOW", "QUALITY_FAIL"),
-                    event.getDescription());
+                    event.getDescription(), event.getAlertId());
             NotificationType notificationType = isCritical ? NotificationType.ALERT : NotificationType.WARNING;
 
             // Create a notification for each target user
@@ -121,7 +122,7 @@ public class AlertNotificationListener {
                             .actionUrl("/production/alerts/" + event.getAlertId())
                             .build();
 
-                    notificationRepository.save(notification);
+                    notificationRepository.save(NotificationTitles.fitForInsert(notification));
                     createdCount++;
                 } catch (Exception e) {
                     log.warn("为用户 {} 创建通知失败: {}", user.getId(), e.getMessage());

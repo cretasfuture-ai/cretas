@@ -11,7 +11,7 @@ import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import java.time.LocalDateTime;
@@ -66,18 +66,19 @@ public class FmrExpiryScanner {
         log.warn("[P1-5 FMR expiry scan] 20:00 daily scan — 发现 {} 条跨天未关单物料需求单:", stuck.size());
 
         // P1-5: 按 factory 分组, 每个工厂单独发一条通知给车间主管
-        Map<String, Integer> byFactory = new HashMap<>();
+        Map<String, Integer> byFactory = new LinkedHashMap<>();
         for (FactoryMaterialRequisition mr : stuck) {
             log.warn("[P1-5 FMR expiry scan]   - factoryId={} no={} status={} createdAt={}",
                     mr.getFactoryId(), mr.getRequisitionNo(), mr.getStatus(), mr.getCreatedAt());
             byFactory.merge(mr.getFactoryId(), 1, Integer::sum);
         }
         for (Map.Entry<String, Integer> e : byFactory.entrySet()) {
-            notificationService.notifyRole(
-                    e.getKey(),
-                    "WORKSHOP_SUPERVISOR",
-                    NotificationText.of("fmr.stuck", e.getValue())
-            );
+            try {
+                notificationService.notifyRole(e.getKey(), "WORKSHOP_SUPERVISOR",
+                        NotificationText.of("fmr.stuck", e.getValue(), e.getKey()));
+            } catch (RuntimeException failure) {
+                log.error("[P1-5 FMR expiry scan] 通知发送失败: factoryId={}", e.getKey(), failure);
+            }
         }
     }
 }

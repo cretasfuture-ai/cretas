@@ -1,6 +1,11 @@
 package com.cretas.aims.i18n;
 
+import com.cretas.aims.service.notification.NotificationService;
+
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 /**
  * 测试里匹配「键 + 参数」形式的通知：按键匹配，或把它按 zh-CN 渲染后检查标题/正文
@@ -14,19 +19,26 @@ public final class NotificationTexts {
         return argThat(t -> t != null && key.equals(t.key()));
     }
 
-    /** zh-CN 渲染后的「标题\n正文」包含所有给定片段。 */
-    public static NotificationText zhHas(String... fragments) {
+    /** 分别检查 zh-CN 标题和正文。 */
+    public static NotificationText zhHas(String titleFragment, String... bodyFragments) {
         return argThat(t -> {
-            if (t == null) return false;
-            String all = zh(t);
-            for (String f : fragments) {
-                if (!all.contains(f)) return false;
+            if (t == null || !t.title("zh-CN").contains(titleFragment)) return false;
+            if (bodyFragments.length == 0) return true;
+            String body = t.body("zh-CN");
+            for (String fragment : bodyFragments) {
+                if (!body.contains(fragment)) return false;
             }
             return true;
         });
     }
 
-    public static String zh(NotificationText t) {
-        return t.title("zh-CN") + "\n" + t.body("zh-CN");
+    public static void verifyNoRoleNotification(NotificationService service) {
+        verify(service, never()).notifyRole(any(), any(), any());
+        verify(service, never()).notifyRole(any(), any(), any(), any());
+    }
+
+    public static void verifyNoUserNotification(NotificationService service) {
+        verify(service, never()).notifyUser(any(), any(), any());
+        verify(service, never()).notifyUser(any(), any(), any(), any());
     }
 }

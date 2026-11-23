@@ -1,6 +1,7 @@
 package com.cretas.aims.service.shortage;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.NotificationTexts;
 import com.cretas.aims.dto.report.PlanCostVarianceDTO;
 import com.cretas.aims.dto.yield.MaterialBalanceTableDTO;
 import com.cretas.aims.entity.ProductionBatch;
@@ -146,7 +147,7 @@ class DailyReconcileEndToEndContractTest {
         assertThat(savedCases.get(0).getOwnerUserId()).isNull();
         assertThat(savedCases.get(0).getOwnerRole()).isEqualTo("finance_manager");
         verify(notifications).notifyRole(eq1("F1"), eq1("finance_manager"), any(NotificationText.class));
-        verify(notifications, never()).notifyUser(any(), any(), any(NotificationText.class));
+        NotificationTexts.verifyNoUserNotification(notifications);
         assertThat(new CostDeviationOwnerResolver(settings, users).resolve("F1", ShortageCase.SourceType.COST_VARIANCE).source())
                 .isEqualTo("DEFAULT_USER_GONE");
     }

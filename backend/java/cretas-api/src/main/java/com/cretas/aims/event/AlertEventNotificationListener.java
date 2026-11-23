@@ -119,7 +119,7 @@ public class AlertEventNotificationListener {
                 NotificationText.word(severityWord(event.getSeverity())),
                 Optional.ofNullable(rule.getRuleName()).filter(s -> !s.isBlank())
                         .<Object>map(s -> s).orElse(NotificationText.word("alertNone")),
-                event.getMessage());
+                event.getMessage(), event.getId());
 
         int recipientRoleCount = 0;
         for (String roleCode : notifyRoles) {

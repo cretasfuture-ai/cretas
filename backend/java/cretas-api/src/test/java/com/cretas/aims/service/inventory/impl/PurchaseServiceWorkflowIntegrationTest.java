@@ -1,6 +1,7 @@
 package com.cretas.aims.service.inventory.impl;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.NotificationTexts;
 import com.cretas.aims.entity.config.ApprovalWorkflow;
 import com.cretas.aims.entity.enums.PurchaseOrderStatus;
 import com.cretas.aims.entity.inventory.PurchaseOrder;
@@ -167,7 +168,7 @@ class PurchaseServiceWorkflowIntegrationTest {
         assertNotNull(result.getApprovedAt());
 
         // Notification should NOT be triggered (no PENDING_FINANCE_REVIEW transition).
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     @Test

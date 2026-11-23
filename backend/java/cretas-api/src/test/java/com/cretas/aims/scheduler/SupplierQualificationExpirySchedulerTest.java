@@ -1,6 +1,7 @@
 package com.cretas.aims.scheduler;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.NotificationTexts;
 import com.cretas.aims.entity.foodsafety.SupplierQualification;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.foodsafety.SupplierQualificationRepository;
@@ -60,7 +61,7 @@ class SupplierQualificationExpirySchedulerTest {
         ReflectionTestUtils.setField(scheduler, "enabled", false);
         scheduler.dailyExpiryCheck();
         verify(qualificationRepository, never()).findAllExpiredByStatusIn(anyList(), any());
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     @Test

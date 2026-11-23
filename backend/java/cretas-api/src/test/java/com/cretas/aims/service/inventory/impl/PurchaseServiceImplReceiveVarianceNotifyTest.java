@@ -1,6 +1,7 @@
 package com.cretas.aims.service.inventory.impl;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.NotificationTexts;
 import com.cretas.aims.entity.MaterialBatch;
 import com.cretas.aims.entity.RawMaterialType;
 import com.cretas.aims.entity.enums.PurchaseReceiveStatus;
@@ -216,7 +217,7 @@ class PurchaseServiceImplReceiveVarianceNotifyTest {
 
         service.confirmReceive(FACTORY, RECEIVE_ID, PURCHASER_ID);
 
-        verify(notificationService, never()).notifyUser(anyString(), any(), any(NotificationText.class));
+        NotificationTexts.verifyNoUserNotification(notificationService);
     }
 
     // ==================== 工具方法 ====================

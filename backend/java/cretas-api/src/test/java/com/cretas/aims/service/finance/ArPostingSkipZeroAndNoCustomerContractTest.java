@@ -1,6 +1,7 @@
 package com.cretas.aims.service.finance;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.NotificationTexts;
 import static com.cretas.aims.i18n.NotificationTexts.zhHas;
 import com.cretas.aims.entity.enums.SalesDeliveryStatus;
 import com.cretas.aims.entity.enums.SalesOrderStatus;
@@ -122,7 +123,7 @@ class ArPostingSkipZeroAndNoCustomerContractTest {
             assertThat(trace.get(0).getDeliveryId()).isEqualTo(DELIVERY_ID);
             assertThat(trace.get(0).getResolvedAt()).isNotNull();
             assertThat(trace.get(0).getAmount()).isEqualByComparingTo("0");
-            verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+            NotificationTexts.verifyNoRoleNotification(notificationService);
             verify(arApService, never()).recordReceivableIfAbsent(any(), any(), any(), any(), any(), any(), any(), any(), any());
         }
     }
@@ -188,7 +189,7 @@ class ArPostingSkipZeroAndNoCustomerContractTest {
         List<ArPostingPending> all = pendingRepo.findAll();
         assertThat(all).hasSize(1);
         assertThat(all.get(0).getStatus()).isEqualTo(ArPostingPendingStatus.RESOLVED);
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     @Test
@@ -233,7 +234,7 @@ class ArPostingSkipZeroAndNoCustomerContractTest {
         assertThat(pendingRepo.findAll()).hasSize(1);
         assertThat(service.list(F, ArPostingPendingStatus.PENDING, 1, 20).getTotalElements()).isZero();
         assertThat(service.list(F, ArPostingPendingStatus.RESOLVED, 1, 20).getTotalElements()).isEqualTo(1);
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     @Test
@@ -289,7 +290,7 @@ class ArPostingSkipZeroAndNoCustomerContractTest {
         verify(failing).recordNoPostingNeeded(eq(F), eq(DELIVERY_ID), any(), any(), any(), any(), any(), any(),
                 eq("ZERO_AMOUNT"), any());
         assertThat(pendingRepo.findAll()).as("发货事务回滚: 标记行与待补账都没有").isEmpty();
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
         verify(arApService, never()).recordReceivableIfAbsent(any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
 
@@ -333,7 +334,7 @@ class ArPostingSkipZeroAndNoCustomerContractTest {
         assertThat(shipped.getItems().get(1).getUnitPrice()).as("缺价行已回填").isEqualByComparingTo("100");
         assertThat(shipped.getTotalAmount()).as("头额按回填后重算").isEqualByComparingTo("600");
         assertThat(openPending()).isEmpty();
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     @Test

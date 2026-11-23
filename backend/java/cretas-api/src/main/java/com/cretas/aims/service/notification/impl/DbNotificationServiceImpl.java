@@ -7,6 +7,7 @@ import com.cretas.aims.i18n.OutputMessages;
 import com.cretas.aims.i18n.RecipientLocale;
 import com.cretas.aims.repository.NotificationRepository;
 import com.cretas.aims.service.notification.NotificationService;
+import com.cretas.aims.service.notification.NotificationTitles;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -106,7 +107,7 @@ public class DbNotificationServiceImpl implements NotificationService {
                 .isRead(false)
                 .build();
 
-        notificationRepository.save(notification);
+        notificationRepository.save(NotificationTitles.fitForInsert(notification));
     }
 
     @Override
@@ -125,7 +126,7 @@ public class DbNotificationServiceImpl implements NotificationService {
                 .isRead(false)
                 .build();
 
-        notificationRepository.save(notification);
+        notificationRepository.save(NotificationTitles.fitForInsert(notification));
     }
 
     @Override
@@ -144,6 +145,6 @@ public class DbNotificationServiceImpl implements NotificationService {
                 .isRead(false)
                 .build();
 
-        notificationRepository.save(notification);
+        notificationRepository.save(NotificationTitles.fitForInsert(notification));
     }
 }

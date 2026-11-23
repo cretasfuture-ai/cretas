@@ -1,6 +1,7 @@
 package com.cretas.aims.service.finance;
 
 import com.cretas.aims.i18n.NotificationText;
+import com.cretas.aims.i18n.NotificationTexts;
 import static com.cretas.aims.i18n.NotificationTexts.zhHas;
 import com.cretas.aims.entity.enums.ArApTransactionType;
 import com.cretas.aims.entity.enums.CounterpartyType;
@@ -59,7 +60,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -213,7 +213,7 @@ class ArPostingPendingContractTest {
         assertThat(open.get(0).getDeliveryId()).isEqualTo(DELIVERY_ID);
         assertThat(open.get(0).getFailureReason()).contains("挂账进行中");
         assertThat(open.get(0).getOwnerId()).isEqualTo(5L);
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     @Test
@@ -330,7 +330,7 @@ class ArPostingPendingContractTest {
         assertThat(openPending()).isEmpty();
         assertThat(pendingRepo.findAll()).hasSize(1);
         assertThat(pendingRepo.findAll().get(0).getStatus()).isEqualTo(ArPostingPendingStatus.RESOLVED);
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     @Test
@@ -361,7 +361,7 @@ class ArPostingPendingContractTest {
         assertThat(pendingRepo.findAll()).hasSize(1);
         assertThat(pendingRepo.findAll().get(0).getStatus()).isEqualTo(ArPostingPendingStatus.RESOLVED);
         assertThat(pendingRepo.findAll().get(0).getFailureReason()).contains("幂等命中");
-        verify(notificationService, never()).notifyRole(anyString(), anyString(), any(NotificationText.class));
+        NotificationTexts.verifyNoRoleNotification(notificationService);
     }
 
     @Test
