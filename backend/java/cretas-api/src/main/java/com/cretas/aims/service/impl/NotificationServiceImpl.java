@@ -30,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.StringJoiner;
 import java.util.stream.Collectors;
 
 /**
@@ -49,6 +50,7 @@ public class NotificationServiceImpl implements NotificationService {
     private final UserRepository userRepository;
     private final ThresholdResolverService thresholdResolverService;
     private final RecipientLocale recipientLocale;
+    private final NotificationTitles notificationTitles;
 
     // ==================== 发送通知 ====================
 
@@ -182,9 +184,10 @@ public class NotificationServiceImpl implements NotificationService {
         }
         String roleNames = roles.stream().map(Enum::name).collect(Collectors.joining("/"));
         final boolean addForwardNote = forwarded;
+        Map<Long, String> languages = recipientLocale.forRecipients(factoryId, recipients.values());
         List<Notification> notifications = recipients.values().stream()
                 .map(user -> {
-                    String lang = recipientLocale.forUser(factoryId, user);
+                    String lang = languages.get(user.getId());
                     String body = text.body(lang);
                     if (addForwardNote) {
                         body = body + "\n" + OutputMessages.render(NotificationText.BUNDLE, lang,
@@ -200,7 +203,7 @@ public class NotificationServiceImpl implements NotificationService {
                             .sourceId(sourceId)
                             .isRead(false)
                             .build();
-                    return NotificationTitles.fitForInsert(notification);
+                    return notificationTitles.fitForInsert(notification);
                 })
                 .collect(Collectors.toList());
         return notificationRepository.saveAll(notifications);
@@ -281,8 +284,7 @@ public class NotificationServiceImpl implements NotificationService {
     @Transactional
     public void notifyScheduleCreated(String factoryId, String scheduleId, Map<String, Object> planDetails) {
         NotificationText text = NotificationText.of("schedule.created",
-                (java.util.function.Function<String, String>) lang -> buildScheduleCreatedContent(planDetails, lang),
-                scheduleId);
+                ScheduleCreatedDetails.from(planDetails), scheduleId);
 
         // 默认调度员 + 厂长, 工厂可配置
         sendByPolicy(factoryId, ThresholdKeys.PRODUCTION_NOTIFY_SCHEDULE_CREATED,
@@ -416,14 +418,43 @@ public class NotificationServiceImpl implements NotificationService {
 
     // ==================== 辅助方法 ====================
 
-    /** 只返回字段行（正文头部由 schedule.created.body 提供）；字段值是计划明细，原样插入。 */
-    private String buildScheduleCreatedContent(Map<String, Object> planDetails, String lang) {
-        StringBuilder sb = new StringBuilder();
-        for (String field : List.of("planName", "productName", "quantity", "deadline", "probability")) {
-            if (planDetails.containsKey(field)) {
-                sb.append(NotificationText.lazy("schedule.created." + field, planDetails.get(field)).apply(lang));
+    private record ScheduleCreatedDetails(List<ScheduleField> fields) implements OutputMessages.StructuredArgument {
+        private static ScheduleCreatedDetails from(Map<String, Object> details) {
+            List<ScheduleField> fields = new ArrayList<>();
+            add(fields, details, "planName", "计划名称", "");
+            add(fields, details, "productName", "产品", "");
+            add(fields, details, "quantity", "计划产量", "");
+            add(fields, details, "deadline", "截止时间", "");
+            add(fields, details, "probability", "预计完成概率", "%");
+            return new ScheduleCreatedDetails(fields);
+        }
+
+        private static void add(List<ScheduleField> fields, Map<String, Object> details,
+                                String key, String label, String suffix) {
+            if (details.containsKey(key)) {
+                fields.add(new ScheduleField("schedule.created." + key, label, suffix, details.get(key)));
             }
         }
-        return sb.toString();
+
+        @Override
+        public String apply(String language) {
+            return fields.stream().map(field -> NotificationText.lazy(field.key(), field.value()).apply(language))
+                    .collect(Collectors.joining());
+        }
+
+        @Override
+        public String fallback() {
+            StringJoiner details = new StringJoiner("\n");
+            for (ScheduleField field : fields) {
+                try {
+                    details.add(field.label() + ": " + field.value() + field.suffix());
+                } catch (RuntimeException e) {
+                    log.warn("调度通知兜底字段不可读: key={}", field.key(), e);
+                }
+            }
+            return details.toString();
+        }
     }
+
+    private record ScheduleField(String key, String label, String suffix, Object value) {}
 }

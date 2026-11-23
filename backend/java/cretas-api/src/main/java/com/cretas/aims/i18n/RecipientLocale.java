@@ -1,70 +1,91 @@
 package com.cretas.aims.i18n;
 
-import com.cretas.aims.entity.FactorySettings;
 import com.cretas.aims.entity.User;
-import com.cretas.aims.repository.FactorySettingsRepository;
-import com.cretas.aims.repository.UserRepository;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.support.TransactionTemplate;
 
-import java.util.function.Supplier;
+import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
+import java.sql.SQLTransientConnectionException;
+import java.time.Duration;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.Map;
 
-/**
- * 通知收件语言。定时任务、异步线程没有请求上下文，所以这里<b>从不读</b> {@link RequestLocaleContext}
- * 或 JVM locale：有具体收件人 → 用户个人语言 → 工厂默认 → zh-CN；工厂/角色广播（一条记录只能一种语言）→ 工厂默认。
- * 每次按收件工厂现查，同一线程连续给两个工厂发不会串语言。
- */
+/** 通知只用收件人的个人语言、收件工厂默认语言或 zh-CN。 */
 @Component
+@RequiredArgsConstructor
 @Slf4j
 public class RecipientLocale {
-    private final UserRepository users;
-    private final FactorySettingsRepository settings;
-    private final TransactionTemplate languageRead;
+    private static final Duration REUSE_WINDOW = Duration.ofSeconds(5);
 
-    public RecipientLocale(UserRepository users, FactorySettingsRepository settings,
-                           PlatformTransactionManager transactionManager) {
-        this.users = users;
-        this.settings = settings;
-        this.languageRead = new TransactionTemplate(transactionManager);
-        this.languageRead.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-        this.languageRead.setReadOnly(true);
-    }
+    private final NotificationLanguageReader reader;
+    private final Cache<String, String> factoryLanguages = Caffeine.newBuilder()
+            .expireAfterWrite(REUSE_WINDOW).maximumSize(1_024).build();
+    private final Cache<Recipient, String> userLanguages = Caffeine.newBuilder()
+            .expireAfterWrite(REUSE_WINDOW).maximumSize(8_192).build();
 
     public String forFactory(String factoryId) {
         if (factoryId == null) return SupportedLocale.DEFAULT;
-        String language = readLanguage(factoryId, null, () -> settings.findByFactoryId(factoryId)
-                .map(FactorySettings::getLanguage).orElse(null));
-        return SupportedLocale.factoryDefault(language);
+        String cached = factoryLanguages.getIfPresent(factoryId);
+        if (cached != null) return cached;
+        try {
+            String language = SupportedLocale.factoryDefault(reader.read(factoryId, null).factory());
+            factoryLanguages.put(factoryId, language);
+            return language;
+        } catch (SQLException e) {
+            log.warn("通知工厂语言读取失败: factoryId={}", factoryId, e);
+            return SupportedLocale.DEFAULT;
+        }
     }
 
     public String forUser(String factoryId, Long userId) {
-        if (userId != null && factoryId != null) {
-            String personal = SupportedLocale.canonical(readLanguage(factoryId, userId,
-                    () -> users.findByIdAndFactoryId(userId, factoryId)
-                            .map(User::getPreferredLanguage).orElse(null)));
-            if (personal != null) return personal;
-        }
-        return forFactory(factoryId);
-    }
-
-    public String forUser(String factoryId, User user) {
-        if (factoryId != null && user != null && factoryId.equals(user.getFactoryId())) {
-            String personal = SupportedLocale.canonical(user.getPreferredLanguage());
-            if (personal != null) return personal;
-        }
-        return forFactory(factoryId);
-    }
-
-    private String readLanguage(String factoryId, Long userId, Supplier<String> query) {
+        if (userId == null || factoryId == null) return forFactory(factoryId);
+        var recipient = new Recipient(factoryId, userId);
+        String cached = userLanguages.getIfPresent(recipient);
+        if (cached != null) return cached;
         try {
-            return languageRead.execute(status -> query.get());
-        } catch (RuntimeException e) {
-            // Catch after the isolated transaction has rolled back and the caller's transaction has resumed.
-            log.warn("通知语言读取失败: factoryId={}, userId={}", factoryId, userId, e);
-            return null;
+            var languages = reader.read(factoryId, userId);
+            String personal = SupportedLocale.canonical(languages.personal());
+            String factory = SupportedLocale.factoryDefault(languages.factory());
+            factoryLanguages.put(factoryId, factory);
+            String language = personal == null ? factory : personal;
+            userLanguages.put(recipient, language);
+            return language;
+        } catch (SQLException e) {
+            log.warn("通知收件人语言读取失败: factoryId={}, userId={}", factoryId, userId, e);
+            return readTimedOut(e) ? SupportedLocale.DEFAULT : forFactory(factoryId);
         }
     }
+
+    /** The role lookup already loaded personal preferences. Fetch the shared default at most once. */
+    public Map<Long, String> forRecipients(String factoryId, Collection<User> users) {
+        Map<Long, String> languages = new HashMap<>();
+        String factoryLanguage = null;
+        for (User user : users) {
+            String language = personalLanguage(factoryId, user);
+            if (language == null) {
+                if (factoryLanguage == null) factoryLanguage = forFactory(factoryId);
+                language = factoryLanguage;
+            }
+            languages.put(user.getId(), language);
+        }
+        return languages;
+    }
+
+    private static String personalLanguage(String factoryId, User user) {
+        if (factoryId == null || !factoryId.equals(user.getFactoryId())) return null;
+        return SupportedLocale.canonical(user.getPreferredLanguage());
+    }
+
+    private static boolean readTimedOut(SQLException error) {
+        String state = error.getSQLState();
+        return error instanceof SQLTimeoutException || error instanceof SQLTransientConnectionException
+                || "57014".equals(state) || (state != null && state.startsWith("08"));
+    }
+
+    private record Recipient(String factoryId, Long userId) {}
 }

@@ -54,6 +54,9 @@ public class AlertNotificationListener {
     private com.cretas.aims.i18n.RecipientLocale recipientLocale;
 
     @Autowired
+    private NotificationTitles notificationTitles;
+
+    @Autowired
     private NotificationRepository notificationRepository;
 
     @Autowired
@@ -104,12 +107,13 @@ public class AlertNotificationListener {
                             "YIELD_DROP", "COST_SPIKE", "OEE_LOW", "QUALITY_FAIL"),
                     event.getDescription(), event.getAlertId());
             NotificationType notificationType = isCritical ? NotificationType.ALERT : NotificationType.WARNING;
+            var languages = recipientLocale.forRecipients(factoryId, targetUsers);
 
             // Create a notification for each target user
             int createdCount = 0;
             for (User user : targetUsers) {
                 try {
-                    String lang = recipientLocale.forUser(factoryId, user);
+                    String lang = languages.get(user.getId());
                     Notification notification = Notification.builder()
                             .factoryId(factoryId)
                             .userId(user.getId())
@@ -122,7 +126,7 @@ public class AlertNotificationListener {
                             .actionUrl("/production/alerts/" + event.getAlertId())
                             .build();
 
-                    notificationRepository.save(NotificationTitles.fitForInsert(notification));
+                    notificationRepository.save(notificationTitles.fitForInsert(notification));
                     createdCount++;
                 } catch (Exception e) {
                     log.warn("为用户 {} 创建通知失败: {}", user.getId(), e.getMessage());

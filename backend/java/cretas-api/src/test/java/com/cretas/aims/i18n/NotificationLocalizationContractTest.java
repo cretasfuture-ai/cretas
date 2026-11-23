@@ -4,7 +4,6 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.cretas.aims.entity.FactorySettings;
 import com.cretas.aims.entity.Notification;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.FactoryUserRole;
@@ -12,12 +11,12 @@ import com.cretas.aims.entity.factory.FactoryMaterialRequisition;
 import com.cretas.aims.event.AlertNotificationListener;
 import com.cretas.aims.event.ProductionAlertEvent;
 import com.cretas.aims.repository.factory.FactoryMaterialRequisitionRepository;
-import com.cretas.aims.repository.FactorySettingsRepository;
 import com.cretas.aims.repository.NotificationRepository;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.scheduler.FmrExpiryScanner;
 import com.cretas.aims.service.canvas.ThresholdResolverService;
 import com.cretas.aims.service.impl.NotificationServiceImpl;
+import com.cretas.aims.service.notification.NotificationTitles;
 import com.cretas.aims.service.notification.impl.AliyunSmsNotificationServiceImpl;
 import com.cretas.aims.service.notification.impl.DbNotificationServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,16 +25,17 @@ import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.transaction.PlatformTransactionManager;
+import javax.sql.DataSource;
 
 import java.io.IOException;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -44,9 +44,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyIterable;
 import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -69,30 +71,24 @@ class NotificationLocalizationContractTest {
 
     private NotificationRepository notificationRepository;
     private UserRepository userRepository;
-    private FactorySettingsRepository settings;
+    private NotificationLanguageReader languageReader;
+    private final NotificationTitles notificationTitles = new NotificationTitles(mock(DataSource.class));
     private RecipientLocale recipientLocale;
     private DbNotificationServiceImpl db;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws SQLException {
         factoryLanguage.clear();
         userLanguage.clear();
         roleDirectory.clear();
         saved.clear();
         notificationRepository = mock(NotificationRepository.class);
         userRepository = mock(UserRepository.class);
-        settings = mock(FactorySettingsRepository.class);
-        when(settings.findByFactoryId(anyString())).thenAnswer(inv -> {
-            String lang = factoryLanguage.get((String) inv.getArgument(0));
-            if (lang == null) return Optional.empty();
-            FactorySettings fs = new FactorySettings();
-            fs.setLanguage(lang);
-            return Optional.of(fs);
-        });
-        when(userRepository.findByIdAndFactoryId(anyLong(), anyString())).thenAnswer(inv -> {
-            Long id = inv.getArgument(0);
-            if (!userLanguage.containsKey(id)) return Optional.empty();
-            return Optional.of(user(id, inv.getArgument(1), userLanguage.get(id)));
+        languageReader = mock(NotificationLanguageReader.class);
+        when(languageReader.read(anyString(), nullable(Long.class))).thenAnswer(inv -> {
+            String factoryId = inv.getArgument(0);
+            Long userId = inv.getArgument(1);
+            return new NotificationLanguageReader.Languages(userLanguage.get(userId), factoryLanguage.get(factoryId));
         });
         when(userRepository.findByFactoryIdAndRoleCode(anyString(), anyString())).thenAnswer(inv ->
                 new ArrayList<>(roleDirectory.getOrDefault(inv.getArgument(0) + "/" + inv.getArgument(1), List.of())));
@@ -107,8 +103,8 @@ class NotificationLocalizationContractTest {
             it.forEach(saved::add);
             return inv.getArgument(0);
         });
-        recipientLocale = new RecipientLocale(userRepository, settings, mock(PlatformTransactionManager.class));
-        db = new DbNotificationServiceImpl(notificationRepository, userRepository, recipientLocale);
+        recipientLocale = new RecipientLocale(languageReader);
+        db = new DbNotificationServiceImpl(notificationRepository, userRepository, recipientLocale, notificationTitles);
     }
 
     private static User user(long id, String factoryId, String preferredLanguage) {
@@ -330,7 +326,7 @@ class NotificationLocalizationContractTest {
         ThresholdResolverService thresholds = mock(ThresholdResolverService.class);
         when(thresholds.getString(anyString(), anyString(), any())).thenReturn(null);
         NotificationServiceImpl service = new NotificationServiceImpl(
-                notificationRepository, userRepository, thresholds, recipientLocale);
+                notificationRepository, userRepository, thresholds, recipientLocale, notificationTitles);
 
         service.notifyScheduleDelayed("FOOD_0000_001", "SCH-9", "Linea 3 ferma", 0.5);
 
@@ -355,6 +351,7 @@ class NotificationLocalizationContractTest {
         hire("FOOD_0000_001", "workshop_supervisor", 32L, null);
         AlertNotificationListener listener = new AlertNotificationListener();
         ReflectionTestUtils.setField(listener, "recipientLocale", recipientLocale);
+        ReflectionTestUtils.setField(listener, "notificationTitles", notificationTitles);
         ReflectionTestUtils.setField(listener, "notificationRepository", notificationRepository);
         ReflectionTestUtils.setField(listener, "userRepository", userRepository);
 
@@ -407,14 +404,17 @@ class NotificationLocalizationContractTest {
     @Test
     void userFromAnotherFactoryCannotSupplyPersonalLanguage() {
         factoryLanguage.put("F-A", "it-IT");
-        assertThat(recipientLocale.forUser("F-A", user(21L, "F-B", "en-US"))).isEqualTo("it-IT");
-        assertThat(recipientLocale.forUser("F-A", user(21L, "F-A", "en-US"))).isEqualTo("en-US");
-        assertThat(recipientLocale.forUser(null, user(21L, null, "en-US"))).isEqualTo("zh-CN");
+        assertThat(recipientLocale.forRecipients("F-A", List.of(user(21L, "F-B", "en-US"))))
+                .containsEntry(21L, "it-IT");
+        assertThat(recipientLocale.forRecipients("F-A", List.of(user(21L, "F-A", "en-US"))))
+                .containsEntry(21L, "en-US");
+        assertThat(recipientLocale.forRecipients(null, List.of(user(21L, null, "en-US"))))
+                .containsEntry(21L, "zh-CN");
     }
 
     @Test
-    void fmrSendsToFaultingAndHealthyFactories() {
-        when(settings.findByFactoryId("F-A")).thenThrow(new IllegalStateException("language lookup failed"));
+    void fmrSendsToFaultingAndHealthyFactories() throws SQLException {
+        when(languageReader.read("F-A", null)).thenThrow(new SQLException("language lookup failed"));
         factoryLanguage.put("F-B", "it-IT");
         FactoryMaterialRequisitionRepository requisitions = mock(FactoryMaterialRequisitionRepository.class);
         FactoryMaterialRequisition first = new FactoryMaterialRequisition();
@@ -457,12 +457,11 @@ class NotificationLocalizationContractTest {
     }
 
     @Test
-    void schedulingKeepsBothRecipientsWhenFactoryLanguageLookupFails() {
-        when(settings.findByFactoryId("F-A")).thenThrow(new IllegalStateException("language lookup failed"));
+    void schedulingKeepsBothRecipientsWhenFactoryLanguageLookupFails() throws SQLException {
+        when(languageReader.read("F-A", null)).thenThrow(new SQLException("language lookup failed"));
         hire("F-A", "dispatcher", 21L, null);
         hire("F-A", "factory_super_admin", 22L, "en-US");
-        NotificationServiceImpl service = new NotificationServiceImpl(
-                notificationRepository, userRepository, mock(ThresholdResolverService.class), recipientLocale);
+        NotificationServiceImpl service = scheduleService();
 
         service.notifyScheduleDelayed("F-A", "S-17", "Linea 3 ferma", 0.5);
 
@@ -472,12 +471,103 @@ class NotificationLocalizationContractTest {
     }
 
     @Test
-    void alertListenerSavesBothRecipientsWhenFactoryLanguageLookupFails() {
-        when(settings.findByFactoryId("F-A")).thenThrow(new IllegalStateException("language lookup failed"));
+    void schedulingPrefetchesFactoryLanguageOnceForSeventeenRoleHits() throws SQLException {
+        factoryLanguage.put("F-BATCH", "it-IT");
+        for (long id = 1; id <= 16; id++) {
+            hire("F-BATCH", "dispatcher", id, id == 2 ? "en-US" : null);
+        }
+        hire("F-BATCH", "factory_super_admin", 1L, null);
+
+        scheduleService().notifyScheduleDelayed("F-BATCH", "S-17", "Linea 3 ferma", 0.5);
+
+        assertThat(saved).hasSize(16).extracting(Notification::getUserId).doesNotHaveDuplicates();
+        assertThat(saved).filteredOn(n -> n.getUserId() == 2L).singleElement()
+                .satisfies(n -> assertThat(n.getTitle()).isEqualTo("Schedule plan delay warning"));
+        assertThat(saved).filteredOn(n -> n.getUserId() != 2L).hasSize(15).allSatisfy(n ->
+                assertThat(n.getTitle()).isEqualTo("Avviso di ritardo del piano di pianificazione"));
+        saved.clear();
+        scheduleService().notifyScheduleDelayed("F-BATCH", "S-18", "Linea 4 ferma", 0.5);
+        assertThat(saved).hasSize(16);
+        verify(languageReader, times(1)).read("F-BATCH", null);
+    }
+
+    @Test
+    void blankScheduleCopyFallsBackToChineseAndIndependentBusinessDetails() {
+        hire("F-A", "dispatcher", 21L, "it-IT");
+        hire("F-A", "factory_super_admin", 22L, "en-US");
+        String title = "schedule.delayed.title";
+        String body = "schedule.delayed.body";
+        Properties italian = catalog("it-IT");
+        Properties chinese = catalog("zh-CN");
+        String originalItalianTitle = (String) italian.setProperty(title, "");
+        String originalItalianBody = (String) italian.setProperty(body, " \t\n");
+        String originalChineseBody = chinese.getProperty(body);
+        try {
+            var service = scheduleService();
+            service.notifyScheduleDelayed("F-A", "S-BLANK", "Linea 3 ferma", 0.455);
+            assertThat(saved).hasSize(2);
+            assertThat(saved.get(0).getTitle()).isEqualTo("调度计划延期预警");
+            assertThat(saved.get(0).getContent()).contains("调度计划 S-BLANK", "Linea 3 ferma", "45.5%");
+            assertThat(saved.get(1).getTitle()).isEqualTo("Schedule plan delay warning");
+
+            chinese.setProperty(body, " \t");
+            saved.clear();
+            service.notifyScheduleDelayed("F-A", "S-DOUBLE", "Linea 4 ferma", 0.455);
+            assertThat(saved).hasSize(2);
+            assertThat(saved.get(0).getContent()).contains("S-DOUBLE", "Linea 4 ferma", "45.5");
+            assertThat(saved.get(1).getContent()).contains("S-DOUBLE", "Linea 4 ferma", "45.5%");
+        } finally {
+            italian.setProperty(title, originalItalianTitle);
+            italian.setProperty(body, originalItalianBody);
+            chinese.setProperty(body, originalChineseBody);
+        }
+    }
+
+    @Test
+    void scheduleCreationKeepsEachBusinessFieldWhenBothProductFragmentsFail() {
+        hire("F-A", "dispatcher", 21L, "it-IT");
+        hire("F-A", "factory_super_admin", 22L, "en-US");
+        String key = "schedule.created.productName";
+        Properties italian = catalog("it-IT");
+        Properties chinese = catalog("zh-CN");
+        String originalItalian = (String) italian.setProperty(key, "Prodotto: {19}");
+        String originalChinese = (String) chinese.remove(key);
+        try {
+            scheduleService().notifyScheduleCreated("F-A", "S-CREATE-17",
+                    Map.of("productName", "PRODUCT-17", "quantity", 321, "deadline", "2026-12-01T19:45"));
+
+            assertThat(saved).hasSize(2);
+            assertThat(saved.get(0).getContent()).contains("S-CREATE-17", "产品: PRODUCT-17", "计划产量: 321",
+                    "截止时间: 2026-12-01T19:45");
+            assertThat(saved.get(1).getContent()).contains("Product: PRODUCT-17", "Planned quantity: 321",
+                    "Deadline: 2026-12-01T19:45");
+        } finally {
+            italian.setProperty(key, originalItalian);
+            chinese.setProperty(key, originalChinese);
+        }
+    }
+
+    private NotificationServiceImpl scheduleService() {
+        return new NotificationServiceImpl(
+                notificationRepository, userRepository, mock(ThresholdResolverService.class), recipientLocale,
+                notificationTitles);
+    }
+
+    private static Properties catalog(String language) {
+        OutputMessages.keys(NotificationText.BUNDLE, language);
+        Map<?, ?> cache = (Map<?, ?>) ReflectionTestUtils.getField(OutputMessages.class, "CACHE");
+        return (Properties) cache.get(NotificationText.BUNDLE + "_" + language);
+    }
+
+    @Test
+    void alertListenerSavesBothRecipientsWhenFactoryLanguageLookupFails() throws SQLException {
+        when(languageReader.read("F-A", null)).thenThrow(new SQLException("language lookup failed"));
         hire("F-A", "factory_super_admin", 31L, null);
         hire("F-A", "workshop_supervisor", 32L, "it-IT");
+        hire("F-A", "dispatcher", 33L, null);
         AlertNotificationListener listener = new AlertNotificationListener();
         ReflectionTestUtils.setField(listener, "recipientLocale", recipientLocale);
+        ReflectionTestUtils.setField(listener, "notificationTitles", notificationTitles);
         ReflectionTestUtils.setField(listener, "notificationRepository", notificationRepository);
         ReflectionTestUtils.setField(listener, "userRepository", userRepository);
 
@@ -485,8 +575,9 @@ class NotificationLocalizationContractTest {
                 "YIELD_DROP", "CRITICAL", "Resa linea 2 sotto soglia"));
 
         assertThat(saved).extracting(Notification::getTitle)
-                .containsExactlyInAnyOrder("[严重] 良率下降", "[Critico] Calo della resa");
+                .containsExactlyInAnyOrder("[严重] 良率下降", "[Critico] Calo della resa", "[严重] 良率下降");
         assertThat(saved).allSatisfy(n -> assertThat(n.getContent()).isEqualTo("Resa linea 2 sotto soglia"));
+        verify(languageReader, times(1)).read("F-A", null);
     }
 
     private static Set<String> placeholders(String template) {

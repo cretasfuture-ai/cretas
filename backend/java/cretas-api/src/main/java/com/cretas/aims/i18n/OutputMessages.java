@@ -28,6 +28,11 @@ public final class OutputMessages {
     private OutputMessages() {
     }
 
+    /** A structured parameter can recover its business fields without the message catalogs. */
+    public interface StructuredArgument extends Function<String, String> {
+        String fallback();
+    }
+
     public static String render(String bundle, String language, String key, Object... args) {
         String lang = SupportedLocale.factoryDefault(language);
         String localized = tryRender(bundle, lang, key, args);
@@ -54,7 +59,11 @@ public final class OutputMessages {
         if (template == null) {
             throw new IllegalStateException("缺少消息目录键: " + bundle + "/" + key);
         }
-        return substitute(template, args, language);
+        String rendered = substitute(template, args, language);
+        if (rendered.isBlank()) {
+            throw new IllegalStateException("消息文案为空: " + bundle + "/" + key);
+        }
+        return rendered;
     }
 
     public static boolean has(String bundle, String language, String key) {
@@ -83,9 +92,14 @@ public final class OutputMessages {
         StringJoiner details = new StringJoiner(" / ");
         if (args != null) {
             for (Object arg : args) {
-                if (arg == null || arg instanceof Function<?, ?>) continue;
+                if (arg == null) continue;
                 try {
-                    details.add(String.valueOf(arg));
+                    if (arg instanceof StructuredArgument structured) {
+                        String value = structured.fallback();
+                        if (!value.isBlank()) details.add(value);
+                    } else if (!(arg instanceof Function<?, ?>)) {
+                        details.add(String.valueOf(arg));
+                    }
                 } catch (RuntimeException e) {
                     log.warn("无法读取通知兜底参数: bundle={}, key={}", bundle, key, e);
                 }

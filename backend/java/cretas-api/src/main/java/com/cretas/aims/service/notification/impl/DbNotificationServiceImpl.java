@@ -37,6 +37,7 @@ public class DbNotificationServiceImpl implements NotificationService {
     private final NotificationRepository notificationRepository;
     private final com.cretas.aims.repository.UserRepository userRepository;
     private final RecipientLocale recipientLocale;
+    private final NotificationTitles notificationTitles;
 
     @Override
     @Transactional
@@ -107,7 +108,7 @@ public class DbNotificationServiceImpl implements NotificationService {
                 .isRead(false)
                 .build();
 
-        notificationRepository.save(NotificationTitles.fitForInsert(notification));
+        notificationRepository.save(notificationTitles.fitForInsert(notification));
     }
 
     @Override
@@ -126,7 +127,7 @@ public class DbNotificationServiceImpl implements NotificationService {
                 .isRead(false)
                 .build();
 
-        notificationRepository.save(NotificationTitles.fitForInsert(notification));
+        notificationRepository.save(notificationTitles.fitForInsert(notification));
     }
 
     @Override
@@ -145,6 +146,6 @@ public class DbNotificationServiceImpl implements NotificationService {
                 .isRead(false)
                 .build();
 
-        notificationRepository.save(NotificationTitles.fitForInsert(notification));
+        notificationRepository.save(notificationTitles.fitForInsert(notification));
     }
 }
