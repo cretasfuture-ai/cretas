@@ -51,6 +51,7 @@ from ai.db import _is_write_row
 from ai.matcher.decision import (ASK_KEY, CLARIFY_KEY, DIALOGUE_ACTS, NONE_KEY, NON_INTENT_KEYS, RequestPurpose,
                                  intent_text)
 from ai.matcher.fallback_combo import HOPS, FallbackDecision, FallbackThresholds, run_fallback
+from ai.matcher.read_direction import READ_DIRECTION, guard_read_direction
 from ai.ask_policy import AskTier, resolve as resolve_ask_tier
 
 # 判「以上都不是」时给用户的话: 不执行, 并告诉他怎么继续 (说「帮助」走 SYSTEM_HELP)。
@@ -344,6 +345,7 @@ class Orchestrator:
                 modes = {c: ("WRITE" if _is_write_row(by_code[c]) else "READ") for c in codes}
                 fallback = await run_fallback(self.decision_matcher, query, role, options, history, modes,
                                               FallbackThresholds.from_env())
+                fallback = guard_read_direction(fallback, query, by_code, contextual=bool(history))
                 exit_metrics.record_fallback(fallback.hop, fallback.outcome, fallback.failures)
                 if luna_reason is not None:
                     exit_metrics.record_luna_outcome(luna_reason, "fallback_" + fallback.hop)
@@ -591,6 +593,16 @@ class Orchestrator:
             timing["fallbackAct"] = DIALOGUE_ACTS.index(fb.act)
         if fb.outcome == "NONE":
             return self._none_result(query, timing, t0, CANCEL_REPLY if fb.reason == "act_cancel" else NONE_REPLY)
+        if fb.reason == READ_DIRECTION:
+            timing["fallbackReadDirection"] = 1
+            if not fb.top:
+                # Java treats decisionNone as terminal even when bestMatch is absent.
+                timing["decisionClarify"] = 1
+                result = self._none_result(query, timing, t0)
+                result.conversationMessage = None
+                result.requiresConfirmation = True
+                result.clarificationQuestion = "您想查询哪项记录或统计？请再说明一下。"
+                return result
         if fb.outcome == "EXECUTE" and fb.intent in by_code and not _is_write_row(by_code[fb.intent]):
             row = by_code[fb.intent]
             cand = CandidateIntentDto(
