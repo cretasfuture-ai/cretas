@@ -901,6 +901,50 @@ async def test_configured_ask_uses_exact_natural_week_and_keeps_missing_week_emp
 
 
 @pytest.mark.asyncio
+async def test_configured_blacklake_ask_filters_both_day_range_endpoints(stores, monkeypatch):
+    bronze, source, target = stores
+    tenant = "FACTORY-EXTERNAL-FIXTURE"
+    monkeypatch.setattr(conversation_store, "_STORE", conversation_store.MemoryConversationStore())
+    await bronze.execute("INSERT INTO factory_external_integrations VALUES ($1, 'blacklake', 'ACTIVE')", tenant)
+    await _snapshot(bronze, tenant, COLLECTED, [
+        _line("KG", "100", "0", day="2026-11-12"),
+        _line("KG", "3", "0", day="2026-11-13"),
+        _line("KG", "4", "0", day="2026-11-19"),
+        _line("KG", "200", "0", day="2026-11-20"),
+        _line("KG", "8", "0", day="2026-12-31"),
+        _line("KG", "9", "0", day="2027-01-01"),
+        _line("KG", "400", "0", day="2027-01-02"),
+    ])
+    assert await sync_external_production(source, target) == 1
+
+    async with _client() as client:
+        async def ask(period, **scope):
+            response = await client.post(ASK_ROUTE, headers=_headers(tenant), json={
+                "source": "business", "periodType": "all", **scope, "question": f"{period}各产品产量多少？",
+            })
+            assert response.status_code == 200, response.text
+            return response.json()["data"]
+
+        for question, start, end, total in (
+            ("2026年11月13日至11月19日期间", "2026-11-13", "2026-11-19", "7"),
+            ("2026-11-13 至 2026-11-19", "2026-11-13", "2026-11-19", "7"),
+            ("2026年12月31日至2027年1月1日", "2026-12-31", "2027-01-01", "17"),
+        ):
+            result = await ask(question)
+            assert result["status"] == "answered" and result["sourceLabel"] == "黑湖"
+            assert (result["period"]["startDate"], result["period"]["endDate"]) == (start, end)
+            assert f"产品 A · {CODE} {total} KG" in result["answer"]
+            assert "采集于 2026-11-18 23:09 北京时间" in result["answer"]
+            assert "黑湖问数按整月统计" not in result["answer"]
+
+        for question in ("2026年11月19日至11月13日", "2026年11月13日至11月31日", "11月13日到19日"):
+            result = await ask(question)
+            assert result["status"] == "clarification" and result["facts"] == []
+        result = await ask("2026年11月13日至11月19日", periodType="month_range", year=2026, startMonth=10, endMonth=10)
+        assert result["status"] == "clarification" and "日期与所选期间不一致" in result["answer"]
+
+
+@pytest.mark.asyncio
 async def test_configured_blacklake_ask_localizes_production_and_cost_access(stores, monkeypatch, full_cost_access):
     from smartbi.services import external_production
 

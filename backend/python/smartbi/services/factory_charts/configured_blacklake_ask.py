@@ -66,29 +66,39 @@ def _period_metadata(scope: dict, label: str, start: date | None = None, end: da
 
 def _period(request, scope: dict, pending_period: str | None, question: str, tr) -> tuple[dict, dict, date | None, date | None]:
     choose_period = tr("请明确一个日期范围", "Please specify one date range", "Indica un solo intervallo di date")
-    if _UNSUPPORTED_DATE.search(question):
+    chinese_ranges = list(blacklake_ask.CHINESE_EXACT_DAY_RANGE.finditer(question))
+    remaining = blacklake_ask.CHINESE_EXACT_DAY_RANGE.sub(" ", question)
+    if _UNSUPPORTED_DATE.search(remaining) or blacklake_ask.has_day_range(_ISO_DATE.sub(" ", remaining)):
         raise ValueError(tr("请用上周、本周或 YYYY-MM-DD 日期范围提问",
                             "Ask about last week, this week or a YYYY-MM-DD date range",
                             "Indica la settimana scorsa, questa settimana o un intervallo di date YYYY-MM-DD"))
     today = snapshots.business_today()
     monday = today - timedelta(days=today.weekday())
-    short = _DAYS.findall(question)
-    iso = _ISO_DATE.findall(question)
-    natural_scope, error = conversation.resolve_period(question, scope)
+    short = _DAYS.findall(remaining)
+    iso = _ISO_DATE.findall(remaining)
+    natural_scope, error = conversation.resolve_period(remaining, scope)
     if error:
         raise ValueError(tr(error, choose_period, choose_period))
-    if len(short) > 1 or len(iso) > 2 or (short and iso) or ((short or iso) and natural_scope != scope):
+    day_periods = len(short) + len(chinese_ranges) + bool(iso)
+    if day_periods > 1 or len(iso) > 2 or (day_periods and natural_scope != scope):
         raise ValueError(tr("问题包含多个期间，请明确一个日期范围",
                             f"The question includes multiple periods. {choose_period}",
                             f"La domanda include più periodi. {choose_period}"))
     explicit = request.period_type is not None or any(
         value is not None for value in (request.year, request.start_month, request.end_month)
     )
-    if pending_period and not (iso or short or explicit or natural_scope != scope):
+    if pending_period and not (day_periods or explicit or natural_scope != scope):
         raise ValueError(choose_period)
-    if iso:
+    if iso or chinese_ranges:
         try:
-            start, end = date.fromisoformat(iso[0]), date.fromisoformat(iso[-1])
+            if chinese_ranges:
+                match = chinese_ranges[0]
+                start_year = int(match["start_year"] or match["end_year"] or scope["year"])
+                end_year = int(match["end_year"] or start_year)
+                start = date(start_year, int(match["start_month"]), int(match["start_day"]))
+                end = date(end_year, int(match["end_month"]), int(match["end_day"]))
+            else:
+                start, end = date.fromisoformat(iso[0]), date.fromisoformat(iso[-1])
         except ValueError as exc:
             raise ValueError(tr("日期无效，请输入实际存在的 YYYY-MM-DD 日期",
                                 "The date is invalid. Enter a valid date in YYYY-MM-DD format",
