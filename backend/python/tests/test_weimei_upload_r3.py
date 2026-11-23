@@ -218,6 +218,25 @@ async def test_r4_supplied_threshold_does_not_authorize_the_verdict(
     assert (verdict in done["answer"]) is keep
 
 
+@pytest.mark.parametrize("scope,verdict,keep", [
+    ("2026-10-01", "属于正常", True),
+    ("2026-10-01", "未达标", False),
+    ("本周", "属于正常", True),
+], ids=["matching", "contradictory", "main-range-fallback"])
+async def test_r4_threshold_verdict_uses_verified_date_filter(monkeypatch, scope, verdict, keep):
+    rows = [{"日期": "2026-10-01", "温度℃": 36}, {"日期": "2026-10-02", "温度℃": 43.2}]
+    plan = {"intent": "compute", "filters": [{"col": "日期", "op": "==", "value": "2026-10-01"}],
+            "metrics": [{"col": "温度℃", "func": "max", "name": "最高温度"}]}
+    events, done, prompts, plans = await ask(
+        monkeypatch, f"{scope} 温度按 35～40℃ 核对是否正常？", {91: (rows, fields(rows))},
+        sheet_id="91", answer=f"当日温度 36℃，{verdict}。", plans=[plan], post=True,
+    )
+    assert prompts and plans and not done.get("incomplete")
+    assert_stream_body(events, done)
+    assert "当日温度 36℃" in done["answer"]
+    assert (verdict in done["answer"]) is keep
+
+
 @pytest.mark.parametrize("claim", [
     "温度传感器无异常代码且最高读数 43.2℃。",
     "常规运行中，温度监测无异常代码且最高读数 43.2℃。",

@@ -87,6 +87,10 @@ _GROUP_MENTION = re.compile(
 _LIST_GROUP = re.compile(rf"^\s*[-•]\s*\**\s*(?P<label>[\w.-]+)\s*\**\s*[:：]\s*\**\s*(?P<n>{_NUMBER})")
 _SHARE_NUMBER = re.compile(r"(?P<n>\d+(?:[.,]\d+)?(?:\s*/\s*\d+)?\s*[%％]?)")
 _QUOTED = re.compile(r"[「『“‘\"`][^」』”’\"`\n]+[」』”’\"`]|(?<!\w)'[^'\n]+'(?!\w)")
+_USER_RANGE = re.compile(
+    r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%)?\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*"
+    r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%|分钟|小时|minutes|ore|minuti)", re.I,
+)
 _THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
 _PROPOSED_UNIT = r"(?:℃|°[CF]|摄氏度|%|％|度|分钟|小时|minutes?|minuti|hours?|ore)"
 _BOUND_PREFIXES = {
@@ -255,7 +259,7 @@ def _rows_in_window(dates: pd.Series, window: tuple) -> pd.Series | None:
     return mask
 
 
-def _verified_share_window(frame, field_meta, query, result, full_source) -> tuple | None:
+def _verified_query_window(frame, field_meta, query, result, full_source) -> tuple | None:
     if not full_source or result is None or result.total_rows != len(frame):
         return None
     window = _calendar_window(query)
@@ -314,6 +318,12 @@ class _JudgmentAudit:
                 self.thresholds.update(explicit or (set(self.labels) if generic and len(self.labels) == 1 else set()))
         assessment = _QUOTED.sub("", query)
         self.asked = self.mentioned(assessment)
+        self.main_supplied_ranges = set()
+        for part in _CLAUSES.split(assessment):
+            if _USER_RANGE.search(part):
+                self.main_supplied_ranges.update(
+                    self.mentioned(part) or (self.asked if len(self.asked) == 1 else set())
+                )
         self.supplied: dict[str, set[tuple]] = {}
         self.count_frame = frame if full_source and not (result and result.filters_desc) else None
         self.count_window = _calendar_window(assessment)
@@ -327,6 +337,10 @@ class _JudgmentAudit:
                 if bounds and len(metrics) == 1:
                     self.supplied.setdefault(next(iter(metrics)), set()).update(bounds)
                 previous = named or previous
+        self.verdict_frame = self.count_frame
+        if (self.supplied and self.verdict_frame is None
+                and _verified_query_window(frame, field_meta, assessment, result, full_source) is not None):
+            self.verdict_frame = frame
 
     def mentioned(self, text: str) -> set[str]:
         named = {name for name, label in self.labels.items() if _names_column(text, name) or _names_column(text, label)}
@@ -405,7 +419,7 @@ class _JudgmentAudit:
 
     def verify_supplied_verdict(self, metrics: set[str], match: re.Match, observation: str) -> bool | None:
         """Check an explicit verdict with a single comparable bound and a verified row scope."""
-        if len(metrics) != 1 or self.count_frame is None or self.count_window is None:
+        if len(metrics) != 1 or self.verdict_frame is None or self.count_window is None:
             return None
         metric, = metrics
         bounds = self.supplied.get(metric, set())
@@ -425,9 +439,9 @@ class _JudgmentAudit:
         window = _calendar_window(observation)
         if window is None or (window and self.count_window and window != self.count_window):
             return None
-        values = _to_num(self.count_frame[metric])
+        values = _to_num(self.verdict_frame[metric])
         if window or self.count_window:
-            _, dates = _date_column(self.count_frame, self.count_field_meta)
+            _, dates = _date_column(self.verdict_frame, self.count_field_meta)
             if dates is None or (mask := _rows_in_window(dates, window or self.count_window)) is None:
                 return None
             values = values[mask]
@@ -489,7 +503,8 @@ class _JudgmentAudit:
                         observation = f"{prior_observation} {observation}"
                     checked = self.verify_supplied_verdict(metrics, verdict, observation)
                     if checked is None:
-                        # As on main, an inconclusive assessment is only removed when separable from a reading.
+                        # Keep main's range handling when a more precise comparison is inconclusive.
+                        unsupported = bool(metrics - self.thresholds - self.main_supplied_ranges)
                         if unsupported and (not re.search(r"\d", prior_observation) or re.search(r"\d", clause)):
                             unconfirmed_verdict = True
                             return clause
@@ -898,7 +913,7 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
     judgment = (_JudgmentAudit(frame, query, full_source, field_meta, result)
                 if _JUDGMENT.search(answer) or _PROPOSED_BOUND.search(answer) else None)
     audit = _GroupClaimAudit(frame, result, query, full_source) if group_claim_present(answer) else None
-    share_window = (_verified_share_window(frame, field_meta, query, result, full_source)
+    share_window = (_verified_query_window(frame, field_meta, query, result, full_source)
                     if _VAGUE_SHARE.search(answer) else None)
     parts = []
     needs_threshold_note = corrected_group = corrected_total = in_advice = deadline_section = advice_section = False
