@@ -1234,6 +1234,11 @@ def _reconcile_foreign_total(answer: str, res: ExecResult, locale: str) -> tuple
         raw = match["number"]
         return Decimal(raw.replace(".", "").replace(",", ".") if locale == "it-IT" else raw.replace(",", ""))
 
+    def normalize_grouping(text):
+        grouping = "." if locale == "it-IT" else ","
+        return re.sub(r"(?<![\d.,'])\d{1,3}(?P<sep>[ \u00a0\u202f])\d{3}(?:(?P=sep)\d{3})*(?!\d|[ \u00a0\u202f]\d)",
+                      lambda match: match[0].replace(match["sep"], grouping), text)
+
     if len(res.totals) == 1 and res.matched_rows == res.total_rows:
         name, value = next(iter(res.totals.items()))
         unit = _UNIT_RE.search(res.total_columns.get(name) or name)
@@ -1243,21 +1248,31 @@ def _reconcile_foreign_total(answer: str, res: ExecResult, locale: str) -> tuple
         labels = [re.escape(str(label)) for label in res.all_group_labels or [] if str(label).strip()]
         groups = re.compile(r"(?<!\w)(?:" + "|".join(labels) + r")(?!\w)", re.I) if labels else None
 
-        match = _FOREIGN_TOTAL[locale].fullmatch(answer)
+        normalized = normalize_grouping(answer)
+        match = _FOREIGN_TOTAL[locale].fullmatch(normalized)
         if match and match["unit"].casefold() in units and not (groups and groups.search(answer)):
             if value_of(match) == expected:
                 return answer, False
             start, end = match.span("number")
             return f"{answer[:start]}{formatted(value)}{answer[end:]}", True
 
-        # A separately stated, correctly scoped total needs no duplicate correction.
-        for sentence in _SENTENCE_SPLIT_RE.split(answer):
+        stated_totals = []
+        conjunction = "e" if locale == "it-IT" else "and"
+        for sentence in _SENTENCE_SPLIT_RE.split(normalized):
             if groups and groups.search(sentence):
                 continue
-            for clause in re.split(r",\s+|\n", sentence):
-                match = _FOREIGN_TOTAL[locale].fullmatch(clause) or _FOREIGN_TOTAL_TRAILING[locale].fullmatch(clause)
-                if match and match["unit"].casefold() in units and value_of(match) == expected:
-                    return answer, False
+            for line in sentence.splitlines():
+                first, *rest = re.split(rf",\s+(?:{conjunction}\s+)?|\s+{conjunction}\s+", line, flags=re.I)
+                shared_scope = (locale == "it-IT" and re.match(r"\s*in totale\s+", first, re.I)
+                                and _FOREIGN_TOTAL[locale].fullmatch(first))
+                for i, clause in enumerate([first, *rest]):
+                    match = _FOREIGN_TOTAL[locale].fullmatch(clause) or _FOREIGN_TOTAL_TRAILING[locale].fullmatch(clause)
+                    if not match and i and shared_scope:
+                        match = _FOREIGN_TOTAL[locale].fullmatch(f"in totale {clause.strip()}")
+                    if match and match["unit"].casefold() in units:
+                        stated_totals.append(value_of(match))
+        if stated_totals and all(total == expected for total in stated_totals):
+            return answer, False
 
     prefix = {"en-US": "Source total", "it-IT": "Totale della fonte"}[locale]
     lines = [f"{prefix} ({name}) = {formatted(value)}." for name, value in res.totals.items()]

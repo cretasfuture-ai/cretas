@@ -1,14 +1,17 @@
 """Verify free-form general-analysis answers against the selected source."""
 from __future__ import annotations
 
+import calendar
 import math
+import operator
 import re
 from decimal import Decimal
 from fractions import Fraction
 
 import pandas as pd
 
-from smartbi.services.row_level_qa import ExecResult, _to_num, append_program_correction
+from smartbi.services.llm_guard import _MONEY_CLAIM
+from smartbi.services.row_level_qa import MONTH_SCOPE_COL, ExecResult, _date_column, _to_num, append_program_correction
 
 
 ANSWER_RULES = (
@@ -84,28 +87,56 @@ _GROUP_MENTION = re.compile(
 _LIST_GROUP = re.compile(rf"^\s*[-•]\s*\**\s*(?P<label>[\w.-]+)\s*\**\s*[:：]\s*\**\s*(?P<n>{_NUMBER})")
 _SHARE_NUMBER = re.compile(r"(?P<n>\d+(?:[.,]\d+)?(?:\s*/\s*\d+)?\s*[%％]?)")
 _QUOTED = re.compile(r"[「『“‘\"`][^」』”’\"`\n]+[」』”’\"`]|(?<!\w)'[^'\n]+'(?!\w)")
-_USER_RANGE = re.compile(
-    r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%)?\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*"
-    r"\d+(?:[.,]\d+)?\s*(?:℃|°[CF]|摄氏度|度|%|分钟|小时|minutes|ore|minuti)", re.I,
-)
 _THRESHOLD_NUMBER = r"[+\-−]?\d+(?:[.,]\d+)?"
-_PROPOSED_UNIT = r"(?:℃|°[CF]|摄氏度|%|％|度|分钟|minutes?|minuti)"
-_BOUND_WITH_UNIT = re.compile(rf"(?P<value>{_THRESHOLD_NUMBER})\s*(?P<unit>{_PROPOSED_UNIT})", re.I)
+_PROPOSED_UNIT = r"(?:℃|°[CF]|摄氏度|%|％|度|分钟|小时|minutes?|minuti|hours?|ore)"
+_BOUND_PREFIXES = {
+    "<=": ("<=", "≤", "不超过", "不高于", "不得超过", "不得高于", "不能高于", "未超过", "未高于", "没有超过", "不大于", "上限", "至多",
+           "at most", "no more than", "not exceed", "upper limit", "non oltre", "al massimo", "limite massimo"),
+    ">=": (">=", "≥", "不低于", "不得低于", "未低于", "不小于", "下限", "至少", "at least", "no less than", "lower limit", "almeno", "limite minimo"),
+    "<": ("<", "低于", "小于", "below", "less than", "sotto", "inferiore a"),
+    ">": (">", "高于", "大于", "超过", "above", "greater than", "exceed", "exceeds", "oltre", "sopra", "superiore a", "maggiore di"),
+    "=": ("控制在", "保持在", "应在", "应保持在", "must be", "should be", "deve essere"),
+}
+_BOUND_OP = {word: op for op, words in _BOUND_PREFIXES.items() for word in words}
+_BOUND_SUFFIXES = {"以上": ">=", "以下": "<=", "以内": "<=", "左右": "approx", "为上限": "<=", "为下限": ">="}
+_PREFIX_PATTERN = "|".join(re.escape(word) for word in sorted(_BOUND_OP, key=len, reverse=True))
+_SUFFIX_PATTERN = "|".join(_BOUND_SUFFIXES)
+_POINT_PATTERN = "|".join(_BOUND_PREFIXES["="])
 _PROPOSED_BOUND = re.compile(
-    rf"(?:(?:[<>]=?|[≤≥]|高于|低于|大于|小于|超过|below|above|less than|greater than|exceeds?|oltre|sotto|sopra|"
-    rf"(?:inferiore|superiore) a|maggiore di)\s*{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT}|"
-    rf"{_THRESHOLD_NUMBER}\s*(?:{_PROPOSED_UNIT}\s*)?(?:[-–—~～至到]|\b(?:to|and|e)\b)\s*"
-    rf"{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT}|{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT}\s*(?:以上|以下|以内|左右)|"
-    rf"(?:控制在|保持在|应在|应保持在|must be|should be|deve essere)\s*{_THRESHOLD_NUMBER}\s*{_PROPOSED_UNIT})", re.I,
+    rf"(?:(?:{_POINT_PATTERN})\s*)?(?P<lower>{_THRESHOLD_NUMBER})\s*(?P<lower_unit>{_PROPOSED_UNIT})?"
+    rf"\s*(?:[-–—~～至到]|\b(?:to|and|e)\b)\s*"
+    rf"(?P<upper>{_THRESHOLD_NUMBER})\s*(?P<upper_unit>{_PROPOSED_UNIT})|"
+    rf"(?:(?P<prefix>{_PREFIX_PATTERN})\s*(?:[:：为是]\s*)?)?"
+    rf"(?P<value>{_THRESHOLD_NUMBER})\s*(?P<unit>{_PROPOSED_UNIT})\s*"
+    rf"(?(prefix)|(?={_SUFFIX_PATTERN}))(?P<suffix>{_SUFFIX_PATTERN})?", re.I,
 )
 _AUTHORED_BOUND = re.compile(
-    r"建议|应当|应该|控制在|应在|应保持|需保持|阈值|限值|标准|(?:常规|合理|正常|理想)(?:温度|区间|范围)|"
+    r"建议|应当|应该|控制在|应在|应保持|需保持|也可以|允许|阈值|限值|标准|(?:常规|合理|正常|理想)(?:温度|区间|范围)|"
     r"\b(?:should|must|threshold|standard|normal range|keep|soglia|standard|"
     r"deve|mantenere|consiglia|intervallo normale)\b", re.I,
 )
 _OBSERVED_COUNT = re.compile(
     rf"(?:的(?:共)?有|共(?:计)?|共有)\s*{_THRESHOLD_NUMBER}\s*(?:天|次|批|趟|条)"
     rf"|\b(?:on|for|in|per)\s+{_THRESHOLD_NUMBER}\s+(?:days?|times?|batches|giorn[oi]|volte|lotti)\b", re.I,
+)
+_DAY_COUNT = re.compile(r"(?:的\s*(?:共\s*)?有|共(?:计|有)?)\s*(?P<zh>\d+)\s*天"
+                        r"|\b(?:on|for|in|per)\s+(?P<foreign>\d+)\s+(?:days?|giorn[oi])\b", re.I)
+_COMPARISONS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+_COUNT_QUALIFIER = re.compile(
+    r"且|或|以及|其中|连续|累计|各|每|约|平均|最高|最低|峰值|\b(?:and|or|consecutive|per|average|"
+    r"maximum|minimum|approx\w*|e|o|consecutiv\w*)\b", re.I,
+)
+_CALENDAR_WINDOW = re.compile(
+    r"(?<!\d)(?:(?P<iso_year>\d{4})-(?P<iso_month>0[1-9]|1[0-2])(?:-(?P<iso_day>0[1-9]|[12]\d|3[01]))?(?![\d-])"
+    r"|(?:(?P<year>\d{4})\s*年\s*)?(?P<month>0?[1-9]|1[0-2])\s*月(?:\s*(?P<day>0?[1-9]|[12]\d|3[01])\s*[日号])?)",
+)
+_OTHER_DATE_WINDOW = re.compile(
+    r"(?:最近|过去|未来|[上下本当近前后今去同])\s*[一二两三四五六七八九十半\d]*\s*(?:周|个?月|季度|年|天)|"
+    r"\d{4}\s*年|\d{4}[-/]\d|\d+\s*[日号]|[上中下]旬|[前后]半(?:段|月)|季度|星期|周[一二三四五六日末]|(?:当|同|今|昨|明)天|"
+    r"(?:之前|之后|以来|起至|截至|截止|按周|每周|哪周)|\b(?:last|this|next|past)\s+(?:\d+\s+)?(?:days?|weeks?|months?|years?)\b|"
+    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre|"
+    r"today|yesterday|tomorrow|weekly|ieri|oggi|domani)\b", re.I,
 )
 _VERDICT_WORDING = re.compile(
     rf"[ \t]*(?:(?:属于|(?:被)?判定为|判断为|是|为|已|\b(?:is|was|è)\b)\s*)?"
@@ -172,18 +203,94 @@ def _numeric_measure(series: pd.Series) -> bool:
     return not values.empty and _to_num(values).notna().all()
 
 
-def _bound_values(text: str) -> set[tuple[Decimal, str]]:
-    aliases = {"°c": "℃", "摄氏度": "℃", "％": "%", "minutes": "分钟", "minute": "分钟", "minuti": "分钟"}
-    bounds = set()
-    for match in _BOUND_WITH_UNIT.finditer(text):
-        value = Decimal(match["value"].replace(",", ".").replace("−", "-"))
-        unit = match["unit"].casefold()
-        bounds.add((value, aliases.get(unit, unit)))
-    return bounds
+def _bound_unit(unit: str) -> str:
+    aliases = {"°c": "℃", "摄氏度": "℃", "％": "%", "minutes": "分钟", "minute": "分钟", "minuti": "分钟",
+               "hour": "小时", "hours": "小时", "ore": "小时"}
+    unit = unit.casefold()
+    return aliases.get(unit, unit)
+
+
+def _bound_number(value: str) -> Decimal:
+    return Decimal(value.replace(",", ".").replace("−", "-"))
+
+
+def _bound_specs(text: str) -> list[tuple]:
+    specs = []
+    for match in _PROPOSED_BOUND.finditer(text):
+        if match["lower"] is not None:
+            upper_unit = _bound_unit(match["upper_unit"])
+            specs.append(("range", _bound_number(match["lower"]), _bound_unit(match["lower_unit"] or upper_unit),
+                          _bound_number(match["upper"]), upper_unit))
+        else:
+            prefix = _BOUND_OP.get((match["prefix"] or "").casefold())
+            suffix = _BOUND_SUFFIXES.get(match["suffix"])
+            op = suffix if prefix in {None, "="} and suffix else prefix if suffix in {None, prefix} else "ambiguous"
+            specs.append((op, _bound_number(match["value"]), _bound_unit(match["unit"])))
+    return specs
+
+
+def _calendar_window(text: str) -> tuple | None:
+    windows = {tuple(int(part) if part else None for part in (
+        match["iso_year"] or match["year"], match["iso_month"] or match["month"], match["iso_day"] or match["day"],
+    )) for match in _CALENDAR_WINDOW.finditer(text)}
+    if (len(windows) > 1 or re.search(r"月(?:初|末|底|内前|内后)", text)
+            or _OTHER_DATE_WINDOW.search(_CALENDAR_WINDOW.sub("", text))):
+        return None
+    return next(iter(windows), ())
+
+
+def _rows_in_window(dates: pd.Series, window: tuple) -> pd.Series | None:
+    if not window:
+        return dates.notna()
+    year, month, day = window
+    mask = dates.dt.month.eq(month)
+    if year is None and dates[mask].dt.year.nunique() != 1:
+        return None
+    if year is not None:
+        mask &= dates.dt.year.eq(year)
+    if day is not None:
+        mask &= dates.dt.day.eq(day)
+    return mask
+
+
+def _verified_share_window(frame, field_meta, query, result, full_source) -> tuple | None:
+    if not full_source or result is None or result.total_rows != len(frame):
+        return None
+    window = _calendar_window(query)
+    if window is None:
+        return None
+    date_column, dates = _date_column(frame, field_meta)
+    if not window:
+        if result.filters_desc or result.matched_rows != len(frame):
+            return None
+        if dates is not None and dates.dt.to_period("M").nunique() == 1:
+            first = dates.iloc[0]
+            return (first.year, first.month, None)
+        return ()
+    if dates is None or (mask := _rows_in_window(dates, window)) is None or not mask.any():
+        return None
+    if int(mask.sum()) != result.matched_rows:
+        return None
+    year = dates[mask].iloc[0].year
+    _, month, day = window
+    if not result.filters_desc:
+        return (year, month, day) if mask.all() else None
+
+    # Match only predicates that select exactly the requested calendar window.
+    month_label = f"{year:04d}-{month:02d}"
+    if day is not None:
+        allowed = [[f"{date_column} == '{month_label}-{day:02d}'"]]
+    else:
+        last = calendar.monthrange(year, month)[1]
+        allowed = [[f"{date_column} == '{month_label}'"],
+                   [f"{date_column} >= '{month_label}-01'", f"{date_column} <= '{month_label}-{last}'"]]
+        if dates.dt.year.nunique() == 1:
+            allowed.append([f"{MONTH_SCOPE_COL} == {month}"])
+    return (year, month, day) if sorted(result.filters_desc) in [sorted(filters) for filters in allowed] else None
 
 
 class _JudgmentAudit:
-    def __init__(self, frame: pd.DataFrame, query: str):
+    def __init__(self, frame: pd.DataFrame, query: str, full_source: bool, field_meta, result: ExecResult | None):
         self.labels = {}
         self.category_names = set()
         self.category_columns = []
@@ -205,16 +312,18 @@ class _JudgmentAudit:
                 self.thresholds.update(explicit or (set(self.labels) if generic and len(self.labels) == 1 else set()))
         assessment = _QUOTED.sub("", query)
         self.asked = self.mentioned(assessment)
-        self.supplied: dict[str, set[tuple[Decimal, str]]] = {}
+        self.supplied: dict[str, set[tuple]] = {}
+        self.count_frame = frame if full_source and not (result and result.filters_desc) else None
+        self.count_window = _calendar_window(assessment)
+        self.count_field_meta = field_meta
         previous = set()
         for sentence in _SENTENCES.findall(assessment):
             for part in _CLAUSES.split(sentence):
                 named = self.mentioned(part)
-                if _USER_RANGE.search(part) or _THRESHOLD_FIELD.search(part) or _PROPOSED_BOUND.search(part):
-                    bounds = _bound_values(part)
-                    metrics = named or previous or self.asked
-                    if bounds and len(metrics) == 1:
-                        self.supplied.setdefault(next(iter(metrics)), set()).update(bounds)
+                bounds = _bound_specs(part)
+                metrics = named or previous or self.asked
+                if bounds and len(metrics) == 1:
+                    self.supplied.setdefault(next(iter(metrics)), set()).update(bounds)
                 previous = named or previous
 
     def mentioned(self, text: str) -> set[str]:
@@ -237,6 +346,30 @@ class _JudgmentAudit:
                                     if str(value).strip()}
         return any(_names_column(text, value) for value in self.category_values if len(value) <= len(text))
 
+    def correct_day_count(self, clause: str, metrics: set[str], bounds: list[tuple]) -> str:
+        if self.count_frame is None or len(metrics) != 1 or len(bounds) != 1 or self.count_window is None:
+            return clause
+        claim = _DAY_COUNT.search(clause)
+        if claim is None or _COUNT_QUALIFIER.search(clause) or self.protected(clause, protect_advice=False):
+            return clause
+        op, limit, unit = bounds[0][:3]
+        metric = next(iter(metrics))
+        measure_unit = re.search(rf"({_PROPOSED_UNIT})\s*[)）]?\s*$", metric, re.I)
+        if op not in _COMPARISONS or measure_unit is None or _bound_unit(measure_unit[1]) != unit:
+            return clause
+        window = _calendar_window(clause)
+        if window is None or (window and self.count_window and window != self.count_window):
+            return clause
+        _, dates = _date_column(self.count_frame, self.count_field_meta)
+        if dates is None or (mask := _rows_in_window(dates, window or self.count_window)) is None or not mask.any():
+            return clause
+        values = _to_num(self.count_frame.loc[mask, metric])
+        if not values.abs().lt(float("inf")).all():
+            return clause
+        count = dates[mask][_COMPARISONS[op](values, float(limit))].nunique()
+        start, end = claim.span(claim.lastgroup)
+        return clause if count == int(claim[claim.lastgroup]) else f"{clause[:start]}{count}{clause[end:]}"
+
     def rewrite(self, sentence: str, advice_section: bool) -> tuple[str, bool]:
         bound = _PROPOSED_BOUND.search(sentence)
         if not (_JUDGMENT.search(sentence) or bound):
@@ -244,32 +377,35 @@ class _JudgmentAudit:
 
         previous = set()
         conditional = bool(_CONDITION_START.match(sentence))
+        threshold_changed = False
 
         def reconcile_clause(clause):
-            nonlocal previous
+            nonlocal previous, threshold_changed
             named = self.mentioned(_QUOTED.sub("", clause))
             metrics = named or previous or self.asked
             previous = named or previous
             observed_count = _OBSERVED_COUNT.search(clause)
-            proposed = _PROPOSED_BOUND.search(clause)
-            if proposed and metrics and not observed_count and (
+            bounds = _bound_specs(clause)
+            if observed_count and not conditional:
+                clause = self.correct_day_count(clause, metrics, bounds)
+            if bounds and metrics and not observed_count and (
                     advice_section or conditional or _AUTHORED_BOUND.search(clause)):
-                bounds = _bound_values(clause)
-                unsupported = any(not bounds.issubset(self.supplied.get(metric, set()))
+                unsupported = any(not self.supplied.get(metric, set()).issuperset(bounds)
                                   for metric in metrics - self.thresholds)
                 if unsupported and not self.protected(clause, protect_advice=False):
+                    threshold_changed = True
                     return ""
             missing = metrics - self.thresholds - self.supplied.keys()
             if missing and _JUDGMENT.search(clause) and not _NO_BASIS.search(clause) and not self.protected(clause):
-                if re.search(r"\d", clause):
-                    return _VERDICT_WORDING.sub("", clause)
-                return ""
+                cleaned = _VERDICT_WORDING.sub("", clause) if re.search(r"\d", clause) else ""
+                threshold_changed |= cleaned != clause
+                return cleaned
             return clause
 
         cleaned = _rewrite_clauses(sentence, reconcile_clause)
-        if conditional and cleaned != sentence:
+        if conditional and threshold_changed:
             return "", True
-        return cleaned, cleaned != sentence
+        return cleaned, threshold_changed
 
 
 def _rewrite_clauses(sentence: str, rewrite) -> str:
@@ -545,9 +681,14 @@ def _correct_explicit_count_total(sentence: str, result: ExecResult | None, quer
     return f"{sentence[:start]}{int(total)}{sentence[end:]}"
 
 
-def _rewrite_vague_share(sentence: str, result: ExecResult | None, locale: str) -> str:
+def _rewrite_vague_share(sentence: str, result: ExecResult | None, locale: str, window: tuple | None) -> str:
     if (not result or result.mode != "grouped" or len(result.group_by) != 1
-            or len(result.columns) != 2 or result.matched_rows != result.total_rows or not _VAGUE_SHARE.search(sentence)):
+            or len(result.columns) != 2 or window is None or not _VAGUE_SHARE.search(sentence)):
+        return sentence
+    stated = _calendar_window(sentence)
+    if stated is None or (stated and (not window or stated[1:] != window[1:] or stated[0] not in {None, window[0]})):
+        return sentence
+    if "全月" in sentence and (not window or window[2] is not None):
         return sentence
     field = result.columns[1]
     total = result.totals.get(field)
@@ -640,10 +781,15 @@ def _rewrite_deadlines(text: str, deadlines: set[str], day_deadlines: set[str], 
     return text
 
 
+def upload_sentence_needs_context(sentence: str) -> bool:
+    # Advice later on the same line can change how a period or amount is interpreted.
+    return bool(_INLINE_DEADLINE.search(sentence) or _MONEY_CLAIM.search(sentence))
+
+
 def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
                           query: str = "", result: ExecResult | None = None,
                           missing_chart: bool = False, full_source: bool = False,
-                          include_notes: bool = True) -> tuple[str, bool]:
+                          include_notes: bool = True, field_meta=None) -> tuple[str, bool]:
     threshold_note, group_note, chart_note, staff = _TEXT[locale]
     factory = any(_FACTORY.search(str(name).replace("_", " ")) for name in frame)
     use_staff_term = factory and not any(_TRAFFIC.search(str(name)) for name in frame)
@@ -651,8 +797,11 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
     deadlines = {value for _, values in deadline_values for value in values.unique()}
     day_deadlines = {value.removesuffix(".0") for name, values in deadline_values
                      if re.search(r"天数|days|giorni", name, re.I) for value in values.unique()}
-    judgment = _JudgmentAudit(frame, query) if _JUDGMENT.search(answer) or _PROPOSED_BOUND.search(answer) else None
+    judgment = (_JudgmentAudit(frame, query, full_source, field_meta, result)
+                if _JUDGMENT.search(answer) or _PROPOSED_BOUND.search(answer) else None)
     audit = _GroupClaimAudit(frame, result, query, full_source) if group_claim_present(answer) else None
+    share_window = (_verified_share_window(frame, field_meta, query, result, full_source)
+                    if _VAGUE_SHARE.search(answer) else None)
     parts = []
     needs_threshold_note = corrected_group = corrected_total = in_advice = deadline_section = advice_section = False
     retained_verdict = removed_deadline_item = False
@@ -675,7 +824,7 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
         if audit and not line.lstrip().startswith("|"):
             audit.table = None
         for sentence in _SENTENCES.findall(line):
-            sentence = _rewrite_vague_share(sentence, result, locale)
+            sentence = _rewrite_vague_share(sentence, result, locale, share_window)
             corrected = _correct_explicit_count_total(sentence, result, query)
             corrected_total |= corrected != sentence
             sentence = corrected
