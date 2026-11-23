@@ -242,6 +242,47 @@ async def test_no_time_word_request_has_no_window_in_planner_scope_or_period(har
         assert not {"startDate", "endDate"} & set(version["period"]), version
 
 
+def _two_products(monkeypatch, tengjiao_days, other_days):
+    """藤椒 rows on ``tengjiao_days``; 香辣鸡丁 rows on ``other_days`` (two rows a day, 50 each)."""
+    async def load(_factory, request, _can_price, auth_request=None):
+        rows = [{"日期": day, "来源主键": f"{name}-{day}-{n}", "批次": f"B-{name}-{day}-{n}", "产品ID": pid,
+                 "产品": name, "单位": "袋", "产量": 50}
+                for name, pid, days in (("演示·藤椒掌中宝200g", "tj", tengjiao_days), ("演示·香辣鸡丁300g", "xl", other_days))
+                for day in days for n in (1, 2)]
+        return [Dataset(pd.DataFrame(rows), "production · 已完成生产批次")], [], []
+    monkeypatch.setattr(sources, "load", load)
+
+
+@pytest.mark.asyncio
+async def test_product_with_records_only_outside_the_window_gets_no_records_not_unknown_product(harness, monkeypatch):
+    _two_products(monkeypatch, ["2026-11-03", "2026-11-05"], [])
+    data = await ask("上周演示·藤椒掌中宝200g产量")
+    assert data["status"] == "unavailable", data
+    assert "2026-11-16 至 2026-11-22" in data["answer"] and "该期间没有记录" in data["answer"], data["answer"]
+    for wrong in ("不在当前", "不存在", "请指定", "香辣鸡丁", "袋"):
+        assert wrong not in data["answer"], data["answer"]
+    assert data["subjects"] == [] or all("香辣" not in str(s) for s in data["subjects"])
+
+
+@pytest.mark.asyncio
+async def test_other_products_records_in_the_window_are_not_credited_to_the_asked_product(harness, monkeypatch):
+    _two_products(monkeypatch, ["2026-11-05"], ["2026-11-17", "2026-11-18"])
+    data = await ask("上周演示·藤椒掌中宝200g产量")
+    assert "2026-11-16 至 2026-11-22" in data["answer"], data
+    assert "该期间没有记录" in data["answer"], data["answer"]
+    for wrong in ("不在当前", "不存在", "请指定", "香辣鸡丁", "200袋", "100袋"):
+        assert wrong not in data["answer"], data["answer"]
+
+
+@pytest.mark.asyncio
+async def test_asked_product_with_records_in_the_window_is_still_answered(harness, monkeypatch):
+    _two_products(monkeypatch, ["2026-11-05", "2026-11-17", "2026-11-18"], ["2026-11-17"])
+    data = await ask("上周演示·藤椒掌中宝200g产量")
+    assert data["status"] == "answered", data
+    assert data["answer"].startswith("统计期间：2026-11-16 至 2026-11-22") and "200袋" in data["answer"], data["answer"]
+    assert "香辣鸡丁" not in data["answer"]
+
+
 @pytest.mark.asyncio
 async def test_relative_window_does_not_refetch_the_catalogue(harness, monkeypatch):
     calls = []

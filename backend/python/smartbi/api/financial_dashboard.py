@@ -235,11 +235,6 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
             datasets.extend(more_data)
             errors.extend(more_errors)
             extra_gaps.extend(source_gaps)
-        if request.start_date and request.end_date:
-            # Sources are month-granular; a relative-day question is narrowed
-            # here so no dated source falls back to the whole month/history.
-            datasets, window_excluded, window_records = native_period.apply_to_datasets(
-                datasets, request.start_date, request.end_date)
         if not datasets and errors:
             return JSONResponse(status_code=503, content={'success': False, 'message': '工厂数据来源读取失败，请重试', 'data': {'sourceErrors': errors}})
     # The catalogue is deliberately built from the already-authorized datasets;
@@ -249,6 +244,12 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     subjects = engine.analysis_subjects(datasets, can_price)
     scoped_datasets, subject_gap, scope_label = engine.scope_datasets(
         datasets, request, subjects, can_price)
+    if request.source != 'upload' and request.start_date and request.end_date:
+        # Names resolve and the product is selected against the full catalogue (same single
+        # fetch); only then is the day window applied, so a product with no rows in the window
+        # is "no records", not "unknown product", and other products' rows are never credited.
+        scoped_datasets, window_excluded, window_records = native_period.apply_to_datasets(
+            scoped_datasets, request.start_date, request.end_date)
     candidates, gaps = await run_in_threadpool(engine.build, scoped_datasets, request, can_price)
     if subject_gap:
         gaps.append(subject_gap)
