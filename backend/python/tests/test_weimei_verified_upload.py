@@ -157,6 +157,8 @@ async def test_post_share_does_not_turn_other_claims_into_numbers(monkeypatch, l
      "全月用量中 FIL20-C 占39.1%。", "全月一共用了 133 卷。"),
     ("zh-CN", "FIL20-C 占近一半总用量。",
      "FIL20-C 占总用量的39.1%。", "全月一共用了 133 卷。"),
+    ("zh-CN", "鉴于 **FIL20-C** 用量占全月 **133** 卷中的近一半，建议关注库存。",
+     "鉴于 **FIL20-C** 用量占全月 **133** 卷中的39.1%，建议关注库存。", "全月一共用了 133 卷。"),
 ])
 async def test_r3_share_verifies_natural_whole_source_word_order(monkeypatch, locale, claim, exact, total):
     _, done, prompts, _ = await ask(

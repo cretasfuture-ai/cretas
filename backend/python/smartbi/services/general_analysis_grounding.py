@@ -576,7 +576,7 @@ def _rewrite_vague_share(sentence: str, result: ExecResult | None, locale: str) 
         if locale == "it-IT":
             share = share.replace(".", ",")
 
-        denominator = _SHARE_DENOMINATOR_CN.fullmatch(between)
+        denominator = _SHARE_DENOMINATOR_CN.fullmatch(re.sub(r"\*\*([^*\n]+)\*\*", r"\1", between))
         if denominator and not scope:
             if denominator["total"] and (
                     Decimal(denominator["total"].replace(",", "")) != Decimal(str(total))
