@@ -228,18 +228,27 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         if len(frame) > 20000:
             raise HTTPException(422, '报表超过两万行安全上限，请拆分报表后重试')
     else:
-        datasets, errors, extra_gaps = await sources.load(factory_id, request, can_price, auth_request=http_request)
-        from smartbi.services.factory_charts.finance_auth import full_factory_finance_access
-        finance_allowed = can_price and await full_factory_finance_access(http_request, factory_id)
-        extra_data, extra_errors, more_gaps = await finance_sources.load(factory_id, request, finance_allowed)
-        datasets.extend(extra_data)
-        errors.extend(extra_errors)
-        extra_gaps.extend(more_gaps)
-        for loader in (operational_sources.load, captured_sources.load, trusted_business_sources.load):
-            more_data, more_errors, source_gaps = await loader(factory_id, request, can_price)
-            datasets.extend(more_data)
-            errors.extend(more_errors)
-            extra_gaps.extend(source_gaps)
+        stock_ask = getattr(http_request.state, 'native_stock_question', None) if request.include_current_stock else None
+        load_key = (factory_id, role, request.start_date, request.end_date, request.year, request.period_type,
+                    request.start_month, request.end_month)
+        loaded = getattr(http_request.state, 'native_stock_load', None) if stock_ask else None
+        if loaded and loaded[0] == load_key:
+            datasets, errors, extra_gaps = [list(items) for items in loaded[1]]
+        else:
+            datasets, errors, extra_gaps = await sources.load(factory_id, request, can_price, auth_request=http_request)
+            from smartbi.services.factory_charts.finance_auth import full_factory_finance_access
+            finance_allowed = can_price and await full_factory_finance_access(http_request, factory_id)
+            extra_data, extra_errors, more_gaps = await finance_sources.load(factory_id, request, finance_allowed)
+            datasets.extend(extra_data)
+            errors.extend(extra_errors)
+            extra_gaps.extend(more_gaps)
+            for loader in (operational_sources.load, captured_sources.load, trusted_business_sources.load):
+                more_data, more_errors, source_gaps = await loader(factory_id, request, can_price)
+                datasets.extend(more_data)
+                errors.extend(more_errors)
+                extra_gaps.extend(source_gaps)
+            if stock_ask:
+                http_request.state.native_stock_load = (load_key, tuple(map(tuple, (datasets, errors, extra_gaps))))
         if not datasets and errors:
             return JSONResponse(status_code=503, content={'success': False, 'message': '工厂数据来源读取失败，请重试', 'data': {'sourceErrors': errors}})
     # The catalogue is deliberately built from the already-authorized datasets;
@@ -284,10 +293,20 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     if request.start_date and request.end_date:
         rank_version.update(nativeWindowVersion=native_period.WINDOW_CACHE_VERSION,
                             include_current_stock=request.include_current_stock)
-    candidates, order = await ranking.rank(
-        candidates, request.use_ai, cache_scope=None if request.include_current_stock else request_scope(http_request),
-        data_version=rank_version,
-    )
+    from common.tenant_identity import caller_user_id
+    user_id = caller_user_id(http_request)
+    if stock_readings is not None:
+        stock_ask = getattr(http_request.state, 'native_stock_question', None)
+        pending_subject = (stock_ask and not request.analysis_subject
+                           and conversation.resolve_subject(stock_ask.question, subjects, stock_ask.analysis_subject)[0])
+        cache_scope = request_scope(http_request) if not errors and not unavailable_stock and not pending_subject else None
+        candidates, order = await ranking.rank_current_stock(
+            candidates, request.use_ai and not pending_subject, cache_scope,
+            data_version={**rank_version, 'actor': user_id, 'canPrice': can_price},
+            stock=stock_readings, content_hash=native_period.stock_fingerprint(stock_datasets))
+    else:
+        candidates, order = await ranking.rank(candidates, request.use_ai, cache_scope=request_scope(http_request),
+                                               data_version=rank_version)
     # These three legacy gaps describe missing capture, not missing data in
     # unrelated datasets. Remove each only after its trusted business adapter
     # has produced the corresponding real candidate for this period.
@@ -302,8 +321,15 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         if source in ('oee', 'oee-sheet') and 'production.oee' in metric:
             proven.add('production.oee-source')
     extra_gaps = [gap for gap in extra_gaps if gap.get('id') not in proven]
-    from common.tenant_identity import caller_user_id
-    user_id = caller_user_id(http_request)
+    if stock_readings is not None and stock_ask and request.detail_candidate_ids == []:
+        async def register_current_details(ids):
+            if user_id is None or user_id <= 0:
+                return []
+            chosen = [item for item in candidates if item.get('id') in ids]
+            return await detail_store.register_shared(chosen, scoped_datasets, request,
+                                                       (factory_id, user_id, role), can_price)
+
+        http_request.state.native_stock_details = register_current_details
     if request.detail_candidate_ids is not None:
         authorized_by_id = {str(item.get('id')): item for item in candidates if item.get('id')}
         requested_ids = list(request.detail_candidate_ids)
@@ -380,6 +406,8 @@ def _recommendation_request(source: str, upload_id: Optional[int], factory_id: s
                             inspection_upload_id: Optional[int] = None,
                             cost_upload_id: Optional[int] = None) -> FactoryRecommendationRequest:
     window = native_period.window_of(scope)
+    include_stock = bool(scope.get(native_period.STOCK_KEY)) and (
+        native_period.is_today(*window) if window else scope.get('period_type', 'all') == 'all')
     selection = scope.get('uploadedJoinSelection') if isinstance(scope, dict) else None
     if isinstance(selection, dict):
         inspection_upload_id = inspection_upload_id or selection.get('inspectionUploadId')
@@ -391,9 +419,8 @@ def _recommendation_request(source: str, upload_id: Optional[int], factory_id: s
         start_month=int(scope.get('start_month', 1)),
         end_month=int(scope.get('end_month', 12)),
         start_date=window[0] if window else None, end_date=window[1] if window else None,
-        include_current_stock=bool(scope.get(native_period.STOCK_KEY)) and (
-            native_period.is_today(*window) if window else scope.get('period_type', 'all') == 'all'),
-        include_optional=True, use_ai=False, guided=guided,
+        include_current_stock=include_stock,
+        include_optional=True, use_ai=include_stock, guided=guided,
         analysis_subject=analysis_subject,
         detail_candidate_ids=detail_candidate_ids,
         inspection_upload_id=inspection_upload_id,
@@ -460,6 +487,8 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
     from common.tenant_identity import require_same_factory
 
     factory_id = require_same_factory(http_request, request.factory_id)
+    if native_period.stock_question(request.question):
+        http_request.state.native_stock_question = request
     owner = conversation._owner(http_request)
     try:
         context = await conversation.claim_shared_context(request.context_id, owner) if request.context_id else None
@@ -633,8 +662,13 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
         )
         if result is not None:
             return _configured_blacklake_response(request, factory_id, context, result)
-    base_request = _recommendation_request(context.source, context.upload_id, factory_id, base_scope,
-                                           guided=True, analysis_subject=base_scope.get('analysis_subject'))
+    discovery_scope = base_scope
+    if context.source == 'business' and native_period.stock_question(request.question) and not scope_error:
+        early_scope, early_error = native_period.resolve(request.question, explicit_scope, source=context.source)
+        if not early_error:
+            discovery_scope = early_scope
+    base_request = _recommendation_request(context.source, context.upload_id, factory_id, discovery_scope,
+                                           guided=True, analysis_subject=discovery_scope.get('analysis_subject'))
     recommendation_data = _recommendation_body(await factory_recommendations(base_request, http_request))['data']
     subjects = list(recommendation_data.get('subjects') or [])
     # Product resolution must use this turn's authorized catalogue; retaining
@@ -697,12 +731,7 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
                                   recommendations=[], catalog=conversation.semantic_catalog(recommendation_data.get('recommendations') or []),
                                   facts=[], limitations=['产品范围未解析'], context_id=context.context_id,
                                   subjects=subjects, follow_up_questions=['请指定一个明确的产品名称或SKU', '取消本轮分析'])
-    if scope.get('analysis_subject') and scope.get('analysis_subject') != context.scope.get('analysis_subject'):
-        final_request = _recommendation_request(context.source, context.upload_id, factory_id, scope,
-                                                guided=True, analysis_subject=scope.get('analysis_subject'))
-        recommendation_data = _recommendation_body(await factory_recommendations(final_request, http_request))['data']
-        subjects = list(recommendation_data.get('subjects') or subjects)
-    elif scope != context.scope:
+    if scope != discovery_scope:
         final_request = _recommendation_request(context.source, context.upload_id, factory_id, scope, guided=True,
                                                 analysis_subject=scope.get('analysis_subject'))
         recommendation_data = _recommendation_body(await factory_recommendations(final_request, http_request))['data']
@@ -760,6 +789,21 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                         scope: Optional[dict[str, Any]] = None):
     catalog = conversation.semantic_catalog(recommendation_data.get('recommendations') or [])
     effective_scope = scope or context.scope
+    locale = request_ai_locale(http_request)
+    if context.source == 'business' and (native_period.stock_change_question(request.question)
+                                         or native_period.stock_in_transit_question(request.question)):
+        if native_period.stock_in_transit_question(request.question):
+            answer, follow_ups = native_period.transit_notice(locale), []
+        else:
+            answer, prompt = native_period.history_notice(locale)
+            follow_ups = [prompt]
+        conversation.touch_context(context, request.question, [], scope=effective_scope,
+                                   unresolved_period=False, period_error=None)
+        return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
+                                  question=request.question, status='unavailable', answer=answer,
+                                  selected_ids=[], recommendations=[], catalog=[], facts=[],
+                                  limitations=[answer], context_id=context.context_id, subjects=subjects,
+                                  follow_up_questions=follow_ups)
     required_joint_families = (conversation.joint_family_requirements(request.question)
                                if conversation.is_joint_intent(request.question) else set())
     if any(family.startswith('production.') for family in required_joint_families) and not effective_scope.get('analysis_subject'):
@@ -843,7 +887,6 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                   context_id=context.context_id, subjects=subjects,
                                   follow_up_questions=['请指定一个明确的产品名称或SKU', '取消本轮分析'])
     window = native_period.window_of(effective_scope)
-    locale = request_ai_locale(http_request)
     stock_question = (context.source == 'business' and native_period.stock_question(request.question)
                       and conversation._joint_axes(request.question) <= {'production', 'inventory'})
     current_stock_scope = 'currentStock' in recommendation_data or (
@@ -887,6 +930,9 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
             stock_chart_ids += [item['id'] for item in catalog
                                 if item['familyId'] == 'production.products' and item['sourceKey'] == 'production']
         stock_chart_ids = stock_chart_ids[:conversation.MAX_SELECTED_CHARTS]
+        stock_mode = {'mode': 'rule', 'cacheHit': recommendation_data.get('cacheHit', False)}
+        if recommendation_data.get('cacheToken'):
+            stock_mode['cacheToken'] = recommendation_data['cacheToken']
         if not stock_chart_ids:
             answer, facts, limitations = _stock_analysis_text(recommendation_data, request.question, window, locale)
             conversation.touch_context(context, request.question, [], scope=scope)
@@ -894,7 +940,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                       question=request.question, status='answered' if facts else 'unavailable',
                                       answer=answer, selected_ids=[], recommendations=[], catalog=catalog, facts=facts,
                                       limitations=limitations, context_id=context.context_id, subjects=subjects,
-                                      follow_up_questions=[], planner_mode={'mode': 'rule'})
+                                      follow_up_questions=[], planner_mode=stock_mode)
     if window and not stock_analysis and recommendation_data.get('windowRecords') == 0 and not recommendation_data.get('sourceErrors'):
         # Relative period with no source rows at all: say so, never widen to all history or show 0.
         # (Rows but too few for any chart is a different case and keeps the normal path.)
@@ -913,7 +959,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
 
     cache_scope = request_scope(http_request)
     if stock_analysis:
-        selected_ids, planner_mode = stock_chart_ids, {'mode': 'rule'}
+        selected_ids, planner_mode = stock_chart_ids, stock_mode
     else:
         planning_catalog = catalog
         planning_candidates = recommendation_data.get('recommendations') or []
@@ -966,9 +1012,20 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         detail_candidate_ids=selected_ids,
     )
     try:
-        selected_data = _recommendation_body(
-            await factory_recommendations(selected_request, http_request)
-        )['data']
+        register_current = getattr(http_request.state, 'native_stock_details', None) if stock_analysis else None
+        if register_current:
+            from smartbi.services.factory_charts import details
+            try:
+                registered = {item['id']: item for item in await register_current(selected_ids)}
+            except details.DetailError as exc:
+                raise HTTPException(exc.status_code, exc.detail) from None
+            selected_data = {**recommendation_data, 'recommendations': [
+                registered.get(item['id'], item) for item in recommendation_data['recommendations']
+            ]}
+        else:
+            selected_data = _recommendation_body(
+                await factory_recommendations(selected_request, http_request)
+            )['data']
     except HTTPException as exc:
         if exc.status_code != 422 or exc.detail != '详情图表不在当前授权目录中':
             raise

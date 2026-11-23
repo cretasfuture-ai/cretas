@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from numbers import Number
 from typing import Any, Iterable, Mapping, Optional
 
 import pandas as pd
 
+from common.smartbi_analysis_cache import fingerprint
 from smartbi.services import external_production as snapshots
 from .relative_period import LAST_WEEK, THIS_WEEK, week_bounds
 
@@ -59,6 +62,14 @@ _STOCK_ELLIPSIS = re.compile(r"^(?:今天|现在|目前|当前|昨天|上周|本
 _OTHER_STOCK_METRIC = re.compile(
     r"账龄|效期|周转|金额|估值|流水|流转|\b(?:aging|expiry|turnover|valuation|movements?|value)\b"
     r"|scadenz|rotazion|valore|moviment", re.I)
+_STOCK_FLOW = re.compile(
+    r"入库|出库|收货|发货|领料|退料|盘点|\b(?:inbound|outbound|incoming|outgoing|receipts?|receiving|shipments?|shipping|"
+    r"goods issue|returns?|stocktak(?:e|ing)|stock count)\b|\b(?:entrate|uscite|ricezion\w*|spedizion\w*|preliev\w*|res[oi]|inventariazion\w*)\b", re.I)
+_STOCK_CHANGE = re.compile(
+    r"变化|变动|波动|增减|增幅|减少|增加|差额|对比|比较|环比|同比|(?:比|较)(?:昨天|昨日|前天|上周|上月|上个月)"
+    r"|\b(?:chang\w*|increas\w*|decreas\w*|compar\w*|versus|vs\.?)\b"
+    r"|\b(?:variazion\w*|cambiament\w*|aument\w*|diminu\w*|rispetto|confront\w*)\b", re.I)
+_STOCK_IN_TRANSIT = re.compile(r"在途|\bin[ -]transit\b|\bin transito\b", re.I)
 _HISTORY_STOCK = re.compile(r"历史|关账|期末|按日|每日|每天|\b(?:historical|history|daily|per day)\b|storic|giornalier", re.I)
 _CURRENT_WORD = re.compile(r"现在|目前|当前|\b(?:now|currently|current|adesso|ora|attual[ei]|attualmente)\b", re.I)
 _PRODUCTION_TOPIC = re.compile(r"产量|\b(?:production|output|produzione)\b", re.I)
@@ -66,7 +77,16 @@ _PRODUCTION_TOPIC = re.compile(r"产量|\b(?:production|output|produzione)\b", r
 
 def stock_question(question: str) -> bool:
     return bool((_STOCK_TOPIC.search(question) or _STOCK_ELLIPSIS.fullmatch(question.strip()))
-                and not _OTHER_STOCK_METRIC.search(question))
+                and not (_OTHER_STOCK_METRIC.search(question) or _STOCK_FLOW.search(question)
+                         or _STOCK_CHANGE.search(question) or _STOCK_IN_TRANSIT.search(question)))
+
+
+def stock_change_question(question: str) -> bool:
+    return bool(_STOCK_TOPIC.search(question) and _STOCK_CHANGE.search(question) and not _STOCK_FLOW.search(question))
+
+
+def stock_in_transit_question(question: str) -> bool:
+    return bool(_STOCK_TOPIC.search(question) and _STOCK_IN_TRANSIT.search(question) and not _STOCK_FLOW.search(question))
 
 
 def historical_stock_question(question: str) -> bool:
@@ -89,7 +109,7 @@ def stock_sources(question: str) -> set[str]:
 
 
 def _period_words(question: str, source: str) -> str:
-    if source == "business" and stock_question(question):
+    if source == "business" and _STOCK_TOPIC.search(question):
         question = _FOREIGN_PERIOD.sub(lambda match: _FOREIGN_STOCK_PERIODS[match[0].lower()], question)
         question = _FOREIGN_RECENT.sub(lambda match: f"近{match[1] or match[2]}天", question)
     return question
@@ -139,6 +159,8 @@ def resolve(question: str, scope: Mapping[str, Any], today: Optional[date] = Non
     bare follow-ups).  Several tokens, unsupported phrasings and day/week
     windows on uploaded reports fail closed with a message.
     """
+    if source == "business" and not stock_question(question):
+        scope = {key: value for key, value in scope.items() if key != STOCK_KEY}
     unsupported = _UNSUPPORTED.search(question)
     if unsupported:
         return dict(scope), _unsupported_message(unsupported.group(0))
@@ -213,6 +235,21 @@ def is_today(start: date | None, end: date | None) -> bool:
 
 def current_stock_datasets(datasets: Iterable[Any]) -> list[Any]:
     return [dataset for dataset in datasets if _source_head(dataset) in CURRENT_STOCK_SOURCES]
+
+
+def stock_fingerprint(datasets: Iterable[Any]) -> str:
+    def normalized(value):
+        if pd.isna(value):
+            return None
+        if isinstance(value, Number) and not isinstance(value, bool):
+            return str(Decimal(str(value)).normalize())
+        return str(value)
+
+    rows = [(_source_head(dataset), fingerprint({
+                str(column): normalized(value) for column, value in row.items() if column != "日期"
+            }))
+            for dataset in datasets for row in dataset.frame.to_dict("records")]
+    return fingerprint(sorted(rows))
 
 
 def _unit_totals(frame: pd.DataFrame, quantity: str, unit: str) -> list[dict[str, Any]]:
@@ -339,6 +376,13 @@ def history_notice(locale: str) -> tuple[str, str]:
         return f'Il sistema non salva le giacenze giornaliere. È disponibile solo la giacenza attuale. Prova a chiedere «{prompt}»', prompt
     prompt = "现在库存多少"
     return f"系统没有保存按日库存，只能看当前库存。可以改问「{prompt}」。", prompt
+
+
+def transit_notice(locale: str) -> str:
+    return {
+        "en-US": "No source is available for in-transit stock.",
+        "it-IT": "Non è disponibile una fonte per le giacenze in transito.",
+    }.get(locale, "当前没有可用的在途库存数据来源。")
 
 
 def stock_label(source: str, locale: str) -> str:
