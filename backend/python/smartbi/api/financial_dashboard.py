@@ -4,6 +4,7 @@ from common.ai_output_language import request_ai_locale
 from common.process_secret_harness import with_process_secret_harness
 import json
 import copy
+import dataclasses
 from datetime import date
 from typing import Optional, Dict, List, Any, Literal
 from fastapi import APIRouter, HTTPException, Request
@@ -17,7 +18,7 @@ from smartbi.services.financial.base import _sanitize_for_json
 from smartbi.services.financial.export_conclusions import conclusion_rows as _conclusion_rows
 from smartbi.services.factory_charts.export_guard import ExportGuardRoute, validate_export
 from smartbi.services.factory_charts.details import canonical_period_label
-from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation
+from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation, native_period
 from smartbi.services.factory_charts.cost_authorization import is_manufacturing_cost_column, row_product_ids
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,10 @@ class FactoryRecommendationRequest(BaseModel):
     period_type: Literal['all', 'year', 'month_range'] = 'all'
     start_month: int = Field(1, ge=1, le=12)
     end_month: int = Field(12, ge=1, le=12)
+    # Optional Shanghai day window inside the month range (relative questions
+    # such as 上周).  Part of model_dump(), so it is part of every cache key.
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
     include_optional: bool = True
     use_ai: bool = True
     guided: bool = False
@@ -174,6 +179,7 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         raise HTTPException(422, '全年口径必须为1至12月')
     can_price = _can_view_cost(role)
     errors, extra_gaps = [], []
+    window_records = None
     if request.source == 'upload':
         if not request.upload_id:
             raise HTTPException(422, '请先选择本厂上传报表')
@@ -225,6 +231,12 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
             datasets.extend(more_data)
             errors.extend(more_errors)
             extra_gaps.extend(source_gaps)
+        if request.start_date and request.end_date:
+            # Sources are month-granular; a relative-day question is narrowed
+            # here so no dated source falls back to the whole month/history.
+            datasets = [dataclasses.replace(d, frame=native_period.apply_to_frame(d.frame, request.start_date, request.end_date))
+                        for d in datasets]
+            window_records = sum(len(d.frame) for d in datasets)
         if not datasets and errors:
             return JSONResponse(status_code=503, content={'success': False, 'message': '工厂数据来源读取失败，请重试', 'data': {'sourceErrors': errors}})
     # The catalogue is deliberately built from the already-authorized datasets;
@@ -294,7 +306,9 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
                          if request.inspection_upload_id is not None else None),
         'sourceLabel': '本厂业务系统' if request.source == 'business' else f'本厂上传报表 #{request.upload_id}',
         'period': {'label': label, 'year': request.year, 'periodType': request.period_type,
-                   'startMonth': request.start_month, 'endMonth': request.end_month}, 'ranking': order,
+                   'startMonth': request.start_month, 'endMonth': request.end_month,
+                   **({'startDate': request.start_date.isoformat(), 'endDate': request.end_date.isoformat()}
+                      if request.start_date and request.end_date else {})}, 'ranking': order,
         'cacheHit': order.get('cacheHit', False),
         **({'cacheToken': order['cacheToken']} if order.get('cacheToken') else {}),
         'recommendations': candidates, 'defaultSelection': default_selection(candidates, guided=request.guided),
@@ -302,6 +316,7 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         'analysisSubject': request.analysis_subject,
         'analysisScopeLabel': scope_label,
         **({'blacklakeReport': report_scope} if report_scope is not None else {}),
+        **({'windowRecords': window_records} if window_records is not None else {}),
         'unavailable': gaps + extra_gaps,
         'sourceErrors': errors,
     }})
@@ -329,6 +344,7 @@ def _recommendation_request(source: str, upload_id: Optional[int], factory_id: s
                             detail_candidate_ids: Optional[List[str]] = (),
                             inspection_upload_id: Optional[int] = None,
                             cost_upload_id: Optional[int] = None) -> FactoryRecommendationRequest:
+    window = native_period.window_of(scope)
     selection = scope.get('uploadedJoinSelection') if isinstance(scope, dict) else None
     if isinstance(selection, dict):
         inspection_upload_id = inspection_upload_id or selection.get('inspectionUploadId')
@@ -339,6 +355,7 @@ def _recommendation_request(source: str, upload_id: Optional[int], factory_id: s
         period_type=scope.get('period_type', 'all'),
         start_month=int(scope.get('start_month', 1)),
         end_month=int(scope.get('end_month', 12)),
+        start_date=window[0] if window else None, end_date=window[1] if window else None,
         include_optional=True, use_ai=False, guided=guided,
         analysis_subject=analysis_subject,
         detail_candidate_ids=detail_candidate_ids,
@@ -482,7 +499,14 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
             if str(item.get('id')) == resolved_subject:
                 period_question = period_question.replace(str(item.get('label', '')), ' ')
                 break
-    natural_scope, natural_error = conversation.resolve_period(period_question, scope)
+    # Relative day/week/month words get a Shanghai calendar window first; the
+    # legacy month resolver then only sees what is left of the question.
+    window_scope, natural_error = native_period.resolve(period_question, scope)
+    natural_scope = window_scope
+    if not natural_error:
+        natural_scope, natural_error = conversation.resolve_period(native_period.strip(period_question), window_scope)
+    if not natural_error:
+        natural_scope, natural_error = native_period.finish(period_question, window_scope, natural_scope)
     hard_explicit = (request.period_type in {'year', 'month_range'} or
                      (request.period_type is None and any(value is not None for value in (request.year, request.start_month, request.end_month))))
     if not natural_error and hard_explicit and natural_scope != scope:
@@ -734,6 +758,17 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                   recommendations=[], catalog=catalog, facts=[], limitations=[subject_error],
                                   context_id=context.context_id, subjects=subjects,
                                   follow_up_questions=['请指定一个明确的产品名称或SKU', '取消本轮分析'])
+    window = native_period.window_of(effective_scope)
+    if window and recommendation_data.get('windowRecords') == 0 and not recommendation_data.get('sourceErrors'):
+        # Relative period with no source rows at all: say so, never widen to all history or show 0.
+        # (Rows but too few for any chart is a different case and keeps the normal path.)
+        conversation.touch_context(context, request.question, [], scope=scope)
+        text = native_period.empty_answer(*window, request_ai_locale(http_request))
+        return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
+                                  question=request.question, status='unavailable', answer=text,
+                                  selected_ids=[], recommendations=[], catalog=catalog, facts=[],
+                                  limitations=[text], context_id=context.context_id, subjects=subjects,
+                                  follow_up_questions=['换一个时间范围再问'])
     from common.smartbi_analysis_cache import request_scope
 
     cache_scope = request_scope(http_request)
@@ -858,6 +893,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     answer = conversation.render_answer(
         request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
     )
+    if window:
+        answer = f'{native_period.opening(*window, request_ai_locale(http_request))}{answer}'
     conversation.touch_context(context, request.question, selected_ids, unresolved_product=False,
                                unresolved_period=False, period_error=None, scope=scope)
     return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
