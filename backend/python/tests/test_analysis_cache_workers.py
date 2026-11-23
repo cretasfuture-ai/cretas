@@ -511,6 +511,44 @@ async def test_review_2064_synthesis_dates_at_http_entry(analysis_cache, case, g
                 assert other["cacheToken"] != cached["cacheToken"]
 
 
+@pytest.mark.parametrize("case", ["synthesis-json", "synthesis-sse"])
+@pytest.mark.parametrize(("locale", "narrative"), [
+    ("en-US", "The reporting period ends on June 30, 2026. Review the records in July. "
+     "40 CNY is the verified revenue for this period."),
+    ("it-IT", "Il periodo di analisi termina il 30 giugno 2026. Controlla i registri in luglio. "
+     "40 CNY è il fatturato verificato per questo periodo."),
+], ids=["english", "italian"])
+async def test_review_2064_r2_month_sentence_does_not_block_reuse(analysis_cache, case, locale, narrative):
+    if isinstance(analysis_cache, MemoryCache):
+        pytest.skip("requires private Redis for process evidence")
+    namespace = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    method, path, _, _ = CASES[case]
+    body = {"question": "综合分析所选窗口的生产情况，说明主要变化。",
+            "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    auth = {**headers(), "Accept-Language": locale}
+    token = None
+    with worker(os.environ["SMARTBI_TEST_ANALYSIS_REDIS_URL"], namespace) as handle:
+        for source, expected_calls in (("llm", 1), ("cache", 0)):
+            status, raw, calls, _ = request(
+                handle, method, path, body, data=40, auth=auth, generation=f"review-2064-r2-verbatim|{narrative}",
+            )
+            assert status == 200
+            if case == "synthesis-sse":
+                frames = [frame.splitlines() for frame in raw.strip().split("\n\n")]
+                result = next(json.loads(frame[1][6:]) for frame in frames if frame[0] == "event: done")
+                assert result["answer"] == "".join(
+                    json.loads(frame[1][6:]) for frame in frames if frame[0] == "event: chunk"
+                )
+            else:
+                result = json.loads(raw)
+            assert result["source"] == source, (case, locale, result["source"], result["answer"])
+            assert result["answer"] == narrative and calls == expected_calls
+            assert result["cacheHit"] is (source == "cache") and result.get("cacheToken")
+            if source == "cache":
+                assert result["cacheToken"] == token
+            token = result["cacheToken"]
+
+
 @pytest.mark.timeout(120)
 async def test_review_2055_internal_dashboard_without_role_uses_its_own_locale_cache(analysis_cache):
     if isinstance(analysis_cache, MemoryCache):

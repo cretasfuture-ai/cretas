@@ -4,16 +4,17 @@ from datetime import date
 import re
 
 
-_MONTHS = {
-    spelling: month
+_FULL_MONTHS = {
+    name: month
     for names in (
         "january february march april may june july august september october november december",
         "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre",
     )
     for month, name in enumerate(names.split(), start=1)
-    for spelling in (name, name[:3])
 }
-_MONTHS["sept"] = 9
+_MONTH_ABBREVIATIONS = {name[:3]: month for name, month in _FULL_MONTHS.items() if len(name) > 3}
+_MONTH_ABBREVIATIONS["sept"] = 9
+_MONTHS = _FULL_MONTHS | _MONTH_ABBREVIATIONS
 _TOKEN = re.compile(r"[0-9]+|[A-Za-z]+|[^\s]")
 _MAX_DATE_TOKENS = 7  # e.g. 29th of Feb., 2024
 _ORDINAL = {"st", "nd", "rd", "th", "°"}
@@ -91,7 +92,7 @@ def _numeric_date(tokens: tuple[str, ...], locale: str) -> _DateMention | None:
 def _named_date(tokens: tuple[str, ...]) -> _DateMention | None:
     if tokens[0] in _MONTHS:
         month = tokens[0]
-        index = 2 if tokens[1] == "." else 1
+        index = 2 if month in _MONTH_ABBREVIATIONS and tokens[1] == "." else 1
         day = tokens[index]
         if not _is_day_or_month(day):
             return None
@@ -107,7 +108,7 @@ def _named_date(tokens: tuple[str, ...]) -> _DateMention | None:
         if month not in _MONTHS:
             return None
         index += 1
-        if tokens[index] == ".":
+        if month in _MONTH_ABBREVIATIONS and tokens[index] == ".":
             index += 1
     else:
         return None

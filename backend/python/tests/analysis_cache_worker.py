@@ -81,6 +81,8 @@ async def _serve(channel, redis_keys, signing_key):
 
     def narrative(prompt):
         state.calls += 1
+        if state.generation.startswith("review-2064-r2-verbatim|"):
+            return state.generation.partition("|")[2]
         if state.generation.startswith("review-postdeploy-date-"):
             statement = state.generation.split("|", 1)[1]
             if "Italian (it-IT)" in prompt:

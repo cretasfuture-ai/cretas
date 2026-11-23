@@ -56,3 +56,14 @@ def test_only_current_cutoff_claims_are_checked(locale, invalid, allowed):
 
 def test_reporting_months_are_not_interpreted_as_days():
     assert narrative_date_error("October 2026, novembre 2026, 2026年2月，2026-11", OCTOBER, "it-IT") is None
+
+
+@pytest.mark.parametrize(("locale", "answer"), [
+    ("en-US", "Review the records in July. 40 CNY is the verified revenue."),
+    ("it-IT", "Controlla i registri in luglio. 40 CNY è il fatturato verificato."),
+    ("en-US", "Review the records in May. 40 CNY is the verified revenue."),
+    ("en-US", "The reporting period ends on 31 October. 2025 figures are shown for comparison."),
+    ("it-IT", "Il periodo di analisi termina il 31 ottobre. 2025 è l'anno di confronto."),
+])
+def test_full_month_period_ends_the_sentence(locale, answer):
+    assert narrative_date_error(answer, OCTOBER, locale) is None
