@@ -292,7 +292,10 @@ def _finished_goods(frame: pd.DataFrame, source: str, request: Any, can_price: b
     candidates, unit_gaps = _quantity_candidates(
         frame, source, request, "finished_goods.inventory.current", title, "库存", "数量",
         "产品（单位）",
-        fact="finished_goods_batches.produced_quantity − shipped_quantity − sample_consumed_quantity − reserved_quantity",
+        fact=(
+            "finished_goods_batches.produced_quantity − shipped_quantity"
+            " − sample_consumed_quantity − reserved_quantity"
+        ),
         detail="仅当前AVAILABLE批次余额；不使用source_sales_order_id作外键、不重建历史余额",
         role="quantity-read", limitations=["当前快照，不代表历史期间库存；不同单位不相加"],
     )
