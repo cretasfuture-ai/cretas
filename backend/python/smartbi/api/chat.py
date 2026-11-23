@@ -46,6 +46,7 @@ from services.insight_dimensions import (
 )
 from services.insight_generator import InsightGenerator
 from smartbi.services.insights.llm_client import StreamCompletion
+from smartbi.services.question_chart import explicitly_requested_metrics
 from smartbi.services.insight_price_visibility import (
     OPERATING_MEASURE, can_view_insight_prices, contains_amount, contains_amount_label, redact_amounts,
     restricted_chat_scope,
@@ -1395,7 +1396,7 @@ async def _general_analysis(
     use_legacy_cache = (locale == DEFAULT_AI_LOCALE and not no_capture
                         and not getattr(http_request.state, "auth_method", None))
     cache_key = _make_chat_cache_key(
-        "general_analysis",
+        "general_analysis_v2",
         factory_id=trusted_factory_id,
         trusted_user_id=trusted_user_key,
         trusted_role=trusted_role or "__LEAST_PRIVILEGE__",
@@ -1518,12 +1519,13 @@ async def _general_analysis(
 
         # Filter out index/sequence columns before ANY analysis (affects both insight text and charts)
         _idx_patterns = {'行次', '序号', '编号', '行号', '项目编号', 'index', 'no', 'no.', 'id', 'row_num', 'row_number', 'sn'}
+        named_measures = explicitly_requested_metrics(request.effective_query, df.columns)
         cols_to_drop = []
         for col in df.columns:
             lower = col.lower().strip()
             if lower in _idx_patterns:
                 cols_to_drop.append(col)
-            else:
+            elif col not in named_measures:
                 # Also detect sequential integer columns (1,2,3,...)
                 try:
                     vals = pd.to_numeric(df[col].dropna().head(20), errors='coerce').dropna()
@@ -1757,8 +1759,23 @@ async def _general_analysis(
                     charts.append(chart_entry)
         except Exception as chart_err:
             logger.warning(f"Chart generation failed in general_analysis: {chart_err}")
+        from smartbi.services.general_analysis_grounding import reconcile_free_answer
+        from smartbi.services.question_chart import guard_requested_chart_metrics, is_rate_column, requested_metric_patterns
+
+        if any(is_rate_column(str(column)) for column in df.columns) or requested_metric_patterns(query):
+            try:
+                charts = _build_charts_for_query(query, df, data)
+            except Exception as exc:
+                logger.warning("General analysis chart could not be built: %s", exc)
+                charts = []
         charts = _prefer_question_chart(query, df, charts)
+        charts, missing_chart = guard_requested_chart_metrics(query, charts)
         answer, _ = _reconcile_answer_with_question_chart(answer, charts)
+        answer, _ = reconcile_free_answer(answer, df, locale, query=query, missing_chart=missing_chart)
+        for insight in insights:
+            for field in ("text", "description", "executive_summary", "recommendation"):
+                if isinstance(insight.get(field), str):
+                    insight[field], _ = reconcile_free_answer(insight[field], df, locale)
 
         # Sanitize insights to remove NaN/Infinity before JSON serialization
         insights = _sanitize_for_json(insights)
@@ -2915,12 +2932,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             # ── Filter index columns ──
             _idx_patterns = {'行次', '序号', '编号', '行号', '项目编号', 'index', 'no', 'no.', 'id', 'row_num', 'row_number', 'sn'}
+            named_measures = explicitly_requested_metrics(request.effective_query, df.columns)
             cols_to_drop = []
             for col in df.columns:
                 lower = col.lower().strip()
                 if lower in _idx_patterns:
                     cols_to_drop.append(col)
-                else:
+                elif col not in named_measures:
                     try:
                         vals = pd.to_numeric(df[col].dropna().head(20), errors='coerce').dropna()
                         if len(vals) >= 3:
@@ -3196,7 +3214,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _rl_active = False
             _rl_text_answer = None
             _rl_answer_charts = []
-            _rl_result = None  # 行级计算结果: done 之前拿它校验「一共/总共」的总数
+            _rl_result = None  # 已执行的精确计算，供最终正文核对。
+            _rl_df = df
             if request.effective_query:
                 try:
                     from smartbi.services.row_level_qa import (
@@ -3206,7 +3225,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         parse_plan as _rl_parse,
                         TooManyRows as _RlTooMany,
                     )
-                    _rl_df = df
                     if _question_chart_upload_id is not None:
                         # 样本只有 200 行: 行级计算要读该上传的全部行 (按租户过滤)。
                         from smartbi.config import get_pg_pool as _rl_get_pool
@@ -3313,11 +3331,16 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 {real_agg_block}{_rl_block}
 {financial_metrics}"""
 
+            from smartbi.services.general_analysis_grounding import ANSWER_RULES, reconcile_free_answer
+            from smartbi.services.llm_guard import SOURCE_ACTION_REC_GUARD_CLAUSE
+            from smartbi.services.question_chart import guard_requested_chart_metrics
+
             system_role = (
                 "你是食品企业的数据分析师。精炼回答，引用数字，给可执行建议。Markdown格式。"
                 + NUMERIC_GUARD_CLAUSE
                 + LABELING_GUARD_CLAUSE
-                + ACTION_REC_GUARD_CLAUSE
+                + SOURCE_ACTION_REC_GUARD_CLAUSE
+                + ANSWER_RULES
                 + USER_FRIENDLY_TONE_CLAUSE
                 # Apr 28 2026: pulled from user prompt → system_role for
                 # DeepSeek prefix-cache. These rules are constant across all
@@ -3338,7 +3361,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     "## 回答格式 (强制 — 3 段落, 总长 ≤ 200 字)\n"
                     "1. **结论** (1 句话, 含数字): 直接回答 user 的问题\n"
                     "2. **关键发现** (1-2 句, 含数字 + 实体): 解释/支持结论\n"
-                    "3. **行动建议** (2 项, 用 - 开头): 具体可做, 含负责人 + 时间; 金额/收益只许引用数据里出现过的数字, "
+                    "3. **行动建议** (用 - 开头): 具体可做; 实施期限必须有源表依据; 金额/收益只许引用数据里出现过的数字, "
                     "没有金额或成本列就不写金额, 写 '需要成本数据才能估算金额'\n\n"
                     "避免: 大段铺陈/套话/'建议补充数据'类废话/超过 200 字. "
                     "严格控制字数 — LLM 输出每多 100 字, 用户多等 3 秒."
@@ -3430,7 +3453,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             key = result_key(cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
                               trusted_session_user_id if chat_session_parent else None),
-                             prompt_version="chat-general-sse-v1", model_version="insights-routing-v1",
+                             prompt_version="chat-general-sse-v2", model_version="insights-routing-v1",
                              question=request.effective_query)
             cached = await leases.enter_async_context(analysis_result(key))
             if cached.entry.hit:
@@ -3656,6 +3679,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             else:
                 charts = _prefer_question_chart(query, df, charts)
 
+            charts, missing_chart = guard_requested_chart_metrics(query, charts)
+
             # 问题 51 返工 (LSM-COSTBI-F3): 文字结论必须和图同源。LLM 文字已流出去了,
             # 对不上图数据就用代码结论覆盖 (done.answer + answer_corrected, 前端据此替换)。
             full_text, _answer_corrected = _reconcile_answer_with_question_chart(full_text, charts)
@@ -3679,6 +3704,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     _answer_corrected = True
             except Exception as _code_err:
                 logger.warning(f"[row-level-qa] code separator strip failed (keep answer): {_code_err}")
+
+            full_text, grounded = reconcile_free_answer(
+                full_text, _rl_df, locale, query=query, result=_rl_result, missing_chart=missing_chart,
+            )
+            _answer_corrected = _answer_corrected or grounded
 
             if charts:
                 yield _sse_event("charts", charts)
@@ -4489,12 +4519,12 @@ async def multi_dimension_analysis_stream(request: MultiDimensionRequest, http_r
 def _prefer_question_chart(query: Optional[str], df, charts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """问题点名了维度时返回 [按问题现算的那张图]; 认不出就原样返回 charts。"""
     try:
-        from smartbi.services.question_chart import build_question_chart
+        from smartbi.services.question_chart import build_question_chart, guard_requested_chart_metrics
         qchart = build_question_chart(query or "", df)
     except Exception as exc:  # 出图失败不影响文字答案
         logger.warning(f"[question-chart] build failed (keep generic charts): {exc}")
         return charts
-    if not qchart:
+    if not qchart or guard_requested_chart_metrics(query, [qchart])[1]:
         return charts
     logger.info(f"[question-chart] {qchart.get('question_chart')}")
     return [_sanitize_for_json(qchart)]
@@ -4522,7 +4552,7 @@ async def _prefer_question_chart_for_upload(
     """同 _prefer_question_chart, 但 sample_df 只是样本: 数在库里对整份上传汇总。"""
     try:
         from smartbi.config import get_pg_pool as _get_pool_qc
-        from smartbi.services.question_chart import build_question_chart_for_upload
+        from smartbi.services.question_chart import build_question_chart_for_upload, guard_requested_chart_metrics
         pool = await _get_pool_qc()
         if pool is None:
             return charts
@@ -4533,7 +4563,7 @@ async def _prefer_question_chart_for_upload(
     except Exception as exc:  # 出图失败不影响文字答案
         logger.warning(f"[question-chart] upload aggregate failed (keep generic charts): {exc}")
         return charts
-    if not qchart:
+    if not qchart or guard_requested_chart_metrics(query, [qchart])[1]:
         return charts
     logger.info(f"[question-chart] upload={upload_id} {qchart.get('question_chart')}")
     return [_sanitize_for_json(qchart)]
@@ -4543,6 +4573,7 @@ def _build_charts_for_query(query: str, df, data: list, field_meta: Optional[lis
     """Build charts based on the query keywords — extracted to share between stream and non-stream endpoints."""
     import re as _re
     from services.chart_builder import ChartBuilder
+    from smartbi.services.question_chart import build_general_axis_chart, is_rate_column, requested_metric_patterns
     builder = ChartBuilder()
 
     _COLUMN_NAME_MAP = {
@@ -4638,7 +4669,8 @@ def _build_charts_for_query(query: str, df, data: list, field_meta: Optional[lis
     numeric_cols = df.select_dtypes(include=['number']).columns.tolist()
     non_numeric_cols = [c for c in df.columns if c not in numeric_cols]
 
-    numeric_cols = [c for c in numeric_cols if not _is_index_column(c, df[c])]
+    named_measures = explicitly_requested_metrics(query, numeric_cols)
+    numeric_cols = [c for c in numeric_cols if c in named_measures or not _is_index_column(c, df[c])]
     non_numeric_cols = [c for c in non_numeric_cols if not _is_index_column(c, df[c])]
     # 页脚只对指标列聚合: 字段定义里不是 is_measure 的数值列 (批号等) 不进图
     try:
@@ -4674,16 +4706,9 @@ def _build_charts_for_query(query: str, df, data: list, field_meta: Optional[lis
         _asked_cols = relevant_measure_columns(query or "", numeric_cols)
     except Exception as _rel_err:
         logger.warning(f"[chart] relevant column pick failed (keep default): {_rel_err}")
-    if _asked_cols:
+    if _asked_cols or requested_metric_patterns(query):
         numeric_cols = _asked_cols
-        # 比率列 (0~1 小数) 画成百分数, 否则 0.99 会被页脚当成「0.99%」
-        _scaled = [c for c in _asked_cols if '率' in c and df[c].notna().any() and df[c].abs().max() <= 1.5]
-        if _scaled:
-            chart_data = [
-                {**row, **{c: round(row[c] * 100, 2) for c in _scaled
-                           if isinstance(row.get(c), (int, float)) and row.get(c) is not None}}
-                for row in chart_data
-            ]
+    if _asked_cols:
         if any(w in (query or "") for w in ("哪天", "哪一天", "每天", "每日", "逐日", "各天")):
             _date_like = next((c for c in df.columns if any(w in str(c) for w in ("日期", "date", "Date"))), None)
             if _date_like:
@@ -4693,7 +4718,7 @@ def _build_charts_for_query(query: str, df, data: list, field_meta: Optional[lis
         if numeric_cols:
             y_cols = numeric_cols[:3]
             h_names = '、'.join(_humanize_col(c) for c in y_cols[:2])
-            chart_result = builder.build("line", chart_data, x_field=label_field, y_fields=y_cols, title=f"{h_names}趋势分析")  # noqa: E501
+            chart_result = build_general_axis_chart(builder, "line", chart_data, df, label_field, y_cols, f"{h_names}趋势分析")
             chart_entry = _extract_echart_option(chart_result, "line", f"{h_names}趋势")
             if chart_entry:
                 charts.append(chart_entry)
@@ -4701,12 +4726,12 @@ def _build_charts_for_query(query: str, df, data: list, field_meta: Optional[lis
         if numeric_cols and label_field:
             y_cols = numeric_cols[:2]
             h_names = '、'.join(_humanize_col(c) for c in y_cols[:2])
-            chart_result = builder.build("bar", chart_data, x_field=label_field, y_fields=y_cols, title=f"{h_names}对比分析")  # noqa: E501
+            chart_result = build_general_axis_chart(builder, "bar", chart_data, df, label_field, y_cols, f"{h_names}对比分析")
             chart_entry = _extract_echart_option(chart_result, "bar", f"{h_names}对比")
             if chart_entry:
                 charts.append(chart_entry)
     elif "占比" in query or "构成" in query or "分布" in query:
-        if numeric_cols and label_field:
+        if numeric_cols and label_field and not is_rate_column(numeric_cols[0]):
             h_name = _humanize_col(numeric_cols[0])
             chart_result = builder.build("pie", chart_data, x_field=label_field, y_fields=[numeric_cols[0]], title=f"{h_name}占比分析")  # noqa: E501
             chart_entry = _extract_echart_option(chart_result, "pie", f"{h_name}占比")
@@ -4725,7 +4750,7 @@ def _build_charts_for_query(query: str, df, data: list, field_meta: Optional[lis
 
     if not charts and numeric_cols and label_field and not _skip_unrelated_overview:
         y_cols = numeric_cols[:3]
-        chart_result = builder.build("bar", chart_data, x_field=label_field, y_fields=y_cols, title="数据概览")
+        chart_result = build_general_axis_chart(builder, "bar", chart_data, df, label_field, y_cols, "数据概览")
         chart_entry = _extract_echart_option(chart_result, "bar", "数据概览")
         if chart_entry:
             charts.append(chart_entry)

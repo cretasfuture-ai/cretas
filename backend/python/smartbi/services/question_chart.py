@@ -133,16 +133,130 @@ def _column_base_name(col: str) -> str:
     return re.sub(r"[A-Za-z]+$", "", base).strip()
 
 
+_OPPOSITE_METRICS = tuple(tuple(re.compile(pattern, re.I) for pattern in pair) for pair in (
+    (r"停机|宕机|\b(?:downtime|fermo)\b", r"开机|运行时长|运行时间|\b(?:uptime|run time|tempo di funzionamento)\b"),
+    (r"(?<!不)良品|合格品|\bgood (?:units|weight|output)\b|\bprodotti conformi\b",
+     r"废品|报废|不良品|\b(?:scrap|rejects?|scarti)\b"),
+    (r"计划量|计划产|计划数|计划\s*(?:与|和|对比|[（(])|^计划$|\b(?:plan|planned|pianificat[oaie])\b",
+     r"实[际产](?:量|产|数|完成)|实际\s*(?:差|对比|多少|量|[（(]|$)|\b(?:actual|effettiv[oaie])\b"),
+))
+_RATE_COLUMN = re.compile(r"率|[%％]|占比|比例|\b(?:rate|ratio|percent(?:age)?|margin|percentuale|tasso)\b", re.I)
+
+
+def is_rate_column(name: str) -> bool:
+    return bool(_RATE_COLUMN.search(re.split(r"[（(]", name.replace("_", " "), maxsplit=1)[0]) or "%" in name)
+
+
+def build_general_axis_chart(builder, kind: str, data: list, frame, label: Optional[str],
+                             columns: List[str], title: str) -> dict:
+    """Build absolute and percentage series independently so scaling cannot cross units."""
+    rates = [column for column in columns if is_rate_column(column)]
+    if kind == "pie" or not rates:
+        return builder.build(kind, data, x_field=label, y_fields=columns, title=title)
+
+    import pandas as pd
+
+    rate_data = [dict(row) for row in data]
+    for column in rates:
+        all_values = pd.to_numeric(frame[column], errors="coerce")
+        factor = 100 if all_values.abs().max() <= 1.5 else 1
+        sample = pd.to_numeric(pd.Series([row.get(column) for row in rate_data]), errors="coerce")
+        for row, value in zip(rate_data, sample):
+            row[column] = round(float(value) * factor, 2) if pd.notna(value) else None
+    rate_kind = "line" if len(rates) != len(columns) else kind
+    rate_chart = builder.build(rate_kind, rate_data, x_field=label, y_fields=rates, title=title)
+    absolute = [column for column in columns if column not in rates]
+    if not rate_chart.get("success"):
+        return builder.build(kind, data, x_field=label, y_fields=absolute, title=title) if absolute else rate_chart
+    rate_option = rate_chart["config"]
+    rate_axis = {"type": "value", "name": "%", "axisLabel": {"formatter": "{value}%"}}
+    for series in rate_option["series"]:
+        series["label"] = {**series.get("label", {}), "formatter": "{c}%"}
+    rate_option["yAxis"] = rate_axis
+    _set_axis_tooltip(rate_option, ["%"] * len(rates))
+    if not absolute:
+        return rate_chart
+
+    chart = builder.build(kind, data, x_field=label, y_fields=absolute, title=title)
+    if not chart.get("success"):
+        return rate_chart
+    option = chart["config"]
+    if option.get("xAxis", {}).get("data") != rate_option.get("xAxis", {}).get("data"):
+        return chart  # Never align by position when the chart builder dropped different rows.
+    axis = option["yAxis"]
+    scale_name = axis.get("name") or ""
+    scale = "亿" if "亿" in scale_name else "万" if "万" in scale_name else ""
+    unit = "kg" if all(re.search(r"kg|公斤|千克", column, re.I) for column in absolute) else ""
+    axis["axisLabel"] = {**axis.get("axisLabel", {}), "formatter": "{value}" + scale + unit}
+    axis["name"] = scale + unit or "原单位"
+    option["yAxis"] = [{**axis, "position": "left"}, {**rate_axis, "position": "right", "splitLine": {"show": False}}]
+    option["series"].extend({**series, "yAxisIndex": 1} for series in rate_option["series"])
+    option["legend"]["data"] = [series["name"] for series in option["series"]]
+    _set_axis_tooltip(option, [scale + unit] * len(absolute) + ["%"] * len(rates))
+    return chart
+
+
+def _set_axis_tooltip(option: dict, units: list[str]) -> None:
+    tooltip = option.setdefault("tooltip", {})
+    tooltip.pop("valueFormatter", None)
+    values = [f"{{a{i}}}: {{c{i}}}{unit}" for i, unit in enumerate(units)]
+    tooltip.update(renderMode="richText", formatter="\n".join(["{b0}", *values]))
+
+
+def requested_metric_patterns(query: str) -> list[re.Pattern]:
+    query = (query or "").replace("_", " ")
+    return [pattern for pair in _OPPOSITE_METRICS for pattern in pair if pattern.search(query)]
+
+
+def metric_matches(pattern: re.Pattern, column: str) -> bool:
+    base = re.split(r"[（(]", column.replace("_", " "), maxsplit=1)[0].strip()
+    return bool(pattern.search(base))
+
+
+def explicitly_requested_metrics(query: str, columns) -> set[str]:
+    requested = requested_metric_patterns(query)
+    return {column for column in columns if any(metric_matches(metric, column) for metric in requested)}
+
+
+def _opposing_patterns(requested: list[re.Pattern]) -> list[re.Pattern]:
+    return [other for pair in _OPPOSITE_METRICS for side, other in (pair, pair[::-1])
+            if side in requested and other not in requested]
+
+
+def guard_requested_chart_metrics(query: str, charts: List[Dict[str, Any]]) -> tuple:
+    """Keep charts for an explicit metric only when their series cover it."""
+    requested = requested_metric_patterns(query)
+    if not requested:
+        return charts, False
+    opposed = _opposing_patterns(requested)
+    matching = []
+    covered = set()
+    for chart in charts:
+        option = chart.get("option") or {}
+        names = [str(series.get("name", "")) for series in option.get("series", [])]
+        if not names or any(metric_matches(metric, name) for name in names for metric in opposed):
+            continue
+        hits = {metric for metric in requested if any(metric_matches(metric, name) for name in names)}
+        if hits:
+            matching.append(chart)
+            covered.update(hits)
+    return (matching, False) if len(covered) == len(requested) else ([], True)
+
+
 def relevant_measure_columns(query: str, numeric_cols: List[str]) -> List[str]:
     """问题点名的指标对应哪几列 (保持列原顺序); 一列都对不上返回 [] (调用方保持原来的默认选列)。
 
     问「哪天产量最高」就该是 良品kg, 而不是永远取表里前 3 个数值列 (人数/出勤率/批次数)。
     """
     q = query or ""
+    requested = requested_metric_patterns(q)
+    opposed = _opposing_patterns(requested)
     picked: List[str] = []
     for col in numeric_cols:
+        if any(metric_matches(metric, col) for metric in opposed):
+            continue
         base = _column_base_name(col)
-        hit = len(base) >= 2 and base in q
+        hit = (len(base) >= 2 and base in q) or any(metric_matches(metric, col) for metric in requested)
         if not hit:
             for triggers, col_words in _METRIC_SYNONYMS:
                 if any(t in q for t in triggers) and any(w in base for w in col_words):
@@ -205,6 +319,10 @@ def top5_chart_relevant(query: str, measures: List[str], primary_measure: Option
     """
     if not primary_measure:
         return False
+    if is_rate_column(primary_measure):
+        return False  # Top-N is based on sums, which do not represent rates.
+    if requested := requested_metric_patterns(query):
+        return any(metric_matches(metric, primary_measure) for metric in requested)
     asked = relevant_measure_columns(query or "", list(measures or []))
     if asked:
         return primary_measure in asked

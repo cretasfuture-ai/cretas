@@ -23,6 +23,7 @@ from typing import Any, Optional
 import asyncpg
 
 logger = logging.getLogger(__name__)
+ANSWER_CACHE_VERSION = "chat-general-answer-v2"
 
 
 def compute_cache_key(factory_id: str, normalized_q: str, upload_id: Optional[int]) -> str:
@@ -30,9 +31,10 @@ def compute_cache_key(factory_id: str, normalized_q: str, upload_id: Optional[in
 
     Returns 64-char hex (full SHA256). Inputs joined with '|' which is rare
     in queries; even if user query contains '|', the hash is collision-free
-    because all 3 components are required matches.
+    because the tenant, question and upload are required matches.
     """
     parts = [
+        ANSWER_CACHE_VERSION,
         (factory_id or "").strip(),
         (normalized_q or "").strip().lower(),  # lowered to match more variations
         str(upload_id or 0),
