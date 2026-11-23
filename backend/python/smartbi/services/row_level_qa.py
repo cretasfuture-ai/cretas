@@ -18,6 +18,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 from itertools import islice
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
@@ -1078,17 +1079,51 @@ def _all_groups_prefix(claim: str, labels: Optional[list]) -> int:
     return 0
 
 
+_FOREIGN_TOTAL = {
+    "it-IT": re.compile(
+        r"^\s*(?:\*{1,2})?(?:in totale\s+(?:(?:sono stati (?:usati|prodotti|registrati)|sono|si contano)\s+)?"
+        r"|il totale\s+(?:è\s+(?:di\s+)?|ammonta a\s+)|totale\s*:\s*)(?:\*{1,2})?"
+        r"(?P<number>[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?)(?!\d|[.,]\d)", re.I,
+    ),
+    "en-US": re.compile(
+        r"^\s*(?:\*{1,2})?(?:in total\s+|(?:the )?total\s+(?:is\s+|was\s+|amounts to\s+)|total\s*:\s*)"
+        r"(?:\*{1,2})?(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|[.,]\d)", re.I,
+    ),
+}
+
+
+def _reconcile_foreign_total(answer: str, res: ExecResult, locale: str) -> tuple:
+    def formatted(value):
+        number = format(value, ".15g")
+        return number.replace(".", ",") if locale == "it-IT" else number
+
+    sentences = _SENTENCE_SPLIT_RE.split(answer)
+    matches = [(i, match) for i, sentence in enumerate(sentences)
+               if (match := _FOREIGN_TOTAL[locale].match(sentence))]
+    if len(res.totals) == len(matches) == 1:
+        value = next(iter(res.totals.values()))
+        index, match = matches[0]
+        raw = match["number"]
+        normalized = raw.replace(".", "").replace(",", ".") if locale == "it-IT" else raw.replace(",", "")
+        expected = Decimal(formatted(value).replace(",", "."))
+        if Decimal(normalized) == expected:
+            return answer, False
+        start, end = match.span("number")
+        sentences[index] = f"{sentences[index][:start]}{formatted(value)}{sentences[index][end:]}"
+        return "".join(sentences), True
+
+    prefix = {"en-US": "Source total", "it-IT": "Totale della fonte"}[locale]
+    lines = [f"{prefix} ({name}) = {formatted(value)}." for name, value in res.totals.items()]
+    return append_program_correction(answer, "\n".join(lines), locale), True
+
+
 def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult], *, locale: str = "zh-CN") -> tuple:
     """Correct explicit totals with a uniquely identified metric."""
     if res is None or not res.asks_total or not res.totals or not answer:
         return answer, False
 
-    def formatted_total(value):
-        if locale == "zh-CN":
-            return _fmt(value)
-        number = format(value, ".15g")
-        return number.replace(".", ",") if locale == "it-IT" else number
-
+    if locale != "zh-CN":
+        return _reconcile_foreign_total(answer, res, locale)
     protected = _THOUSANDS_COMMA_RE.sub(_PROTECT, answer)
     group_topic = _group_total_topic(res.all_group_labels, answer)
     parts = []
@@ -1151,25 +1186,15 @@ def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult], *, loca
             left, right = match.span("number")
             if not _LOCAL_TOTAL_MARKER_RE.search(part[:claim_start + left]):
                 seen.add(name)
-                expected = formatted_total(value)
-                baseline = float(expected.replace(",", "")) if locale == "zh-CN" else float(value)
-                if float(match["number"].replace(",", "")) != baseline:
+                expected = _fmt(value)
+                if float(match["number"].replace(",", "")) != float(expected.replace(",", "")):
                     part = part[:claim_start + left] + expected + part[claim_start + right:]
         updated.append(part)
     out = "".join(updated)
     # A requested total absent from the answer is supplied separately without editing an ambiguous claim.
     missing = [f"全表 {name} = {_fmt(v)}" for name, v in res.totals.items() if name not in seen]
     if missing:
-        if locale == "zh-CN":
-            out = append_program_correction(out, "。\n".join(missing) + "。")
-        else:
-            prefix = {"en-US": "Source total", "it-IT": "Totale della fonte"}[locale]
-            lines = []
-            for name, value in res.totals.items():
-                if name in seen:
-                    continue
-                lines.append(f"{prefix} ({name}) = {formatted_total(value)}.")
-            out = append_program_correction(out, "\n".join(lines), locale)
+        out = append_program_correction(out, "。\n".join(missing) + "。")
     return out, out != answer
 
 

@@ -3491,7 +3491,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             key = result_key(cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
                               trusted_session_user_id if chat_session_parent else None,
-                              *(("upload-language-v3",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
+                              *(("upload-language-v4",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
                              prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
                              model_version="insights-routing-v1",
                              question=request.effective_query)
