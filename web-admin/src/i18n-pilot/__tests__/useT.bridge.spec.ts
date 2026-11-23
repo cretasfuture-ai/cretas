@@ -69,9 +69,18 @@ describe('useT 读取正式 vue-i18n 实例', () => {
     setExplicitLocale('en-US');
     expect(t(BATCH_TITLE_KEY)).toBe('Production batches');
     setExplicitLocale('it-IT');
-    // 意大利语目录里没有的 key：回退到中文，而不是裸 key
-    expect(i18n.global.messages.value['it-IT']).not.toHaveProperty('production.shortage_cases_index');
-    expect(t('production.shortage_cases_index.confirmbuttontext_fac2a67ad878')).toMatch(/[一-鿿]/);
+    await loadLocaleModule('warehouse');
+    const storageZoneKey = 'warehouse.storage_locations_index.text_7541a72299e6';
+    const translations = i18n.global.getLocaleMessage('it-IT');
+    const messagesWithoutWarehouse = { ...translations };
+    delete messagesWithoutWarehouse.warehouse;
+    expect(t(storageZoneKey)).toBe('Zona di magazzino');
+    i18n.global.setLocaleMessage('it-IT', messagesWithoutWarehouse);
+    try {
+      expect(t(storageZoneKey)).toBe('储存区域');
+    } finally {
+      i18n.global.setLocaleMessage('it-IT', translations);
+    }
     expect(t('no.such.key')).toBe('no.such.key');
     expect(zh(BATCH_TITLE_KEY)).toBe('生产批次列表');
     // 含 "|" 的中文文案不能被当成复数语法截断
