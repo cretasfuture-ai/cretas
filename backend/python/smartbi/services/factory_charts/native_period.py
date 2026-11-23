@@ -57,28 +57,60 @@ QUANTITY_CHART_PREFIXES = {
     "production": ("production.production.products@", "production.production.output@"),
 }
 
-_STOCK_TOPIC = re.compile(r"库存|在库|\b(?:stocks?|inventory|inventario|giacenz[ae])\b", re.I)
-_STOCK_ELLIPSIS = re.compile(r"^(?:今天|现在|目前|当前|昨天|上周|本月)?\s*还有多少[？?。]?$")
+_STOCK_TOPIC = re.compile(r"库存|在库|\b(?:stocks?|inventory|inventario|giacenz[ae]|scorte)\b", re.I)
+_STOCK_ELLIPSIS = re.compile(r"(?:今天|现在|目前|当前|昨天|上周|本月)?\s*还有多少")
+_ZH_STOCK = r"(?:半成品|成品|物料|原料|在制品)?(?:库存|在库)"
+_ZH_BALANCE = re.compile(
+    rf"(?:请问\s*)?(?:今天|现在|目前|当前)?\s*(?:{_ZH_STOCK}(?:还有多少|有多少|多少|余量|余额)?"
+    rf"|(?:还有多少|有多少){_ZH_STOCK}|还有多少|产量和{_ZH_STOCK}|{_ZH_STOCK}和产量)"
+)
+_EN_STOCK = r"(?:stock|inventory)"
+_EN_TIME = r"(?:(?:today(?:'s)?|now|currently) )?"
+_EN_BALANCE = re.compile(
+    rf"(?:{_EN_TIME}(?:(?:available|current) {_EN_STOCK}|{_EN_STOCK} (?:available|on hand|in stock)"
+    rf"|how much {_EN_STOCK}(?: do we have| is there| is available| (?:do we have |is )?(?:on hand|in stock))"
+    rf"|(?:how much (?:is )?)?in stock|production and {_EN_STOCK}|{_EN_STOCK} and production)"
+    rf"(?: today| now| currently)?|how much (?:available|current) {_EN_STOCK}(?: today| now)?)"
+)
+_IT_STOCK = r"(?:giacenz[ae]|scorte|inventario)"
+_IT_BALANCE = re.compile(
+    rf"(?:oggi )?(?:(?:quant[aeoi] )?{_IT_STOCK} (?:attual[ei]|(?:sono )?disponibil[ei]|ci sono|in magazzino)"
+    rf"|produzione e {_IT_STOCK}|{_IT_STOCK} e produzione)(?: (?:di )?oggi| ora| adesso)?"
+)
 _OTHER_STOCK_METRIC = re.compile(
     r"账龄|效期|周转|金额|估值|流水|流转|\b(?:aging|expiry|turnover|valuation|movements?|value)\b"
     r"|scadenz|rotazion|valore|moviment", re.I)
 _STOCK_FLOW = re.compile(
     r"入库|出库|收货|发货|领料|退料|盘点|\b(?:inbound|outbound|incoming|outgoing|receipts?|receiving|shipments?|shipping|"
-    r"goods issue|returns?|stocktak(?:e|ing)|stock count)\b|\b(?:entrate|uscite|ricezion\w*|spedizion\w*|preliev\w*|res[oi]|inventariazion\w*)\b", re.I)
+    r"goods issue|returns?|stocktak(?:e|ing)|stock count|received|dispatched|shipped|unloaded)\b"
+    r"|\b(?:entrate|uscite|ricezion\w*|spedizion\w*|preliev\w*|res[oi]|inventariazion\w*|spedit[oaie]|scaricat[oaie]|ricevut[oaie])\b", re.I)
 _STOCK_CHANGE = re.compile(
     r"变化|变动|波动|增减|增幅|减少|增加|差额|对比|比较|环比|同比|(?:比|较)(?:昨天|昨日|前天|上周|上月|上个月)"
-    r"|\b(?:chang\w*|increas\w*|decreas\w*|compar\w*|versus|vs\.?)\b"
-    r"|\b(?:variazion\w*|cambiament\w*|aument\w*|diminu\w*|rispetto|confront\w*)\b", re.I)
-_STOCK_IN_TRANSIT = re.compile(r"在途|\bin[ -]transit\b|\bin transito\b", re.I)
-_HISTORY_STOCK = re.compile(r"历史|关账|期末|按日|每日|每天|\b(?:historical|history|daily|per day)\b|storic|giornalier", re.I)
+    r"|\b(?:chang\w*|increas\w*|decreas\w*|compar\w*|against|versus|vs\.?|differences?)\b"
+    r"|\b(?:variazion\w*|cambiament\w*|aument\w*|diminu\w*|rispetto|confront\w*|differenz[ae])\b", re.I)
+_STOCK_IN_TRANSIT = re.compile(r"在途|\bin[ -]transit\b|\bon the way\b|\bin (?:transito|viaggio)\b", re.I)
+_HISTORY_STOCK = re.compile(
+    r"历史|关账|期末|按日|每日|每天|今年|去年|前年|\d{4}\s*年"
+    r"|\b(?:historical|history|daily|per day|last year)\b|storic|giornalier", re.I)
 _CURRENT_WORD = re.compile(r"现在|目前|当前|\b(?:now|currently|current|adesso|ora|attual[ei]|attualmente)\b", re.I)
 _PRODUCTION_TOPIC = re.compile(r"产量|\b(?:production|output|produzione)\b", re.I)
 
 
+def _stock_sentence(question: str) -> str:
+    return " ".join(question.lower().replace("’", "'").strip().rstrip("？！?!.。").split())
+
+
+def stock_topic(question: str) -> bool:
+    return bool(_STOCK_TOPIC.search(question) or _STOCK_ELLIPSIS.fullmatch(_stock_sentence(question)))
+
+
 def stock_question(question: str) -> bool:
-    return bool((_STOCK_TOPIC.search(question) or _STOCK_ELLIPSIS.fullmatch(question.strip()))
-                and not (_OTHER_STOCK_METRIC.search(question) or _STOCK_FLOW.search(question)
-                         or _STOCK_CHANGE.search(question) or _STOCK_IN_TRANSIT.search(question)))
+    # Full sentences are allowed. A matching noun or phrase cannot authorize
+    # the snapshot if anything else in the sentence changes its meaning.
+    sentence = _stock_sentence(question)
+    return bool(any(pattern.fullmatch(sentence) for pattern in (_ZH_BALANCE, _EN_BALANCE, _IT_BALANCE))
+                and not (_OTHER_STOCK_METRIC.search(sentence) or _STOCK_FLOW.search(sentence)
+                         or _STOCK_CHANGE.search(sentence) or _STOCK_IN_TRANSIT.search(sentence)))
 
 
 def stock_change_question(question: str) -> bool:
@@ -90,7 +122,10 @@ def stock_in_transit_question(question: str) -> bool:
 
 
 def historical_stock_question(question: str) -> bool:
-    return bool(stock_question(question) and _HISTORY_STOCK.search(question))
+    if not stock_topic(question) or _STOCK_FLOW.search(question) or _OTHER_STOCK_METRIC.search(question):
+        return False
+    tokens, recent = _ours(question, "business")
+    return bool(_HISTORY_STOCK.search(question) or recent or any(token != "今天" for token in tokens))
 
 
 def production_question(question: str) -> bool:
@@ -238,6 +273,12 @@ def current_stock_datasets(datasets: Iterable[Any]) -> list[Any]:
 
 
 def stock_fingerprint(datasets: Iterable[Any]) -> str:
+    columns = {
+        "原料", "原料ID", "物料", "物料ID", "产品", "产品ID", "SKU", "物料编码", "产品编码",
+        "单位", "数量单位", "库存数量", "数量", "可用数量", "可用量", "已生产数量", "已发货数量",
+        "已预留数量", "累计产出量", "累计领用量", "仓", "仓库", "仓库ID", "仓库编号", "库位",
+        "批次", "批次ID", "批次号", "物料批次ID", "成品批次ID", "WIP库存ID", "工序批次号", "状态",
+    }
     def normalized(value):
         if pd.isna(value):
             return None
@@ -246,7 +287,7 @@ def stock_fingerprint(datasets: Iterable[Any]) -> str:
         return str(value)
 
     rows = [(_source_head(dataset), fingerprint({
-                str(column): normalized(value) for column, value in row.items() if column != "日期"
+                str(column): normalized(value) for column, value in row.items() if column in columns
             }))
             for dataset in datasets for row in dataset.frame.to_dict("records")]
     return fingerprint(sorted(rows))

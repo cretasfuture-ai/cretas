@@ -60,18 +60,19 @@ async def rank_current_stock(candidates, use_ai, cache_scope, *, data_version, s
     snapshot = [item for item in candidates if item['source'].split(' · ', 1)[0] in CURRENT_STOCK_SOURCES]
     by_id = {item['id']: item for item in snapshot}
     other = [item for item in candidates if item['id'] not in by_id]
-    shape = [(item['id'], item.get('aiMetric', item['metric']), item['domain'], sorted(allowed_codes(item)))
-             for item in snapshot]
     key = result_key(cache_scope, "factory-current-stock", {
         "request": data_version, "content": content_hash, "day": stock["readAt"][:10],
-        "charts": sorted(shape),
     }, prompt_version="factory-chart-order-v1", model_version="chart-routing-v1")
     async with analysis_result(key) as cached:
         if cached.entry.hit:
             saved = cached.entry.value
-            ordered = [dict(by_id[item_id], **annotations) for item_id, annotations in saved['rows']]
+            # Age bucket charts may appear/disappear as the database day
+            # changes. Reuse the ranking of still-authorized IDs and append
+            # any new charts in their live rule order.
+            ordered = [dict(by_id.pop(item_id), **annotations) for item_id, annotations in saved['rows']
+                       if item_id in by_id]
             stock['readAt'] = saved['readAt']
-            return [*ordered, *other], {**saved['order'], **cached.response_fields}
+            return [*ordered, *by_id.values(), *other], {**saved['order'], **cached.response_fields}
         ordered, order = await rank(snapshot, use_ai)
         if order['mode'] == 'ai' or not use_ai or not snapshot or len(snapshot) > 60:
             rows = [[item['id'], {'aiReason': item['aiReason']} if 'aiReason' in item else {}] for item in ordered]
