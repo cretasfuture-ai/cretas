@@ -430,6 +430,12 @@ async def _serve(channel, redis_keys, signing_key):
     orchestrator.call_chain = dashboard_call
     orchestrator._capture_insight_distillation = noop
     synthesis.get_pg_pool = pool
+    # These fixtures exercise the existing narrative/cache contract.
+    # The factory production route is covered separately with real tenant metadata.
+    async def legacy_synthesis(_factory_id):
+        return False
+
+    synthesis.is_factory_synthesis = legacy_synthesis
     synthesis_engine.call_chain = route_model
     synthesis_engine.ComprehensiveSynthesisEngine._build_factbook = current_facts
     synthesis_engine.ComprehensiveSynthesisEngine._call_llm = synthesis_model
