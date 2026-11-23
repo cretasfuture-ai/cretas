@@ -81,11 +81,12 @@ class OperatingReportSourceIdentityContractTest {
     }
     @Test void aPayloadCutForOneViewerNeverBecomesTheSavedReport()throws Exception{
         try(MockWebServer server=new MockWebServer()){
-            server.enqueue(new MockResponse().setHeader("Content-Type","application/json")
+            for(int i=0;i<4;i++)server.enqueue(new MockResponse().setHeader("Content-Type","application/json")
                     .setBody("{\"success\":true,\"data\":{\"summary\":{\"orderCount\":4,\"totalAmountWithTax\":null},\"amountsHidden\":true}}"));
             var collector=collector(server);LocalDate day=LocalDate.of(2026,1,1);
             var context=OperatingReportContext.scheduled(new FactoryFixture().factory(),null);
-            assertThrows(IOException.class,()->collector.collect(context,"daily",day,day));
+            var refused=assertThrows(IOException.class,()->collector.collect(context,"daily",day,day));
+            assertTrue(refused.getMessage().contains("price-restricted"),refused.getMessage());
         }
     }
     private OperatingReportCollector collector(MockWebServer server){
