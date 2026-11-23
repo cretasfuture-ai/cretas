@@ -67,7 +67,7 @@ _ADVICE_SECTION = re.compile(r"建议|行动|改进|\b(?:advice|actions?|improve
 _BOLD_HEADING = re.compile(r"\s*\*\*([^*\n]+)\*\*\s*[:：]?\s*")
 _ADVICE_START = re.compile(r"^[\s*#>\-•\d.、]*?(?:建议|请|应|consider\b|si consiglia\b)", re.I)
 _CONDITION_START = re.compile(
-    r"^[\s*>\-•\d.、]*(?:建议\s*)?(?:如果|假如|若|当|\b(?:if|when|se|qualora)\b)", re.I,
+    r"^[\s*>\-•\d.、]*(?:建议\s*)?(?:如果|假如|若|当(?!日|天|时|月|年|周|班)|\b(?:if|when|se|qualora)\b)", re.I,
 )
 _SENTENCES = re.compile(r"[^\n。！？!?；;]+?(?:[。！？!?；;]|\.(?=\s|$)|(?=\n|$))|[\n。！？!?；;]")
 _CLAUSES = re.compile(r"[，；;]|,(?!\d)|(?<!\d),")
@@ -139,9 +139,11 @@ _OTHER_DATE_WINDOW = re.compile(
     r"today|yesterday|tomorrow|weekly|ieri|oggi|domani)\b", re.I,
 )
 _VERDICT_WORDING = re.compile(
-    rf"[ \t]*(?:(?:属于|(?:被)?判定为|判断为|是|为|已|\b(?:is|was|è)\b)\s*)?"
-    rf"(?:(?:明显|显著|严重)\s*)?(?:{_JUDGMENT.pattern})", re.I,
+    rf"[ \t]*(?:(?P<link>属于|(?:被)?判定为|判为|判断为|是|为|已|存在|\b(?:is|was|è)\b)\s*)?"
+    rf"(?P<all>全部)?(?:(?:明显|显著|严重|完全)\s*)?(?P<verdict>{_JUDGMENT.pattern})$", re.I,
 )
+_PASS_VERDICTS = {"达标", "未超标", "正常", "无异常", "合格", "符合标准", "符合工艺标准"}
+_FAIL_VERDICTS = {"未达标", "超标", "异常", "不合格", "不符合标准", "不符合工艺标准"}
 _VAGUE_SHARE = re.compile(r"大约一半|差不多一半|接近一半|将近一半|(?:不|未)?超过一半|一半以上|近一半|约一半|"
                           r"近五成|近半(?![年月日天周])|(?:未)?过半|\b(?:nearly|almost|about|(?:not )?more than) half\b|"
                           r"\b(?:quasi|circa|oltre|non oltre) la metà\b", re.I)
@@ -370,20 +372,103 @@ class _JudgmentAudit:
         start, end = claim.span(claim.lastgroup)
         return clause if count == int(claim[claim.lastgroup]) else f"{clause[:start]}{count}{clause[end:]}"
 
+    def terminal_verdict(self, clause: str) -> re.Match | None:
+        """Recognize a predicate at the end of a clause, outside descriptions and preconditions."""
+        body = clause.rstrip().rstrip("。.!！?？；;")
+        verdict = _VERDICT_WORDING.search(body)
+        if verdict is None:
+            return None
+        subject = _CONDITION_START.sub("", body[:verdict.start()]).strip(" \t-*•")
+        subject = (subject.casefold().removeprefix("the ").removeprefix("la ").removeprefix("l'")
+                   .removesuffix(" has"))
+        labels = {label.casefold() for label in self.labels.values()}
+        if (not subject or subject in {"i valori sono", "valori sono"}
+                or subject in labels
+                or any(family.fullmatch(subject) for family in _MEASUREMENT_FAMILIES)):
+            return verdict
+        if subject.startswith("表明") and verdict["verdict"].startswith(("偏离", "超出")):
+            return verdict
+        if verdict["link"] not in {"属于", "判定为", "被判定为", "判为", "判断为"}:
+            return None
+        # An inline explicit verdict can follow a numeric observation of a named metric.
+        observation = _CALENDAR_WINDOW.sub("", subject).strip().removeprefix("实测").strip()
+        value = re.search(_THRESHOLD_NUMBER, observation)
+        if value is None or not _VALID_BOUND.fullmatch(observation[value.start():]):
+            return None
+        label = observation[:value.start()].strip().removesuffix("为").removesuffix("达到")
+        for extremum in ("最高", "最低", "峰值"):
+            label = label.removeprefix(extremum).removesuffix(extremum)
+        label = label.removesuffix("重量").strip()
+        if label in labels or any(family.fullmatch(label) for family in _MEASUREMENT_FAMILIES):
+            return verdict
+        return None
+
+    def verify_supplied_verdict(self, metrics: set[str], match: re.Match, observation: str) -> bool | None:
+        """Check an explicit verdict with a single comparable bound and a verified row scope."""
+        if len(metrics) != 1 or self.count_frame is None or self.count_window is None:
+            return None
+        metric, = metrics
+        bounds = self.supplied.get(metric, set())
+        if len(bounds) != 1:
+            return None
+        verdict = match["verdict"]
+        qualified = verdict.startswith(("均", "都"))
+        all_rows = qualified or bool(match["all"])
+        verdict = verdict[1:] if qualified else verdict
+        if verdict not in _PASS_VERDICTS and verdict not in _FAIL_VERDICTS:
+            return None
+        bound, = bounds
+        op, limit, unit = bound[:3]
+        measure_unit = re.search(rf"({_PROPOSED_UNIT})\s*[)）]?\s*$", metric, re.I)
+        if measure_unit is None or _bound_unit(measure_unit[1]) != unit:
+            return None
+        window = _calendar_window(observation)
+        if window is None or (window and self.count_window and window != self.count_window):
+            return None
+        values = _to_num(self.count_frame[metric])
+        if window or self.count_window:
+            _, dates = _date_column(self.count_frame, self.count_field_meta)
+            if dates is None or (mask := _rows_in_window(dates, window or self.count_window)) is None:
+                return None
+            values = values[mask]
+        if values.empty or not values.abs().lt(float("inf")).all():
+            return None
+        if not all_rows:
+            maximum = "最高" in observation or "峰值" in observation
+            minimum = "最低" in observation
+            if maximum != minimum:
+                values = pd.Series([values.max() if maximum else values.min()])
+            elif len(values) != 1:
+                return None
+        if op == "range":
+            _, _, _, upper, upper_unit = bound
+            if unit != upper_unit or limit > upper:
+                return None
+            passed = values.between(float(limit), float(upper))
+        elif op in _COMPARISONS:
+            passed = _COMPARISONS[op](values, float(limit))
+        else:
+            return None
+        return bool(passed.all() if verdict in _PASS_VERDICTS else not passed.any())
+
     def rewrite(self, sentence: str, advice_section: bool) -> tuple[str, bool]:
         bound = _PROPOSED_BOUND.search(sentence)
         if not (_JUDGMENT.search(sentence) or bound):
             return sentence, False
 
         previous = set()
+        previous_clause = ""
         conditional = bool(_CONDITION_START.match(sentence))
         threshold_changed = False
+        unconfirmed_verdict = False
 
         def reconcile_clause(clause):
-            nonlocal previous, threshold_changed
+            nonlocal previous, previous_clause, threshold_changed, unconfirmed_verdict
             named = self.mentioned(_QUOTED.sub("", clause))
             metrics = named or previous or self.asked
+            prior_observation = previous_clause if metrics == previous else ""
             previous = named or previous
+            previous_clause = clause
             observed_count = _OBSERVED_COUNT.search(clause)
             bounds = _bound_specs(clause)
             if observed_count and not conditional:
@@ -395,17 +480,30 @@ class _JudgmentAudit:
                 if unsupported and not self.protected(clause, protect_advice=False):
                     threshold_changed = True
                     return ""
-            missing = metrics - self.thresholds - self.supplied.keys()
-            if missing and _JUDGMENT.search(clause) and not _NO_BASIS.search(clause) and not self.protected(clause):
-                cleaned = _VERDICT_WORDING.sub("", clause) if re.search(r"\d", clause) else ""
-                threshold_changed |= cleaned != clause
-                return cleaned
+            if (metrics and not _NO_BASIS.search(clause) and (verdict := self.terminal_verdict(clause))
+                    and not self.protected(clause)):
+                unsupported = bool(metrics - self.thresholds)
+                if metrics & self.supplied.keys():
+                    observation = clause[:verdict.start()]
+                    if not re.search(r"\d", observation):
+                        observation = f"{prior_observation} {observation}"
+                    checked = self.verify_supplied_verdict(metrics, verdict, observation)
+                    if checked is None:
+                        # As on main, an inconclusive assessment is only removed when separable from a reading.
+                        if unsupported and (not re.search(r"\d", prior_observation) or re.search(r"\d", clause)):
+                            unconfirmed_verdict = True
+                            return clause
+                    else:
+                        unsupported = not checked
+                if unsupported:
+                    threshold_changed = True
+                    return clause[:verdict.start()] + clause[verdict.end():] if re.search(r"\d", clause) else ""
             return clause
 
         cleaned = _rewrite_clauses(sentence, reconcile_clause)
         if conditional and threshold_changed:
             return "", True
-        return cleaned, threshold_changed
+        return cleaned, threshold_changed or unconfirmed_verdict
 
 
 def _rewrite_clauses(sentence: str, rewrite) -> str:

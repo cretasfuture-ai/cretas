@@ -192,3 +192,45 @@ async def test_r3_foreign_total_claims_in_post(monkeypatch, locale, answer, tota
     else:
         assert done["answer"] == answer
     assert_stream_body(events, done)
+
+
+@pytest.mark.parametrize("query,temperatures,reading,verdict,keep", [
+    ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均未达标", False),
+    ("温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均达标", True),
+    ("温度上限为 40℃，是否达标？", [40, 39.2], "温度最高 40℃", "均达标", True),
+    ("温度低于 40℃ 才达标吗？", [40, 39.2], "温度最高 40℃", "均达标", False),
+    ("温度上限为 40℃，是否达标？", [43.2, 39.2], "温度最高 43.2℃", "属于异常", True),
+    ("温度按 35～40℃ 核对是否正常？", [43.2, 39.2], "温度最高 43.2℃", "判为正常", False),
+    ("2026-10-01 温度下限为 35℃，是否达标？", [43.2, 32], "当日温度 43.2℃", "未达标", False),
+    ("本周温度下限为 35℃，是否达标？", [43.2, 39.2], "温度最低 39.2℃", "均达标", False),
+], ids=["r3-finding", "lower-valid", "upper-inclusive", "upper-strict", "maximum-valid",
+        "range", "date", "unknown-scope"])
+async def test_r4_supplied_threshold_does_not_authorize_the_verdict(
+        monkeypatch, query, temperatures, reading, verdict, keep):
+    rows = [{"日期": f"2026-10-0{i}", "温度℃": value} for i, value in enumerate(temperatures, 1)]
+    events, done, prompts, _ = await ask(
+        monkeypatch, query, {91: (rows, fields(rows))}, sheet_id="91",
+        answer=f"{reading}，{verdict}。共有 2 条温度记录。", post=True,
+    )
+    assert len(prompts) == 1 and not done.get("incomplete")
+    assert_stream_body(events, done)
+    assert reading in done["answer"]
+    assert (verdict in done["answer"]) is keep
+
+
+@pytest.mark.parametrize("claim", [
+    "温度传感器无异常代码且最高读数 43.2℃。",
+    "常规运行中，温度监测无异常代码且最高读数 43.2℃。",
+    "温度最高 43.2℃，需先确认该日无异常加班或临时借调情况。",
+    "温度最高 43.2℃，需先确认温度是否异常。",
+    "温度最高 43.2℃，异常波动已登记并等待复核。",
+], ids=["r3-finding", "leading-context", "action-prerequisite", "unconfirmed-question", "record"])
+async def test_r4_keeps_non_verdict_context(monkeypatch, claim):
+    rows = [{"日期": "2026-10-01", "温度℃": 43.2, "异常代码数": 0},
+            {"日期": "2026-10-02", "温度℃": 32, "异常代码数": 0}]
+    events, done, prompts, _ = await ask(
+        monkeypatch, "请说明温度传感器记录。", {91: (rows, fields(rows))}, sheet_id="91", answer=claim, post=True,
+    )
+    assert len(prompts) == 1 and not done.get("incomplete")
+    assert_stream_body(events, done)
+    assert done["answer"] == claim
