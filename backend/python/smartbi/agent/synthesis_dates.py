@@ -94,7 +94,8 @@ def _named_date(tokens: tuple[str, ...]) -> _DateMention | None:
         month = tokens[0]
         index = 2 if month in _MONTH_ABBREVIATIONS and tokens[1] == "." else 1
         day = tokens[index]
-        if not _is_day_or_month(day):
+        # "Mar. 40 CNY": no month has a 32nd+ day, so the number is an amount, not a date.
+        if not _is_day_or_month(day) or int(day) > 31:
             return None
         index += 1
         if tokens[index] in _ORDINAL:
