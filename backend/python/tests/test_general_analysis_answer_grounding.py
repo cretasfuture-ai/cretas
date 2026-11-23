@@ -337,9 +337,9 @@ async def test_review_inline_data_is_unchanged(monkeypatch, stream):
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize(("answer", "expected"), [
     ("共有 5 趟。甲车间共 3 趟，占 60%。乙车间 2 趟，占 2/5。", "共有 5 趟。甲车间共 3 趟，占 60%。乙车间 2 趟，占 2/5。"),
-    ("甲车间 3 趟，甲车间另有 99 趟。甲车间占总数 0.99。乙车间占总数 99/100。",
+    ("甲车间 3 趟，甲车间另有 4 趟。甲车间占总数 0.99。乙车间占总数 99/100。",
      "甲车间 3 趟，甲车间共 3 趟。甲车间占总数 0.60。乙车间占总数 2/5。"),
-    ("| 车间 | 趟次 | 占比 |\n|---|---|---|\n| 甲 | 99 | 99% |\n- 乙：99", "| 甲 | 3 | 60% |\n- 乙：2"),
+    ("| 车间 | 趟次 | 占比 |\n|---|---|---|\n| 甲 | 4 | 99% |\n- 乙：99", "| 甲 | 3 | 60% |\n- 乙：2"),
     ("丙车间 99 趟，占 99%。", "丙车间 99 趟，占 99%。"),
 ])
 async def test_review_group_claim_formats(monkeypatch, stream, answer, expected):
@@ -610,3 +610,69 @@ async def test_r2_removed_deadline_section_does_not_leave_its_heading(monkeypatc
     answer = "## 实施时间\n- **实施时长：14 天试点**。\n\n## 行动建议\n- 整理班组异常登记。"
     done, _ = await run(monkeypatch, "请给建议", [{"生产人数": 52}], answer)
     assert done["answer"] == "## 行动建议\n- 整理班组异常登记。"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(("body", "expected"), [
+    ("甲车间缺失共 13 趟，占 46.1%。", "共有 5 趟未登记。"),
+    ("甲车间缺失共 13 趟；占 46.1%。", "共有 5 趟未登记。"),
+    ("甲车间缺失共 13 趟。占 46.1%。", "共有 5 趟未登记。"),
+    ("共有 5 趟未登记，甲车间共 13 趟，占 46.1%。", "共有 5 趟未登记。"),
+    ("- 甲车间共 13 趟，占 46.1%。\n- 乙车间共 2 趟，占 40%。", "共有 5 趟未登记。\n- 乙车间共 2 趟，占 40%。"),
+    ("- 甲：13 趟，占 46.1%。\n- 乙：2 趟，占 40%。", "共有 5 趟未登记。\n- 乙：2 趟，占 40%。"),
+    ("| 车间 | 趟次 | 占比 |\n|---|---|---|\n| 甲 | 13 | 46.1% |\n| 乙 | 2 | 40% |",
+     "共有 5 趟未登记。\n| 车间 | 趟次 | 占比 |\n|---|---|---|\n| 乙 | 2 | 40% |"),
+])
+async def test_r3_impossible_subgroup_is_removed_without_replacement(monkeypatch, stream, body, expected):
+    rows = [{"车间": group, "未登记趟次": n} for group, n in (("甲", 3), ("乙", 2))]
+    query = "各车间未登记趟次是多少？"
+    answer = body if body.startswith("共有") else "共有 5 趟未登记。\n" + body
+    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
+    assert result["answer"] == expected + "\n\n**更正（程序核对）**\n分组数量、占比或合计已按源表核对更正。"
+
+
+@pytest.mark.parametrize(("query", "answer"), [
+    ("各车间未登记趟次是多少？", "共有 5 趟未登记。甲车间共 5 趟，占 100%。"),
+    ("各车间未登记趟次是多少？", "共有 5 件。甲车间共 13 趟，占 46.1%。"),
+    ("各车间良品件数是多少？", "共有 5 件。甲车间共 13 件，占 46.1%。"),
+    ("各车间未登记趟次是多少？", "本月产量共 5 件。甲车间共 13 趟，占 46.1%。"),
+    ("各车间未登记趟次是多少？", "共有 5 趟本月未登记。甲车间上月共 13 趟，占 46.1%。"),
+    ("各车间未登记趟次和返工趟次是多少？", "共有 5 趟未登记趟次。甲车间返工趟次共 13 趟，占 46.1%。"),
+])
+async def test_r3_unproven_subgroup_conflict_stays_verbatim(monkeypatch, query, answer):
+    rows = [{"车间": "甲", "未登记趟次": 3, "返工趟次": 13, "良品件数": 100},
+            {"车间": "乙", "未登记趟次": 2, "返工趟次": 15, "良品件数": 100}]
+    done, _ = await run(monkeypatch, query, rows, answer)
+    assert done["answer"] == answer and not done["answer_corrected"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_r3_verified_row_count_proves_impossible_subgroup(monkeypatch, stream):
+    rows = [{"车间": group} for group in ("甲", "甲", "甲", "乙", "乙")]
+    query = "各车间各有多少趟？"
+    answer = "甲车间共 13 趟，占 46.1%，乙车间共 2 趟，占 40%。"
+    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
+    assert result["answer"] == "乙车间共 2 趟，占 40%。\n\n**更正（程序核对）**\n分组数量、占比或合计已按源表核对更正。"
+
+
+async def test_r3_row_unit_can_come_from_the_table_header(monkeypatch):
+    answer = "共有 5 批。\n| 车间 | 批数 | 占比 |\n|---|---|---|\n| 甲 | 13 | 46% |\n| 乙 | 2 | 40% |"
+    rows = [{"车间": "甲", "批数": 3}, {"车间": "乙", "批数": 2}]
+    result, _ = await run(monkeypatch, "各车间批数是多少？", rows, answer)
+    assert result["answer"] == answer.replace("| 甲 | 13 | 46% |\n", "") + (
+        "\n\n**更正（程序核对）**\n分组数量、占比或合计已按源表核对更正。"
+    )
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("heading", ["**建议**", "**行动建议**", "**Recommendations**", "**Raccomandazioni**", "建议："])
+async def test_r3_advice_heading_protects_verdict_only_until_next_title(monkeypatch, stream, heading):
+    query = "冷库设定温度是否正常？"
+    rows = [{"冷库设定温度℃": 9}]
+    advice = f"{heading}\n- 下次复核冷库设定温度 9℃，正常。\n- 下周整理记录。"
+    answer = f"{advice}\n\n**测量结果**\n冷库设定温度为 9℃，正常。"
+    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
+    assert result["answer"] == (
+        advice.replace("下周", "按实际安排")
+        + "\n\n**测量结果**\n冷库设定温度为 9℃。\n\n源表没有该指标的阈值，以上只描述范围与极值。"
+    )
