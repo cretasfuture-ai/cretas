@@ -27,8 +27,7 @@ CHANGES = {
             ("，实施时长 **14 天试点**", ""), ("，实施时长 **下季度**", "")],
     "Q06": [("，实施时长：**本月内**", ""), ("，实施时长：**下季度**", "")],
     "Q08": [("，**实施时长：14 天试点**", ""), ("，**实施时长：本月内**", "")],
-    "Q09": [("在 **RAVIOLI 车间** 中，未写批号的和面趟次最多，共 **553 趟**，占总未写批号趟次的 **46.1%**。\n", ""),
-            ("实施 **14 天试点**", "试点由工厂按实际安排"), ("**本月内** 完成", "按实际安排 完成")],
+    "Q09": [("实施 **14 天试点**", "试点由工厂按实际安排"), ("**本月内** 完成", "按实际安排 完成")],
     "C05A": [("在 **14 天内**", "按实际安排"), ("在 **本月内**", "按实际安排")],
     "C05B": [("客流量", "作业人数"), ("，**实施时长：14天试点**", ""), ("，**实施时长：本月内**", "")],
 }
@@ -112,8 +111,10 @@ async def test_review_recorded_turn(monkeypatch, recording, qid):
     if qid == "Q05":
         expected += "\n\n源表没有该指标的阈值，无法确认相关判定。"
     if qid == "Q09":
+        # 已知限制：缺少原始分组源行，回放不能核实录文的 553 趟和 46.1%。
+        assert upload not in sources
         assert "共有 **120 趟**" in done["answer"]
-        expected += "\n\n**更正（程序核对）**\n分组数量、占比或合计已按源表核对更正。"
+        assert "**553 趟**" in done["answer"] and "**46.1%**" in done["answer"], "缺原始源表，保留未核实录文"
     assert done["answer"] == expected, "".join(unified_diff(expected.splitlines(keepends=True),
                                                             done["answer"].splitlines(keepends=True)))
     if qid in RULE_TURNS:

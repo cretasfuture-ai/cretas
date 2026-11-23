@@ -63,10 +63,8 @@ _ADVICE_SECTION = re.compile(r"建议|行动|改进|\b(?:advice|actions?|improve
 _BOLD_HEADING = re.compile(r"\s*\*\*([^*\n]+)\*\*\s*[:：]?\s*")
 _ADVICE_START = re.compile(r"^[\s*#>\-•\d.、]*?(?:建议|请|应|consider\b|si consiglia\b)", re.I)
 _SENTENCES = re.compile(r"[^\n。！？!?；;]+?(?:[。！？!?；;]|\.(?=\s|$)|(?=\n|$))|[\n。！？!?；;]")
-_GROUP_SENTENCES = re.compile(r"[^\n。！？!?]+?(?:[。！？!?]|\.(?=\s|$)|(?=\n|$))|[\n。！？!?]")
 _CLAUSES = re.compile(r"[，；;]|,(?!\d)|(?<!\d),")
 _NUMBER = r"\d+(?:,\d{3})*(?:\.\d+)?"
-_BARE_COUNT = re.compile(rf"(?P<n>{_NUMBER})")
 _ROW_UNIT = r"趟|次|批|条|笔|记录|起|(?:rows?|records?|volte|registrazioni)\b"
 _COUNT = re.compile(rf"(?P<n>{_NUMBER})\s*\**\s*(?P<unit>{_ROW_UNIT}|项|箱|件|卷|个|人|行|"
                     r"(?:trips?|items?|units?|cases?|lotti|righe|viaggi)\b)", re.I)
@@ -80,7 +78,6 @@ _GROUP_MENTION = re.compile(
     rf"^\s*(?:在|其中)?\s*\**\s*(?P<label>[\w.-]{{1,40}}?)\s*\**\s*(?P<kind>{_GROUP_NAMES})", re.I,
 )
 _LIST_GROUP = re.compile(rf"^\s*[-•]\s*\**\s*(?P<label>[\w.-]+)\s*\**\s*[:：]\s*\**\s*(?P<n>{_NUMBER})")
-_LIST_PREFIX = re.compile(r"^[ \t]*(?:[-+*•]|\d+[.)])[ \t]+")
 _SHARE_NUMBER = re.compile(r"(?P<n>\d+(?:[.,]\d+)?(?:\s*/\s*\d+)?\s*[%％]?)")
 _QUOTED = re.compile(r"[「『“‘\"`][^」』”’\"`\n]+[」』”’\"`]|(?<!\w)'[^'\n]+'(?!\w)")
 _USER_RANGE = re.compile(
@@ -89,9 +86,6 @@ _USER_RANGE = re.compile(
 )
 _AGGREGATE = re.compile(r"(?:合计|总计|共计|一共|总共|小计|共|累计|\b(?:total(?:led|ed)?|subtotal|in tutto|totale)\b)", re.I)
 _EXPLICIT_COUNT_TOTAL = re.compile(r"^\s*\**\s*(?:共有|共计|一共|总计|\btotal\s*[:=]|\bin tutto\b)\s*\**", re.I)
-_COUNT_SCOPE = re.compile(r"\d{4}-\d{1,2}(?:-\d{1,2})?|\d{1,2}\s*月|[本上全整](?:月|周)|今天|昨天|当日")
-_UNCERTAIN_COUNT = re.compile(r"(?:约|近|至少|超过|不低于|\b(?:about|around|at least|more than|circa|almeno))\s*\**\s*$", re.I)
-_TABLE_ROW_COUNT = re.compile(r"(?P<unit>趟|次|批|条|笔|记录|起)(?:数|次)|\b(?P<word>rows?|records?|volte|registrazioni)\b", re.I)
 _ROLLUP = re.compile(rf"(?P<n>{_NUMBER})\s*\**\s*(?P<unit>kg|公斤|吨|分钟|小时|元|欧元|"
                      r"(?:minutes?|hours?|euros?|tonnes?|chilogrammi|minuti|ore)\b)", re.I)
 _TEXT = {
@@ -277,7 +271,7 @@ def _numeric_rendering(value, literal: str, *, share: bool) -> str | None:
 class _GroupClaimAudit:
     """Use an executed plan, or a provable whole-table row count for a named dimension."""
 
-    def __init__(self, frame, result, query, full_source, answer):
+    def __init__(self, frame, result, query, full_source):
         self.result = result
         self.frame = frame if full_source and result is None and not re.search(
             r"\d+\s*月|\d{4}-\d|上周|本周|本月|上月|昨天|今天|缺失|未登记|未写|没写|未填", query,
@@ -287,41 +281,16 @@ class _GroupClaimAudit:
             self.frame, self.metric = result.verification_scope
         self.group_totals = {}
         self.query_counts_rows = bool(_COUNT_QUESTION.search(query))
-        self.query_scope = set(_COUNT_SCOPE.findall(query))
-        self.row_units = {_COUNTING_UNIT.search(match[0])[0].casefold() for match in _COUNT_QUESTION.finditer(query)}
-        self.measure_fields = [(name, _MEASURE_UNIT.sub("", name).strip(), frame.iloc[:, index])
-                               for index, column in enumerate(frame.columns) if (name := str(column))
-                               and not _CATEGORY_NAME.search(name) and not _THRESHOLD_FIELD.search(name)]
-        self.numeric_fields = {}
-        self.named_measure = bool(self._mentioned_measures(query))
+        self.named_measure = any(
+            (_names_column(query, str(name)) or _names_column(query, _MEASURE_UNIT.sub("", str(name)).strip()))
+            and not _CATEGORY_NAME.search(str(name)) and not _THRESHOLD_FIELD.search(str(name))
+            and _numeric_measure(series) for name, series in frame.items()
+        )
         self.planned = {}
         self.table = None
-        self.overall_counts = {}
-        for sentence in _SENTENCES.findall(answer):
-            if not _EXPLICIT_COUNT_TOTAL.match(sentence):
-                continue
-            main = _CLAUSES.split(sentence, maxsplit=1)[0]
-            if _GROUP_COLUMN.search(main):
-                continue
-            claim = _COUNT.search(main)
-            if claim and not _UNCERTAIN_COUNT.search(main[:claim.start()]):
-                scope = self.query_scope | set(_COUNT_SCOPE.findall(main))
-                unit = claim["unit"].casefold()
-                self.overall_counts.setdefault(unit, []).append((_number(claim), scope, self._mentioned_measures(main)))
         if result and result.mode == "grouped" and len(result.group_by) == 1:
             for row in result.rows:
                 self.planned[str(row[0]).strip()] = row[1:]
-
-    def _mentioned_measures(self, text):
-        names = set()
-        for index, (name, short_name, series) in enumerate(self.measure_fields):
-            if not (_names_column(text, name) or _names_column(text, short_name)):
-                continue
-            if index not in self.numeric_fields:
-                self.numeric_fields[index] = _numeric_measure(series)
-            if self.numeric_fields[index]:
-                names.add(name)
-        return names
 
     def facts(self, label: str, kind: str | None):
         label = label.strip()
@@ -382,106 +351,6 @@ class _GroupClaimAudit:
             return None
         return _numeric_rendering(row_value, literal, share=share)
 
-    def _exceeds_total(self, claim, unit, context, label, kind=None):
-        unit = unit.casefold()
-        if not _COUNTING_UNIT.fullmatch(unit):
-            return False
-        scope = set(_COUNT_SCOPE.findall(context))
-        if self.overall_counts:
-            # Mixed or competing answer totals do not establish a comparable bound.
-            measures = self._mentioned_measures(context)
-            matching = {total for total, total_scope, total_measures in self.overall_counts.get(unit, ())
-                        if scope <= total_scope and (not measures or not total_measures or measures & total_measures)}
-            return len(matching) == 1 and _number(claim) > next(iter(matching))
-        if self.named_measure or unit not in self.row_units or not scope <= self.query_scope:
-            return False
-        facts = self.facts(label, kind)
-        row_total = next((total for function, _, _, total in facts if function == "rows"), None)
-        if row_total is None or any(function in {"sum", "count"} and
-                                    (_matches(value, claim) or (_unit_matches(unit, measure) and total != row_total))
-                                    for function, measure, value, total in facts):
-            return False
-        return _number(claim) > row_total
-
-    def drop_impossible(self, sentence: str) -> str:
-        plain = sentence.replace("*", " ")
-        if plain.lstrip().startswith("|"):
-            if self.table is None:
-                return sentence
-            kind, roles, _, count_units = self.table
-            cells = [cell.strip() for cell in plain.strip().strip("|").split("|")]
-            for index in {i for i, share in roles.items() if not share} | count_units.keys():
-                if index >= len(cells):
-                    continue
-                claim = _COUNT.fullmatch(cells[index])
-                if claim and self._exceeds_total(claim, claim["unit"], plain, cells[0], kind):
-                    return ""
-                if index in count_units and (claim := _BARE_COUNT.fullmatch(cells[index])) and self._exceeds_total(
-                        claim, count_units[index], plain, cells[0], kind):
-                    return ""
-            return sentence
-
-        if item := _LIST_GROUP.match(sentence):
-            claim = _COUNT.match(plain, item.start("n"))
-            return "" if claim and self._exceeds_total(claim, claim["unit"], plain, item["label"]) else sentence
-
-        prefix = _LIST_PREFIX.match(sentence)
-        prose = sentence[prefix.end():] if prefix else sentence
-        parts = []
-        previous_dropped = False
-        for part in _GROUP_SENTENCES.findall(prose):
-            if previous_dropped and _SHARE.match(part.strip(" *")):
-                continue
-            remaining = self._drop_prose(part)
-            previous_dropped = not remaining and bool(part.strip())
-            parts.append(remaining)
-        updated = "".join(parts)
-        if updated == prose:
-            return sentence
-        if not updated.strip():
-            return ""
-        return (prefix[0] if prefix else "") + updated
-
-    def _drop_prose(self, sentence: str) -> str:
-        plain = sentence.replace("*", " ")
-        # Each clause keeps its original separator. A named group owns the count
-        # and any immediately following shares, up to the next named group.
-        if not _GROUP_COLUMN.search(plain):
-            return sentence
-        separators = list(_CLAUSES.finditer(plain))
-        starts = [0, *(mark.end() for mark in separators)]
-        ends = [*(mark.start() for mark in separators), len(plain)]
-        groups = [(index, group) for index, (start, end) in enumerate(zip(starts, ends))
-                  if (group := _GROUP_MENTION.match(plain[start:end]))]
-        removals = []
-        for position, (first, group) in enumerate(groups):
-            limit = groups[position + 1][0] if position + 1 < len(groups) else len(starts)
-            context = plain[starts[first]:ends[limit - 1]]
-            for index in range(first, limit):
-                clause = plain[starts[index]:ends[index]]
-                if _SHARE.search(clause):
-                    continue
-                for claim in _COUNT.finditer(clause):
-                    if self._exceeds_total(claim, claim["unit"], context, group["label"], group["kind"]):
-                        last = index
-                        while last + 1 < limit and _SHARE.search(plain[starts[last + 1]:ends[last + 1]]):
-                            last += 1
-                        removals.append((first, last))
-                        break
-                else:
-                    continue
-                break
-        for first, last in reversed(removals):
-            if last + 1 < len(starts):
-                suffix = sentence[starts[last + 1]:]
-                sentence = sentence[:starts[first]] + suffix if first else suffix.lstrip()
-            elif first:
-                punctuation = sentence[-1:] if sentence.endswith(("。", ".", "！", "!", "？", "?")) else ""
-                sentence = sentence[:ends[first - 1]].rstrip() + punctuation
-            else:
-                sentence = ""
-        return sentence
-
     def rewrite(self, sentence: str) -> str:
         # Ignore markup without shifting offsets used to replace the number.
         plain = sentence.replace("*", " ")
@@ -499,16 +368,11 @@ class _GroupClaimAudit:
                 roles = {i: bool(_SHARE.search(cell[0])) for i, cell in enumerate(cells[1:], 1)
                          if _SHARE.search(cell[0]) or re.search(r"数量|计数|趟次|记录数|count", cell[0], re.I)}
                 # An explicit physical unit in a count header also governs its share column.
-                units = {i: m[1].strip() for i, share in roles.items() if not share
-                         if (m := re.search(r"[（(]\s*([^()（）]+)\s*[）)]", cells[i][0]))}
-                count_units = {i: unit for i, unit in units.items() if _COUNTING_UNIT.fullmatch(unit)}
-                for i, cell in enumerate(cells[1:], 1):
-                    if i not in units and (unit := _TABLE_ROW_COUNT.search(cell[0])):
-                        count_units[i] = unit["unit"] or unit["word"]
-                self.table = (kind[0], roles, next(iter(units.values()), ""), count_units)
+                units = [re.search(r"[（(]\s*([^()（）]+)\s*[）)]", cells[i][0]) for i, share in roles.items() if not share]
+                self.table = (kind[0], roles, next((m[1].strip() for m in units if m), ""))
             elif cells:
-                kind, roles, unit, _ = self.table or (None, {1: False, 2: True}
-                                                      if len(cells) == 3 and re.search(r"[%％/]", cells[2][0]) else {}, "", {})
+                kind, roles, unit = self.table or (None, {1: False, 2: True}
+                                                   if len(cells) == 3 and re.search(r"[%％/]", cells[2][0]) else {}, "")
                 facts = self.facts(cells[0][0], kind) if roles and not re.fullmatch(r"\s*[:-]+\s*", cells[0][0]) else []
                 for i, share in roles.items():
                     if i >= len(cells) or not facts:
@@ -647,7 +511,7 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
     day_deadlines = {value.removesuffix(".0") for name, values in deadline_values
                      if re.search(r"天数|days|giorni", name, re.I) for value in values.unique()}
     judgment = _JudgmentAudit(frame, query) if _JUDGMENT.search(answer) else None
-    audit = _GroupClaimAudit(frame, result, query, full_source, answer) if group_claim_present(answer) else None
+    audit = _GroupClaimAudit(frame, result, query, full_source) if group_claim_present(answer) else None
     parts = []
     needs_threshold_note = corrected_group = corrected_total = in_advice = deadline_section = advice_section = False
     retained_verdict = removed_deadline_item = False
@@ -669,15 +533,11 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
             line = _TRAFFIC.sub(staff, line)
         if audit and not line.lstrip().startswith("|"):
             audit.table = None
-        if audit is not None and not advice_section:
-            checked = audit.drop_impossible(line)
-            corrected_group |= checked != line
-            line = checked
         for sentence in _SENTENCES.findall(line):
             corrected = _correct_explicit_count_total(sentence, result, query)
             corrected_total |= corrected != sentence
             sentence = corrected
-            if audit is not None and not advice_section:
+            if audit is not None:
                 checked = audit.rewrite(sentence)
                 corrected_group |= checked != sentence
                 sentence = checked
