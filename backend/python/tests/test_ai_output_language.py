@@ -336,12 +336,31 @@ def test_italian_total_correction_uses_decimal_comma_without_grouping():
     assert changed and "Totale della fonte (Peso kg) = 1234,25." in rendered
     assert "1,234" not in rendered
 
+
+@pytest.mark.parametrize("locale,text", [
+    ("it-IT", "Il totale è di 1 234,25 rotoli."),
+    ("it-IT", "Il totale è di 1'234,25 rotoli."),
+    ("it-IT", "In totale si contano 4 settimane."),
+    ("it-IT", "In totale sono stati usati 500 rotoli di A."),
+    ("en-US", "The total was 1.2 thousand rolls."),
+])
+def test_foreign_total_does_not_rewrite_ambiguous_numbers(locale, text):
+    from smartbi.services import row_level_qa as rowqa
+
+    result = rowqa.ExecResult(columns=["Uso (卷)"], rows=[[1234.25]], total_rows=2, matched_rows=2,
+                              totals={"Uso (卷)": 1234.25}, asks_total=True)
+    rendered, changed = rowqa.reconcile_answer_with_totals(text, result, locale=locale)
+    assert changed and rendered.startswith(text + "\n\n")
+    assert ("1234,25" if locale == "it-IT" else "1234.25") in rendered[len(text):]
+
 @pytest.mark.parametrize("locale,total,claim,expected", [
     ("it-IT", 1234.25, "1234,25", "1234,25"),
     ("it-IT", 1234.25, "1.234,25", "1.234,25"),
     ("it-IT", 1234.25, "999,5", "1234,25"),
     ("it-IT", 1234, "1,234", "1234"),
     ("en-US", 1234.25, "999.5", "1234.25"),
+    ("en-US", 1234.25, "1,234.25", "1,234.25"),
+    ("en-US", 1234, "1,234", "1,234"),
 ])
 async def test_upload_total_correction_uses_the_stream_locale(entry, monkeypatch, locale, total, claim, expected):
     from tests.analysis_cache_fixtures import text_with_stop
