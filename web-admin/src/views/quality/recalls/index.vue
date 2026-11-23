@@ -660,14 +660,18 @@ onActivated(() => {
             :title="transferWarning" :description="t('quality.recall.transferProvenance')" />
           <el-alert v-else-if="preview.traceWarning" data-testid="recall-trace-warning"
             type="warning" :closable="false" :title="preview.traceWarning" />
-          <ul v-if="transferNotes.length" class="trace-candidate">
+          <ul v-if="transferNotes.length" class="trace-transfer-notes">
             <li v-for="note in transferNotes" :key="note">{{ note }}</li>
           </ul>
           <p v-if="!preview.trace?.finishedBatches.length">{{ t('quality.recall.noTrace') }}</p>
           <div v-for="batch in preview.trace?.finishedBatches" :key="batch.id" class="trace-row">
-            <strong>{{ batch.batchNumber }}{{ batch.productName ? ` · ${batch.productName}` : '' }}</strong>
-            <div v-if="batch.basis === 'TRANSFER_CHILD'">{{ t('quality.recall.transferChild') }}{{ batch.transferNumber ? ` · ${batch.transferNumber}` : '' }}</div>
-            <div v-if="batch.basis === 'HISTORICAL_BATCH'">{{ t('quality.recall.historicalBatch') }}</div>
+            <div>
+              <strong>{{ batch.batchNumber }}{{ batch.productName ? ` · ${batch.productName}` : '' }}</strong>
+              <div v-if="batch.basis === 'TRANSFER_CHILD'" class="trace-batch-caption">
+                {{ t('quality.recall.transferChild') }}{{ batch.transferNumber ? ` · ${batch.transferNumber}` : '' }}
+              </div>
+              <div v-if="batch.basis === 'HISTORICAL_BATCH'" class="trace-batch-caption">{{ t('quality.recall.historicalBatch') }}</div>
+            </div>
             <div v-if="batch.basis === 'CANDIDATE'" class="trace-candidate">{{ batch.reason }} · {{ t('quality.recall.pendingEvidence') }}</div>
             <template v-else>
               <div>
@@ -885,6 +889,8 @@ onActivated(() => {
 .trace-row { display: grid; grid-template-columns: 1.1fr 0.65fr 1.25fr; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--el-border-color-lighter); overflow-wrap: anywhere; }
 .trace-row:last-child { border-bottom: 0; }
 .trace-candidate { grid-column: span 2; color: var(--el-text-color-secondary); }
+.trace-batch-caption, .trace-transfer-notes { color: var(--el-text-color-secondary); }
+.trace-transfer-notes { margin: 8px 0; padding-inline-start: 24px; }
 .shipment-list { margin-top: 20px; }
 .shipment-row { display: flex; justify-content: space-between; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .shipment-row:last-child { border-bottom: 0; }
