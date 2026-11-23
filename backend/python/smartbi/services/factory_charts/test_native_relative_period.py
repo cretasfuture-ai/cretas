@@ -243,6 +243,24 @@ async def test_no_time_word_request_has_no_window_in_planner_scope_or_period(har
 
 
 @pytest.mark.asyncio
+async def test_relative_window_does_not_refetch_the_catalogue(harness, monkeypatch):
+    calls = []
+    real = api.factory_recommendations
+
+    async def counting(req, http_request):
+        calls.append(req)
+        return await real(req, http_request)
+
+    monkeypatch.setattr(api, "factory_recommendations", counting)
+    await ask("各产品产量多少")
+    plain = len(calls)
+    calls.clear()
+    await ask("上周各产品产量多少")
+    assert len(calls) == plain, [(c.start_date, c.end_date) for c in calls]
+    assert all((c.start_date, c.end_date) == (date(2026, 11, 16), date(2026, 11, 22)) for c in calls)
+
+
+@pytest.mark.asyncio
 async def test_question_without_time_word_keeps_the_pre_change_cache_key(harness):
     await ask("各产品产量多少")
     keys = harness["rank_versions"]

@@ -488,6 +488,12 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
             if hasattr(exc, 'status_code') and hasattr(exc, 'detail'):
                 raise HTTPException(exc.status_code, exc.detail) from None
             raise
+    # A relative day/week word does not depend on the product catalogue, so fetch the
+    # catalogue once for that window instead of fetching all-history and then again.
+    base_scope = scope
+    early_scope, early_error = native_period.resolve(request.question, scope, source=source)
+    if not early_error:
+        scope = early_scope
     rec_request = _recommendation_request(source, upload_id, factory_id, scope, guided=True,
                                            inspection_upload_id=request.inspection_upload_id,
                                            cost_upload_id=request.cost_upload_id)
@@ -505,7 +511,7 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
                 break
     # Relative day/week/month words get a Shanghai calendar window first; the
     # legacy month resolver then only sees what is left of the question.
-    window_scope, natural_error = native_period.resolve(period_question, scope, source=source)
+    window_scope, natural_error = native_period.resolve(period_question, base_scope, source=source)
     natural_scope = window_scope
     if not natural_error:
         natural_scope, natural_error = conversation.resolve_period(native_period.strip(period_question, source), window_scope)
@@ -513,9 +519,10 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
         natural_scope, natural_error = native_period.finish(period_question, window_scope, natural_scope, source)
     hard_explicit = (request.period_type in {'year', 'month_range'} or
                      (request.period_type is None and any(value is not None for value in (request.year, request.start_month, request.end_month))))
-    if not natural_error and hard_explicit and natural_scope != scope:
+    if not natural_error and hard_explicit and natural_scope != base_scope:
         natural_error = '问题中的自然语言期间与显式期间不一致，请只指定一个期间'
     if natural_error:
+        scope = base_scope
         try:
             context = await conversation.create_shared_context(owner, source, upload_id, scope)
         except Exception as exc:
