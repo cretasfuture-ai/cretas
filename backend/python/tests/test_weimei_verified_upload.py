@@ -73,6 +73,16 @@ async def test_group_share_is_computed_from_group_52_and_total_133(monkeypatch, 
     assert "52 卷" in done["answer"] and "133 卷" in done["answer"]
 
 
+async def test_share_requires_the_executed_group_and_whole_table_denominator(monkeypatch):
+    _, done, _, _ = await ask(
+        monkeypatch, FILM_Q, {5321: (film_rows(), FILM_FIELDS)}, sheet_id="5321", plans=[FILM_PLAN],
+        answer="FIL20-C 用量为 52 卷，占全月 133 卷的不超过一半。"
+               "FIL20-C 占 FIL 系列的近一半。FIL20-C 占近半年总用量的 39.1%。",
+    )
+    assert "占全月 133 卷的39.1%" in done["answer"]
+    assert "占 FIL 系列的近一半" in done["answer"] and "近半年总用量" in done["answer"]
+
+
 async def test_judgment_and_invented_thresholds_are_removed_without_source_limits(monkeypatch):
     rows = [{"日期": "2026-10-01", "平均醒发分钟": 53.35, "温度℃": 43.2, "湿度%": 99}]
     events, done, _, _ = await ask(
@@ -87,3 +97,14 @@ async def test_judgment_and_invented_thresholds_are_removed_without_source_limit
     assert "核对日期" in done["answer"]
     assert not any(claim in done["answer"] for claim in ("显著异常", "偏离标准", "35℃", "40℃", "60%", ">90%"))
     assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
+
+
+async def test_source_bound_for_duration_does_not_authorize_temperature_limit(monkeypatch):
+    rows = [{"日期": "2026-10-03", "醒发分钟": 53.35, "醒发分钟标准": 60, "温度℃": 43.2}]
+    _, done, _, _ = await ask(
+        monkeypatch, "请说明醒发时长和温度表现", {5336: (rows, fields(rows))}, sheet_id="5336",
+        answer="醒发分钟符合标准，温度没有问题。源表缺少温度阈值，建议温度控制在 35 到 40℃。"
+               "温度常规区间为 35℃～40℃。\n## 行动建议\n- 温度严重异常，筛查温度 >=40℃。",
+    )
+    assert "醒发分钟符合标准" in done["answer"]
+    assert all(text not in done["answer"] for text in ("没有问题", "35 到 40", "35℃～40℃", "严重异常", ">=40℃"))

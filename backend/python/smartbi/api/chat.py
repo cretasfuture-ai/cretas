@@ -3495,7 +3495,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # case is caught by post-loop safety net below.
             key = result_key(cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
-                              *(("upload-grounding-v2",) if upload_grounding else ()),
+                              *(("upload-grounding-v3",) if upload_grounding else ()),
                               trusted_session_user_id if chat_session_parent else None,
                               *(("upload-language-v4",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
                              prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
@@ -3582,7 +3582,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 except AnswerLanguageError:
                     yield verified_upload_fallback()
                     return
-            elif upload_grounding and (_llm_truncated or not completion.completed):
+            elif upload_grounding and (_llm_truncated or not completion.completed or not full_text.strip()):
                 notice = "本次未能生成完整答复。请缩小日期范围或明确要核对的指标后重试。"
                 yield _sse_event("chunk", notice)
                 yield _sse_event("done", _upload_grounding_fallback(notice, incomplete=True))
