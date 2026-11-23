@@ -25,9 +25,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
@@ -44,12 +47,14 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.context.WebApplicationContext;
+import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 import java.util.Optional;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
@@ -67,6 +72,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringJUnitWebConfig(InterceptorErrorLocaleMvcContractTest.Mvc.class)
 @TestPropertySource(properties = {"cretas.demo.enabled=true", "cretas.demo.factory-ids=F006"})
+@ExtendWith(OutputCaptureExtension.class)
 class InterceptorErrorLocaleMvcContractTest {
     private static final String PLATFORM = "/api/platform/locale-probe";
     private static final String FACTORY = "/api/mobile/F006/locale-probe";
@@ -208,6 +214,21 @@ class InterceptorErrorLocaleMvcContractTest {
                 .andExpect(header().string(HttpHeaders.CONTENT_LANGUAGE, language.responseLanguage()));
     }
 
+    @ParameterizedTest
+    @EnumSource(Language.class)
+    void noHandlerUsesTheRequestHeaderWithoutChangingThe404Contract(Language language) throws Exception {
+        reply(get("/api/without-handler/locale-probe"), language, 404, "请求的接口不存在",
+                "The requested endpoint does not exist", "L'endpoint richiesto non esiste")
+                .andExpect(jsonPath("$.code").value(404))
+                .andExpect(header().doesNotExist(HttpHeaders.CONTENT_LANGUAGE))
+                .andExpect(header().doesNotExist(HttpHeaders.VARY))
+                .andExpect(result -> {
+                    assertThat(result.getHandler()).isNull();
+                    assertThat(result.getResolvedException()).isInstanceOf(NoHandlerFoundException.class);
+                });
+        verifyNoInteractions(users, settings);
+    }
+
     @Test
     void multipleHeaderLinesUseExistingQualityWeights() throws Exception {
         mvc.perform(get(PLATFORM).header(HttpHeaders.ACCEPT_LANGUAGE, "en-US;q=0.3", "it-IT;q=0.8"))
@@ -244,6 +265,27 @@ class InterceptorErrorLocaleMvcContractTest {
                 .andExpect(header().string(HttpHeaders.CONTENT_LANGUAGE, "en-US"));
     }
 
+    @ParameterizedTest
+    @EnumSource(PreferenceStore.class)
+    void unavailablePreferenceStoreStillReturnsRoleDenial(PreferenceStore store, CapturedOutput output)
+            throws Exception {
+        mvc.perform(bearer(get(FACTORY + "/role"))).andExpect(status().isForbidden());
+        var outage = new DataAccessResourceFailureException("fixture preference outage");
+        if (store == PreferenceStore.USER) {
+            when(users.findByIdAndFactoryId(7L, "F006")).thenThrow(outage);
+        } else {
+            when(settings.findByFactoryId("F006")).thenThrow(outage);
+        }
+
+        mvc.perform(bearer(get(FACTORY + "/role")))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("当前角色无权访问此接口，需要: dispatcher"))
+                .andExpect(header().string(HttpHeaders.CONTENT_LANGUAGE, "zh-CN"))
+                .andExpect(header().string(HttpHeaders.VARY, HttpHeaders.ACCEPT_LANGUAGE));
+        assertThat(output.getOut()).containsPattern("(?m)^.*WARN.*Unable to resolve request language preferences.*zh-CN");
+    }
+
     private ResultActions reply(MockHttpServletRequestBuilder request, Language language, int code,
                                 String zh, String en, String it) throws Exception {
         if (language.tag != null) request.header(HttpHeaders.ACCEPT_LANGUAGE, language.tag);
@@ -267,6 +309,8 @@ class InterceptorErrorLocaleMvcContractTest {
         return "{\"success\":false,\"code\":" + code + ",\"message\":"
                 + new ObjectMapper().writeValueAsString(message) + "}";
     }
+
+    enum PreferenceStore { USER, FACTORY }
 
     enum Language {
         ZH("zh-CN"), EN("en-US"), IT("it-IT"), DEFAULT(null);
@@ -320,7 +364,7 @@ class InterceptorErrorLocaleMvcContractTest {
     static class Mvc implements WebMvcConfigurer {
         @Override
         public void addResourceHandlers(ResourceHandlerRegistry registry) {
-            registry.addResourceHandler("/**").addResourceLocations("classpath:/static/");
+            registry.addResourceHandler("/api/locale-probe-unmapped").addResourceLocations("classpath:/static/");
         }
 
         @Bean ObjectMapper objectMapper() { return new ObjectMapper(); }
