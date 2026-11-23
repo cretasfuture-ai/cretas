@@ -22,13 +22,13 @@ public interface QcSampleConsumptionRepository extends JpaRepository<QcSampleCon
 
     @Query("SELECT c FROM QcSampleConsumption c WHERE c.factoryId = :factoryId AND c.sampleType = :sampleType "
             + "AND c.sourceRecordId = :sourceRecordId AND c.stockType = :stockType AND c.stockId = :stockId "
-            + "AND c.status IN (com.cretas.aims.entity.quality.QcSampleConsumption.Status.REGISTERED, "
-            + "com.cretas.aims.entity.quality.QcSampleConsumption.Status.DEDUCTED)")
-    Optional<QcSampleConsumption> findActive(@Param("factoryId") String factoryId,
-                                             @Param("sampleType") SampleType sampleType,
-                                             @Param("sourceRecordId") String sourceRecordId,
-                                             @Param("stockType") StockType stockType,
-                                             @Param("stockId") String stockId);
+            + "AND c.status IN :statuses")
+    Optional<QcSampleConsumption> findInStatus(@Param("factoryId") String factoryId,
+                                               @Param("sampleType") SampleType sampleType,
+                                               @Param("sourceRecordId") String sourceRecordId,
+                                               @Param("stockType") StockType stockType,
+                                               @Param("stockId") String stockId,
+                                               @Param("statuses") Collection<Status> statuses);
 
     @Query("SELECT c FROM QcSampleConsumption c WHERE c.factoryId = :factoryId "
             + "AND c.sampleType IN :sampleTypes AND c.status IN :statuses "

@@ -96,17 +96,14 @@ public class QcSampleConsumptionService {
     public View register(String factoryId, RegisterRequest request, Long operatorId) {
         QcSampleConsumption existing = repository.findByFactoryIdAndRequestId(factoryId, request.requestId()).orElse(null);
         if (existing == null) {
-            existing = registerNew(factoryId, request, operatorId);
-        } else {
-            assertSameRequest(existing, request);
+            return registerNew(factoryId, request, operatorId);
         }
-        if (request.disposition() != null && existing.getStatus() == Status.REGISTERED) {
-            return confirm(factoryId, existing.getId(), request.disposition(), operatorId);
-        }
-        return View.of(existing);
+        assertSameRequest(existing, request);
+        return request.disposition() != null && existing.getStatus() == Status.REGISTERED
+                ? confirm(factoryId, existing.getId(), request.disposition(), operatorId) : View.of(existing);
     }
 
-    private QcSampleConsumption registerNew(String factoryId, RegisterRequest request, Long operatorId) {
+    private View registerNew(String factoryId, RegisterRequest request, Long operatorId) {
         if (!policy.consumes(factoryId, request.sampleType())) {
             throw new BusinessException(409, "本厂没有把这种检验配置为消耗抽样，不扣库存")
                     .withCode(CODE_NOT_CONSUMING)
@@ -127,10 +124,10 @@ public class QcSampleConsumptionService {
         QcSampleConsumption raced = repository.findByFactoryIdAndRequestId(factoryId, request.requestId()).orElse(null);
         if (raced != null) {
             assertSameRequest(raced, request);
-            return raced;
+            return View.of(raced);   // 已持批次锁, 不再回头锁登记行 (锁序: 登记 → 批次)
         }
-        repository.findActive(factoryId, request.sampleType(), request.sourceRecordId(), request.stockType(),
-                request.stockId()).ifPresent(active -> {
+        repository.findInStatus(factoryId, request.sampleType(), request.sourceRecordId(), request.stockType(),
+                request.stockId(), List.of(Status.REGISTERED, Status.DEDUCTED)).ifPresent(active -> {
                     throw new BusinessException(409, "这条检验记录已登记过从批次 " + active.getStockBatchNumber()
                             + " 取样 " + active.getQuantity().stripTrailingZeros().toPlainString() + active.getUnit())
                             .withCode(CODE_DUPLICATE)
@@ -170,7 +167,8 @@ public class QcSampleConsumptionService {
                 .build());
         log.info("[抽样登记] factory={} id={} {}:{} {}{}", factoryId, saved.getId(), saved.getStockType(),
                 saved.getStockId(), saved.getStockQuantity(), saved.getStockUnit());
-        return saved;
+        return request.disposition() == null ? View.of(saved)
+                : confirm(factoryId, saved.getId(), request.disposition(), operatorId);
     }
 
     /** 样品确认拆毁 / 留样移出 / 送检不回库: 扣库存。同一条重复确认只扣一次。 */

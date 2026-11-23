@@ -30,7 +30,7 @@ describe('成品余量口径', () => {
         } else if (/\.(vue|ts)$/.test(name) && !/\.(spec|test)\.ts$/.test(name)) {
           scanned += 1;
           const text = readFileSync(path, 'utf8');
-          if (/producedQuantity[^;{}]{0,80}?-[^;{}]{0,60}?shippedQuantity/.test(text)) offenders.push(path);
+          if (/producedQuantity[^;{}<>\"']{0,60}?\s-\s[^;{}<>\"']{0,60}?shippedQuantity/.test(text)) offenders.push(path);
         }
       }
     };

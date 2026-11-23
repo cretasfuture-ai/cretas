@@ -100,6 +100,7 @@ import static org.mockito.Mockito.when;
         webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
         "spring.flyway.enabled=false", "spring.sql.init.mode=never",
         "spring.jpa.hibernate.ddl-auto=create", "spring.jpa.show-sql=false",
+        "spring.jpa.properties.hibernate.connection.provider_disables_autocommit=true",
         "spring.datasource.hikari.data-source-properties.stringtype=unspecified",
         "spring.datasource.hikari.maximum-pool-size=8"
 })
@@ -120,6 +121,7 @@ class QcSampleConsumptionPostgresContractTest {
 
     @Configuration(proxyBeanMethods = false)
     @ImportAutoConfiguration(HibernateJpaAutoConfiguration.class)
+    @org.springframework.transaction.annotation.EnableTransactionManagement(proxyTargetClass = true)
     @ComponentScan("com.cretas.aims.service.quality.sample")
     @Import({PrimaryDataSourceConfig.class, QcSampleConsumptionController.class, GlobalExceptionHandler.class,
             UnitContractServiceImpl.class, DisposalRecordService.class, DisposalCostAccountingService.class,
@@ -203,8 +205,8 @@ class QcSampleConsumptionPostgresContractTest {
 
         assertThat(service.consumingTypes(FACTORY)).isEmpty();
         assertRejected("QC_SAMPLE_NOT_CONSUMING", () -> register("r-off", StockType.FINISHED_GOODS, "FG-1", "2", "kg"));
-        outside.update("INSERT INTO factory_settings (factory_id, production_settings, working_hours, created_at, updated_at) "
-                + "VALUES (?, '{\"qcSampleConsumptionByType\":{\"WEIGHT_CHECK\":false}}', 8, now(), now())", FACTORY);
+        insert("factory_settings", cols("factory_id", FACTORY,
+                "production_settings", "{\"qcSampleConsumptionByType\":{\"WEIGHT_CHECK\":false}}"));
         assertRejected("QC_SAMPLE_NOT_CONSUMING", () -> register("r-off2", StockType.FINISHED_GOODS, "FG-1", "2", "kg"));
 
         assertThat(count("qc_sample_consumptions")).isZero();
@@ -450,9 +452,8 @@ class QcSampleConsumptionPostgresContractTest {
     @Test
     void retainedSamplesAlreadyExcludedByTheReportAreNotDeductedAgain() {
         goods("FG-1", FACTORY, "10", "kg");
-        outside.update("INSERT INTO production_reports (id, factory_id, batch_id, report_type, report_date, worker_id, "
-                + "sample_retain_quantity, created_at, updated_at) VALUES (1, ?, ?, 'YIELD', current_date, 1, 2, now(), now())",
-                FACTORY, BATCH);
+        insert("production_reports", cols("factory_id", FACTORY, "batch_id", BATCH, "report_type", "YIELD",
+                "report_mode", "MODE_1", "sample_retain_quantity", 2));
         View c = register("k-1", StockType.FINISHED_GOODS, "FG-1", "1", "kg");
         assertRejected("QC_SAMPLE_ALREADY_RETAINED_IN_REPORT",
                 () -> service.confirm(FACTORY, c.id(), Disposition.RETAINED_OUT, OPERATOR));
@@ -569,8 +570,8 @@ class QcSampleConsumptionPostgresContractTest {
                             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
                                 request.setAttribute(AuthenticatedActor.REQUEST_ATTRIBUTE, new AuthenticatedActor(
                                         AuthenticatedActorType.FACTORY_USER, OPERATOR, FACTORY, "quality_inspector"));
-                                moduleAccess.findActive(FACTORY, "1", "quality_inspection");   // 同 ModuleEnabledInterceptor
                                 finishedGoods.findById("FG-1");   // 会话里已有旧对象, 锁内必须读到新值
+                                moduleAccess.findActive(FACTORY, "1", "quality_inspection");   // 同 ModuleEnabledInterceptor
                                 springTransaction.set(TransactionSynchronizationManager.isActualTransactionActive());
                                 connection.set(((EntityManagerHolder) TransactionSynchronizationManager
                                         .getResource(entityManagerFactory)).getEntityManager().unwrap(Session.class)
@@ -697,18 +698,17 @@ class QcSampleConsumptionPostgresContractTest {
             json.append(i > 0 ? "," : "").append('"').append(types[i]).append("\":true");
         }
         outside.update("DELETE FROM factory_settings WHERE factory_id = ?", factory);
-        outside.update("INSERT INTO factory_settings (factory_id, production_settings, working_hours, created_at, updated_at) "
-                + "VALUES (?, ?, 8, now(), now())", factory, json.append("}}").toString());
+        insert("factory_settings", cols("factory_id", factory, "production_settings", json.append("}}").toString()));
     }
 
     private static void productionBatch(long id, String factory, String plan) {
-        insert("production_batches", Map.of("id", id, "factory_id", factory, "batch_number", "LOT-" + id,
+        insert("production_batches", cols("id", id, "factory_id", factory, "batch_number", "LOT-" + id,
                 "product_type_id", "P1", "product_name", "酱鸭", "production_plan_id", plan, "status", "COMPLETED",
                 "quantity", 10, "unit", "kg"));
     }
 
     private static void stage(long id, String factory, long batch, String type) {
-        insert("processing_stage_records", Map.of("id", id, "factory_id", factory, "production_batch_id", batch,
+        insert("processing_stage_records", cols("id", id, "factory_id", factory, "production_batch_id", batch,
                 "stage_type", type));
     }
 
@@ -717,37 +717,37 @@ class QcSampleConsumptionPostgresContractTest {
     }
 
     private static void goods(String id, String factory, String produced, String unit, String plan) {
-        insert("finished_goods_batches", Map.of("id", id, "factory_id", factory, "batch_number", id,
+        insert("finished_goods_batches", cols("id", id, "factory_id", factory, "batch_number", id,
                 "product_type_id", "P1", "product_name", "酱鸭", "produced_quantity", new BigDecimal(produced),
-                "unit", unit, "production_plan_id", plan, "status", "AVAILABLE", "warehouse_id", "WH-1",
+                "unit", unit, "production_plan_id", plan, "status", "AVAILABLE", "warehouse_id", "WH-1", "version", 0,
                 "unit_cost", BigDecimal.ZERO));
     }
 
     private static void edge(String factory, long batch, String goods) {
-        insert("batch_lineage_edges", Map.of("factory_id", factory, "edge_type", "PRODUCTION_TO_FINISHED",
+        insert("batch_lineage_edges", cols("factory_id", factory, "edge_type", "PRODUCTION_TO_FINISHED",
                 "source_type", "PRODUCTION_BATCH", "source_id", String.valueOf(batch), "target_type", "FINISHED_BATCH",
                 "target_id", goods));
     }
 
     private static void material(String id, String factory, String sourceDocType, String quantity, String unit, String status) {
         boolean wip = "PRODUCTION_BATCH".equals(sourceDocType);
-        insert("material_batches", Map.of("id", id, "factory_id", factory, "batch_number", id,
+        insert("material_batches", cols("id", id, "factory_id", factory, "batch_number", id,
                 wip ? "product_type_id" : "material_type_id", wip ? "P1" : "M1",
                 "receipt_quantity", new BigDecimal(quantity), "quantity_unit", unit, "status", status,
                 "source_doc_type", sourceDocType, "source_doc_id", String.valueOf(BATCH), "unit_price", 1));
     }
 
     private static void consumption(String factory, long batch, String material, String quantity) {
-        insert("material_consumptions", Map.of("factory_id", factory, "production_batch_id", batch, "batch_id", material,
+        insert("material_consumptions", cols("factory_id", factory, "production_batch_id", batch, "batch_id", material,
                 "quantity", new BigDecimal(quantity), "material_type_id", "M1", "consumption_time",
                 java.sql.Timestamp.valueOf(java.time.LocalDateTime.now())));
     }
 
     private static long semi(String number, String produced, String pending) {
-        insert("semi_finished_inventory", Map.of("factory_id", FACTORY, "batch_id", BATCH, "intermediate_batch_no", number,
+        insert("semi_finished_inventory", cols("factory_id", FACTORY, "batch_id", BATCH, "intermediate_batch_no", number,
                 "product_type_id", "P1", "produced_quantity", new BigDecimal(produced), "consumed_quantity", BigDecimal.ZERO,
                 "available_quantity", new BigDecimal(produced), "adjustment_quantity", BigDecimal.ZERO, "unit", "kg",
-                "status", "AVAILABLE"));
+                "status", "AVAILABLE", "version", 0));
         long id = outside.queryForObject("SELECT id FROM semi_finished_inventory WHERE intermediate_batch_no = ?", Long.class, number);
         if (pending != null) {
             outside.update("UPDATE semi_finished_inventory SET inspection_status='PENDING', inspection_pending_quantity=? WHERE id=?",
@@ -757,18 +757,26 @@ class QcSampleConsumptionPostgresContractTest {
     }
 
     private static long holdLot(long semi, String open) {
-        insert("semi_qc_hold_lots", Map.of("factory_id", FACTORY, "semi_finished_id", semi, "production_batch_id", BATCH,
+        insert("semi_qc_hold_lots", cols("factory_id", FACTORY, "semi_finished_id", semi, "production_batch_id", BATCH,
                 "quantity_held", new BigDecimal(open), "quantity_open", new BigDecimal(open)));
         return outside.queryForObject("SELECT max(id) FROM semi_qc_hold_lots", Long.class);
     }
 
     private static Long disposal(String goods, String material, String quantity) {
         insert("disposal_records", goods != null
-                ? Map.of("factory_id", FACTORY, "finished_goods_batch_id", goods, "disposal_quantity", new BigDecimal(quantity),
+                ? cols("factory_id", FACTORY, "finished_goods_batch_id", goods, "disposal_quantity", new BigDecimal(quantity),
                         "disposal_type", "SCRAP", "is_approved", false, "approval_status", "PENDING")
-                : Map.of("factory_id", FACTORY, "material_batch_id", material, "disposal_quantity", new BigDecimal(quantity),
+                : cols("factory_id", FACTORY, "material_batch_id", material, "disposal_quantity", new BigDecimal(quantity),
                         "disposal_type", "SCRAP", "is_approved", false, "approval_status", "PENDING"));
         return outside.queryForObject("SELECT max(id) FROM disposal_records", Long.class);
+    }
+
+    private static Map<String, Object> cols(Object... pairs) {
+        Map<String, Object> row = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) {
+            row.put((String) pairs[i], pairs[i + 1]);
+        }
+        return row;
     }
 
     /** 其余 NOT NULL 且没有默认值的列按类型补中性值: 夹具只写与断言有关的列。 */

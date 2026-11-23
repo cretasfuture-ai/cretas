@@ -28,9 +28,8 @@ public interface QcSampleStockMovementRepository extends JpaRepository<QcSampleS
     BigDecimal netConsumed(@Param("factoryId") String factoryId, @Param("stockType") StockType stockType,
                            @Param("stockId") String stockId);
 
-    /** 一种原料在 [from, until) 内的抽样消耗净额。 */
+    /** 一种原料在 [from, until) 内的抽样消耗净额 (只有原料流水带 materialTypeId)。 */
     @Query("SELECT COALESCE(SUM(-m.quantity), 0) FROM QcSampleStockMovement m WHERE m.factoryId = :factoryId "
-            + "AND m.stockType = com.cretas.aims.entity.quality.QcSampleConsumption.StockType.MATERIAL_BATCH "
             + "AND m.materialTypeId = :materialTypeId AND m.occurredAt >= :from AND m.occurredAt < :until")
     BigDecimal netConsumedByMaterial(@Param("factoryId") String factoryId,
                                      @Param("materialTypeId") String materialTypeId,
