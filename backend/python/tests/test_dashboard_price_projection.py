@@ -2,13 +2,15 @@
 import copy
 import json
 from contextlib import asynccontextmanager, contextmanager
+from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
@@ -83,14 +85,14 @@ class _Pool:
 
 @pytest.fixture
 async def entry(monkeypatch):
-    policy = SimpleNamespace(allowed=False, available=True, calls=0, internal=False)
+    policy = SimpleNamespace(allowed=False, available=True, calls=0)
     monkeypatch.setenv("JAVA_API_BASE_URL", "http://127.0.0.1:10010")
     monkeypatch.setenv("INTERNAL_API_SECRET", INTERNAL)
     monkeypatch.setenv("JWT_SECRET", SECRET)
 
     def check(request):
         assert request.url.path == "/api/internal/permissions/insight-price-view"
-        assert dict(request.url.params) == {"factoryId": FACTORY, "userId": "42", "role": ROLE}
+        assert dict(request.url.params) == {"factoryId": FACTORY, "userId": "42", "role": ROLE}  # the signed identity
         policy.calls += 1
         return httpx.Response(200 if policy.available else 503,
                               json={"success": True, "data": {"allowed": policy.allowed}})
@@ -310,12 +312,16 @@ async def test_reads_shared_with_the_mobile_app(entry, name):
     assert (await call(client, route)).json()["data"] == json.loads(json.dumps(facts()))
 
 
-async def test_sales_report_keeps_order_count_only(entry):
-    client, policy, monkeypatch = entry
-
+@pytest.fixture
+def presets(monkeypatch):
     class Conn:
         async def execute(self, *_a):
             return None
+
+        async def fetch(self, *_a):
+            return [{"sp_key": "1", "salesperson_id": 1, "salesperson_name": "DEMO工厂", "order_count": 4,
+                     "customer_count": 2, "total_amount": 98765, "tax_amount": 0, "paid": 55555,
+                     "order_date": date(2026, 11, 2), "customer_id": "c1", "address": "上海市浦东新区"}]
 
         async def fetchrow(self, *_a):
             return {"order_count": 4, "total_amount": 98765, "tax_amount": 0, "paid": 55555, "unpaid": 43210}
@@ -329,6 +335,10 @@ async def test_sales_report_keeps_order_count_only(entry):
         return Reports()
 
     monkeypatch.setattr(sales_preset, "_get_pool", reports)
+
+
+async def test_sales_report_keeps_order_count_only(entry, presets):
+    client, policy, _ = entry
     route = ("GET", f"/api/smartbi/{FACTORY}/sales-preset/daily-report", {"date": "2026-11-05"})
     hidden = await call(client, route)
     assert_clean(hidden.text)
@@ -337,12 +347,75 @@ async def test_sales_report_keeps_order_count_only(entry):
     assert (await call(client, route)).json()["data"]["paid"] == 55555
 
 
-async def test_trusted_java_gold_read_is_left_to_javas_own_projection(entry):
-    client, policy, _ = entry
-    response = await client.get(
-        "/api/smartbi/gold/kpi-summary", params=DATES,
-        headers={"X-Internal-Secret": INTERNAL, "X-Factory-Id": FACTORY, "X-User-Role": ROLE})
-    assert response.json() == json.loads(json.dumps(facts())) and policy.calls == 0
+SERVICE = {"X-Internal-Secret": INTERNAL, "X-Factory-Id": FACTORY, "X-User-Role": ROLE}
+
+
+async def test_java_dashboard_sources_are_whole_for_its_service_call_only(entry):
+    client, policy, monkeypatch = entry
+
+    async def data(*_a, **_k):
+        return facts()
+
+    monkeypatch.setattr(gold_reads, "top_products", data)
+    dates = {"start_date": "2026-11-01", "end_date": "2026-11-05"}
+    for name in ("finance-summary", "daily-trend", "top-products"):
+        response = await client.get(f"/api/smartbi/gold/{name}", params=dates, headers=SERVICE)
+        assert response.status_code == 200 and response.json() == json.loads(json.dumps(facts())), name
+        person = await client.get(f"/api/smartbi/gold/{name}", params=dates, headers={**SERVICE, "X-User-Id": "42"})
+        assert person.json()["amountsHidden"] is True, name
+    assert policy.calls == 3
+    # No Java reader cuts this one per viewer, so a service call gets the restricted view of it.
+    response = await client.get("/api/smartbi/gold/kpi-summary", params=DATES, headers=SERVICE)
+    assert response.json()["amountsHidden"] is True
+    assert_clean(response.text)
+
+
+@pytest.mark.parametrize("name", ["salesperson-performance", "regional-comparison"])
+async def test_operating_report_source_is_complete_for_the_scheduler_and_cut_for_people(entry, presets, name):
+    """The report build reads with the internal key and no user; Java cuts the saved report per reader."""
+    client, policy, monkeypatch = entry
+
+    async def read(headers_):
+        return await client.get(f"/api/smartbi/{FACTORY}/sales-preset/{name}", params=DATES, headers=headers_)
+
+    full = await read(SERVICE)
+    assert full.status_code == 200, full.text
+    assert full.json()["data"]["summary"]["totalAmountWithTax"] == 98765 and "amountsHidden" not in full.text
+    assert policy.calls == 0
+
+    person = headers(role=ROLE)
+    for attempt in (
+        person,
+        {**person, "X-Internal-Secret": "guess", "X-Factory-Id": FACTORY},
+        {**person, "X-Internal-Secret": "", "X-User-Role": "factory_super_admin"},
+        # A verified service call made for a person is judged as that person, however the identity arrives.
+        {**SERVICE, "X-User-Id": "42"},
+        {**SERVICE, "X-User-Id": "not a valid id"},
+        {**SERVICE, "X-User-Id": ""},
+        {**SERVICE, "Authorization": person["Authorization"]},
+    ):
+        hidden = await read(attempt)
+        assert hidden.status_code == 200 and hidden.json()["data"]["amountsHidden"] is True, attempt
+        assert_clean(hidden.text)
+    for attempt in ({}, {"X-Internal-Secret": "guess", "X-Factory-Id": FACTORY}, {"X-Internal-Secret": "", "X-User-Id": "42"},
+                    {"X-Factory-Id": FACTORY, "X-User-Role": "finance_manager"}):
+        assert (await read(attempt)).status_code == 401, attempt
+
+    policy.allowed = True
+    for attempt in (person, {**SERVICE, "X-User-Id": "42"}):
+        priced = await read(attempt)
+        assert "98765" in priced.text and "amountsHidden" not in priced.text
+
+    monkeypatch.delenv("INTERNAL_API_SECRET")
+    assert (await read(SERVICE)).status_code == 401, "no configured key: nothing is a service call"
+
+
+async def test_preset_without_a_per_reader_projection_stays_restricted_for_a_service_call(entry, presets):
+    client, _policy, _ = entry
+    response = await client.get(f"/api/smartbi/{FACTORY}/sales-preset/daily-report", params={"date": "2026-11-05"},
+                                headers=SERVICE)
+    assert response.json()["data"]["amountsHidden"] is True
+    assert_clean(response.text)
 
 
 async def test_check_raising_unexpectedly_is_restricted(entry):
@@ -378,6 +451,12 @@ def stored(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine, tables=[SmartBiPgExcelUpload.__table__, SmartBiPgAnalysisResult.__table__])
     Session = sessionmaker(bind=engine)
+
+    @event.listens_for(Session, "before_flush")
+    def _ids(session, *_a):  # the PostgreSQL sequence, which SQLite does not have for BIGINT
+        for row in session.new:
+            row.id = row.id or 12
+
     with Session() as s:
         s.add(SmartBiPgExcelUpload(id=11, factory_id=FACTORY, file_name="a.xlsx"))
         s.add(SmartBiPgAnalysisResult(id=11, upload_id=11, factory_id=FACTORY, analysis_type="enrichment_cache",
@@ -418,9 +497,10 @@ async def test_saved_workbook_analysis_is_projected_on_read_and_never_overwritte
     assert [c["name"] for c in view["kpiSummary"]["columns"]] == ["订单数", "门店"]
     assert view["kpiSummary"]["rowCount"] == 9
 
-    await save("订单数 45 单，走势平稳。")
+    await save("订单 45，客户 12，走势平稳。")
     assert {k: stored()[k] for k in document()} == document()
-    assert (await call(client, route)).json()["aiAnalysis"] == "订单数 45 单，走势平稳。"
+    again = (await call(client, route)).json()
+    assert again["aiAnalysis"] == "订单 45，客户 12，走势平稳。" and not again["_partial"], "its own text is reused"
 
     policy.allowed = True
     priced = (await call(client, route)).json()
@@ -433,9 +513,128 @@ async def test_saved_workbook_analysis_is_projected_on_read_and_never_overwritte
     policy.allowed = False
     revoked = await call(client, route)
     assert_clean(revoked.text)
-    assert revoked.json()["aiAnalysis"] is None
+    assert revoked.json()["aiAnalysis"] == "订单 45，客户 12，走势平稳。"
     policy.allowed, policy.available = True, False
     assert_clean((await call(client, route)).text)
+
+    # A save made while the caller counted as restricted leaves the same role's priced text alone.
+    await save("订单 46，其中大单 98765 元")
+    masked = (await call(client, route)).json()["aiAnalysis"]
+    assert "98765" not in masked and masked.startswith("订单 46")
+    policy.available = True
+    priced = (await call(client, route)).json()
+    assert priced["aiAnalysis"] == "营收达到 98765 元" and not priced["_partial"]
+    assert {k: priced[k] for k in ("charts", "kpiSummary", "financialMetrics")} == {
+        k: document()[k] for k in ("charts", "kpiSummary", "financialMetrics")}
+
+
+async def test_shared_text_with_amounts_leaves_a_restricted_caller_unfinished(entry, stored):
+    client, policy, _ = entry
+    route = ("GET", "/api/smartbi/analysis-cache/11", {})
+    policy.allowed = True
+    await call(client, ("POST", "/api/smartbi/analysis-cache/11", {"charts": document()["charts"], "aiAnalysis": "营收 98765 元"}))
+    policy.allowed = False
+    view = (await call(client, route)).json()
+    assert view["aiAnalysis"] is None and view["_partial"] is True
+
+
+async def test_precomputed_row_is_partial_for_everyone_and_survives_a_restricted_save(entry, stored, monkeypatch):
+    """The row Java's upload hook writes: figures only, charts and text still to come."""
+    from smartbi import config
+    from smartbi.api import insight
+    client, policy, _ = entry
+    with analysis_cache.get_db_context() as db:
+        db.query(SmartBiPgAnalysisResult).delete()
+
+    async def rows(_id):
+        return [{"订单数": 45, "营业额": 98765}, {"订单数": 46, "营业额": 43210}]
+
+    async def strategies(_id):
+        return {}
+
+    async def no_pool():
+        return None
+
+    monkeypatch.setattr(insight, "_load_upload_data", rows)
+    monkeypatch.setattr(insight, "_load_agg_strategy_map", strategies)
+    monkeypatch.setattr(config, "get_pg_pool", no_pool)
+    assert (await analysis_cache.precompute_enrichment_cache_for_upload(11, FACTORY))["partial"] is True
+    route = ("GET", "/api/smartbi/analysis-cache/11", {})
+    hidden = await call(client, route)
+    assert_clean(hidden.text)
+    assert hidden.json()["_partial"] is True and hidden.json()["charts"] is None
+    policy.allowed = True
+    assert (await call(client, route)).json()["_partial"] is True
+
+    policy.allowed = False
+    orders = document()["charts"][2]
+    await call(client, ("POST", "/api/smartbi/analysis-cache/11", {
+        "charts": [orders, document()["charts"][0]], "kpiSummary": {"rowCount": 1}, "financialMetrics": {"grossProfit": 98765}}))
+    for allowed in (False, True):
+        policy.allowed = allowed
+        assert (await call(client, route)).json()["_partial"] is True, "charts alone are not a finished analysis"
+
+    policy.allowed = False
+    await call(client, ("POST", "/api/smartbi/analysis-cache/11", {"charts": [orders], "aiAnalysis": "订单 45，平稳。"}))
+    own = await call(client, route)
+    assert_clean(own.text)
+    assert own.json()["charts"] == [orders] and own.json()["aiAnalysis"] == "订单 45，平稳。" and not own.json()["_partial"]
+
+    policy.allowed = True
+    priced = (await call(client, route)).json()
+    assert priced["_partial"] is True and priced["charts"] is None and priced["aiAnalysis"] is None
+    assert [c["name"] for c in priced["kpiSummary"]["columns"]] == ["订单数", "营业额"], "the precomputed figures are intact"
+
+
+async def test_first_save_by_a_restricted_caller_is_not_the_shared_document(entry, stored):
+    client, policy, _ = entry
+    route = ("GET", "/api/smartbi/analysis-cache/11", {})
+    with analysis_cache.get_db_context() as db:
+        db.query(SmartBiPgAnalysisResult).delete()
+    await call(client, ("POST", "/api/smartbi/analysis-cache/11", {"charts": [document()["charts"][2]], "kpiSummary": {"rowCount": 1}}))
+    policy.allowed = True
+    priced = (await call(client, route)).json()
+    assert priced["charts"] is None and priced["kpiSummary"] is None and priced["_partial"] is True
+
+
+async def test_customer_value_segments_keep_their_names_counts_and_shares(entry):
+    client, policy, monkeypatch = entry
+    segments = [{"name": d["name"], "count": 4, "percentage": 40.0, "avgRecency": 12, "avgMonetary": 98765, "color": d["color"]}
+                for d in rfm.SEGMENT_DEFINITIONS]
+    monkeypatch.setattr(rfm, "_get_db_connection", lambda: object())
+    monkeypatch.setattr(rfm, "_compute_rfm_from_db", lambda *_a: {"success": True, "data": {"segments": segments, "totalCustomers": 10}})
+    hidden = await call(client, ("GET", "/api/smartbi/rfm-analysis", {}))
+    assert_clean(hidden.text)
+    data = hidden.json()["data"]
+    assert data["totalCustomers"] == 10 and data["segments"] == [{**s, "avgMonetary": None} for s in segments]
+
+
+# ------------------------------------------------------------------ one set of samples for Java and Python
+
+CASES = json.loads((Path(__file__).parents[2] / "java/cretas-api/src/test/resources/dashboard-price-cases.json")
+                   .read_text(encoding="utf-8"))
+
+
+def test_names_agree_with_java():
+    for name in CASES["operating"]:
+        assert projection.names_operating(name) and not projection.names_money(name), name
+    for name in CASES["money"]:
+        assert projection.names_money(name) and not projection.names_operating(name), name
+    for name in CASES["neither"]:
+        assert not projection.names_money(name) and not projection.names_operating(name), name
+
+
+@pytest.mark.parametrize("case", CASES["labels"], ids=lambda c: c["text"])
+def test_labels_agree_with_java(case):
+    assert projection.label_text(case["text"], case["key"]) is case["shown"]
+
+
+@pytest.mark.parametrize("case", CASES["trees"], ids=lambda c: c["name"])
+def test_trees_agree_with_java(case):
+    original = copy.deepcopy(case["input"])
+    view = projection.restrict(case["input"])
+    assert view.pop("amountsHidden") is True
+    assert view == case["expected"] and case["input"] == original
 
 
 @pytest.mark.parametrize("name", ["discount", "bank_account", "订单金额", "客单价", "数量金额", "单均金额", "毛利率", "合计",

@@ -51,9 +51,10 @@ from smartbi.services.dashboard_price_projection import price_projected_route
 
 logger = logging.getLogger(__name__)
 
-# Java reads this layer under its own identity and projects its own responses; template results carry their own rule.
-router = APIRouter(prefix="/gold", tags=["Gold Reads"],
-                   route_class=price_projected_route(jwt_only=True, skip=("/analysis-results", "/data-range")))
+# The three reads Java's dashboard is built from stay whole for its service call: Java cuts them per reader
+# (DashboardPriceProjection). Template results carry their own rule.
+router = APIRouter(prefix="/gold", tags=["Gold Reads"], route_class=price_projected_route(
+    service_reads=("/finance-summary", "/daily-trend", "/top-products"), skip=("/analysis-results", "/data-range")))
 
 # Module-level cache wrapper. The class is a thin stateless wrapper over the
 # asyncpg pool; we lazily bind it to the (singleton) pool on first use so the

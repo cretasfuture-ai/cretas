@@ -37,6 +37,7 @@ from common.smartbi_analysis_cache import AnalysisScope, is_revoked, request_sco
 from smartbi.database.connection import get_db_context, is_postgres_enabled
 from smartbi.database.models import SmartBiPgAnalysisResult, SmartBiPgExcelUpload
 from smartbi.services import dashboard_price_projection as price_projection
+from smartbi.services.insight_price_visibility import contains_amount, redact_amounts
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -100,25 +101,49 @@ def revoke_feedback_projection(upload_id: int, scope: AnalysisScope, token: str)
             return False
         document = dict(row.analysis_result or {})
         scoped_ai = dict(document.get("aiByScope") or {})
-        ai = scoped_ai.get(scope.prefix, {})
-        if ai.get("aiCacheToken") != token:
-            return False
-        scoped_ai[scope.prefix] = {**ai, "revokedToken": token}
-        row.analysis_result = {**document, "aiByScope": scoped_ai}
-        return True
+        for tier in (scope.prefix, scope.prefix + _HIDDEN_TIER):
+            ai = scoped_ai.get(tier, {})
+            if ai.get("aiCacheToken") == token:
+                scoped_ai[tier] = {**ai, "revokedToken": token}
+                row.analysis_result = {**document, "aiByScope": scoped_ai}
+                return True
+        return False
 
 
-def _restricted_result(result: Dict[str, Any], ai: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
-    """Copies for a caller without price access; the stored document is not touched."""
-    charts = result.get("charts")
+# A caller without price access keeps its own text and charts beside the shared ones: the same role can hold price
+# access a moment later (grant, outage of the permission check), and must then find its full analysis untouched.
+_HIDDEN_TIER = ":price-hidden"
+_RESTRICTED_VIEW = "restrictedView"
+_SHARED = ("charts", "chartConfig", "kpiSummary", "financialMetrics")
+
+
+def _redacted(node: Any) -> Any:
+    """Text written without price access: a count stays, an explicit amount is masked."""
+    if isinstance(node, dict):
+        return {key: None if price_projection.names_money(key) and isinstance(value, (int, float)) else _redacted(value)
+                for key, value in node.items()}
+    if isinstance(node, list):
+        return [_redacted(item) for item in node]
+    return redact_amounts(node) if isinstance(node, str) and contains_amount(node) else node
+
+
+def _restricted_ai(shared: Dict[str, Any], own: Dict[str, Any]) -> Dict[str, Any]:
+    if own:
+        return {**own, **{key: _redacted(own[key]) for key in ("aiAnalysis", "structuredAI") if key in own}}
+    texts = json.dumps([shared.get("aiAnalysis"), shared.get("structuredAI")], ensure_ascii=False)
+    return shared if price_projection.safe_text(texts) else {}
+
+
+def _restricted_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """A copy for a caller without price access; the stored document is not touched."""
+    saved = result.get(_RESTRICTED_VIEW) or {}
+    charts = result.get("charts") or saved.get("charts")
     kept = [chart for chart in charts if price_projection.operating_chart(chart)] if charts else charts
-    document = {
+    return {
         "charts": kept,
-        "kpiSummary": price_projection.restrict_summary(result.get("kpiSummary")),
+        "kpiSummary": price_projection.restrict_summary(result.get("kpiSummary") or saved.get("kpiSummary")),
         "chartConfig": price_projection.first_chart_config(kept),
     }
-    texts = json.dumps([ai.get("aiAnalysis"), ai.get("structuredAI")], ensure_ascii=False)
-    return document, (ai if price_projection.safe_text(texts) else {})
 
 
 # ─── GET: Load cached enrichment result ──────────────────────────
@@ -155,8 +180,10 @@ async def get_analysis_cache(upload_id: int, request: Request):
 
         scope = request_scope(request)
         scoped_ai = result.get("aiByScope") or {}
+        own: Dict[str, Any] = {}
         if scoped_ai:
             ai = scoped_ai.get(scope.prefix, {}) if scope else {}
+            own = scoped_ai.get(scope.prefix + _HIDDEN_TIER, {}) if scope else {}
             missing = not ai
         else:
             # Older documents did not identify the role that generated the AI text.
@@ -164,10 +191,10 @@ async def get_analysis_cache(upload_id: int, request: Request):
             missing = bool(result.get("aiAnalysis") or result.get("structuredAI") or result.get("aiCacheToken"))
         visible = await price_projection.amounts_visible(request)
         if not visible:
-            result, ai = _restricted_result(result, ai)
-        elif ai.get(price_projection.HIDDEN_MARKER):
-            # Written while this role could not see amounts; a caller who can needs its own text.
-            ai, missing = {}, True
+            ai = _restricted_ai(ai, own)
+            # Text left out for its amounts is not finished work for this caller: it still needs its own.
+            missing = not ai and (missing or bool(scoped_ai))
+            result = {**_restricted_result(result), "_partial": result.get("_partial")}
         token = ai.get("aiCacheToken")
         invalidated = bool(token) and (
             token == ai.get("revokedToken") or await is_revoked(scope, token)
@@ -224,8 +251,6 @@ async def save_analysis_cache(upload_id: int, body: SaveCacheRequest, request: R
             payload["financialMetrics"] = body.financialMetrics
 
         visible = await price_projection.amounts_visible(request)
-        if ai and not visible:
-            ai[price_projection.HIDDEN_MARKER] = True
         with get_db_context() as db:
             _require_own_upload(db, upload_id, factory_id, lock=True)
             existing = db.query(SmartBiPgAnalysisResult).filter(
@@ -234,16 +259,22 @@ async def save_analysis_cache(upload_id: int, body: SaveCacheRequest, request: R
                 SmartBiPgAnalysisResult.analysis_type == "enrichment_cache"
             ).first()
             previous = (existing.analysis_result or {}) if existing else {}
-            if not visible and existing:
-                # A restricted caller only holds a projected view; the shared charts and figures stay as stored.
-                shared = ("charts", "chartConfig", "kpiSummary", "financialMetrics")
-                payload = {key: previous[key] for key in shared if key in previous}
+            if not visible:
+                # A restricted caller only holds a projected view: the shared document stays exactly as stored, and
+                # what this caller built is kept apart for the next caller like it.
+                view = {key: payload[key] for key in ("charts", "kpiSummary") if key in payload}
+                payload = {**previous}
+                if view and not payload.get("charts"):
+                    payload[_RESTRICTED_VIEW] = {**(previous.get(_RESTRICTED_VIEW) or {}), **view}
+                if not any(payload.get(key) for key in _SHARED):
+                    payload["_partial"] = True
+            tier = scope.prefix + ("" if visible else _HIDDEN_TIER) if scope else None
             scoped_ai = dict(previous.get("aiByScope") or {})
-            if scope and ai:
-                revoked_token = scoped_ai.get(scope.prefix, {}).get("revokedToken")
+            if tier and ai:
+                revoked_token = scoped_ai.get(tier, {}).get("revokedToken")
                 if revoked_token:
                     ai["revokedToken"] = revoked_token
-                scoped_ai[scope.prefix] = ai
+                scoped_ai[tier] = ai
             if scoped_ai:
                 payload["aiByScope"] = scoped_ai
                 # Older versions only read top-level AI fields. Ask them to
