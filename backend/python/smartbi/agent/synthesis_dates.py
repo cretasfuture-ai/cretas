@@ -26,10 +26,23 @@ _NAMED_MONTH = re.compile(rf"\b({'|'.join(_MONTHS)})\.?\s+(20\d{{2}})\b", re.I)
 _RELATIVE_ALIASES = {
     "last week": "上周", "this week": "本周", "last month": "上个月",
     "this month": "本月", "yesterday": "昨天", "today": "今天",
+    "previous week": "上周", "previous month": "上个月", "previous day": "昨天", "last day": "昨天", "this day": "今天",
+    "last year": "去年", "previous year": "去年", "this year": "今年",
     "settimana scorsa": "上周", "questa settimana": "本周", "mese scorso": "上个月",
     "questo mese": "本月", "ieri": "昨天", "oggi": "今天",
+    "scorsa settimana": "上周", "scorso mese": "上个月", "anno scorso": "去年",
+    "scorso anno": "去年", "quest'anno": "今年",
 }
 _LOCAL_PERIOD = re.compile(rf"\b({'|'.join(_RELATIVE_ALIASES)})\b", re.I)
+_UNRESOLVED_PERIOD = re.compile(
+    r"[上下本这近]半年|半年|这[两二三四五六七八九十\d]+个?月|本年|年初|年末|季度|"
+    r"[一二三四五六七八九十]+月|\d{4}/\d{1,2}|月\s*\d{1,2}\s*[日号]|"
+    r"\b(?:last|previous|past|next|this)\s+(?:\d|day|week|month|year|quarter)|"
+    r"\b(?:ultim[ioea]|scors[oa]|mese|giorni|trimestre)\b|\bQ[1-4]\b|"
+    r"\b\d{1,2}/\d{1,2}/\d{4}\b|(?<!\d)20\d{2}(?![\d年月])|"
+    rf"\b(?:{'|'.join(_MONTHS)})\b", re.I
+)
+_CHINESE_MONTH = re.compile(r"(?<!\d)(1[0-2]|[1-9])\s*月")
 
 # Cutoff claims are clause openings followed immediately by an explicit date.
 # zh: 报告/分析期间截至（截止/结束于）, 实际数据统计截至, 统计截至.
@@ -162,12 +175,22 @@ def narrative_date_error(text: str, window: tuple[date, date], locale: str) -> s
     return None
 
 
-def factory_window(question: str, today: date) -> tuple[date, date]:
+def factory_window(question: str, today: date, *, blacklake=False, locale="zh-CN") -> tuple[date | None, date | None]:
     """Adapt date spelling to the factory ask resolver's Shanghai calendar."""
-    from smartbi.services.factory_charts import conversation, native_period, sources
+    from functools import partial
+    from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation, native_period, sources
 
+    tr = partial(blacklake_ask.localized_text, locale)
+    day_ranges = list(blacklake_ask.CHINESE_EXACT_DAY_RANGE.finditer(question))
     exact_days = _ISO_DAY.findall(question)
-    text = _ISO_DAY.sub(" ", question)
+    text = blacklake_ask.CHINESE_EXACT_DAY_RANGE.sub(" ", question)
+    text = _ISO_DAY.sub(" ", text)
+    if blacklake_ask.has_day_range(text) or re.search(
+        rf"\b(?:from|dal|da)\b.*\b(?:to|al|a)\b.*\b(?:{'|'.join(_MONTHS)})\b", text, re.I,
+    ):
+        raise ValueError(native_period._unsupported_message(
+            tr("当前期间", "this date range", "questo intervallo"),
+        ))
 
     def normalize_month(match):
         month = date(int(match[1]), int(match[2]), 1)
@@ -176,11 +199,26 @@ def factory_window(question: str, today: date) -> tuple[date, date]:
     text = _ISO_MONTH.sub(normalize_month, text)
     text = _NAMED_MONTH.sub(lambda match: f"{match[2]}年{_MONTHS[match[1].lower()]}月", text)
     text = _LOCAL_PERIOD.sub(lambda match: _RELATIVE_ALIASES[match[0].lower()], text)
+    months = [int(match[1]) for match in _CHINESE_MONTH.finditer(text)]
+    if len(months) > 1 and months != sorted(months):
+        raise ValueError(native_period.MULTIPLE)
+    if _UNRESOLVED_PERIOD.search(text):
+        raise ValueError(native_period._unsupported_message("当前期间"))
     base = {"year": today.year, "period_type": "all", "start_month": 1, "end_month": 12}
+    if blacklake:
+        # Pass the actual day tokens through the configured ask path.
+        period_text = question if day_ranges or exact_days else text
+        _, _, start, end = configured_blacklake_ask._period(
+            SimpleNamespace(period_type=None, year=None, start_month=None, end_month=None),
+            base, None, period_text, tr, today=today,
+        )
+        return start, end
+    if day_ranges:
+        raise ValueError(native_period._unsupported_message("按日日期区间"))
     day_scope, error = native_period.resolve(text, base, today=today)
     if error:
         raise ValueError(error)
-    scope, error = conversation.resolve_period(native_period.strip(text), day_scope)
+    scope, error = conversation.resolve_period(native_period.strip(text), day_scope, today=today)
     if error:
         raise ValueError(error)
     scope, error = native_period.finish(text, day_scope, scope)
@@ -197,4 +235,4 @@ def factory_window(question: str, today: date) -> tuple[date, date]:
     if scope["period_type"] != "all":
         start, end = sources.dates(SimpleNamespace(**scope))
         return start, end
-    return today - timedelta(days=365), today
+    return None, None

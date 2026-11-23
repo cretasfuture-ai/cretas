@@ -1356,7 +1356,7 @@ class ComprehensiveSynthesisEngine:
         dimension_hints: Optional[List[str]] = None,
         cache_scope: AnalysisScope | None = None,
         allow_legacy_cache: bool = True,
-        factory_production: bool = False,
+        factory_production: Optional[str] = None,
     ) -> SynthesisResponse:
         """
         P2 multi-turn memory (2026-07-09): conversation_history is an
@@ -1394,8 +1394,6 @@ class ComprehensiveSynthesisEngine:
             conversation_history = None
         if cache_scope is not None:
             question = normalize_question(question)
-        start, end = date_range
-        start_iso, end_iso = start.isoformat(), end.isoformat()
         if _is_retired_restaurant_tenant(factory_id):
             return SynthesisResponse(
                 answer="餐饮专属 AI 能力已退役，请使用工厂经营分析。",
@@ -1406,7 +1404,9 @@ class ComprehensiveSynthesisEngine:
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
         if factory_production:
-            return await self._synthesize_production(factory_id, question, date_range, cache_scope, t0)
+            return await self._synthesize_production(factory_id, question, date_range, cache_scope, t0, factory_production)
+        start, end = date_range
+        start_iso, end_iso = start.isoformat(), end.isoformat()
         scope_store_names: Optional[Tuple[str, ...]] = None
         # Exact cache entries must not cross page-focus contexts. Semantic cache
         # is skipped below for contextual requests because its vector/index key
@@ -1799,8 +1799,8 @@ class ComprehensiveSynthesisEngine:
     # =====================================================================
     # Step 1: dimension planning (rules-first, no LLM per feedback_rules_first)
     # =====================================================================
-    async def _synthesize_production(self, factory_id, question, window, cache_scope, started):
-        from smartbi.agent.synthesis_production import localized, production_answer, production_labels, read_production
+    async def _synthesize_production(self, factory_id, question, window, cache_scope, started, source):
+        from smartbi.agent.synthesis_production import grounded_quantities, localized, production_answer, read_production
 
         def response(answer, *, source="factory_production", fact_check=None, **fields):
             return SynthesisResponse(
@@ -1809,7 +1809,7 @@ class ComprehensiveSynthesisEngine:
             )
 
         try:
-            snapshot = await read_production(factory_id, window)
+            snapshot = await read_production(factory_id, window, source)
         except Exception:
             logger.warning("Factory synthesis production source unavailable for %s", factory_id, exc_info=True)
             return response(localized(
@@ -1820,26 +1820,20 @@ class ComprehensiveSynthesisEngine:
 
         key = result_key(cache_scope, "factory-production-synthesis", {
             "window": window, "source": snapshot.source, "version": snapshot.version,
-            "collected_at": snapshot.collected_at, "can_view_prices": self._can_view_prices,
-        }, prompt_version="factory-production-v1", model_version="deterministic", question=question)
+            "collected_at": snapshot.collected_at, "stale": snapshot.stale, "can_view_prices": self._can_view_prices,
+        }, prompt_version="factory-production-v2", model_version="deterministic", question=question)
         async with analysis_result(key) as cached:
             if cached.entry.hit:
                 return response(**cached.entry.value, source=RESULT_SOURCE_CACHE,
                                 cache_hit=True, cache_token=cached.entry.token)
-            sections = production_answer(snapshot, question, window, self.locale)
-            answer = "\n\n".join(text for text, _ in sections)
-            violations = []
-            for text, index in sections:
-                if self.locale == "it-IT":
-                    # The shared reconciler consumes a decimal point.
-                    text = re.sub(r"(?<=\d),(?=\d)", ".", text)
-                checked = self._reconciler.reconcile_index(text, index, tol=0)
-                violations.extend(checked.violations)
-            violations.extend(message for message, _ in _grounding_findings(answer, FactBook(), question))
-            date_error = narrative_date_error(answer, window, self.locale)
+            narrative = production_answer(snapshot, question, window, self.locale)
+            violations = [message for message, _ in _grounding_findings(narrative.prose, FactBook(), question)]
+            if not grounded_quantities(narrative.prose, narrative.expected, self.locale):
+                violations.append("quantities")
+            date_error = narrative_date_error(narrative.prose, narrative.date_window, self.locale)
             if date_error:
                 violations.append(date_error)
-            if self.locale != DEFAULT_AI_LOCALE and not valid_output(answer, self.locale, names=production_labels(snapshot)):
+            if self.locale != DEFAULT_AI_LOCALE and not valid_output(narrative.prose, self.locale):
                 violations.append("language")
             if violations:
                 logger.warning("Factory production answer failed grounding: %s", violations)
@@ -1848,7 +1842,9 @@ class ComprehensiveSynthesisEngine:
                     "The production summary could not be verified. Please try again.",
                     "Impossibile verificare il riepilogo della produzione. Riprova.",
                 ), source=RESULT_SOURCE_DEGRADED, fact_check={"violations": violations})
-            payload = {"answer": answer, "fact_check": {"violations": [], "production_source": snapshot.source}}
+            payload = {"answer": narrative.answer, "fact_check": {
+                "violations": [], "production_source": "blacklake-production" if snapshot.blacklake else "native-production",
+            }}
             await cached.store(payload)
             return response(**payload, cache_token=cached.response_fields.get("cacheToken"))
 

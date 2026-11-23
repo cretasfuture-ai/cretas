@@ -1,6 +1,8 @@
 """Real PostgreSQL contracts for the synthesis and factory ask HTTP routes."""
+import asyncio
 from datetime import date, datetime, timedelta, timezone
 import json
+import multiprocessing
 import os
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -16,6 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from auth_middleware import JWTAuthMiddleware
 from smartbi import config
 from smartbi.agent import synthesis_engine
+from smartbi.agent import synthesis_production as production
 from smartbi.api import chat, financial_dashboard, synthesis
 from smartbi.services import external_production
 from smartbi.services.factory_charts import (
@@ -36,8 +39,8 @@ CHAT = "/api/chat/general-analysis-stream"
 ASK = "/api/smartbi/financial-dashboard/factory-analysis"
 
 
-def headers(factory=FACTORY, locale="zh-CN"):
-    token = jwt.encode({"sub": "fixture", "userId": 48, "factoryId": factory, "role": "viewer",
+def headers(factory=FACTORY, locale="zh-CN", role="viewer"):
+    token = jwt.encode({"sub": "fixture", "userId": 48, "factoryId": factory, "role": role,
                         "exp": datetime.now(timezone.utc) + timedelta(minutes=5)}, SECRET, algorithm="HS256")
     return {"Authorization": f"Bearer {token}", "Accept-Language": locale}
 
@@ -71,6 +74,10 @@ async def pg(monkeypatch, analysis_cache):
             CREATE TABLE factories (id text PRIMARY KEY, type text NOT NULL);
             CREATE TABLE factory_external_integrations (factory_id text, external_system text, status text);
             CREATE TABLE external_source_snapshots (factory_id text, external_system text, dataset text);
+            CREATE TABLE production_batches (
+                factory_id text, status text, start_time timestamp, end_time timestamp,
+                deleted_at timestamp, is_trial boolean
+            );
             CREATE TABLE fact_production_batch (
                 factory_id text, source_pk text, batch_number text, product_type_id text,
                 product_name text, unit text, planned_qty numeric, actual_qty numeric, good_qty numeric,
@@ -92,7 +99,7 @@ async def pg(monkeypatch, analysis_cache):
                           planned_qty, actual_qty, good_qty, defect_qty, updated_at, stat_date, status)
                 ON fact_production_batch TO {role};
         """)
-        for table in ("fact_production_batch", "fact_external_production_daily", "external_production_snapshot_state"):
+        for table in ("fact_production_batch", "fact_external_production_daily", "external_production_snapshot_state", "production_batches"):
             await admin.execute(f"""
                 ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE {table} FORCE ROW LEVEL SECURITY;
@@ -120,6 +127,12 @@ async def pg(monkeypatch, analysis_cache):
         await admin.execute("""
             INSERT INTO factory_external_integrations VALUES ($1, 'blacklake', 'ACTIVE');
         """, BLACKLAKE)
+        await admin.execute("""
+            INSERT INTO production_batches VALUES
+                ($1, 'IN_PROGRESS', '2026-08-03', NULL, NULL, false),
+                ($1, 'COMPLETED', '2026-07-03', '2026-07-04', NULL, false),
+                ($2, 'COMPLETED', '2026-09-01', '2026-09-02', NULL, false);
+        """, FACTORY, OTHER)
         await admin.execute("""
             INSERT INTO external_production_snapshot_state VALUES ($1, 'blacklake', 'snap-1', '2026-11-02 08:00+08')
         """, BLACKLAKE)
@@ -204,12 +217,12 @@ async def test_native_ask_and_synthesis_share_completed_batch_rows(pg, monkeypat
     assert f'已完成批次数 {len(rows)}' in answer
     assert f'实际产量 {sum(row["产量"] for row in kg_rows):,f} kg' in answer
     assert f'良品量 {sum(row["良品数"] for row in kg_rows):,f} kg' in answer
-    assert "不良量 106 kg" in answer and "批次出成率（良品÷实际产量） 91.8462%" in answer
-    assert "实际产量 20 盒" in answer and "批次出成率（良品÷实际产量） 90%" in answer
-    assert "产品产量排名" in answer and "Alpha · 1,000 kg" in answer
-    assert "按日产量 · 2026-10-01 · 1,000 kg / 2026-10-31 · 300 kg" in answer
+    assert "不良量 106 kg" in answer and "批次出成率（良品÷实际产量） 91.8%" in answer
+    assert "实际产量 20 盒" in answer and "批次出成率（良品÷实际产量） 90.0%" in answer
+    assert "产品排名（前 5）" in answer and "Alpha · 1,000 kg" in answer
+    assert "最高日 2026-10-01 · 1,000 kg\n- 最低日 2026-10-31 · 300 kg" in answer
     assert "工序投入产出页" in answer and "2026-10-01 至 2026-10-31" in answer
-    assert new.json()["fact_check"] == {"violations": [], "production_source": "fact_production_batch"}
+    assert new.json()["fact_check"] == {"violations": [], "production_source": "native-production"}
     assert not any(word in answer for word in ("POS", "菜品", "门店", "客流", "翻台", "达标", "正常", "异常"))
 
 
@@ -217,7 +230,7 @@ async def test_native_ask_and_synthesis_share_completed_batch_rows(pg, monkeypat
 @pytest.mark.parametrize(("locale", "question", "empty", "value"), [
     ("zh-CN", "综合分析 2026-10", "该期间没有生产记录", "良品量 1,194 kg"),
     ("en-US", "Comprehensive analysis for October 2026", "no production records", "Good output 1,194 kg"),
-    ("it-IT", "Analisi complessiva per ottobre 2026", "Nessuna registrazione di produzione", "Quantità conforme 1194 kg"),
+    ("it-IT", "Analisi complessiva per ottobre 2026", "Nessuna registrazione di produzione", "Quantità conforme 1.194 kg"),
 ])
 async def test_synthesis_locales_empty_and_restricted_chat(pg, locale, question, empty, value):
     client, _ = pg
@@ -225,7 +238,7 @@ async def test_synthesis_locales_empty_and_restricted_chat(pg, locale, question,
     result, frames = done(await client.post(CHAT, headers=auth, json={"query": question}))
     assert value in result["answer"]
     if locale == "it-IT":
-        assert "91,8462%" in result["answer"] and "scatole" in result["answer"]
+        assert "91,8%" in result["answer"] and "scatole" in result["answer"]
     assert result["source"] == "comprehensive_synthesis" and result["fact_check"]["violations"] == []
     assert all("900007" not in str(frame) for frame in frames)
     response = await client.post(PATH + "-stream", headers=auth, json={
@@ -270,11 +283,15 @@ async def test_external_ask_and_synthesis_use_only_configured_snapshot(pg, monke
     assert "良品量 300 kg" in first["answer"] and "不良量 10 kg" in first["answer"]
     assert "2026-11-02 08:00" in first["answer"] and "2026-10-01 至 2026-10-31" in first["answer"]
     assert "黑湖数据没有投入量，无法计算转化率" in first["answer"]
+    assert "Alpha · A" in first["answer"]
     assert not any(label in first["answer"] for label in ("Native replica", "888,888", "333,333", "已完成批次数"))
     assert first["fact_check"]["production_source"] == "blacklake-production"
     await admin.execute("UPDATE external_production_snapshot_state SET snapshot_collected_at = '2026-11-03 08:00+08'")
     after = (await client.post(PATH, headers=auth, json=body)).json()
     assert not after["cacheHit"] and "2026-11-03 08:00" in after["answer"]
+    await admin.execute("UPDATE external_production_snapshot_state SET snapshot_collected_at = now() - interval '37 hours'")
+    stale = (await client.post(PATH, headers=auth, json=body)).json()
+    assert "快照数据未更新" in stale["answer"]
     empty = (await client.post(PATH, headers=auth, json={"question": "综合分析2026年9月"})).json()
     assert "该期间没有生产记录" in empty["answer"] and "黑湖" in empty["answer"]
     stages_only = (await client.post(PATH, headers=auth, json={"question": "综合分析2026年8月"})).json()
@@ -305,3 +322,309 @@ async def test_real_pg_restaurant_classification_keeps_old_response(pg, monkeypa
     assert actual["answer"] == original.answer
     assert "订单数 73" in actual["answer"] and "777,777" not in actual["answer"]
     legacy_engine._synthesize_production.assert_not_awaited()
+
+
+@pytest.mark.parametrize("factory", [FACTORY, BLACKLAKE])
+@pytest.mark.parametrize("role", ["operator", "warehouse_worker", "quality_inspector", "hr_admin"])
+async def test_factory_production_requires_analytics_role_before_all_routes(pg, factory, role):
+    client, _ = pg
+    for path in (PATH, PATH + "-stream", CHAT):
+        for locale in ("zh-CN", "en-US", "it-IT"):
+            response = await client.post(path, headers=headers(factory, locale, role),
+                                         json={"question": "综合分析2026年10月", "query": "综合分析2026年10月"})
+            assert response.status_code == 403, (path, response.text)
+            assert "1,194" not in response.text and "300 kg" not in response.text
+            if locale == "en-US":
+                assert "business analytics" in response.json()["detail"]
+            elif locale == "it-IT":
+                assert "analisi aziendale" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(("question", "locale"), [
+    ("10月1日至10月15日", "zh-CN"), ("上半年", "zh-CN"), ("2026/10", "zh-CN"),
+    ("2026/10/01到2026/10/15", "zh-CN"), ("12月到1月", "zh-CN"), ("10月5号", "zh-CN"),
+    ("last 7 days", "en-US"), ("October", "en-US"), ("last quarter", "en-US"),
+    ("October 1, 2026 to October 15, 2026", "en-US"),
+    ("ultimi 7 giorni", "it-IT"), ("dal 1 ottobre al 15 ottobre 2026", "it-IT"),
+])
+async def test_unsupported_periods_return_400(pg, question, locale):
+    client, _ = pg
+    result = await client.post(PATH, headers=headers(locale=locale), json={"question": "综合分析 " + question})
+    assert result.status_code == 400, result.text
+    assert "1,194" not in result.text
+
+
+async def test_blacklake_daily_range_uses_same_ask_window(pg):
+    client, _ = pg
+    auth = headers(BLACKLAKE)
+    for days in ("2026年10月1日至10月2日", "10月1日到10月2日"):
+        old_answer = (await client.post(ASK, headers=auth, json={"question": days + "良品量"})).json()["data"]["answer"]
+        new_answer = (await client.post(PATH, headers=auth, json={"question": "综合分析" + days + "良品量"})).json()["answer"]
+        assert "120 kg" in old_answer and "120 kg" in new_answer
+        assert "2026-10-01 至 2026-10-02" in new_answer and "300 kg" not in new_answer
+
+
+async def test_no_period_uses_ask_all_history(pg, monkeypatch):
+    client, admin = pg
+    await admin.execute("""
+        INSERT INTO fact_production_batch
+        (factory_id, source_pk, batch_number, product_type_id, product_name, unit, actual_qty, good_qty, defect_qty, stat_date, status)
+        VALUES ($1, 'old', 'old', 'one', 'Alpha', 'kg', 100, 90, 10, '1999-12-31', 'COMPLETED')
+    """, FACTORY)
+    read = AsyncMock(wraps=sources.load_completed_batch_rows)
+    monkeypatch.setattr(sources, "load_completed_batch_rows", read)
+    result = (await client.post(PATH, headers=headers(), json={"question": "综合分析"})).json()
+    read.assert_awaited_once_with(FACTORY, None, None)
+    first = result["answer"].splitlines()[0]
+    assert "全部历史（1999-12-31 至 2026-11-01）" in first
+    assert "766,832 kg" in first and "产量最高" in first
+
+
+async def test_caller_owned_chat_data_and_restricted_restaurant_keep_old_route(pg, monkeypatch):
+    client, _ = pg
+    base_answer = "仅分析非金额经营数据，可用样本共 2 条。"
+    restricted = AsyncMock(return_value=SimpleNamespace(
+        success=True, answer=base_answer, charts=[], processing_time_ms=0, cacheHit=False, cacheToken=None,
+    ))
+    monkeypatch.setattr(chat, "_restricted_general_analysis", restricted)
+    # Keep the price-visible legacy fallback local if the restricted gate is
+    # disabled during mutation testing.
+    real_synthesize = synthesis_engine.ComprehensiveSynthesisEngine.synthesize
+
+    async def synthesize(self, *args, **kwargs):
+        if not kwargs.get("factory_production"):
+            return synthesis_engine.SynthesisResponse("普通叙述分支。", "fixture", 0, 0, 0, 0)
+        return await real_synthesize(self, *args, **kwargs)
+
+    monkeypatch.setattr(synthesis_engine.ComprehensiveSynthesisEngine, "synthesize", synthesize)
+
+    # A valid upload ID must still reach the base restricted route.
+    async def owned(upload_id, _factory):
+        return int(upload_id) if upload_id else None
+
+    monkeypatch.setattr(chat, "_require_owned_upload_id", owned)
+    cases = [
+        (FACTORY, "zh-CN", {"query": "请根据经营数据分析。成本趋势如何", "data": [{"qty": 1}, {"qty": 2}], "allow_tenant_data_fallback": False}),
+        (FACTORY, "zh-CN", {"query": "请根据经营数据分析。整体成本为什么高", "data": [{"qty": 1}, {"qty": 2}], "allow_tenant_data_fallback": False}),
+        (FACTORY, "zh-CN", {"query": "综合分析这批数据", "data": [{"qty": 1}, {"qty": 2}]}),
+        (FACTORY, "zh-CN", {"query": "各渠道利润趋势", "data": [{"qty": 1}, {"qty": 2}]}),
+        (FACTORY, "en-US", {"query": "comprehensive analysis of this sheet", "data": [{"qty": 1}, {"qty": 2}]}),
+        (FACTORY, "it-IT", {"query": "analisi complessiva", "allow_tenant_data_fallback": False}),
+        (FACTORY, "zh-CN", {"query": "综合分析2026年10月", "sheet_id": "18"}),
+        (RESTAURANT, "zh-CN", {"query": "综合分析经营"}),
+    ]
+    for factory, locale, body in cases:
+        result = done(await client.post(CHAT, headers=headers(factory, locale), json=body))[0]
+        assert result["answer"] == base_answer
+    assert restricted.await_count == len(cases)
+    assert any(call.args[3] == 18 for call in restricted.await_args_list)
+
+
+async def test_unsupported_dimensions_and_product_scope(pg):
+    client, _ = pg
+    for question, missing in [("综合分析客户应收", "应收"), ("综合分析销售和成本", "成本"), ("综合分析库存", "库存")]:
+        body = {"question": question + " 2026-10"}
+        answer = (await client.post(PATH, headers=headers(), json=body)).json()["answer"]
+        assert answer.startswith("本次只含生产产量") and missing in answer.splitlines()[0]
+    for product in ("Alpha 产品", "SKU one"):
+        answer = (await client.post(PATH, headers=headers(), json={"question": "综合分析2026-10 " + product})).json()["answer"]
+        assert "仅统计 Alpha" in answer and "实际产量 1,000 kg" in answer
+        assert "Beta" not in answer and "已完成批次数 1" in answer
+    answer = (await client.post(PATH, headers=headers(), json={"question": "综合分析2026-10 SKU missing"})).json()["answer"]
+    assert "没有可确认的单列数据" in answer and "1,300" not in answer
+    general = (await client.post(PATH, headers=headers(locale="en-US"),
+                                 json={"question": "Comprehensive analysis of product ranking in October 2026"})).json()
+    assert "Product ranking (top 5)" in general["answer"]
+
+
+async def test_distinct_native_empty_states_and_source_errors(pg, monkeypatch):
+    client, _ = pg
+    for month, phrase in [("07", "尚未同步"), ("08", "没有已完成的生产批次，有在制批次"), ("09", "该期间没有生产记录")]:
+        result = (await client.post(PATH, headers=headers(), json={"question": f"综合分析2026-{month}"})).json()
+        assert phrase in result["answer"] and " 0 kg" not in result["answer"]
+    monkeypatch.setattr(sources, "load_completed_batch_rows", AsyncMock(side_effect=RuntimeError("read unavailable")))
+    body = {"question": "综合分析2026-10", "query": "综合分析2026-10"}
+    for path in (PATH + "-stream", CHAT):
+        result = done(await client.post(path, headers=headers(), json=body))[0]
+        assert result["success"] is False and "该期间没有生产记录" not in result["answer"]
+    body["factory_id"] = OTHER
+    assert (await client.post(PATH + "-stream", headers=headers(), json=body)).status_code == 403
+
+
+@pytest.mark.parametrize("locale", ["zh-CN", "en-US", "it-IT"])
+async def test_opaque_labels_do_not_trigger_grounding_or_date_errors(pg, locale):
+    client, admin = pg
+    names = ["（停用）牛肉丸", "促销打折礼盒", "VIP优先出餐套餐", "驱动轮", "2026-02-30批", "November 31 mix"]
+    await admin.executemany("""
+        INSERT INTO fact_production_batch
+          (factory_id, source_pk, product_type_id, product_name, unit, actual_qty, good_qty, defect_qty, stat_date, status)
+        VALUES ($1, $2, $2, $3, 'kg', 1200, 1000, 200, '2026-10-20', 'COMPLETED')
+    """, [(FACTORY, "label-" + str(i), name) for i, name in enumerate(names)])
+    for name in names:
+        result = (await client.post(PATH, headers=headers(locale=locale),
+                                    json={"question": f"综合分析 {name}", "start_date": "2026-10-01", "end_date": "2026-10-31"})).json()
+        assert name in result["answer"] and result["fact_check"]["violations"] == [], result
+
+
+@pytest.mark.parametrize(("tamper", "guard"), [("ranking", "quantities"), ("day", "quantities"), ("claims", "未经验证或确认"),
+                                              ("date", "calendar"), ("language", "language")])
+async def test_grounding_rejects_tampered_displayed_facts(pg, monkeypatch, tamper, guard):
+    from dataclasses import replace
+
+    client, _ = pg
+    real = production.production_answer
+
+    def altered(*args):
+        original = real(*args)
+        lines = original.template.splitlines()
+        if tamper == "ranking":
+            target = next(index for index, line in enumerate(lines) if line.startswith("  - "))
+            lines[target] = lines[target].replace("1,000", "1,009")
+        elif tamper == "day":
+            target = next(index for index, line in enumerate(lines) if "Highest day" in line)
+            lines[target] = lines[target].replace("1,000", "1,009")
+        elif tamper == "date":
+            lines.append("Calendar day 2026-02-30.")
+        elif tamper == "claims":
+            lines.append("建议立即下架相关产品。")
+        else:
+            lines.append("这是大段中文，工厂生产数量汇总中的日期、数量和产品均须经核验。")
+        return replace(original, template="\n".join(lines))
+
+    monkeypatch.setattr(production, "production_answer", altered)
+    result = (await client.post(PATH, headers=headers(locale="en-US"),
+                                json={"question": "Comprehensive analysis 2026-10"})).json()
+    assert result["source"] == "degraded" and any(guard in value for value in result["fact_check"]["violations"])
+
+
+async def test_invalid_quantities_units_row_limit_and_compact_daily_output(pg, monkeypatch):
+    client, admin = pg
+    await admin.execute("""
+        INSERT INTO fact_production_batch
+        (factory_id, source_pk, product_type_id, product_name, unit, actual_qty, good_qty, defect_qty, stat_date, status)
+        VALUES ($1, 'n', 'null', 'Null marker', 'g', NULL, 40000, NULL, '2026-10-20', 'COMPLETED'),
+               ($1, 'neg', 'negative', 'Negative marker', 'case', -777, -777, -777, '2026-10-20', 'COMPLETED'),
+               ($1, 'nu', 'no-unit', 'No unit marker', NULL, 17000, 16000, 1000, '2026-10-20', 'COMPLETED')
+    """, FACTORY)
+    body = {"question": "综合分析2026-10"}
+    answer = (await client.post(PATH, headers=headers(), json=body)).json()["answer"]
+    for phrase in ("记录不完整", "缺少计量单位", "产品排名（前 5）", "可在工厂问数查看完整明细"):
+        assert phrase in answer
+    assert not any(value in answer for value in ("-777", "17,000", "实际产量 0 case", "实际产量 0 g"))
+    await admin.execute("""
+        INSERT INTO fact_production_batch
+        (factory_id, source_pk, product_type_id, product_name, unit, actual_qty, good_qty, defect_qty, stat_date, status)
+        SELECT $1, 'dense-' || g, 'two', 'Beta', 'kg', g, g, 0, DATE '2024-01-01' + (g % 365), 'COMPLETED'
+        FROM generate_series(1, 365) g
+    """, FACTORY)
+    answer = (await client.post(PATH, headers=headers(), json={"question": "综合分析"})).json()["answer"]
+    assert len(answer) <= 1500 and answer.count("最高日") <= 3 and answer.count("最低日") <= 3
+    read = sources.load_completed_batch_rows
+
+    async def oversized(*args):
+        return (await read(*args)) * 30
+
+    monkeypatch.setattr(sources, "load_completed_batch_rows", oversized)
+    result = (await client.post(PATH, headers=headers(), json={"question": "综合分析"})).json()
+    assert result["source"] == "degraded" and not result["cacheHit"]
+
+
+async def test_production_cache_namespaces_window_source_and_permission(pg, monkeypatch):
+    from dataclasses import replace
+
+    client, _ = pg
+    first_body = {"question": "综合分析", "start_date": "2026-10-01", "end_date": "2026-10-31"}
+    second_body = {**first_body, "start_date": "2026-09-30"}
+    first = (await client.post(PATH, headers=headers(), json=first_body)).json()
+    second = (await client.post(PATH, headers=headers(), json=second_body)).json()
+    assert first["cacheToken"] != second["cacheToken"] and not second["cacheHit"]
+    synthesis.can_view_insight_prices.return_value = True
+    repermissioned = (await client.post(PATH, headers=headers(), json=first_body)).json()
+    assert repermissioned["cacheToken"] != first["cacheToken"] and not repermissioned["cacheHit"]
+    snapshot = await production.read_production(FACTORY, OCTOBER, production.NATIVE_SOURCE)
+    monkeypatch.setattr(production, "read_production", AsyncMock(return_value=replace(snapshot, source="another-source")))
+    changed = (await client.post(PATH, headers=headers(), json=first_body)).json()
+    assert changed["cacheToken"] != repermissioned["cacheToken"] and not changed["cacheHit"]
+
+
+async def test_unknown_type_and_pool_failure_preserve_restricted_restaurant(pg, monkeypatch):
+    client, admin = pg
+    await admin.execute("UPDATE factories SET type = 'UNKNOWN' WHERE id = $1", OTHER)
+    restricted = AsyncMock(return_value=SimpleNamespace(
+        success=True, answer="原受限档答复。", charts=[], processing_time_ms=0, cacheHit=False, cacheToken=None,
+    ))
+    monkeypatch.setattr(chat, "_restricted_general_analysis", restricted)
+    body = {"query": "综合分析2026-10"}
+    assert done(await client.post(CHAT, headers=headers(OTHER), json=body))[0]["answer"] == "原受限档答复。"
+    monkeypatch.setattr(config, "get_cretas_pool", AsyncMock(side_effect=OSError("fixture pool unavailable")))
+    assert done(await client.post(CHAT, headers=headers(RESTAURANT), json=body))[0]["answer"] == "原受限档答复。"
+
+
+def _production_cache_worker(reply, dsn, schema, redis_keys):
+    from common import smartbi_analysis_cache as storage
+
+    async def run():
+        for name, value in redis_keys.items():
+            setattr(storage, name, value)
+
+        async def reader(conn):
+            await conn.execute(f"SET ROLE {schema}_reader")
+
+        async with asyncpg.create_pool(dsn, min_size=1, max_size=2, setup=reader,
+                                       server_settings={"search_path": schema}) as pool:
+            async def get_pool():
+                return pool
+
+            config.get_pg_pool = config.get_cretas_pool = synthesis.get_pg_pool = get_pool
+            synthesis.can_view_insight_prices = AsyncMock(return_value=False)
+            app = FastAPI()
+            app.add_middleware(JWTAuthMiddleware, jwt_secret=SECRET)
+            app.include_router(synthesis.router, prefix="/api/smartbi")
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                response = await client.post(PATH, headers=headers(), json={"question": "综合分析2026-10"})
+                return os.getpid(), response.status_code, response.json()
+
+    try:
+        reply.send(asyncio.run(run()))
+    finally:
+        reply.close()
+
+
+@pytest.mark.timeout(130)
+async def test_factory_cache_reused_across_processes_with_postgres_and_redis(pg):
+    from common import smartbi_analysis_cache as storage
+
+    if not os.getenv("SMARTBI_TEST_ANALYSIS_REDIS_URL"):
+        if os.getenv("CI"):
+            pytest.fail("Python Gate must supply real Redis")
+        pytest.skip("Set SMARTBI_TEST_ANALYSIS_REDIS_URL to an isolated Redis")
+    _, admin = pg
+    schema = await admin.fetchval("SELECT current_schema()")
+    keys = {name: getattr(storage, name) for name in ("_VALUES", "_INDEX", "_SEQUENCE", "_REVOKED")}
+    context = multiprocessing.get_context("spawn")
+
+    async def request():
+        reader, writer = context.Pipe(duplex=False)
+        process = context.Process(target=_production_cache_worker,
+                                  args=(writer, os.environ["SMARTBI_PG_DSN"], schema, keys))
+        process.start()
+        writer.close()
+        try:
+            assert await asyncio.to_thread(reader.poll, 45)
+            result = reader.recv()
+            await asyncio.to_thread(process.join, 5)
+            assert process.exitcode == 0
+            return result
+        finally:
+            reader.close()
+            if process.is_alive():
+                process.terminate()
+                await asyncio.to_thread(process.join, 5)
+
+    first_pid, first_status, first = await request()
+    second_pid, second_status, second = await request()
+    assert first_pid != second_pid and first_status == second_status == 200
+    assert first["fact_check"]["production_source"] == "native-production"
+    assert "良品量 1,194 kg" in first["answer"] and not first["cacheHit"]
+    assert second["cacheHit"] and second["cacheToken"] == first["cacheToken"]
+    assert second["answer"] == first["answer"]

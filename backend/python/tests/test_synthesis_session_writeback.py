@@ -4,7 +4,7 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from unittest.mock import AsyncMock
+from tests.synthesis_tenant_fixtures import restaurant_metadata_pool
 
 import smartbi.api.synthesis as syn
 
@@ -66,7 +66,7 @@ class _FakeEngine:
 
 @pytest.fixture
 def synthesis_mocks(monkeypatch):
-    monkeypatch.setattr(syn, "is_factory_synthesis", AsyncMock(return_value=False))
+    monkeypatch.setattr("smartbi.config.get_cretas_pool", restaurant_metadata_pool)
     calls = []
     lookup_calls = []
     _FakeEngine.calls = []

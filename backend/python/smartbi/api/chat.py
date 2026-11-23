@@ -1826,12 +1826,28 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
         trusted_factory_id,
     )
 
-    from smartbi.agent.synthesis_production import is_factory_synthesis
+    from smartbi.agent.synthesis_production import is_factory_synthesis, require_factory_analytics
     from smartbi.agent.synthesis_router import match_factory_synthesis
 
     user_question = (request.effective_query or "").strip()
-    production_synthesis = (validated_upload_id is None and match_factory_synthesis(user_question)
+    production_synthesis = (validated_upload_id is None and not request.data and request.allow_tenant_data_fallback
+                            and match_factory_synthesis(user_question)
                             and await is_factory_synthesis(trusted_factory_id))
+    if production_synthesis:
+        from smartbi.api.synthesis import _factory_inputs
+
+        require_factory_analytics(http_request, locale)
+        try:
+            factory_source, factory_period = await _factory_inputs(trusted_factory_id, user_question, locale)
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+            failure = exc.detail
+
+            async def source_failed():
+                yield _sse_event("done", {"success": False, "answer": failure})
+
+            return _analysis_stream_response(http_request, source_failed(), prelocalized=True)
     can_view_prices = await can_view_insight_prices(http_request)
     if not can_view_prices and not production_synthesis:
         async def restricted_events():
@@ -1952,12 +1968,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         from smartbi.agent.synthesis_engine import (
                             ComprehensiveSynthesisEngine,
                         )
-                        from smartbi.api.synthesis import _production_progress, _resolve_factory_window, _resolve_window
+                        from smartbi.api.synthesis import _production_progress, _resolve_window
                         from smartbi.config import get_pg_pool as _get_pool_syn
                         pool_syn = await _get_pool_syn()
                         if pool_syn:
                             if production_synthesis:
-                                window = _resolve_factory_window(user_q, locale)
+                                window = factory_period
                                 engine = ComprehensiveSynthesisEngine(pool_syn, locale=locale, can_view_prices=can_view_prices)
                             else:
                                 window = await _resolve_window(pool_syn, factory_id_hdr, None, None, question=user_q)
@@ -1981,7 +1997,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 conversation_history=_syn_history,
                                 cache_scope=cache_scope,
                                 allow_legacy_cache=use_legacy_cache,
-                                **({"factory_production": True} if production_synthesis else {}),
+                                **({"factory_production": factory_source} if production_synthesis else {}),
                             )
                             yield _sse_event("status", _production_progress(locale) if production_synthesis else "综合分析：评价+经营多维")
                             answer_syn = syn.answer or ""
@@ -1992,7 +2008,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 yield _sse_event("charts", syn.charts)
                             wall_ms = int((time.time() - start_time) * 1000)
                             yield _sse_event("done", {
-                                "success": True,
+                                "success": not production_synthesis or syn.source != "degraded",
                                 "answer": answer_syn,
                                 "charts": syn.charts,
                                 "source": "comprehensive_synthesis",
@@ -2031,13 +2047,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             )
                             return  # early exit — synthesis served the answer
                         if production_synthesis:
-                            yield _sse_event("error", MESSAGES.get(locale, {}).get("unavailable", "生产记录暂时不可用。"))
+                            yield _sse_event("done", {"success": False, "answer": MESSAGES.get(locale, {}).get("unavailable", "生产记录暂时不可用。")})
                             return
             except Exception as e:
                 if production_synthesis:
                     logger.exception("Factory synthesis stream failed")
                     detail = e.detail if isinstance(e, HTTPException) else MESSAGES.get(locale, {}).get("unavailable", "生产记录暂时不可用。")
-                    yield _sse_event("error", detail)
+                    yield _sse_event("done", {"success": False, "answer": detail})
                     return
                 logger.warning(f"[stream] synthesis router failed, falling through: {e}")
             _auto_pick = None

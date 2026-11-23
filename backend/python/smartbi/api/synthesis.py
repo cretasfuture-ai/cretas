@@ -34,7 +34,9 @@ from pydantic import BaseModel, Field
 
 from smartbi.agent.synthesis_engine import ComprehensiveSynthesisEngine
 from smartbi.agent.synthesis_dates import factory_window
-from smartbi.agent.synthesis_production import is_factory_synthesis, localized
+from smartbi.agent.synthesis_production import (
+    BLACKLAKE_SOURCE, is_factory_synthesis, localized, production_source, require_factory_analytics,
+)
 from common.ai_output_language import request_ai_locale
 from common.smartbi_analysis_cache import request_scope
 from smartbi.config import get_pg_pool
@@ -93,21 +95,35 @@ def _parse_date(s: str, field: str) -> date:
         raise HTTPException(status_code=400, detail=f"{field} must be YYYY-MM-DD, got {s!r}")
 
 
-def _resolve_factory_window(question, locale, start_date=None, end_date=None):
+def _resolve_factory_window(question, locale, start_date=None, end_date=None, *, source=None):
     if start_date and end_date:
         start, end = _parse_date(start_date, "start_date"), _parse_date(end_date, "end_date")
         if start <= end:
             return start, end
     elif not start_date and not end_date:
         try:
-            return factory_window(question, business_today())
-        except ValueError:
-            pass
+            return factory_window(question, business_today(), blacklake=source == BLACKLAKE_SOURCE, locale=locale)
+        except ValueError as exc:
+            if locale == "zh-CN":
+                raise HTTPException(400, str(exc)) from None
     raise HTTPException(400, localized(
         locale, "请指定一个有效的生产日期范围。",
         "Specify one valid production date range.",
         "Indica un solo intervallo di produzione valido.",
     ))
+
+
+async def _factory_inputs(factory_id, question, locale, start_date=None, end_date=None):
+    try:
+        source = await production_source(factory_id)
+    except Exception:
+        logger.warning("Could not read configured production source", exc_info=True)
+        raise HTTPException(503, localized(
+            locale, "生产来源暂时无法读取，请重试。",
+            "The production source is unavailable. Please try again.",
+            "La fonte di produzione non è disponibile. Riprova.",
+        )) from None
+    return source, _resolve_factory_window(question, locale, start_date, end_date, source=source)
 
 
 def _production_progress(locale):
@@ -283,13 +299,17 @@ async def comprehensive(request: Request, body: SynthesisRequest):
     q = body.effective_question
     if len(q) > 500:
         raise HTTPException(status_code=400, detail="question too long (max 500 chars)")
+    language = request_ai_locale(request)
+    production = await is_factory_synthesis(fid)
+    if production:
+        require_factory_analytics(request, language)
     pool = await get_pg_pool()
     if pool is None:
         raise HTTPException(status_code=503, detail="database not available")
-    language = request_ai_locale(request)
-    production = await is_factory_synthesis(fid)
-    window = (_resolve_factory_window(q, language, body.start_date, body.end_date) if production
-              else await _resolve_window(pool, fid, body.start_date, body.end_date, question=q))
+    if production:
+        source, window = await _factory_inputs(fid, q, language, body.start_date, body.end_date)
+    else:
+        window = await _resolve_window(pool, fid, body.start_date, body.end_date, question=q)
     can_view_prices = await can_view_insight_prices(request)
     engine = ComprehensiveSynthesisEngine(pool, locale=language, can_view_prices=can_view_prices)
     user_id = _trusted_user_id(request)
@@ -308,7 +328,7 @@ async def comprehensive(request: Request, body: SynthesisRequest):
         dimension_hints=body.dimension_hints,
         cache_scope=request_scope(request),
         allow_legacy_cache=False,
-        **({"factory_production": True} if production else {}),
+        **({"factory_production": source} if production else {}),
     )
     await _write_conversation_turn(
         pool,
@@ -348,6 +368,16 @@ async def comprehensive_stream(request: Request, body: SynthesisRequest):
 
     language = request_ai_locale(request)
     messages = MESSAGES.get(language)
+    production = await is_factory_synthesis(fid)
+    source_error = None
+    if production:
+        require_factory_analytics(request, language)
+        try:
+            source, factory_window_value = await _factory_inputs(fid, q, language, body.start_date, body.end_date)
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+            source_error = exc.detail
 
     def _sse(event: str, data) -> str:
         return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
@@ -355,19 +385,19 @@ async def comprehensive_stream(request: Request, body: SynthesisRequest):
     async def gen():
         t0 = time.time()
         try:
+            if source_error:
+                yield _sse("done", {"success": False, "answer": source_error})
+                return
             pool = await get_pg_pool()
             if pool is None:
-                yield _sse("error", messages["unavailable"] if messages else "数据库暂时不可用，请稍后重试")
+                unavailable = messages["unavailable"] if messages else "数据库暂时不可用，请稍后重试"
+                if production:
+                    yield _sse("done", {"success": False, "answer": unavailable})
+                else:
+                    yield _sse("error", unavailable)
                 return
-            production = await is_factory_synthesis(fid)
-            if production:
-                try:
-                    window = _resolve_factory_window(q, language, body.start_date, body.end_date)
-                except HTTPException as exc:
-                    yield _sse("error", exc.detail)
-                    return
-            else:
-                window = await _resolve_window(pool, fid, body.start_date, body.end_date, question=q)
+            window = (factory_window_value if production
+                      else await _resolve_window(pool, fid, body.start_date, body.end_date, question=q))
             progress = messages["progress"] if messages else "正在汇总评价与经营多维数据…"
             yield _sse("status", _production_progress(language) if production else progress)
             can_view_prices = await can_view_insight_prices(request)
@@ -387,7 +417,7 @@ async def comprehensive_stream(request: Request, body: SynthesisRequest):
                 dimension_hints=body.dimension_hints,
                 cache_scope=request_scope(request),
                 allow_legacy_cache=False,
-                **({"factory_production": True} if production else {}),
+                **({"factory_production": source} if production else {}),
             )
             # Stream the (already redaction-restored) answer in fixed slices.
             answer = resp.answer or ""
@@ -403,7 +433,7 @@ async def comprehensive_stream(request: Request, body: SynthesisRequest):
             if resp.alerts:
                 yield _sse("alerts", resp.alerts)
             yield _sse("done", {
-                "success": True,
+                "success": not production or resp.source != "degraded",
                 "answer": answer,
                 "charts": resp.charts,
                 "alerts": resp.alerts,
