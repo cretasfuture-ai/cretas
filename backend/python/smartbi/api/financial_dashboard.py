@@ -4,7 +4,6 @@ from common.ai_output_language import request_ai_locale
 from common.process_secret_harness import with_process_secret_harness
 import json
 import copy
-import dataclasses
 from datetime import date
 from typing import Optional, Dict, List, Any, Literal
 from fastapi import APIRouter, HTTPException, Request
@@ -179,7 +178,12 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         raise HTTPException(422, '全年口径必须为1至12月')
     can_price = _can_view_cost(role)
     errors, extra_gaps = [], []
-    window_records = None
+    window_records, window_excluded = None, []
+    if request.start_date or request.end_date:
+        if request.source == 'upload':
+            raise HTTPException(422, '上传报表不支持按日期窗口分析')
+        if not (request.start_date and request.end_date) or request.start_date > request.end_date:
+            raise HTTPException(422, '日期窗口必须同时给出起止日期，且起不晚于止')
     if request.source == 'upload':
         if not request.upload_id:
             raise HTTPException(422, '请先选择本厂上传报表')
@@ -234,9 +238,8 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         if request.start_date and request.end_date:
             # Sources are month-granular; a relative-day question is narrowed
             # here so no dated source falls back to the whole month/history.
-            datasets = [dataclasses.replace(d, frame=native_period.apply_to_frame(d.frame, request.start_date, request.end_date))
-                        for d in datasets]
-            window_records = sum(len(d.frame) for d in datasets)
+            datasets, window_excluded, window_records = native_period.apply_to_datasets(
+                datasets, request.start_date, request.end_date)
         if not datasets and errors:
             return JSONResponse(status_code=503, content={'success': False, 'message': '工厂数据来源读取失败，请重试', 'data': {'sourceErrors': errors}})
     # The catalogue is deliberately built from the already-authorized datasets;
@@ -252,7 +255,8 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     errors.extend({'source': gap['title'], 'message': gap['missing'][0]} for gap in gaps if gap.get('error'))
     candidates, order = await ranking.rank(
         candidates, request.use_ai, cache_scope=request_scope(http_request),
-        data_version=request.model_dump(exclude={'factory_id', 'detail_candidate_ids'}),
+        data_version=request.model_dump(exclude={'factory_id', 'detail_candidate_ids'}
+                                        | ({'start_date', 'end_date'} if request.start_date is None and request.end_date is None else set())),
     )
     # These three legacy gaps describe missing capture, not missing data in
     # unrelated datasets. Remove each only after its trusted business adapter
@@ -316,7 +320,7 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         'analysisSubject': request.analysis_subject,
         'analysisScopeLabel': scope_label,
         **({'blacklakeReport': report_scope} if report_scope is not None else {}),
-        **({'windowRecords': window_records} if window_records is not None else {}),
+        **({'windowRecords': window_records, 'windowExcluded': window_excluded} if window_records is not None else {}),
         'unavailable': gaps + extra_gaps,
         'sourceErrors': errors,
     }})
@@ -501,12 +505,12 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
                 break
     # Relative day/week/month words get a Shanghai calendar window first; the
     # legacy month resolver then only sees what is left of the question.
-    window_scope, natural_error = native_period.resolve(period_question, scope)
+    window_scope, natural_error = native_period.resolve(period_question, scope, source=source)
     natural_scope = window_scope
     if not natural_error:
-        natural_scope, natural_error = conversation.resolve_period(native_period.strip(period_question), window_scope)
+        natural_scope, natural_error = conversation.resolve_period(native_period.strip(period_question, source), window_scope)
     if not natural_error:
-        natural_scope, natural_error = native_period.finish(period_question, window_scope, natural_scope)
+        natural_scope, natural_error = native_period.finish(period_question, window_scope, natural_scope, source)
     hard_explicit = (request.period_type in {'year', 'month_range'} or
                      (request.period_type is None and any(value is not None for value in (request.year, request.start_month, request.end_month))))
     if not natural_error and hard_explicit and natural_scope != scope:
@@ -764,6 +768,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         # (Rows but too few for any chart is a different case and keeps the normal path.)
         conversation.touch_context(context, request.question, [], scope=scope)
         text = native_period.empty_answer(*window, request_ai_locale(http_request))
+        if recommendation_data.get('windowExcluded'):
+            text += ' ' + native_period.excluded_notice(recommendation_data['windowExcluded'], request_ai_locale(http_request))
         return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
                                   question=request.question, status='unavailable', answer=text,
                                   selected_ids=[], recommendations=[], catalog=catalog, facts=[],
@@ -890,6 +896,9 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 missing = gap.get('missing') if isinstance(gap.get('missing'), list) else []
                 limitations.extend(str(item) for item in missing[:8] if item)
         limitations = list(dict.fromkeys(limitations))[:16]
+    if window and recommendation_data.get('windowExcluded'):
+        limitations = [*limitations, native_period.excluded_notice(recommendation_data['windowExcluded'],
+                                                                   request_ai_locale(http_request))]
     answer = conversation.render_answer(
         request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
     )

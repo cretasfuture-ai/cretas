@@ -37,7 +37,14 @@ def harness(monkeypatch):
     async def load(_factory, request, _can_price, auth_request=None):
         frame = pd.DataFrame([{"日期": d, "来源主键": f"b{i}-{p}", "批次": f"B{i}-{p}", "产品ID": p, "产品": f"演示产品{p}",
                                "单位": "袋", "产量": q // 2} for i, (d, q) in enumerate(state["rows"]) for p in "AB"])
-        return [Dataset(frame, "production · 已完成生产批次")], [], []
+        datasets = [Dataset(frame, "production · 已完成生产批次")]
+        # No 日期 column (wip-flow shape) and a current snapshot dated today: neither is a daily record.
+        datasets.append(Dataset(pd.DataFrame([{"产品": "演示产品A", "产量": 777, "单位": "袋"},
+                                              {"产品": "演示产品B", "产量": 555, "单位": "袋"}]), "wip-flow · 已记录守恒流转"))
+        datasets.append(Dataset(pd.DataFrame([{"日期": "2026-11-23", "原料": "盐", "库存": 9000, "单位": "kg"},
+                                              {"日期": "2026-11-23", "原料": "糖", "库存": 8000, "单位": "kg"}]),
+                                "inventory · 物料批次可用库存快照"))
+        return datasets, [], []
 
     async def empty(*_a, **_k):
         return [], [], []
@@ -89,6 +96,9 @@ async def test_last_week_counts_only_rows_inside_the_shanghai_week(harness):
     assert "1,160" not in data["answer"] and "1160" not in data["answer"]
     assert data["period"]["startDate"] == "2026-11-16" and data["period"]["endDate"] == "2026-11-22"
     assert harness["model_calls"] >= 1
+    # Undated / snapshot datasets are excluded and said so, never mixed into the period.
+    assert "未计入" in data["answer"] and "wip-flow" in data["answer"], data["answer"]
+    assert "777" not in data["answer"] and "9,000" not in data["answer"]
 
 
 @pytest.mark.asyncio
@@ -99,13 +109,15 @@ async def test_empty_window_says_no_records_and_never_widens_to_history(harness)
     assert "2026-11-16 至 2026-11-22" in data["answer"] and "该期间没有记录" in data["answer"]
     assert "1,413" not in data["answer"] and "880" not in data["answer"] and "袋" not in data["answer"]
     assert data["recommendations"] == []
+    # windowRecords counts dated rows only: the undated 777/555 rows and the inventory snapshot cannot hide emptiness.
+    assert "未计入" in data["answer"]
 
 
 @pytest.mark.asyncio
 async def test_question_without_time_word_keeps_all_history(harness):
     data = await ask("各产品产量多少")
     assert data["status"] == "answered", data
-    assert "统计期间" not in data["answer"]
+    assert "统计期间" not in data["answer"] and "未计入" not in data["answer"]
     assert "1,160袋" in data["answer"], data["answer"]
     assert "startDate" not in data["period"]
 
@@ -181,3 +193,84 @@ async def test_window_with_rows_but_too_few_for_a_chart_is_not_reported_as_empty
     monkeypatch.setattr(sources, "load", one_row)
     data = await ask("上周产量多少")
     assert "该期间没有记录" not in data["answer"], data["answer"]
+
+
+NO_WINDOW_CACHE_KEY = {  # what main computed for model_dump(exclude={"factory_id", "detail_candidate_ids"}) before this PR
+    "source": "business", "upload_id": None, "inspection_upload_id": None, "cost_upload_id": None,
+    "year": 2026, "period_type": "all", "start_month": 1, "end_month": 12,
+    "include_optional": True, "use_ai": False, "guided": True, "analysis_subject": None,
+}
+
+
+@pytest.mark.asyncio
+async def test_snapshot_dated_today_is_not_a_record_for_a_window_containing_today(harness):
+    harness["rows"] = [("2026-10-18", 880), ("2026-10-10", 534)]
+    data = await ask("今天产量多少")  # inventory snapshot rows carry today's date but are not daily records
+    assert data["status"] == "unavailable" and "该期间没有记录" in data["answer"], data
+    assert "inventory" in data["answer"]
+
+
+@pytest.mark.asyncio
+async def test_question_without_time_word_keeps_the_pre_change_cache_key(harness):
+    await ask("各产品产量多少")
+    keys = harness["rank_versions"]
+    assert keys and all("start_date" not in v and "end_date" not in v for v in keys), keys
+    assert all(fingerprint(v) == fingerprint(NO_WINDOW_CACHE_KEY) for v in keys), keys[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question", ["上上周产量多少", "上上个月产量多少", "上周一产量多少", "上周五产量多少",
+                                       "下周产量多少", "本周日产量", "周五产量多少"])
+async def test_misleading_or_unsupported_phrases_ask_for_another_wording(harness, question):
+    data = await ask(question)
+    assert data["status"] == "clarification", data
+    assert "暂不支持" in data["answer"] and "统计期间" not in data["answer"]
+    assert "袋" not in data["answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "window"), [
+    ("今天产量多少", "2026-11-23 至 2026-11-23"),
+    ("前天产量多少", "2026-11-21 至 2026-11-21"),
+    ("最近一周产量多少", "2026-11-17 至 2026-11-23"),
+    ("近两周产量多少", "2026-11-10 至 2026-11-23"),
+])
+async def test_today_and_recent_weeks_are_windows_not_all_history(harness, question, window):
+    harness["rows"] = [*ROWS, ("2026-11-21", 40), ("2026-10-01", 600)]
+    data = await ask(question)
+    assert data["status"] == "answered", data
+    assert data["answer"].startswith(f"统计期间：{window}"), data["answer"]
+    assert "1,800" not in data["answer"]  # whole history would be 1,800
+
+
+@pytest.mark.asyncio
+async def test_recent_months_stay_on_the_month_resolver_not_all_history(harness):
+    data = await ask("近三个月产量多少")
+    assert data["period"]["periodType"] == "month_range"
+    assert (data["period"]["startMonth"], data["period"]["endMonth"]) == (9, 11)
+    assert "统计期间" not in data["answer"]
+
+
+@pytest.mark.asyncio
+async def test_uploaded_report_never_claims_a_day_window(harness, monkeypatch):
+    async def load(*_a, **_k):
+        return pd.DataFrame([{"日期": "2026-11-18", "产品": "甲", "产量": 20, "单位": "袋"},
+                             {"日期": "2026-11-19", "产品": "乙", "产量": 30, "单位": "袋"}])
+    monkeypatch.setattr(api, "_load_data", load)
+    data = await ask("上周产量多少", source="upload", uploadId=1)
+    assert data["status"] == "clarification", data
+    assert "上传报表" in data["answer"] and "统计期间" not in data["answer"]
+    async with AsyncClient(transport=ASGITransport(app=app_for()), base_url="http://test") as client:
+        direct = await client.post("/factory-recommendations", json={
+            "source": "upload", "upload_id": 1, "start_date": "2026-11-16", "end_date": "2026-11-22"})
+    assert direct.status_code == 422
+
+
+def test_native_week_uses_the_shared_week_boundary_function(monkeypatch):
+    from smartbi.services.factory_charts import configured_blacklake_ask, relative_period
+    assert configured_blacklake_ask._LAST_WEEK is relative_period.LAST_WEEK
+    assert relative_period.week_bounds("上周", TODAY) == (date(2026, 11, 16), date(2026, 11, 22))
+    assert relative_period.week_bounds("本周", TODAY) == (date(2026, 11, 23), date(2026, 11, 23))
+    monkeypatch.setattr(native_period, "week_bounds", lambda token, today: (date(2000, 1, 3), date(2000, 1, 9)))
+    scope, _ = native_period.resolve("上周", {}, today=TODAY)
+    assert scope["dayWindow"] == ["2000-01-03", "2000-01-09"]
