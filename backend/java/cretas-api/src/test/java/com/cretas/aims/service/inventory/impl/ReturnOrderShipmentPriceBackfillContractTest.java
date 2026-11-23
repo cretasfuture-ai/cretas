@@ -1,5 +1,6 @@
 package com.cretas.aims.service.inventory.impl;
 
+import com.cretas.aims.i18n.NotificationText;
 import com.cretas.aims.dto.inventory.CreateReturnOrderRequest;
 import com.cretas.aims.entity.enums.ReturnType;
 import com.cretas.aims.entity.enums.SalesDeliveryStatus;
@@ -126,9 +127,9 @@ class ReturnOrderShipmentPriceBackfillContractTest {
         assertThat(order.getTotalAmount()).isEqualByComparingTo("36.00");
         assertThat(saved.getReason()).startsWith("客户退回").contains("单价来源: 发货价").contains("FH-0001")
                 .doesNotContain("9.00").doesNotContain("10.00"); // M1: 原因是普通字段, 不得带价
-        ArgumentCaptor<String> body = ArgumentCaptor.forClass(String.class);
-        verify(notificationService).notifyRole(eq(F), eq("finance_manager"), anyString(), body.capture());
-        assertThat(body.getValue())
+        ArgumentCaptor<NotificationText> body = ArgumentCaptor.forClass(NotificationText.class);
+        verify(notificationService).notifyRole(eq(F), eq("finance_manager"), body.capture());
+        assertThat(body.getValue().body("zh-CN"))
                 .contains(order.getReturnNumber())
                 .contains("退货-" + PT)
                 .contains("按发货价 9.00 冲减")
@@ -147,7 +148,7 @@ class ReturnOrderShipmentPriceBackfillContractTest {
         ReturnOrderItem saved = savedItems().get(0);
         assertThat(saved.getUnitPrice()).isEqualByComparingTo("10");
         assertThat(saved.getReason()).contains("单价来源: 发货价");
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
     }
 
     @Test
@@ -162,7 +163,7 @@ class ReturnOrderShipmentPriceBackfillContractTest {
         assertThat(saved.getUnitPrice()).isEqualByComparingTo("10.00");
         assertThat(saved.getLineAmount()).isEqualByComparingTo("30.00");
         assertThat(saved.getReason()).contains("单价来源: 订单价").doesNotContain("10");
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
     }
 
     @Test
@@ -191,7 +192,7 @@ class ReturnOrderShipmentPriceBackfillContractTest {
 
         ReturnOrderItem saved = savedItems().get(0);
         assertThat(saved.getUnitPrice()).isEqualByComparingTo("10.00");
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
     }
 
     @Test
@@ -218,13 +219,13 @@ class ReturnOrderShipmentPriceBackfillContractTest {
         orderLine("10.00");
         shipment(F, "DEL-1", "FH-0001", 21L, "9.00", F);
         doThrow(new RuntimeException("notify down"))
-                .when(notificationService).notifyRole(any(), any(), any(), any());
+                .when(notificationService).notifyRole(any(), any(), any(NotificationText.class));
 
         ReturnOrder order = service.createReturnOrder(F, request("4"), 7L);
 
         assertThat(order.getTotalAmount()).isEqualByComparingTo("36.00");
         assertThat(savedItems()).hasSize(1);
-        verify(notificationService).notifyRole(eq(F), eq("finance_manager"), anyString(), anyString());
+        verify(notificationService).notifyRole(eq(F), eq("finance_manager"), any(NotificationText.class));
     }
 
     @Test
@@ -239,7 +240,7 @@ class ReturnOrderShipmentPriceBackfillContractTest {
         assertThat(saved.getUnitPrice()).isEqualByComparingTo("10.00");
         assertThat(saved.getLineAmount()).isEqualByComparingTo("30.00");
         assertThat(saved.getReason()).contains("单价来源: 订单价");
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
     }
 
     @Test
@@ -253,7 +254,7 @@ class ReturnOrderShipmentPriceBackfillContractTest {
         ReturnOrderItem saved = savedItems().get(0);
         assertThat(saved.getUnitPrice()).isEqualByComparingTo("0");
         assertThat(saved.getReason()).contains("单价来源: 发货价");
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
     }
 
     @Test
@@ -268,7 +269,7 @@ class ReturnOrderShipmentPriceBackfillContractTest {
         ReturnOrderItem saved = savedItems().get(0);
         assertThat(saved.getUnitPrice()).isEqualByComparingTo("10.00");
         assertThat(saved.getReason()).contains("单价来源: 订单价");
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
     }
 
     @Test
@@ -296,14 +297,14 @@ class ReturnOrderShipmentPriceBackfillContractTest {
         TransactionSynchronizationManager.initSynchronization();
         try {
             service.createReturnOrder(F, request("4"), 7L);
-            verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+            verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
 
             List<TransactionSynchronization> syncs = TransactionSynchronizationManager.getSynchronizations();
             assertThat(syncs).isNotEmpty();
             syncs.forEach(TransactionSynchronization::afterCommit);
 
             verify(notificationService, times(1))
-                    .notifyRole(eq(F), eq("finance_manager"), anyString(), anyString());
+                    .notifyRole(eq(F), eq("finance_manager"), any(NotificationText.class));
         } finally {
             TransactionSynchronizationManager.clearSynchronization();
         }
@@ -321,7 +322,7 @@ class ReturnOrderShipmentPriceBackfillContractTest {
             assertThat(syncs).isNotEmpty();
             syncs.forEach(sync -> sync.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK));
 
-            verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+            verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
         } finally {
             TransactionSynchronizationManager.clearSynchronization();
         }

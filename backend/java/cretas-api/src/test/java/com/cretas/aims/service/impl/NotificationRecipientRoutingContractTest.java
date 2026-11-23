@@ -51,7 +51,8 @@ class NotificationRecipientRoutingContractTest {
         notificationRepository = mock(NotificationRepository.class);
         userRepository = mock(UserRepository.class);
         thresholds = mock(ThresholdResolverService.class);
-        service = new NotificationServiceImpl(notificationRepository, userRepository, thresholds);
+        service = new NotificationServiceImpl(notificationRepository, userRepository, thresholds,
+                mock(com.cretas.aims.i18n.RecipientLocale.class));
         directory.clear();
         configured.clear();
         when(userRepository.findByFactoryIdAndRoleCode(eq(F), anyString())).thenAnswer(inv ->
@@ -176,7 +177,7 @@ class NotificationRecipientRoutingContractTest {
     void dbNotifyRoleFallsBackToFactoryHeadRole() {
         NotificationRepository repo = mock(NotificationRepository.class);
         UserRepository users = mock(UserRepository.class);
-        DbNotificationServiceImpl db = new DbNotificationServiceImpl(repo, users);
+        DbNotificationServiceImpl db = new DbNotificationServiceImpl(repo, users, mock(com.cretas.aims.i18n.RecipientLocale.class));
         when(users.findByFactoryIdAndRoleCodeIgnoreCase(F, "dispatcher")).thenReturn(List.of());
         User qa = new User();
         qa.setId(9L);
@@ -204,7 +205,7 @@ class NotificationRecipientRoutingContractTest {
         when(users.findByFactoryIdAndRoleCodeIgnoreCase(eq(F), anyString())).thenAnswer(inv ->
                 "quality_manager".equalsIgnoreCase(inv.getArgument(1)) ? List.of(qa) : List.of());
         when(users.findByFactoryIdAndRoleCode(F, "QUALITY_MANAGER")).thenReturn(List.of()); // 精确匹配的老路: 找不到
-        DbNotificationServiceImpl db = new DbNotificationServiceImpl(repo, users);
+        DbNotificationServiceImpl db = new DbNotificationServiceImpl(repo, users, mock(com.cretas.aims.i18n.RecipientLocale.class));
 
         db.notifyRole(F, "QUALITY_MANAGER", "冷链告警", "温度超限");
 

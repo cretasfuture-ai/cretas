@@ -1,5 +1,6 @@
 package com.cretas.aims.event.listener;
 
+import com.cretas.aims.i18n.NotificationText;
 import com.cretas.aims.dto.bom.CreateBomRecipeRequest;
 import com.cretas.aims.entity.RawMaterialType;
 import com.cretas.aims.entity.bom.BomRecipe;
@@ -99,7 +100,7 @@ class SampleApprovedEventListenerTest {
 
         verify(quotationTaskRepository, never()).save(any());
         verify(bomRecipeService, never()).createRecipe(any(), any());
-        verify(notificationService, never()).notifyRole(any(), any(), any(), any());
+        verify(notificationService, never()).notifyRole(any(), any(), any(NotificationText.class));
     }
 
     // =========================================================================
@@ -246,7 +247,7 @@ class SampleApprovedEventListenerTest {
         // QuotationTask still created
         verify(quotationTaskRepository, atLeastOnce()).save(any());
         // Notification still sent
-        verify(notificationService).notifyRole(eq(FACTORY_ID), eq("SALES_MANAGER"), any(), any());
+        verify(notificationService).notifyRole(eq(FACTORY_ID), eq("SALES_MANAGER"), any(NotificationText.class));
     }
 
     // =========================================================================
@@ -258,7 +259,7 @@ class SampleApprovedEventListenerTest {
     void handle_notificationFails_notBlocking() {
         stubBomPrerequisitesMet();
         doThrow(new RuntimeException("DingTalk 网络超时"))
-                .when(notificationService).notifyRole(any(), any(), any(), any());
+                .when(notificationService).notifyRole(any(), any(), any(NotificationText.class));
 
         assertDoesNotThrow(() -> listener.handleSampleApproved(makeEvent(SAMPLE_ID)));
 
@@ -276,10 +277,10 @@ class SampleApprovedEventListenerTest {
 
         listener.handleSampleApproved(makeEvent(SAMPLE_ID));
 
-        ArgumentCaptor<String> bodyCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<NotificationText> bodyCaptor = ArgumentCaptor.forClass(NotificationText.class);
         verify(notificationService).notifyRole(
-                eq(FACTORY_ID), eq("SALES_MANAGER"), any(), bodyCaptor.capture());
-        String body = bodyCaptor.getValue();
+                eq(FACTORY_ID), eq("SALES_MANAGER"), bodyCaptor.capture());
+        String body = bodyCaptor.getValue().body("zh-CN");
         assertThat(body).contains(recipe.getId());
         assertThat(body).contains("QT-");
         assertThat(body).contains("报价任务");
@@ -296,10 +297,10 @@ class SampleApprovedEventListenerTest {
 
         listener.handleSampleApproved(makeEvent(SAMPLE_ID));
 
-        ArgumentCaptor<String> bodyCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<NotificationText> bodyCaptor = ArgumentCaptor.forClass(NotificationText.class);
         verify(notificationService).notifyRole(
-                eq(FACTORY_ID), eq("SALES_MANAGER"), any(), bodyCaptor.capture());
-        String body = bodyCaptor.getValue();
+                eq(FACTORY_ID), eq("SALES_MANAGER"), bodyCaptor.capture());
+        String body = bodyCaptor.getValue().body("zh-CN");
         assertThat(body).contains("BOM");
         assertThat(body).doesNotContain("id=");
     }

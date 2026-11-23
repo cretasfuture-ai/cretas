@@ -1,5 +1,6 @@
 package com.cretas.aims.scheduler;
 
+import com.cretas.aims.i18n.NotificationText;
 import com.cretas.aims.entity.factory.FactoryMaterialRequisition;
 import com.cretas.aims.entity.factory.FactoryMaterialRequisition.Status;
 import com.cretas.aims.repository.factory.FactoryMaterialRequisitionRepository;
@@ -75,9 +76,7 @@ public class FmrExpiryScanner {
             notificationService.notifyRole(
                     e.getKey(),
                     "WORKSHOP_SUPERVISOR",
-                    "[鲜棉仓清仓] 跨天未关单领料单",
-                    String.format("发现 %d 条跨天未关单领料单, 请检查是否需要手动 close 或追加退料流水.",
-                            e.getValue())
+                    NotificationText.of("fmr.stuck", e.getValue())
             );
         }
     }

@@ -138,6 +138,25 @@ public class AliyunSmsNotificationServiceImpl implements NotificationService {
         }
     }
 
+    /** 短信模板本身是外部审批模板，不改；站内通知与短信变量用同一收件语言渲染。 */
+    @Override
+    public void notifyRole(String factoryId, String roleCode, com.cretas.aims.i18n.NotificationText text) {
+        String lang = dbDelegate.factoryLanguage(factoryId);
+        notifyRole(factoryId, roleCode, text.title(lang), text.body(lang));
+    }
+
+    @Override
+    public void notifyUser(String factoryId, Long userId, com.cretas.aims.i18n.NotificationText text) {
+        String lang = dbDelegate.userLanguage(factoryId, userId);
+        notifyUser(factoryId, userId, text.title(lang), text.body(lang));
+    }
+
+    @Override
+    public void broadcastFactory(String factoryId, com.cretas.aims.i18n.NotificationText text) {
+        String lang = dbDelegate.factoryLanguage(factoryId);
+        broadcastFactory(factoryId, text.title(lang), text.body(lang));
+    }
+
     @Override
     public void notifyRole(String factoryId, String roleCode, String title, String body) {
         // 1. 持久化 (复用 DbNotificationServiceImpl)
