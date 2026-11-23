@@ -57,7 +57,7 @@ watch(() => [props.factoryId, props.planId], load, { immediate: true });
   <div v-if="error || links.length" class="detail-section outsource-processes" data-testid="plan-outsource-processes">
     <div class="detail-section-title">{{ t('production.plan_outsource_processes.text_3b1813dc17fe') }}</div>
     <p v-if="error" class="state error" data-testid="plan-outsource-error">
-      {{ error }}（不代表没有委外工序）
+      {{ t('production.plan_outsource_processes.copy_bf038fb5a95a', { error }) }}
       <el-button link type="primary" @click="load">{{ t('production.plan_outsource_processes.text_b8784c8dd563') }}</el-button>
     </p>
     <el-table v-else v-loading="loading" :data="links" size="small" border>

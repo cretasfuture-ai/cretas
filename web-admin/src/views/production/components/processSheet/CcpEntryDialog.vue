@@ -68,8 +68,8 @@ defineExpose({ collect });
     <p class="lead">{{ t('production.ccp_entry_dialog.text_dc8fbe3feae7') }}</p>
     <el-form label-position="top">
       <el-form-item v-for="cp in checkpoints" :key="cp.checkpointId" :label="`${cp.name}（${cp.checkpointCode}）`" required>
-        <div class="limit">合格范围：<b>{{ formatLimit(cp) }}</b></div>
-        <div v-if="cp.monitoringProcedure" class="procedure">测量方法：{{ cp.monitoringProcedure }}</div>
+        <div class="limit">{{ t('production.ccp_entry_dialog.copy_023d7d33e38c') }}<b>{{ formatLimit(cp) }}</b></div>
+        <div v-if="cp.monitoringProcedure" class="procedure">{{ t('production.ccp_entry_dialog.copy_d051e55b86bd', { method: cp.monitoringProcedure }) }}</div>
         <el-input-number
           v-model="values[cp.checkpointId]"
           :precision="2"
@@ -85,7 +85,7 @@ defineExpose({ collect });
           :data-testid="`ccp-out-${cp.checkpointCode}`"
         >
           {{ t('production.ccp_entry_dialog.text_6094ece7650d') }}
-          <template v-if="cp.correctiveAction">纠偏参考：{{ cp.correctiveAction }}</template>
+          <template v-if="cp.correctiveAction">{{ t('production.ccp_entry_dialog.copy_ad31dc4ed4fd', { action: cp.correctiveAction }) }}</template>
         </div>
       </el-form-item>
       <el-form-item :label="t('production.ccp_entry_dialog.label_b405227c7e3f')">
@@ -94,7 +94,7 @@ defineExpose({ collect });
     </el-form>
     <template #footer>
       <span v-if="confirmDisabledReason" class="disabled-reason">{{ confirmDisabledReason }}</span>
-      <span v-else-if="outOfLimit.length" class="warn">有 {{ outOfLimit.length }} 项超出范围</span>
+      <span v-else-if="outOfLimit.length" class="warn">{{ t('production.ccp_entry_dialog.copy_016034d1a39d', { count: outOfLimit.length }) }}</span>
       <el-button @click="finish(null)">{{ t('production.ccp_entry_dialog.text_3160fc9159f0') }}</el-button>
       <el-button
         type="primary"

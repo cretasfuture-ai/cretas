@@ -182,7 +182,7 @@ function gridStyle(): Record<string, string> {
       </div>
 
       <div v-if="views.length === 0" class="sp-src-empty">
-        暂无来源批，点击「{{ addSourceLabel }}」添加
+        {{ t('production.process_input_source_table.copy_2a75293aaa59', { action: addSourceLabel }) }}
       </div>
     </div>
   </div>

@@ -20,13 +20,13 @@ defineProps<{ presentation: StockShortagePresentation }>();
         <ul>
           <li v-for="item in presentation.items" :key="item.materialName">
             <span>{{ item.materialName }}</span>
-            <b>缺 {{ item.shortageText }}</b>
-            <small>需 {{ item.requiredText }}，可用 {{ item.availableText }}</small>
+            <b>{{ t('production.process_stock_shortage_alert.copy_25a6e0460313', { quantity: item.shortageText }) }}</b>
+            <small>{{ t('production.process_stock_shortage_alert.copy_aea540338c3b', { required: item.requiredText, available: item.availableText }) }}</small>
           </li>
         </ul>
       </template>
       <p v-else>{{ presentation.rawMessage }}</p>
-      <p><strong>去哪补：</strong>{{ presentation.action }}</p>
+      <p><strong>{{ t('production.process_stock_shortage_alert.copy_6b5ebca0f8c8') }}</strong>{{ presentation.action }}</p>
       <details v-if="presentation.items.length">
         <summary>{{ t('production.process_stock_shortage_alert.text_bde3ed74f07f') }}</summary>
         <span>{{ presentation.rawMessage }}</span>

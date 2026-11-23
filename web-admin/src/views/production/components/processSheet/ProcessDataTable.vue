@@ -291,7 +291,7 @@ const cols = computed(() => [
   ...customFieldCols.value,
 ]);
 const firstProcessInputLabel = computed(() =>
-  cols.value.find((col) => col.key === 'outWeight')?.label || `出库数量(${processUnits.value.inputUnit})`,
+  cols.value.find((col) => col.key === 'outWeight')?.label || t('production.process_data_table.text_8fea5a0d3480', { value1: String(processUnits.value.inputUnit) }),
 );
 const isShuZhi = computed(() => props.processCode === 'shuzhi');
 /** 锅数录入只由 BOM 调料配方的显式工序参数驱动，不再猜测工序名或类别。 */
@@ -478,12 +478,12 @@ const excludedColKeys = computed<string[]>(() => {
 /** 本工序真实显示名 (缺省兜底用 processCode, 理论上父组件总会传, 兜底只防御性)。 */
 const ownProcessName = computed(() => props.processLabel || props.processCode);
 /** 上游(前置)工序真实显示名; 链起步道(无上游)兜底通用「上游」。 */
-const upstreamProcessName = computed(() => props.upstreamProcessLabel || '上游');
-const sourceTitle = computed(() => `${upstreamProcessName.value}${isMultiSource.value ? '来源(混批)' : '批次'}`);
+const upstreamProcessName = computed(() => props.upstreamProcessLabel || t('production.process_data_table.text_a9ab292ea9fe'));
+const sourceTitle = computed(() => `${upstreamProcessName.value}${isMultiSource.value ? t('production.process_data_table.text_7a31e1a73863') : t('production.process_data_table.text_620226469b1a')}`);
 const supportsExternalStockFeed = computed(() => processUnits.value.inputUnit.toLowerCase() === 'kg');
 const sourcePickerPlaceholder = computed(() => supportsExternalStockFeed.value
-  ? `选${upstreamProcessName.value}批次/半成品`
-  : `选${upstreamProcessName.value}在制批次（常驻半成品/成品仅支持kg投入）`);
+  ? t('production.process_data_table.text_73687c1d4e6d', { value1: String(upstreamProcessName.value) })
+  : t('production.process_data_table.text_90992f316ac7', { value1: String(upstreamProcessName.value) }));
 
 // -------------------------------------------------------------------------
 // Raw material batch options (for 修油 首道)
@@ -627,7 +627,7 @@ function expiredStockText(item: InputPortRef): string {
   const a = item.workflowPortId ? portAvailability.value.get(item.workflowPortId) : null;
   const expired = a?.expired ?? 0;
   if (!(expired > 0)) return '';
-  return `过期 ${fmtStockQty(expired)}${displayProcessUnit(a!.unit)}，不可投料，请联系仓管处理`;
+  return t('production.process_data_table.text_0671dc6445aa', { value1: String(fmtStockQty(expired)), value2: String(displayProcessUnit(a!.unit)) });
 }
 
 /**
@@ -683,7 +683,7 @@ async function ensureConsumableWarehouseIds(): Promise<string[] | null> {
   const warehouses = Array.isArray(resp.data) ? resp.data : [];
   const ids = pickConsumableWarehouseIds(warehouses);
   if (ids.length === 0) {
-    ElMessage.error('未配置原料仓/物流仓/生产仓，无法加载原料批次');
+    ElMessage.error(t('production.process_data_table.text_ba7b6001587f'));
     return null;
   }
   consumableWarehouseIds.value = ids;
@@ -730,7 +730,7 @@ async function loadRawBatches() {
   } catch (err) {
     if (seq !== rawBatchLoadSeq) return;
     rawBatchOptions.value = [];
-    ElMessage.error(err instanceof Error ? err.message : '原料批次加载失败');
+    ElMessage.error(err instanceof Error ? err.message : t('production.process_data_table.text_ef0f35dcbab0'));
   } finally {
     if (seq === rawBatchLoadSeq) rawBatchLoading.value = false;
   }
@@ -780,14 +780,14 @@ function showPortSelector(port?: WorkflowPortDescriptor): boolean {
 }
 
 function portSelectionSummary(port?: WorkflowPortDescriptor): string {
-  if (!port?.selectionGroupId) return '全部必选';
+  if (!port?.selectionGroupId) return t('production.process_data_table.text_1cfe6c0a6062');
   const modeLabel: Record<PortSelectionMode, string> = {
-    ALL_REQUIRED: '全部必选',
-    EXACTLY_ONE: '互相替代（选 1）',
-    AT_LEAST_ONE: '至少选 1',
-    OPTIONAL: '可选',
+    ALL_REQUIRED: t('production.process_data_table.text_1cfe6c0a6062'),
+    EXACTLY_ONE: t('production.process_data_table.text_631ee7f88d6c'),
+    AT_LEAST_ONE: t('production.process_data_table.text_887fea5f19df'),
+    OPTIONAL: t('production.process_data_table.text_537352400c49'),
   };
-  return `${port.selectionGroupLabel || '端口关系'} · ${modeLabel[portSelectionMode(port)]}`;
+  return `${port.selectionGroupLabel || t('production.process_data_table.text_bf0f7973e38f')} · ${modeLabel[portSelectionMode(port)]}`;
 }
 
 function portById(portId?: string): WorkflowPortDescriptor | undefined {
@@ -1495,7 +1495,7 @@ function finishedInputOverAvailableHint(row: SheetRow): string | null {
   if (entered == null || entered <= 0) return null;
   const available = resolvedFinishedInputKg(row);
   if (available == null || entered <= available) return null;
-  return `填写的投入 ${entered}kg 超过所选批次可用量 ${available}kg；如确实多投请核对批次，账实差异由盘点纠正。`;
+  return t('production.process_data_table.text_7ff3b948304a', { value1: String(entered), value2: String(available) });
 }
 
 /**
@@ -1540,22 +1540,22 @@ function blendEvaluation(row: SheetRow): BlendEvaluation {
 function formalSubmitBlockedReason(row: SheetRow): string | null {
   if (props.upstreamSubmissionReady === false) {
     return props.upstreamSubmissionMessage
-      || `上游工序尚未正式报工，请先完成「${upstreamProcessName.value}」后再提交本道工序`;
+      || t('production.process_data_table.text_9fbec187d6d1', { value1: String(upstreamProcessName.value) });
   }
   const blendBlocked = blendReasonBlockedReason(blendEvaluation(row), row.blendReason, row.blendNote);
   if (blendBlocked) return blendBlocked;
   if (requiresManualCostAllocation(row) && !usesUnchangedFixedRatio(row)) {
     const activeOutputs = row.multiOutputs.filter((output) => output.selected && output.quantity != null && output.quantity > 0);
     if (activeOutputs.some((output) => output.costAllocationRatio == null || output.costAllocationRatio <= 0)) {
-      return '产出单位无法统一折算，请填写每项大于 0 的成本分摊比例';
+      return t('production.process_data_table.text_22c92710dcd3');
     }
     const totalRatio = activeOutputs.reduce((sum, output) => sum + (output.costAllocationRatio || 0), 0);
-    if (Math.abs(totalRatio - 100) > 0.01) return `成本分摊比例合计必须为 100%，当前为 ${Number(totalRatio.toFixed(4))}%`;
+    if (Math.abs(totalRatio - 100) > 0.01) return t('production.process_data_table.text_b6881d1d2904', { value1: String(Number(totalRatio.toFixed(4))) });
   }
   if (!isQidiao.value || isMultiSource.value) return null;
   const inputKg = effectiveFinishedInputKg(row);
   if (inputKg != null && inputKg > 0) return null;
-  return '无法从所选上游库存确定实际投入量，请刷新库存或重新选择上游批次后再正式报工';
+  return t('production.process_data_table.text_1cede4c0740f');
 }
 
 /** Mirrors the inputQuantity selected by buildRequest, for pre-save pot validation/preview. */
@@ -1680,7 +1680,7 @@ async function saveSpec(): Promise<void> {
   const draft = specDialog.value;
   if (!draft.productTypeId) return;
   if (draft.gramsPerUnit == null || draft.gramsPerUnit <= 0) {
-    ElMessage.warning('请填入大于 0 的每单位重量');
+    ElMessage.warning(t('production.process_data_table.text_d6da624b6f19'));
     return;
   }
   draft.saving = true;
@@ -1694,10 +1694,10 @@ async function saveSpec(): Promise<void> {
         if (line.productTypeId === draft.productTypeId) line.gramsPerUnit = draft.gramsPerUnit;
       });
     });
-    ElMessage.success(`已设置「${draft.materialName}」的每${draft.unit}重量`);
+    ElMessage.success(t('production.process_data_table.text_6d52c9b24756', { value1: String(draft.materialName), value2: String(draft.unit) }));
     draft.visible = false;
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '保存失败');
+    ElMessage.error(error instanceof Error ? error.message : t('production.process_data_table.text_6309a3bb5ba4'));
   } finally {
     draft.saving = false;
   }
@@ -1890,15 +1890,15 @@ function finishedWeightKg(row: SheetRow, inbound = false): number | null {
 }
 
 function formattedWeight(value: number | null): string {
-  if (value == null) return '未配置单位净重，无法计算成品重量';
+  if (value == null) return t('production.process_data_table.text_bc540703165e');
   return `${Number(value.toFixed(6))} kg`;
 }
 
 function unitNetWeightText(): string {
   const unit = processUnits.value.outputUnit;
-  if (unit.trim().toLowerCase() === 'kg' || unit.trim() === '千克') return '单位净重：按 kg 记账';
+  if (unit.trim().toLowerCase() === 'kg' || unit.trim() === '千克') return t('production.process_data_table.text_e03b5d92525d');
   const grams = finishedOutputPort.value?.gramsPerUnit;
-  return grams != null && grams > 0 ? `单位净重：${Number(grams.toFixed(3))}g/${unit}` : '单位净重：未配置';
+  return grams != null && grams > 0 ? t('production.process_data_table.text_b46fe31d74f1', { value1: String(Number(grams.toFixed(3))), value2: String(unit) }) : t('production.process_data_table.text_2861c7b89565');
 }
 
 function outputLineWeightKg(line: MultiOutputLine): number | null {
@@ -2127,10 +2127,10 @@ function upstreamWarning(row: SheetRow): string | null {
 // Save-disabled reason (fool-proof gate)
 // -------------------------------------------------------------------------
 function draftSaveDisabledReason(row: SheetRow): string | null {
-  if (isReadOnlyRow(row)) return '已入账或历史数据只读，不能直接修改';
-  if (row.submissionStatus === 'SUBMITTED') return '该行已正式报工，不能直接修改';
+  if (isReadOnlyRow(row)) return t('production.process_data_table.text_129e7f553984');
+  if (row.submissionStatus === 'SUBMITTED') return t('production.process_data_table.text_a178b53e1815');
   if (unresolvedWorkflowRawInputs.value.length > 0) {
-    return '当前计划的 Workflow 原料已失效，请先重新绑定原料并重新创建生产计划';
+    return t('production.process_data_table.text_ec6205a94e1a');
   }
   return null;
 }
@@ -2138,7 +2138,7 @@ function draftSaveDisabledReason(row: SheetRow): string | null {
 function rowCompletenessReason(row: SheetRow): string | null {
   const draftReason = draftSaveDisabledReason(row);
   if (draftReason) return draftReason;
-  if (isPortOutputMode.value && !row.productionDate) return '请选择生产日期';
+  if (isPortOutputMode.value && !row.productionDate) return t('production.process_data_table.text_988b27f1d00f');
   const inputGroupReason = selectionGroupReason(row, 'INPUT');
   if (inputGroupReason) return inputGroupReason;
   const outputGroupReason = selectionGroupReason(row, 'OUTPUT');
@@ -2150,7 +2150,7 @@ function rowCompletenessReason(row: SheetRow): string | null {
   if (isXiuYou.value) {
     if (usesAutoMaterialTotals(row)) {
       const missing = row.materialInputTotals.find((item) => item.selected && (item.quantity == null || item.quantity <= 0));
-      if (missing) return `请填写「${missing.materialName}」的投料总量`;
+      if (missing) return t('production.process_data_table.text_1596cb154624', { value1: String(missing.materialName) });
       // ⚠️ 超领**刻意只提示不阻断** —— 提示在录入行 (inputStockText, 超出时标红), 不进本函数。
       //
       // 防呆 Rule 1 的核心是「预先显示边界」, 这一点由录入行的「可用 X 单位」满足: 客户不会再
@@ -2165,68 +2165,68 @@ function rowCompletenessReason(row: SheetRow): string | null {
       // 与 finishedInputOverAvailableHint (成品工序投入量) 同口径: Steve 拍板「以实填为准,
       // 账实差异由盘点纠正」。最终仍由后端 fail-closed (ProductionStockShortageException) 兜底。
     } else {
-      if (!row.rawBatchId) return '请选择原料批次';
-      if (row.rawBatchQty == null) return '请填写出库重量';
+      if (!row.rawBatchId) return t('production.process_data_table.text_dc7ec7ed4bc0');
+      if (row.rawBatchQty == null) return t('production.process_data_table.text_4ee95028306d');
     }
-    if (!isPortOutputMode.value && (row.fields['output'] as number) == null) return '请填写产出数量';
+    if (!isPortOutputMode.value && (row.fields['output'] as number) == null) return t('production.process_data_table.text_ffb5bcbc0848');
   } else if (isMultiSource.value) {
     const selectedSources = row.upstreamSources.filter((source) => source.selected);
-    if (selectedSources.length === 0 && workflowUpstreamInputs.value.length === 0) return '请添加上游来源批';
-    if (selectedSources.some((s) => !s.sourceBatchNumber || !s.feedQuantityKg)) return '请补全所有已选来源批次及投料量';
+    if (selectedSources.length === 0 && workflowUpstreamInputs.value.length === 0) return t('production.process_data_table.text_99b968884c29');
+    if (selectedSources.some((s) => !s.sourceBatchNumber || !s.feedQuantityKg)) return t('production.process_data_table.text_e20f174ad215');
     if (workflowUpstreamInputs.value.length > 0 && selectedSources.some((s) => !s.workflowPortId || !s.skuId)) {
-      return 'Workflow 投入来源缺少端口身份，请重新打开报工组后再填写';
+      return t('production.process_data_table.text_e8216d8a8501');
     }
     if (isSingleUpstream.value) {
       const processLabel = ownProcessName.value;
-      if ((row.fields['before'] as number) == null) return `请填写${processLabel}前重量`;
-      if (!isPortOutputMode.value && (row.fields['after'] as number) == null) return `请填写${processLabel}后重量`;
+      if ((row.fields['before'] as number) == null) return t('production.process_data_table.text_b3e1ea7a327b', { value1: String(processLabel) });
+      if (!isPortOutputMode.value && (row.fields['after'] as number) == null) return t('production.process_data_table.text_15a6a6c6303a', { value1: String(processLabel) });
     } else if (isQuSheTou.value) {
       if (!isPortOutputMode.value) {
-        if ((row.fields['scrap'] as number) == null) return '请填写碎肉重量';
-        if ((row.fields['output'] as number) == null) return '请填写产出重量';
+        if ((row.fields['scrap'] as number) == null) return t('production.process_data_table.text_7ffd6cebb82a');
+        if ((row.fields['output'] as number) == null) return t('production.process_data_table.text_1fe89dbd2389');
       }
     } else if (isShuZhi.value || isGenericUpstream.value) {
-      if (!isPortOutputMode.value && (row.fields['output'] as number) == null) return '请填写产出数量';
+      if (!isPortOutputMode.value && (row.fields['output'] as number) == null) return t('production.process_data_table.text_ffb5bcbc0848');
     } else if (isQidiao.value) {
-      if (!isPortOutputMode.value && (finishedActualQuantity(row) ?? 0) <= 0) return '请填写实际生产数量';
+      if (!isPortOutputMode.value && (finishedActualQuantity(row) ?? 0) <= 0) return t('production.process_data_table.text_d095412e80c3');
       if (!isPortOutputMode.value && finishedSampleQuantity(row) > (finishedActualQuantity(row) ?? 0)) {
-        return '留样数量不能大于实际生产数量';
+        return t('production.process_data_table.text_25819891366f');
       }
     }
   } else if (isSingleSource.value) {
-    if (!row.upstreamBatch) return `请选择${upstreamProcessName.value}批次`;
+    if (!row.upstreamBatch) return t('production.process_data_table.text_5ef350043688', { value1: String(upstreamProcessName.value) });
     if (isSingleUpstream.value) {
       const processLabel = ownProcessName.value;
-      if ((row.fields['before'] as number) == null) return `请填写${processLabel}前重量`;
-      if (!isPortOutputMode.value && (row.fields['after'] as number) == null) return `请填写${processLabel}后重量`;
+      if ((row.fields['before'] as number) == null) return t('production.process_data_table.text_b3e1ea7a327b', { value1: String(processLabel) });
+      if (!isPortOutputMode.value && (row.fields['after'] as number) == null) return t('production.process_data_table.text_15a6a6c6303a', { value1: String(processLabel) });
     } else if (isQuSheTou.value) {
       if (!isPortOutputMode.value) {
-        if ((row.fields['scrap'] as number) == null) return '请填写碎肉重量';
-        if ((row.fields['output'] as number) == null) return '请填写产出重量';
+        if ((row.fields['scrap'] as number) == null) return t('production.process_data_table.text_7ffd6cebb82a');
+        if ((row.fields['output'] as number) == null) return t('production.process_data_table.text_1fe89dbd2389');
       }
     } else if (isShuZhi.value || isGenericUpstream.value) {
-      if ((row.fields['input'] as number) == null) return '请填写投入重量';
-      if (!isPortOutputMode.value && (row.fields['output'] as number) == null) return '请填写产出数量';
+      if ((row.fields['input'] as number) == null) return t('production.process_data_table.text_5679d023de81');
+      if (!isPortOutputMode.value && (row.fields['output'] as number) == null) return t('production.process_data_table.text_ffb5bcbc0848');
     } else if (isQidiao.value) {
-      if (!isPortOutputMode.value && (finishedActualQuantity(row) ?? 0) <= 0) return '请填写实际生产数量';
+      if (!isPortOutputMode.value && (finishedActualQuantity(row) ?? 0) <= 0) return t('production.process_data_table.text_d095412e80c3');
       if (!isPortOutputMode.value && finishedSampleQuantity(row) > (finishedActualQuantity(row) ?? 0)) {
-        return '留样数量不能大于实际生产数量';
+        return t('production.process_data_table.text_25819891366f');
       }
     }
   }
   // 2B.2 多产出: required 端口必须填数量；可选端口允许留空且不会发送。
   if (isPortOutputMode.value) {
-    if (row.multiOutputs.length === 0) return '本工序 workflow 未配置产出端口, 无法录入';
+    if (row.multiOutputs.length === 0) return t('production.process_data_table.text_38b9b67746f5');
     const missing = row.multiOutputs.find((o) => o.selected && (o.quantity == null || o.quantity <= 0));
-    if (missing) return `请填写「${missing.materialName}」的产出数量`;
+    if (missing) return t('production.process_data_table.text_ea1d4aefb71e', { value1: String(missing.materialName) });
     // 14c: 提交只发「已选用」的产出 —— 填了数量却没选用的会被过滤掉, 报工照样成功、库存不入账。
     // ⛔ 不许静默丢: 要么勾上, 要么清空数量。
     const unselectedFilled = row.multiOutputs.find((o) => !o.selected && o.quantity != null && o.quantity > 0);
     if (unselectedFilled) {
-      return `「${unselectedFilled.materialName}」填了产出数量但没有勾选「选用」，不会入账；请勾选选用或清空数量`;
+      return t('production.process_data_table.text_f70a9d96819d', { value1: String(unselectedFilled.materialName) });
     }
     const incompleteTime = row.multiOutputs.find((o) => o.selected && Boolean(o.startTime) !== Boolean(o.endTime));
-    if (incompleteTime) return `请补全「${incompleteTime.materialName}」的开始和结束时间`;
+    if (incompleteTime) return t('production.process_data_table.text_73b9dba890e3', { value1: String(incompleteTime.materialName) });
   }
   if (needsSeasoningInputKg.value) {
     try {
@@ -2236,7 +2236,7 @@ function rowCompletenessReason(row: SheetRow): string | null {
         needsPotCount.value ? row.potCount : 1,
       );
     } catch (error) {
-      return error instanceof Error ? error.message : '锅数配置无效';
+      return error instanceof Error ? error.message : t('production.process_data_table.text_e451262fa388');
     }
   }
   // 🔒 防呆 Rule 1 — 超投/单位不匹配 must-fix 不是 advisory: upstreamWarning() 命中时同样 disable 保存,
@@ -2616,10 +2616,10 @@ async function handleSave(row: SheetRow, action: 'draft' | 'submit') {
         await ElMessageBox.confirm(
           ['以下工艺参数超出标准范围：', ...deviations.map((d) => `· ${d.text}`), '',
             '确认按实际值报工吗？超标会随报工记录下来。'].join('\n'),
-          '工艺参数超出标准',
+          t('production.process_data_table.text_7eb29346da04'),
           {
-            confirmButtonText: '按实际值报工',
-            cancelButtonText: '返回修改',
+            confirmButtonText: t('production.process_data_table.text_b89b965ab12f'),
+            cancelButtonText: t('production.process_data_table.text_3160fc9159f0'),
             type: 'warning',
             distinguishCancelAndClose: true,
             customStyle: { whiteSpace: 'pre-line' },
@@ -2631,9 +2631,9 @@ async function handleSave(row: SheetRow, action: 'draft' | 'submit') {
     }
     if (isPortOutputMode.value) {
       try {
-        await ElMessageBox.confirm(formalSubmitSummary(row), '确认正式报工', {
-          confirmButtonText: '确认报工',
-          cancelButtonText: '返回核对',
+        await ElMessageBox.confirm(formalSubmitSummary(row), t('production.process_data_table.text_d551b97183c8'), {
+          confirmButtonText: t('production.process_data_table.text_1bc6ccd8e67c'),
+          cancelButtonText: t('production.process_data_table.text_d2bd032084bf'),
           type: 'warning',
           distinguishCancelAndClose: true,
         });
@@ -2678,16 +2678,16 @@ async function handleSave(row: SheetRow, action: 'draft' | 'submit') {
     if (result?.warnings?.length) {
       ElMessage({ message: `${action === 'draft' ? '草稿已保存' : '正式报工成功'}(含提示): ` + result.warnings.join('; '), type: 'warning', duration: 0, showClose: true });
     } else {
-      ElMessage.success(`${action === 'draft' ? '草稿已保存' : '正式报工成功'}${row.batchNumber ? ' — ' + row.batchNumber : ''}`);
+      ElMessage.success(`${action === 'draft' ? t('production.process_data_table.text_ed6341cbd511') : t('production.process_data_table.text_8b43ca28bf78')}${row.batchNumber ? ' — ' + row.batchNumber : ''}`);
     }
     emit('row-saved', row.submissionStatus);
   } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : (action === 'draft' ? '草稿保存失败' : '正式报工失败');
+    const msg = e instanceof Error ? e.message : (action === 'draft' ? t('production.process_data_table.text_c8c1b1792ad0') : t('production.process_data_table.text_514796d40b88'));
     const code = typeof e === 'object' && e != null && 'code' in e ? String((e as { code?: unknown }).code ?? '') : '';
     if (action === 'submit' && code === 'PRODUCTION_STOCK_SHORTAGE') {
       row.blockingMessage = null;
       row.stockShortage = presentStockShortage(
-        msg || '当前只能保存草稿，生产库中投料量不足，请联系仓管补料',
+        msg || t('production.process_data_table.text_efb332653fc1'),
         typeof e === 'object' && e != null && 'data' in e
           ? (e as { data?: unknown }).data
           : undefined,
@@ -2699,7 +2699,7 @@ async function handleSave(row: SheetRow, action: 'draft' | 'submit') {
     if (/该行已存在|并发提交/.test(msg)) {
       row.rowStatus = 'SAVED';
       row.submissionStatus = action === 'submit' ? 'SUBMITTED' : 'DRAFT';
-      ElMessage.success(action === 'submit' ? '正式报工成功' : '草稿已保存');
+      ElMessage.success(action === 'submit' ? t('production.process_data_table.text_8b43ca28bf78') : t('production.process_data_table.text_ed6341cbd511'));
       emit('row-saved', row.submissionStatus);
     } else {
       ElMessage({ message: msg, type: 'error', duration: 0, showClose: true });
@@ -2711,7 +2711,7 @@ async function handleSave(row: SheetRow, action: 'draft' | 'submit') {
 
 async function handleDelete(row: SheetRow) {
   if (isReadOnlyRow(row)) {
-    ElMessage({ message: '已入账或历史数据只读，不能删除', type: 'error', duration: 0, showClose: true });
+    ElMessage({ message: t('production.process_data_table.text_d387ddae8753'), type: 'error', duration: 0, showClose: true });
     return;
   }
   if (row.rowStatus === 'UNSAVED') {
@@ -2721,7 +2721,7 @@ async function handleDelete(row: SheetRow) {
   try {
     await ElMessageBox.confirm(
       `确认删除${row.batchNumber ? ' 批次 ' + row.batchNumber : ''}这行记录？下游如已引用将返回错误。`,
-      '删除确认', { type: 'warning' }
+      t('production.process_data_table.text_fe43bc43c294'), { type: 'warning' }
     );
   } catch {
     return;
@@ -2739,7 +2739,7 @@ async function handleDelete(row: SheetRow) {
     rows.value = rows.value.filter((r) => r !== row);
     emit('row-saved', null);
   } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : '删除失败';
+    const msg = e instanceof Error ? e.message : t('production.process_data_table.text_c228558cf257');
     ElMessage({ message: msg, type: 'error', duration: 0, showClose: true });
   } finally {
     row.deleting = false;
@@ -2754,7 +2754,7 @@ const historyLoading = ref(false);
 const historyRows = ref<ProcessSheetRowHistoryView[]>([]);
 const historyBatchLabel = ref('');
 
-const OP_LABEL: Record<string, string> = { CREATE: '新建', UPDATE: '修改', DELETE: '删除' };
+const OP_LABEL: Record<string, string> = { CREATE: t('production.process_data_table.text_50ef2f4cf6a4'), UPDATE: t('production.process_data_table.text_37090f456516'), DELETE: t('production.process_data_table.text_2f9daa828907') };
 const OP_TYPE: Record<string, 'success' | 'warning' | 'danger'> = {
   CREATE: 'success', UPDATE: 'warning', DELETE: 'danger',
 };
@@ -2768,7 +2768,7 @@ async function openHistory(row: SheetRow) {
   historyVisible.value = true;
   historyLoading.value = true;
   historyRows.value = [];
-  historyBatchLabel.value = row.batchNumber || '(未生成批次号)';
+  historyBatchLabel.value = row.batchNumber || t('production.process_data_table.text_87c3a692706d');
   try {
     // 2B.2 多产出: 操作记录按持久化行的真实 clientRowId 记 (base#0..N-1), 裸 base 查不到任何
     // 记录。首个成员 (#0) 承载全部实际投入, 是本次报工的代表行, 取它的历史。
@@ -2778,7 +2778,7 @@ async function openHistory(row: SheetRow) {
     const resp = await getRowHistory(props.factoryId, props.planId, props.processCode, targetClientRowId);
     historyRows.value = resp.data || [];
   } catch (e: unknown) {
-    const msg = e instanceof Error ? e.message : '加载操作记录失败';
+    const msg = e instanceof Error ? e.message : t('production.process_data_table.text_c0f0f7eebb77');
     ElMessage({ message: msg, type: 'error', duration: 0, showClose: true });
   } finally {
     historyLoading.value = false;
@@ -2895,7 +2895,7 @@ function costText(cost: number | null | undefined): string {
 
 /** ② 日期文字: null → '无生产日期' 占位 (下拉对齐)。 */
 function dateText(d: string | null | undefined): string {
-  return d ? String(d).slice(0, 10) : '无生产日期';
+  return d ? String(d).slice(0, 10) : t('production.process_data_table.text_0caa7c490672');
 }
 
 /**
@@ -2924,11 +2924,11 @@ async function loadQcHeldBatches() {
   qcHeldStatusUnknown.value = !result.ok;
 }
 function wipQcBlock(item: ProcessSheetInventoryItem): string | null {
-  return qcHeldBatchNumbers.value.has(item.batchNumber) ? '待检·质检放行后可选' : null;
+  return qcHeldBatchNumbers.value.has(item.batchNumber) ? t('production.process_data_table.text_91c5ce831954') : null;
 }
 function sfiQcBlock(item: SemiFinishedStockItem): string | null {
-  if (item.inspectionStatus === 'REJECTED') return '质检不合格';
-  if (item.inspectionStatus === 'PENDING' && sfiAvailable(item) <= 0) return '待检·质检放行后可选';
+  if (item.inspectionStatus === 'REJECTED') return t('production.process_data_table.text_5a4a1ab9222b');
+  if (item.inspectionStatus === 'PENDING' && sfiAvailable(item) <= 0) return t('production.process_data_table.text_91c5ce831954');
   return null;
 }
 function wipDisabled(item: ProcessSheetInventoryItem): boolean {
@@ -3002,7 +3002,7 @@ async function loadFgOptions() {
     if (seq !== fgLoadSeq) return;
     fgOptions.value = [];
     // 非阻断: FG 投料是增量能力, 加载失败仅丢失该选项, 不影响 in-plan WIP / SFI 投料。
-    ElMessage({ message: err instanceof Error ? err.message : '成品库存加载失败', type: 'warning', duration: 3000 });
+    ElMessage({ message: err instanceof Error ? err.message : t('production.process_data_table.text_5f5bd6953cef'), type: 'warning', duration: 3000 });
   } finally {
     if (seq === fgLoadSeq) fgLoading.value = false;
   }
@@ -3033,7 +3033,7 @@ async function loadSfiOptions() {
     if (seq !== sfiLoadSeq) return;
     sfiOptions.value = [];
     // 非阻断: SFI 投料是增量能力, 加载失败仅丢失该选项, 不影响 in-plan 在制 WIP 投料。
-    ElMessage({ message: err instanceof Error ? err.message : '半成品库存加载失败', type: 'warning', duration: 3000 });
+    ElMessage({ message: err instanceof Error ? err.message : t('production.process_data_table.text_e80d3b4dcb11'), type: 'warning', duration: 3000 });
   } finally {
     if (seq === sfiLoadSeq) sfiLoading.value = false;
   }
@@ -3313,7 +3313,7 @@ function soleSingleUpstreamCandidate(): UpstreamBatchOption | null {
 function upstreamOptionGroups(src: UpstreamRef): UpstreamBatchOptionGroup[] {
   const groups: UpstreamBatchOptionGroup[] = [];
   const wip = wipOptionsForSource(src).map(wipCandidate);
-  if (wip.length) groups.push({ label: '本计划在制半成品', options: wip });
+  if (wip.length) groups.push({ label: t('production.process_data_table.text_e38e6c379a4d'), options: wip });
   const sfi = sfiOptionsForSource(src).map(sfiCandidate);
   if (sfi.length) groups.push({ label: sfiGroupLabel.value, options: sfi });
   const fg = fgOptionsForSource(src).map(fgCandidate);
@@ -3400,9 +3400,9 @@ function onPotCountChange(row: SheetRow, val: number) {
 function potSplitHint(row: SheetRow): string {
   try {
     const weights = buildEqualPotWeightsKg(potInputQuantity(row), processUnits.value.inputUnit, row.potCount);
-    return `系统将投入量等分为 ${row.potCount} 锅，每锅 ${weights[0].toFixed(2)} kg`;
+    return t('production.process_data_table.text_d20a49ff3cf2', { value1: String(row.potCount), value2: String(weights[0].toFixed(2)) });
   } catch (error) {
-    return error instanceof Error ? error.message : '请先填写投入量';
+    return error instanceof Error ? error.message : t('production.process_data_table.text_37689310a690');
   }
 }
 

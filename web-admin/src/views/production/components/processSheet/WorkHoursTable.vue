@@ -147,7 +147,7 @@ function removeRow(index: number) {
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px">
       <el-button size="small" :icon="Plus" @click="addRow">{{ t('production.work_hours_table.text_2bf1af65c67b') }}</el-button>
       <span style="font-size:12px;color:var(--cs-muted)">
-        合计时长 <b>{{ elapsedHours.toFixed(2) }} h</b> · 人工工时 <b>{{ personHours.toFixed(2) }} h</b>
+        {{ t('production.work_hours_table.copy_25841e11e2a3') }} <b>{{ elapsedHours.toFixed(2) }} h</b> {{ t('production.work_hours_table.copy_09494e0663a3') }} <b>{{ personHours.toFixed(2) }} h</b>
       </span>
     </div>
   </div>

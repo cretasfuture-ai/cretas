@@ -65,7 +65,7 @@ const missingCostRows = computed(() =>
 
 const missingCostCount = computed(() => missingCostRows.value.length);
 
-const LEGACY_COST_MISSING_HINT = '检查来源半成品单价、工序成本或成品成本结算数据。';
+const legacyCostMissingHint = computed(() => t('production.yield_card_table.cost_missing_hint_29b0a850d19a'));
 
 /**
  * 缺陷 A (2026-09-02, prod 实拍 plan PLAN-1788305552728-D94F7E22): 旧文案对「有 N 行成本未显示」
@@ -83,16 +83,16 @@ const missingCostHint = computed(() => {
   ).length;
   const other = missing.length - laborNotLogged;
   if (missing.length === 0) {
-    return LEGACY_COST_MISSING_HINT;
+    return legacyCostMissingHint.value;
   }
   const parts: string[] = [];
   if (laborNotLogged > 0) {
-    parts.push(`本道未录工时（${laborNotLogged} 道）`);
+    parts.push(t('production.yield_card_table.text_c8a5edf6aec4', { value1: String(laborNotLogged) }));
   }
   if (other > 0) {
     parts.push(laborNotLogged > 0
-      ? `其余 ${other} 行请${LEGACY_COST_MISSING_HINT}`
-      : LEGACY_COST_MISSING_HINT);
+      ? t('production.yield_card_table.text_d6e52b1a621a', { value1: String(other), value2: String(legacyCostMissingHint.value) })
+      : legacyCostMissingHint.value);
   }
   return parts.join('；');
 });
@@ -103,9 +103,9 @@ const processFilters = computed(() => Array.from(new Set(rows.value
   .map((value) => ({ text: value, value })));
 
 const statusFilters = [
-  { text: '可用', value: 'ACTIVE' },
-  { text: '成品', value: 'COMPLETED' },
-  { text: '耗尽', value: 'DEPLETED' },
+  { get text() { return t('production.yield_card_table.text_4d99c976beb8'); }, value: 'ACTIVE' },
+  { get text() { return t('production.yield_card_table.text_55bf161cae0a'); }, value: 'COMPLETED' },
+  { get text() { return t('production.yield_card_table.text_4f00787f5494'); }, value: 'DEPLETED' },
 ];
 
 function filterProcess(value: string, row: ProcessSheetInventoryItem): boolean {
@@ -124,11 +124,8 @@ function filterStatus(value: string, row: ProcessSheetInventoryItem): boolean {
  * 复用这两个 prop 名(如卡片模式)时不用再抄一遍。
  */
 const COLUMN_HELP: Record<string, string> = {
-  rowTotalCost: '本行归集到的实际成本 = 继承自上游批次的成本 + 本工序新增的人工、损耗等费用，'
-    + '按本行实际产出分摊得到。若本计划是客供料（工厂不承担原料成本），原料成本按口径算作 0 元 —— '
-    + '这是设计如此，不是数据缺失或系统故障。',
-  unitPrice: '单价 = 分摊成本 ÷ 本行产出数量，即每公斤（或对应单位）分摊到的成本，与「分摊成本」同一口径。'
-    + '客供料计划下原料成本按口径为 0，单价会相应偏低，同样是设计如此。',
+  get rowTotalCost() { return t('production.yield_card_table.allocated_cost_explanation_2edcb8e64fa5'); },
+  get unitPrice() { return t('production.yield_card_table.unit_price_explanation_275b55c1777b'); },
 };
 
 /**
@@ -147,7 +144,7 @@ const COLUMN_HELP: Record<string, string> = {
  * 不受这里影响, 见 handleSortClick)。
  */
 function sortableHeader({ column }: { column: { label?: string; property?: string } }) {
-  const label = column.label || '本列';
+  const label = column.label || t('production.yield_card_table.text_19401b2556a2');
   const help = column.property ? COLUMN_HELP[column.property] : undefined;
   const children: (string | VNode)[] = [label];
   if (help) {
@@ -160,7 +157,7 @@ function sortableHeader({ column }: { column: { label?: string; property?: strin
             ElIcon,
             {
               class: 'yield-header-help',
-              'aria-label': `${label}口径说明`,
+              'aria-label': t('production.yield_card_table.text_bef8db7ec7f1', { value1: String(label) }),
               // 图标自己也在同一个 <button> 里, 不额外 stopPropagation 也没关系 ——
               // 外层按钮本身已经挡住冒泡了, 这里显式写一次只是让「不会误触排序」不依赖外层实现细节。
               onClick: (event: MouseEvent) => event.stopPropagation(),
@@ -176,8 +173,8 @@ function sortableHeader({ column }: { column: { label?: string; property?: strin
     {
       type: 'button',
       class: 'yield-sort-trigger',
-      'aria-label': `${label}列标题，排序请点击右侧箭头图标`,
-      title: '排序请点击右侧箭头图标（点这段文字不会排序）',
+      'aria-label': t('production.yield_card_table.text_15188200e729', { value1: String(label) }),
+      title: t('production.yield_card_table.text_f469346b7c9c'),
       onClick: (event: MouseEvent) => event.stopPropagation(),
     },
     children,
@@ -241,7 +238,7 @@ async function refresh() {
   } catch {
     if (seq !== refreshSeq) return;
     rows.value = [];
-    errorMessage.value = '出成率数据加载失败，请刷新重试。';
+    errorMessage.value = t('production.yield_card_table.text_dc56333f2c17');
   } finally {
     if (seq === refreshSeq) loading.value = false;
   }
@@ -280,10 +277,10 @@ defineExpose({ refresh });
       class="yield-card-warning"
     >
       <template #title>
-        有 {{ missingYieldCount }} 行累计出成率未显示
+        {{ t('production.yield_card_table.missing_yield_49d6ac2c013b', { count: missingYieldCount }) }}
       </template>
       <template #default>
-        检查来源批次、原料投入或 SKU 标准克重配置；未确认来源时系统不会硬算百分比。
+        {{ t('production.yield_card_table.text_416c6faac04e') }}
       </template>
     </el-alert>
     <el-alert
@@ -294,7 +291,7 @@ defineExpose({ refresh });
       class="yield-card-warning"
     >
       <template #title>
-        有 {{ missingCostCount }} 行成本未显示
+        {{ t('production.yield_card_table.missing_cost_ded48a3b6a1c', { count: missingCostCount }) }}
       </template>
       <template #default>
         {{ missingCostHint }}
@@ -302,7 +299,7 @@ defineExpose({ refresh });
     </el-alert>
   </div>
   <div v-if="rows.length > 0" class="yield-card-scroll-hint">
-    点击表头可升/降序，漏斗可筛选；拖动表头分隔线可调列宽（自动记住）；表格可左右滑动查看完整字段 →
+    {{ t('production.yield_card_table.text_957305da5577') }}
     <el-button
       v-if="hasStoredColumnWidths"
       link
@@ -424,7 +421,7 @@ defineExpose({ refresh });
     </el-table-column>
   </el-table>
   <div v-if="rows.length === 0 && !loading && !errorMessage" class="yield-card-empty-hint">
-    暂无半成品库存；保存任一工序有效产出后会生成全工序出成率汇总。
+    {{ t('production.yield_card_table.text_400f47d4bfe2') }}
   </div>
 </template>
 

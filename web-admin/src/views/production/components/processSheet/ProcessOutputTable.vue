@@ -346,7 +346,7 @@ function gridStyle(): Record<string, string> {
                   <span class="sp-fixed-unit">{{ rw.unitLabel }}</span>
                 </span>
               </label>
-              <span v-if="rw.line.batchNumber" class="sp-rework-batch">批次 {{ rw.line.batchNumber }}</span>
+              <span v-if="rw.line.batchNumber" class="sp-rework-batch">{{ t('production.process_output_table.copy_3a241f8adb1b', { batch: rw.line.batchNumber }) }}</span>
             </div>
           </div>
 
@@ -360,7 +360,7 @@ function gridStyle(): Record<string, string> {
                 v-if="view.line.workflowFixedCostShare != null"
                 class="sp-io-weight-hint"
                 data-testid="cost-allocation-workflow-share"
-              >工艺固定 {{ view.line.workflowFixedCostShare }}%{{ view.line.costAllocationRatio != null
+              >{{ t('production.process_output_table.copy_40517bd4b1f8', { ratio: view.line.workflowFixedCostShare }) }}{{ view.line.costAllocationRatio != null
                 && Math.abs(view.line.costAllocationRatio - view.line.workflowFixedCostShare) > 0.01 ? t('production.process_output_table.text_deb85a06fe13') : '' }}</span>
               <el-input-number
                 v-model="view.line.costAllocationRatio"

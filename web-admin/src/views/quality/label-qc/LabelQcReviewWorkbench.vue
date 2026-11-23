@@ -243,7 +243,7 @@ const displayImageUrl = computed(() => proxiedImageUrl.value || activePhoto.valu
 const mainImageErrorText = computed(() => (
   displayImageUrl.value
     ? '照片加载失败，请重试；仍失败可在新窗口打开原图。'
-    : '这张照片没有可用的访问地址，请联系管理员检查附件记录。'
+    : t('quality.label_qc_review_workbench.copy_eeaa7b43e364')
 ));
 
 function labelText(label?: LabelQcLabel | null): string {
@@ -441,7 +441,11 @@ function confirmCurrentObjectBeforeSwitch(target: '盒子' | '照片' | '提交'
   if (!tray || !props.canReview) return true;
   const error = validateTrayObjectDraft(tray);
   if (error) {
-    ElMessage.warning(`${error}，请修正后再${target === '提交' ? '提交' : `切换${target}`}`);
+    ElMessage.warning(({
+      '提交': t('quality.label_qc_review_workbench.copy_c794cb2771ff', { error }),
+      '盒子': t('quality.label_qc_review_workbench.copy_820fb7dbfdf0', { error }),
+      '照片': t('quality.label_qc_review_workbench.copy_73ac44e352b0', { error })
+    })[target]);
     return false;
   }
   tray.confirmed = true;
@@ -493,7 +497,7 @@ function beginLabelSupplement(type: LabelQcObjectType): void {
   supplementalLabelType.value = type;
   activeLabel.value = null;
   selectedKey.value = null;
-  ElMessage.info(`请单击照片中已经存在、但模型漏识别的${objectLabelText(type)}；系统会自动补框，不用画托盘`);
+  ElMessage.info(t('quality.label_qc_review_workbench.copy_6848d52885d3', { label: objectLabelText(type) }));
 }
 
 function addSupplementalLabel(bbox: LabelQcBoundingBox, preferredTray?: LabelQcTrayObjectDraft): void {
@@ -502,7 +506,7 @@ function addSupplementalLabel(bbox: LabelQcBoundingBox, preferredTray?: LabelQcT
   if (!draft || !type || !props.canReview) return;
   const tray = preferredTray ?? findTrayForLabelBox(draft, bbox);
   if (!tray) {
-    ElMessage.warning('该位置没有可确认的所属盒子，可能是模型漏识别托盘；无需补画托盘，可跳过并继续审核');
+    ElMessage.warning(t('quality.label_qc_review_workbench.copy_2600418b032f'));
     return;
   }
 
@@ -515,7 +519,7 @@ function addSupplementalLabel(bbox: LabelQcBoundingBox, preferredTray?: LabelQcT
   selectedTrayKey.value = tray.key;
   selectedObjectKey.value = item.key;
   setDirty(true);
-  ElMessage.success(`已补上盒子 ${tray.trayIndex + 1} 的${objectLabelText(type)}，可继续补同类标签`);
+  ElMessage.success(t('quality.label_qc_review_workbench.copy_3de6b0a8d98f', { box: tray.trayIndex + 1, label: objectLabelText(type) }));
 }
 
 function addSupplementalLabelAt(clientX: number, clientY: number): void {
@@ -528,7 +532,7 @@ function addSupplementalLabelAt(clientX: number, clientY: number): void {
   const y = (clientY - rect.top) / rect.height;
   const suggestion = suggestPointLabelBox(draft, type, x, y);
   if (!suggestion) {
-    ElMessage.warning('该位置没有可确认的所属盒子，可能是模型漏识别托盘；无需补画托盘，可跳过并继续审核');
+    ElMessage.warning(t('quality.label_qc_review_workbench.copy_2600418b032f'));
     return;
   }
   addSupplementalLabel(suggestion.bbox, suggestion.tray);
@@ -791,12 +795,12 @@ function confirmCurrentPhoto(): void {
   if (!activeDraft.value) return;
   const error = markPhotoReviewed(activeDraft.value);
   if (error) {
-    ElMessage.warning(`${error}，请先处理右侧“当前必须操作”`);
+    ElMessage.warning(t('quality.label_qc_review_workbench.copy_59a9812f194e', { error }));
     choosePreferredItem();
     return;
   }
   setDirty(true);
-  ElMessage.success(`第 ${activePhotoIndex.value + 1} 张整图结论已确认`);
+  ElMessage.success(t('quality.label_qc_review_workbench.copy_d5b177f096f5', { count: activePhotoIndex.value + 1 }));
 }
 
 async function confirmCurrentPhotoNormal(): Promise<void> {
@@ -804,17 +808,17 @@ async function confirmCurrentPhotoNormal(): Promise<void> {
   if (currentHumanItemCount.value > 0) {
     const firstHuman = activeDraft.value.items.find((item) => item.source === 'HUMAN');
     if (firstHuman) selectedKey.value = firstHuman.key;
-    ElMessage.warning(`还有 ${currentHumanItemCount.value} 个人工补框，请先确认问题或删除框`);
+    ElMessage.warning(t('quality.label_qc_review_workbench.copy_5933a69b2db0', { count: currentHumanItemCount.value }));
     return;
   }
   if (normalAiImpactCount.value > 0) {
     try {
       await ElMessageBox.confirm(
-        `这会把本图 ${normalAiImpactCount.value} 个 AI 疑点全部记录为误报，并作为后续训练真值。`,
+        t('quality.label_qc_review_workbench.copy_2831f5bc21a8', { count: normalAiImpactCount.value }),
         '确认整图正常？',
         {
           type: 'warning',
-          confirmButtonText: `确认拒绝 ${normalAiImpactCount.value} 个疑点`,
+          confirmButtonText: t('quality.label_qc_review_workbench.copy_654a22d3268c', { count: normalAiImpactCount.value }),
           cancelButtonText: t('quality.label_qc_review_workbench.text_f04d195d0f6f'),
           distinguishCancelAndClose: true,
         },
@@ -940,7 +944,7 @@ function confirmAndGoNext(): void {
   if (!activeDraft.value.reviewed) {
     const error = markPhotoReviewed(activeDraft.value);
     if (error) {
-      ElMessage.warning(`${error}，请先完成本图再进入下一张`);
+      ElMessage.warning(t('quality.label_qc_review_workbench.copy_0414dbf2574f', { error }));
       choosePreferredItem();
       return;
     }
@@ -1104,7 +1108,7 @@ function nextPhoto(): void {
   const incompleteIndex = firstIncompletePhotoIndex(drafts.value, activePhotoIndex.value);
   if (incompleteIndex >= 0) {
     selectPhoto(incompleteIndex);
-    ElMessage.warning(`已回到第 ${incompleteIndex + 1} 张未完成照片`);
+    ElMessage.warning(t('quality.label_qc_review_workbench.copy_831ffca49ae8', { count: incompleteIndex + 1 }));
   }
 }
 
@@ -1231,7 +1235,7 @@ onBeforeUnmount(() => {
         <span>{{ detail.task.skuCode }} · {{ detail.task.batchNumber || t('quality.label_qc_review_workbench.text_fa21ec82ce7b') }} · {{ detail.task.productionDate }}</span>
       </div>
       <div class="progress-block">
-        <span>{{ completedCount }}/{{ drafts.length }} 张已完成</span>
+        <span>{{ t('quality.label_qc_review_workbench.copy_50f9740a534e', { complete: completedCount, total: drafts.length }) }}</span>
         <div class="progress-track"><i :style="{ width: `${reviewPercent}%` }" /></div>
         <strong>{{ reviewPercent }}%</strong>
       </div>
@@ -1264,7 +1268,7 @@ onBeforeUnmount(() => {
       <main class="image-column" :class="{ 'can-annotate': canReview }">
         <div class="image-toolbar">
           <div>
-            <span class="toolbar-kicker">第 {{ activePhotoIndex + 1 }} 张原图</span>
+            <span class="toolbar-kicker">{{ t('quality.label_qc_review_workbench.copy_d8600af03933', { photo: activePhotoIndex + 1 }) }}</span>
             <strong>{{ aiReviewStatusText }}</strong>
           </div>
           <div class="viewer-controls">
@@ -1341,13 +1345,13 @@ onBeforeUnmount(() => {
         <div class="gesture-hint">
           <Aim />
           <span v-if="supplementalLabelType">
-            <strong>单击已经存在的{{ objectLabelText(supplementalLabelType) }}</strong> · 只补模型漏识别的现有标签 · Shift + 拖动移动照片
+            <strong>{{ t('quality.label_qc_review_workbench.copy_ca8cfaad63c3', { label: objectLabelText(supplementalLabelType) }) }}</strong> {{ t('quality.label_qc_review_workbench.copy_a64a0c1edaa4') }}
           </span>
           <span v-else-if="toolMode === 'box'">
-            <strong>框出实物确实缺{{ activeLabel === 'MISSING_WHITE_LABEL' ? t('quality.label_qc_review_workbench.text_3203d9c79267') : t('quality.label_qc_review_workbench.text_e83c11a13b94') }}的位置</strong> · 松手即完成标注 · Shift + 拖动移动照片
+            <strong>框出实物确实缺{{ activeLabel === 'MISSING_WHITE_LABEL' ? t('quality.label_qc_review_workbench.text_3203d9c79267') : t('quality.label_qc_review_workbench.text_e83c11a13b94') }}的位置</strong> {{ t('quality.label_qc_review_workbench.copy_87349d3f7412') }}
           </span>
           <span v-else>
-            <strong>点选疑点框后按 Q / W / E / R / T 判定</strong> · 1 / 2 画缺标框 · 5 / 6 单击补漏识标签
+            <strong>{{ t('quality.label_qc_review_workbench.copy_a8e7f6957eb1') }}</strong> {{ t('quality.label_qc_review_workbench.copy_8dd003a5a99e') }}
           </span>
         </div>
 
@@ -1479,7 +1483,7 @@ onBeforeUnmount(() => {
           <section class="must-act-card" :class="{ resolved: selectedItem?.label }">
             <div class="must-act-heading">
               <span>{{ t('quality.label_qc_review_workbench.text_e96f9d844852') }}</span>
-              <em v-if="pendingItems.length">{{ pendingItems.length }} 个待确认</em>
+              <em v-if="pendingItems.length">{{ t('quality.label_qc_review_workbench.copy_28006a9e6ea8', { count: pendingItems.length }) }}</em>
               <em v-else class="done">{{ t('quality.label_qc_review_workbench.text_3ddb7d160ef1') }}</em>
             </div>
 
@@ -1488,16 +1492,16 @@ onBeforeUnmount(() => {
                 <i :style="{ backgroundColor: itemColor(selectedItem) }">AI</i>
                 <div>
                   <strong>{{ labelText(selectedItem.aiLabel) }}</strong>
-                  <span>置信度 {{ confidence(selectedItem.aiConfidence) }}</span>
+                  <span>{{ t('quality.label_qc_review_workbench.copy_e2f7a8c086cf', { value: confidence(selectedItem.aiConfidence) }) }}</span>
                 </div>
               </div>
               <p v-if="selectedItem.aiEvidence" class="evidence">{{ selectedItem.aiEvidence }}</p>
               <div class="primary-decisions">
                 <button type="button" class="confirm" :disabled="!canReview" @click="confirmAiCandidate">
-                  <Check /> 确认问题：{{ labelText(selectedItem.aiLabel) }} <kbd>Q</kbd>
+                  <Check /> {{ t('quality.label_qc_review_workbench.copy_cad0c33ce93b', { label: labelText(selectedItem.aiLabel) }) }} <kbd>Q</kbd>
                 </button>
                 <button type="button" class="reject" :disabled="!canReview" @click="rejectAiCandidate">
-                  <Close /> 误报 / 无问题 <kbd>W</kbd>
+                  <Close /> {{ t('quality.label_qc_review_workbench.copy_f99295686ca7') }} <kbd>W</kbd>
                 </button>
               </div>
               <div class="correction-row">
@@ -1545,7 +1549,7 @@ onBeforeUnmount(() => {
             <div>
               <span>{{ t('quality.label_qc_review_workbench.text_58cbd11a3219') }}</span>
               <strong>本页只需处理下方 {{ currentAiPendingCount }} 个疑点，不要求逐盒标注</strong>
-              <p>白标和彩标框始终作为对照；正常标签无需逐个确认，托盘无需描框。</p>
+              <p>{{ t('quality.label_qc_review_workbench.copy_57c133f1ec5b') }}</p>
             </div>
             <button type="button" @click="showTechnicalObjectReview = true">{{ t('quality.label_qc_review_workbench.text_b84aa0b620d5') }}</button>
           </section>
@@ -1572,7 +1576,7 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <p v-if="hasOptionalCoverageWarning" class="label-coverage-warning">
-              该图片可能存在模型未标注的白标或彩标，可按 5 / 6 后单击实际标签位置。
+              {{ t('quality.label_qc_review_workbench.copy_f37400827756') }}
               <template v-if="labelCoverage.possibleMissingTrayCount">
                 {{ t('quality.label_qc_review_workbench.text_0306eb04d30a') }}
               </template>
@@ -1605,14 +1609,14 @@ onBeforeUnmount(() => {
                 已补{{ objectLabelText(entry.label.type) }} · 盒 {{ entry.tray.trayIndex + 1 }} ×
               </button>
             </div>
-            <small>仅提醒，不强制补标，不影响审核提交。实物确实没有标签时，请选择缺标结论。</small>
+            <small>{{ t('quality.label_qc_review_workbench.copy_158b13e32e21') }}</small>
           </section>
 
           <section v-if="objectDraft && showTechnicalObjectReview" class="object-review-card">
             <div class="object-review-heading">
               <div>
                 <span>{{ t('quality.label_qc_review_workbench.text_a0ab41b30ca1') }}</span>
-                <strong>{{ confirmedTrayCount }}/{{ objectDraft.trays.length }} 个标签分组已确认</strong>
+                <strong>{{ t('quality.label_qc_review_workbench.copy_e718b0f5a65a', { confirmed: confirmedTrayCount, total: objectDraft.trays.length }) }}</strong>
               </div>
               <div class="object-review-heading-actions">
                 <button type="button" @click="showTechnicalObjectReview = false">{{ t('quality.label_qc_review_workbench.text_afd4b783536b') }}</button>
@@ -1630,7 +1634,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <div v-else class="empty-object-review">
-              模型没有提供可校正的标签分组，请继续处理当前缺陷结论。
+              {{ t('quality.label_qc_review_workbench.copy_2a02100219f7') }}
             </div>
 
             <template v-if="selectedTray">
@@ -1661,7 +1665,7 @@ onBeforeUnmount(() => {
                     {{ presenceActionText(presence) }}
                   </button>
                   <button type="button" class="add-label" :disabled="!canReview" @click="beginLabelSupplement(type)">
-                    + 补{{ objectLabelText(type) }}框
+                    {{ t('quality.label_qc_review_workbench.copy_5f4bf4bb5abd', { label: objectLabelText(type) }) }}
                   </button>
                 </div>
               </div>
@@ -1686,7 +1690,7 @@ onBeforeUnmount(() => {
                 <button type="button" class="danger-link" :disabled="!canReview" @click="deleteObjectLabel(selectedObject)">{{ t('quality.label_qc_review_workbench.text_ea0cc8fba47d') }}</button>
               </div>
 
-              <p class="object-auto-confirm-hint">切换盒子或照片会保留当前草稿；提交整单后才写入服务器。图层开关只改变显示，不改变审核结论。</p>
+              <p class="object-auto-confirm-hint">{{ t('quality.label_qc_review_workbench.copy_31c4280e5c4d') }}</p>
             </template>
           </section>
 
@@ -1731,7 +1735,7 @@ onBeforeUnmount(() => {
           <div>
             <strong>{{ t('quality.label_qc_review_workbench.text_a310804ef88b') }}</strong>
             <span v-if="pendingItemCount(activeDraft)">
-              先处理上方 {{ pendingItemCount(activeDraft) }} 个待确认框
+              {{ t('quality.label_qc_review_workbench.copy_d24f47d049b6', { count: pendingItemCount(activeDraft) }) }}
             </span>
             <span v-else>{{ t('quality.label_qc_review_workbench.text_4544b1a82dbf') }}</span>
           </div>
@@ -1742,7 +1746,7 @@ onBeforeUnmount(() => {
               :disabled="!canReview || pendingItemCount(activeDraft) > 0"
               @click="confirmCurrentPhoto"
             >
-              <Check /> 确认本图结论
+              <Check /> {{ t('quality.label_qc_review_workbench.copy_364dcc22774f') }}
             </button>
             <button
               type="button"
@@ -1751,10 +1755,10 @@ onBeforeUnmount(() => {
               @click="confirmCurrentPhotoNormal"
             >
               <template v-if="currentHumanItemCount">
-                请先处理 {{ currentHumanItemCount }} 个人工补框
+                {{ t('quality.label_qc_review_workbench.copy_e1502c50279b', { count: currentHumanItemCount }) }}
               </template>
               <template v-else-if="normalAiImpactCount">
-                整图正常 · 拒绝 {{ normalAiImpactCount }} 个 AI 疑点
+                {{ t('quality.label_qc_review_workbench.copy_150cf91dcbde', { count: normalAiImpactCount }) }}
               </template>
               <template v-else>
                 {{ t('quality.label_qc_review_workbench.text_0956cc4e7a91') }}
@@ -1762,7 +1766,7 @@ onBeforeUnmount(() => {
             </button>
           </template>
           <button v-else type="button" class="reopen" :disabled="!canReview" @click="reopenCurrentPhoto">
-            <Check /> 本图已完成 · 点击重新检查
+            <Check /> {{ t('quality.label_qc_review_workbench.copy_d6588c2129f6') }}
           </button>
         </section>
       </aside>
@@ -1773,7 +1777,7 @@ onBeforeUnmount(() => {
         上一张 <kbd>A</kbd>
       </button>
       <div class="current-state" :class="{ complete: currentPhotoComplete }">
-        <span>第 {{ activePhotoIndex + 1 }}/{{ drafts.length }} 张</span>
+        <span>{{ t('quality.label_qc_review_workbench.copy_bca2222e661d', { photo: activePhotoIndex + 1, total: drafts.length }) }}</span>
         <strong>{{ currentPhotoComplete ? t('quality.label_qc_review_workbench.text_be39eb6f31aa') : t('quality.label_qc_review_workbench.text_16d043ed9c29') }}</strong>
         <div v-if="canReview" class="shortcut-hints">
           <span v-for="s in SHORTCUTS" :key="s.keys" class="shortcut">

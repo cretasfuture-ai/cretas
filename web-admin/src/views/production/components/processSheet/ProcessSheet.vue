@@ -399,7 +399,7 @@ async function resolveSeasoningProcesses(): Promise<{ configured: Set<string>; p
     const response = await bomSeasoningApi.getProcessFlagsByProduct(props.factoryId, props.productTypeId);
     if (!response || response.success !== true || !response.data || !Array.isArray(response.data.processes)) {
       if (isNotFoundError(response)) return { configured: new Set(), potEnabled: new Set() };
-      throw new Error('调料配方响应异常');
+      throw new Error(t('production.process_sheet.text_b7c8496f986d'));
     }
     return {
       configured: new Set(response.data.processes.map((item) => item.workProcessId)),
@@ -412,7 +412,7 @@ async function resolveSeasoningProcesses(): Promise<{ configured: Set<string>; p
   } catch (error) {
     if (isNotFoundError(error)) return { configured: new Set(), potEnabled: new Set() };
     const detail = error instanceof Error ? error.message : '未知错误';
-    throw new Error(`调料锅序配置加载失败：${detail}`);
+    throw new Error(t('production.process_sheet.text_47bc83471e9b', { value1: String(detail) }));
   }
 }
 
@@ -425,8 +425,8 @@ const activeTab = ref<string>('');
 const loading = ref(false);
 const loadError = ref<string | null>(null);
 const loadErrorTitle = computed(() => loadError.value?.startsWith('Workflow 配置')
-  ? 'Workflow 配置加载失败'
-  : '工序数据加载失败');
+  ? t('production.process_sheet.text_212f383fc286')
+  : t('production.process_sheet.text_fdfd88f7a0ba'));
 
 // inventory/rows/refs per process: procKey(order) → ... (动态填充, 键随 PROCESSES 变)
 const inventoryMap = ref<Record<string, ProcessSheetInventoryItem[]>>({});
@@ -479,8 +479,8 @@ async function loadAll() {
     console.error('[ProcessSheet] loadAll error', e);
     const detail = e instanceof Error ? e.message : '未知错误';
     loadError.value = detail.startsWith('Workflow 配置')
-      ? `${detail}。请检查 Workflow 配置后重试。`
-      : `工序数据加载失败：${detail}。请重试。`;
+      ? t('production.process_sheet.text_835db560f833', { value1: String(detail) })
+      : t('production.process_sheet.text_959daed532a9', { value1: String(detail) });
   } finally {
     if (seq === loadAllSeq) loading.value = false;
   }
@@ -576,11 +576,11 @@ function upstreamSubmissionReady(proc: ProcEntry): boolean {
 function upstreamSubmissionMessage(proc: ProcEntry): string | undefined {
   if (upstreamSubmissionReady(proc)) return undefined;
   if (proc.workflowContext?.unlocked === false) {
-    return `${proc.workflowContext.blockedReason || '上游工序还没有产出'}；可先保存草稿。`;
+    return t('production.process_sheet.draft_available_5e54d2176f79', { reason: proc.workflowContext.blockedReason || t('production.process_sheet.upstream_no_output_9448e147a274') });
   }
   const idx = PROCESSES.value.findIndex((item) => procKey(item) === procKey(proc));
   if (idx <= 0) return undefined;
-  return `上游工序「${PROCESSES.value[idx - 1].label}」尚未正式报工；可先保存草稿，正式报工前请先完成上游工序。`;
+  return t('production.process_sheet.upstream_pending_34717ddd7c6f', { value1: String(PROCESSES.value[idx - 1].label) });
 }
 
 /** 正式报工后上游产出变了, 重新读一次各道「能不能报」(只更新这两个字段, 不重建工序列表)。 */
@@ -622,13 +622,13 @@ defineExpose({ hasUnsavedRows });
           <span v-if="displayProductName" data-testid="process-sheet-product-name" style="font-weight:400;color:var(--cs-muted);margin-left:8px">{{ displayProductName }}</span>
           <span v-if="plannedQuantity" style="font-size:12px;color:var(--cs-muted);margin-left:8px">
             {{ formatWorkflowPlannedOutput(plannedQuantity, plannedUnit, terminalWorkflowOutput) }}
-            <el-tooltip content="计划成品数量按产品单位记录；首道投料数量以逐工序报工和配方出成率为准" placement="top">
+            <el-tooltip :content="t('production.process_sheet.content_5fa89f0d1b00')" placement="top">
               <span style="margin-left:3px;cursor:help">?</span>
             </el-tooltip>
           </span>
         </div>
         <div style="font-size:12px;color:var(--cs-muted);margin-top:4px">
-          每行独立保存 · 保存后自动生成批次号 · 可随时追加
+          {{ t('production.process_sheet.text_cba76956bca9') }}
         </div>
       </div>
       <!-- View-mode toggle: applies to all process tabs simultaneously -->
@@ -687,11 +687,11 @@ defineExpose({ hasUnsavedRows });
           <section class="process-entry-context" :aria-label="t('production.process_sheet.text_33343f0a7cfb', { value1: String(proc.label) })">
             <div>
               <strong>{{ t('production.process_sheet.text_49b87d229cb6') }}</strong>
-              <span>{{ proc.label }} · 第 {{ proc.order }} 道</span>
+              <span>{{ t('production.process_sheet.flow_step_fd0623384806', { label: proc.label, order: proc.order }) }}</span>
             </div>
             <div>
-              <span>投入单位：{{ proc.inputUnit }}</span>
-              <span>产出单位：{{ displayProcessUnit(proc.outputUnit || proc.inputUnit) }}</span>
+              <span>{{ t('production.process_sheet.input_unit_53dcd494f2ef', { unit: proc.inputUnit }) }}</span>
+              <span>{{ t('production.process_sheet.output_unit_2f114110d318', { unit: displayProcessUnit(proc.outputUnit || proc.inputUnit) }) }}</span>
             </div>
           </section>
           <section class="process-flow-strip" :aria-label="t('production.process_sheet.text_666466a0d9d1', { value1: String(proc.label) })">
@@ -750,7 +750,7 @@ defineExpose({ hasUnsavedRows });
           <!-- 半成品库存 — full width below the grid -->
           <aside class="process-entry-inventory" :aria-label="t('production.process_sheet.text_4e03a26e8407', { value1: String(proc.label) })">
             <div style="font-size:12px;font-weight:600;color:var(--cs-muted);margin-bottom:6px">
-              {{ proc.label }} 半成品库存
+              {{ t('production.process_sheet.wip_stock_dc47d939581a', { label: proc.label }) }}
             </div>
             <InventoryTable
               :ref="(el: any) => inventoryTableRefs[procKey(proc)] = el"

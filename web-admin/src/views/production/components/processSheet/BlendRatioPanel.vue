@@ -37,7 +37,7 @@ const isSecret = computed(() => props.evaluation.status === 'SECRET');
   >
     <div class="blend-title">
       <strong>{{ t('production.blend_ratio_panel.text_9c11ecec2fe5') }}</strong>
-      <span v-if="checked" class="blend-sub">按工艺配方份额，允许偏差 ±{{ checked.tolerancePp }} 个百分点</span>
+      <span v-if="checked" class="blend-sub">{{ t('production.blend_ratio_panel.copy_75dd30a423c4', { tolerance: checked.tolerancePp }) }}</span>
     </div>
     <p v-if="evaluation.status === 'SKIPPED'" class="blend-skip" data-testid="blend-ratio-skipped">{{ evaluation.reason }}</p>
     <p v-if="isSecret" class="blend-skip" data-testid="blend-ratio-secret">

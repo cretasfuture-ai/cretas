@@ -108,7 +108,9 @@ const workbench = sourceWithChinese(source('src/views/quality/label-qc/LabelQcRe
     expect(workbench).toContain('v-for="tray in displayedObjectDraft.trays"');
     expect(workbench).toContain('v-for="label in tray.labels"');
     expect(workbench).toContain('标签校正（可选）');
-    expect(workbench).toContain('+ 补{{ objectLabelText(type) }}框');
+    const supplementLabel = workbench.match(/t\('([^']+)', \{ label: objectLabelText\(type\) \}\)/g);
+    const labels = (supplementLabel ?? []).map(call => useT().zh(call.match(/t\('([^']+)'/)![1]!, { label: '白标' }));
+    expect(labels).toContain('+ 补白标框');
   });
 
   it('separates optional existing-label supplementation from real missing-label defect review', () => {
@@ -139,7 +141,9 @@ const workbench = sourceWithChinese(source('src/views/quality/label-qc/LabelQcRe
     expect(workbench.indexOf('<section class="must-act-card"'))
       .toBeLessThan(workbench.indexOf('class="object-review-card object-review-summary"'));
     expect(workbench).toContain("{ keys: 'Q / W / E / R / T', text: '确认 / 误报 / 缺白 / 缺彩 / 无法判断' }");
-    expect(workbench).toContain('<Check /> 确认问题：{{ labelText(selectedItem.aiLabel) }} <kbd>Q</kbd>');
+    const confirmLabel = workbench.match(/<Check \/> \{\{ t\('([^']+)', \{ label: labelText\(selectedItem\.aiLabel\) \}\) \}\} <kbd>Q<\/kbd>/);
+    expect(confirmLabel).not.toBeNull();
+    expect(useT().zh(confirmLabel![1]!, { label: '缺白标' })).toBe('确认问题：缺白标');
     expect(workbench).toContain('<Close /> 误报 / 无问题 <kbd>W</kbd>');
     expect(workbench).toContain("resolveSelected('MISSING_WHITE_LABEL')\">缺白标 <kbd>E</kbd>");
     expect(workbench).toContain("resolveSelected('MISSING_COLOR_LABEL')\">缺彩标 <kbd>R</kbd>");

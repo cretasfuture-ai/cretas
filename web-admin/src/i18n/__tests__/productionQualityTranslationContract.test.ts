@@ -19,12 +19,11 @@ describe('T1 production and quality catalogs', () => {
     const target = catalog(locale + '/' + module);
     const imported = catalog(locale + '/.source-hashes/' + module);
     expect(Object.keys(imported).length).toBeGreaterThan(module === 'production' ? 500 : 140);
-    for (const key of Object.keys(target)) expect(source, key).toHaveProperty([key]);
+    expect(Object.keys(target).sort()).toEqual(Object.keys(source).sort());
     for (const [key, hash] of Object.entries(imported)) {
       expect(typeof source[key], key).toBe('string');
       expect(sourceHash(source[key]), key).toBe(hash);
       expect(validateTranslation(source[key], target[key], glossary, locale), key).toEqual({});
     }
-    if (module === 'quality') expect(Object.keys(target).sort()).toEqual(Object.keys(source).sort());
   });
 });
