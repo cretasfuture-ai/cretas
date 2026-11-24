@@ -79,7 +79,7 @@ class ProductProcessWorkflowServiceImplTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"[]", "null"})
-    void emptyCanvasCanBeCheckedButCannotBeSaved(String nodes) throws Exception {
+    void emptyCanvasCanBeCheckedAndOnlyAMissingNodeListIsRejectedOnSave(String nodes) throws Exception {
         var actualCatalog = new ProductProcessWorkflowCatalogValidator(null, null, null, null, null, null);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "completenessChecker",
                 new com.cretas.aims.service.validation.ProductProcessWorkflowCompletenessChecker(
@@ -93,6 +93,20 @@ class ProductProcessWorkflowServiceImplTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[?(@.code == 'FINISHED_OUTPUT_REQUIRED')].actionKey").isNotEmpty())
                 .andExpect(jsonPath("$.data[?(@.code == 'RAW_INPUT_REQUIRED')].actionKey").isNotEmpty());
+        if ("[]".equals(nodes)) {
+            when(repository.saveAndFlush(any(ProductProcessWorkflow.class))).thenAnswer(invocation -> {
+                ProductProcessWorkflow saved = invocation.getArgument(0);
+                saved.setId(91L);
+                saved.setLockVersion(0L);
+                return saved;
+            });
+            mvc.perform(put(url + "/draft").contentType("application/json").content(json))
+                    .andExpect(status().isOk());
+            ArgumentCaptor<ProductProcessWorkflow> saved = ArgumentCaptor.forClass(ProductProcessWorkflow.class);
+            verify(repository, org.mockito.Mockito.atLeastOnce()).saveAndFlush(saved.capture());
+            assertEquals("[]", saved.getValue().getNodesJson());
+            return;
+        }
         mvc.perform(put(url + "/draft").contentType("application/json").content(json))
                 .andExpect(status().isUnprocessableEntity())
                 .andExpect(jsonPath("$.errorCode").value("PRODUCT_PROCESS_WORKFLOW_EMPTY"))
