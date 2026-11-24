@@ -1,8 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
+import { i18n } from '@/i18n';
 import { setExplicitLocale } from '@/i18n/preferences';
 import AnswerBlocksView from '../AnswerBlocksView.vue';
 import { chartForAnswerTable, excelTableRows, parseAnswerBlocks, type AnswerBlocks, type AnswerTable } from '../answerBlocks';
+
+vi.mock(import('@/locales/locales.json'), async importOriginal => {
+  const manifest = (await importOriginal()).default;
+  return { default: { ...manifest, locales: [...manifest.locales, {
+    code: 'qa-IN', name: 'QA', fallback: manifest.defaultLocale, intl: 'en-IN',
+    element: 'en', nuxt: 'en', status: 'enabled', modelName: 'QA',
+  }] } };
+});
 
 const button = { inheritAttrs: true, template: '<button type="button"><slot /></button>' };
 const cases = [
@@ -171,5 +180,23 @@ describe('schema 1 answers', () => {
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining(`A\t${formatted}\t${formatted}%`));
     expect(excelTableRows(source, '')[1]).toEqual(['A', 13543.2, 13543.2]);
     wrapper.unmount();
+  });
+
+  it('uses an added catalog and its registered Intl locale without component changes', async () => {
+    i18n.global.setLocaleMessage('qa-IN', {
+      common: { ask: { answer: { chart: 'QA chart', table: 'QA table', copy: 'QA copy' } } },
+    });
+    setExplicitLocale('qa-IN');
+    const source = table(2);
+    source.rows[0]![1] = { value: 1234567.2, display: '1,234,567.20' };
+    const wrapper = show(payload([source]), true);
+    try {
+      expect(wrapper.get('.view-switch button').text()).toBe('QA chart');
+      expect(wrapper.get('.data-actions button').text()).toBe('QA copy');
+      await wrapper.findAll('.view-switch button')[1]!.trigger('click');
+      expect(wrapper.get('tbody tr').findAll('td')[1]?.text()).toBe('12,34,567.20');
+    } finally {
+      wrapper.unmount();
+    }
   });
 });

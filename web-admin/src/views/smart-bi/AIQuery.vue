@@ -79,7 +79,8 @@ import {
 import { renderAiMarkdown } from '@/utils/aiMarkdown';
 import echarts from '@/utils/echarts';
 import { processEChartsOptions } from '@/utils/echarts-fmt';
-import { effectiveLocale } from '@/i18n/preferences';
+import { i18n } from '@/i18n';
+import { localeDate } from '@/i18n/format';
 import { AIInsightPanel } from '@/components/smartbi';
 import SmartBIEmptyState from '@/components/smartbi/SmartBIEmptyState.vue';
 import MaterializedAnalysisPanel from '@/components/smart-bi/MaterializedAnalysisPanel.vue';
@@ -97,6 +98,7 @@ import AnswerBlocksView from './components/chat/AnswerBlocksView.vue';
 import { answerTable, chartForAnswerTable, excelTableRows, parseAnswerBlocks, type AnswerBlocks, type AnswerTable, type FollowUp } from './components/chat/answerBlocks';
 
 const route = useRoute();
+const { t } = i18n.global;
 const authStore = useAuthStore();
 const permissionStore = usePermissionStore();
 const factoryId = computed(() => authStore.factoryId);
@@ -453,9 +455,7 @@ async function exportMessageData(msg: ChatMessage, structured?: { table: AnswerT
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
     XLSX.writeFile(wb, `${structured?.sheet ?? 'AI分析数据'}_${stamp}.xlsx`);
   } catch (e) {
-    const error = structured ? ({
-      'zh-CN': '导出失败，请重试', 'en-US': 'Export failed. Try again.', 'it-IT': 'Esportazione non riuscita. Riprova.',
-    }[effectiveLocale.value as 'zh-CN' | 'en-US' | 'it-IT'] ?? 'Export failed. Try again.')
+    const error = structured ? t('common.ask.answer.exportFailed')
       : `导出失败: ${e instanceof Error ? e.message : String(e)}`;
     ElMessage({ message: error, type: 'error', duration: 0, showClose: true });
   }
@@ -468,11 +468,6 @@ const currentTableType = ref<string>('');
 
 // 数据源：自动加载最新上传作为分析上下文
 const dataSources = ref<UploadHistoryItem[]>([]);
-const sourceLabelPrefix = computed(() => ({
-  'zh-CN': '数据源：',
-  'en-US': 'Data source: ',
-  'it-IT': 'Fonte dati: ',
-})[effectiveLocale.value]);
 const selectedUploadId = ref<number | null>(null);
 const { isRestaurant: isRestaurantTenant } = useBusinessMode();
 /** 实际发给后端的上传 id: 「全部数据」(0) 与未选一样记 null。 */
@@ -2603,7 +2598,7 @@ async function handleCopyMessage(message: ChatMessage) {
 
 // 格式化时间
 function formatTime(date: Date): string {
-  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  return localeDate(date, { hour: '2-digit', minute: '2-digit' });
 }
 
 // 处理键盘事件
@@ -2802,7 +2797,7 @@ function handleKeydown(event: KeyboardEvent) {
                   v-if="message.role === 'assistant' && !message.loading && message.autoSourceLabel"
                   class="message-auto-source"
                   data-testid="aiq-auto-source"
-                >{{ sourceLabelPrefix }}{{ message.autoSourceLabel }}</div>
+                >{{ t('common.ask.answer.source', { label: message.autoSourceLabel }) }}</div>
 
                 <!-- AI Chat Unification (2026-05-13): user-clicked xlsx download -->
                 <div v-if="message.role === 'assistant' && message.downloadAttachment" class="download-attachment-bar">

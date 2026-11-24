@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { effectiveLocale } from '@/i18n/preferences';
+import { i18n } from '@/i18n';
 import { cellDisplay, columnHeading, copyAnswerTable, emphasisParts, localizeNumberDisplay, type AnswerBlocks, type AnswerTable, type FollowUp } from './answerBlocks';
 
 const props = defineProps<{ blocks: AnswerBlocks; chartBlocks?: readonly boolean[]; busy: boolean }>();
@@ -10,30 +10,10 @@ const emit = defineEmits<{
   followUp: [item: FollowUp];
 }>();
 
-const labels = {
-  'zh-CN': {
-    chart: '图', table: '表', switchView: '结果视图', copy: '复制', export: '导出 Excel', copied: '已复制',
-    copyFailed: '复制失败，请重试', show: (n: number) => `看全部 ${n} 行`, collapse: '收起',
-    fields: '字段', filter: '筛选', formula: '公式', scope: '计算范围', dates: '日期范围',
-    truncated: '只含前 500 行', sheet: '问答数据',
-  },
-  'en-US': {
-    chart: 'Chart', table: 'Table', switchView: 'Result view', copy: 'Copy', export: 'Export Excel', copied: 'Copied',
-    copyFailed: 'Copy failed. Try again.', show: (n: number) => `Show all ${n} rows`, collapse: 'Show fewer',
-    fields: 'Fields', filter: 'Filter', formula: 'Formula', scope: 'Calculation scope', dates: 'Date range',
-    truncated: 'Includes only the first 500 rows', sheet: 'Answer data',
-  },
-  'it-IT': {
-    chart: 'Grafico', table: 'Tabella', switchView: 'Vista dei risultati', copy: 'Copia', export: 'Esporta Excel', copied: 'Copiato',
-    copyFailed: 'Copia non riuscita. Riprova.', show: (n: number) => `Mostra tutte le ${n} righe`, collapse: 'Mostra meno',
-    fields: 'Campi', filter: 'Filtro', formula: 'Formula', scope: 'Ambito del calcolo', dates: 'Intervallo di date',
-    truncated: 'Include solo le prime 500 righe', sheet: 'Dati della risposta',
-  },
-};
-const words = computed(() => labels[effectiveLocale.value as keyof typeof labels] ?? labels['en-US']);
+const { t, locale } = i18n.global;
 const views = ref(new Map<number, 'table' | 'chart'>());
 const expanded = ref(new Set<AnswerTable>());
-const copyStatus = ref('');
+const copyStatus = ref<'copied' | 'copyFailed'>();
 const copying = ref(false);
 const conclusion = computed(() => emphasisParts(props.blocks.conclusion));
 
@@ -59,12 +39,12 @@ function visibleRows(table: AnswerTable) {
 async function copy(table: AnswerTable) {
   if (props.busy || copying.value) return;
   copying.value = true;
-  copyStatus.value = '';
+  copyStatus.value = undefined;
   try {
-    await copyAnswerTable(table, words.value.truncated, effectiveLocale.value);
-    copyStatus.value = words.value.copied;
+    await copyAnswerTable(table, t('common.ask.answer.truncated'), locale.value);
+    copyStatus.value = 'copied';
   } catch {
-    copyStatus.value = words.value.copyFailed;
+    copyStatus.value = 'copyFailed';
   } finally {
     copying.value = false;
   }
@@ -82,23 +62,23 @@ async function copy(table: AnswerTable) {
     <template v-for="(block, index) in blocks.items" :key="index">
       <dl v-if="block.type === 'metrics'" class="metrics" data-testid="answer-metrics">
         <div v-for="(metric, metricIndex) in block.items" :key="metricIndex" class="metric">
-          <dt>{{ metric.label }}</dt><dd class="metric-value">{{ localizeNumberDisplay(metric.display, effectiveLocale) }}</dd>
+          <dt>{{ metric.label }}</dt><dd class="metric-value">{{ localizeNumberDisplay(metric.display, locale) }}</dd>
           <dd v-if="metric.context" class="subtle">{{ metric.context }}</dd>
         </div>
       </dl>
       <div v-else-if="block.type === 'table'" class="table-block" data-testid="answer-table-block">
         <div class="table-actions">
-          <div v-if="chartBlocks?.[index]" class="view-switch" role="group" :aria-label="words.switchView">
-            <UButton :variant="showChart(index, block) ? 'soft' : 'ghost'" :aria-pressed="showChart(index, block)" :disabled="busy" @click="selectView(index, block, 'chart')">{{ words.chart }}</UButton>
-            <UButton :variant="showChart(index, block) ? 'ghost' : 'soft'" :aria-pressed="!showChart(index, block)" :disabled="busy" @click="selectView(index, block, 'table')">{{ words.table }}</UButton>
+          <div v-if="chartBlocks?.[index]" class="view-switch" role="group" :aria-label="t('common.ask.answer.switchView')">
+            <UButton :variant="showChart(index, block) ? 'soft' : 'ghost'" :aria-pressed="showChart(index, block)" :disabled="busy" @click="selectView(index, block, 'chart')">{{ t('common.ask.answer.chart') }}</UButton>
+            <UButton :variant="showChart(index, block) ? 'ghost' : 'soft'" :aria-pressed="!showChart(index, block)" :disabled="busy" @click="selectView(index, block, 'table')">{{ t('common.ask.answer.table') }}</UButton>
           </div>
           <div class="data-actions">
-            <UButton variant="ghost" color="neutral" :disabled="busy || copying" @click="copy(block)">{{ words.copy }}</UButton>
-            <UButton variant="ghost" color="neutral" :disabled="busy" @click="emit('export', block, words.truncated, words.sheet)">{{ words.export }}</UButton>
+            <UButton variant="ghost" color="neutral" :disabled="busy || copying" @click="copy(block)">{{ t('common.ask.answer.copy') }}</UButton>
+            <UButton variant="ghost" color="neutral" :disabled="busy" @click="emit('export', block, t('common.ask.answer.truncated'), t('common.ask.answer.sheet'))">{{ t('common.ask.answer.export') }}</UButton>
           </div>
         </div>
-        <p v-if="copyStatus" class="subtle" role="status">{{ copyStatus }}</p>
-        <p v-if="block.truncated" class="subtle">{{ words.truncated }}</p>
+        <p v-if="copyStatus" class="subtle" role="status">{{ copyStatus === 'copied' ? t('common.ask.answer.copied') : t('common.ask.answer.copyFailed') }}</p>
+        <p v-if="block.truncated" class="subtle">{{ t('common.ask.answer.truncated') }}</p>
         <slot v-if="showChart(index, block)" name="chart" :index="index" />
         <template v-else>
           <div class="responsive-results" :class="{ 'wide-mobile': block.columns.length > 4, 'wide-desktop': block.columns.length > 8 }">
@@ -111,7 +91,7 @@ async function copy(table: AnswerTable) {
               <tbody>
                 <tr v-for="(row, r) in visibleRows(block)" :key="r">
                   <td v-for="(column, c) in block.columns" :key="c" :class="{ numeric: column.kind !== 'text' }">
-                    {{ cellDisplay(row[c] ?? null, column, effectiveLocale) }}
+                    {{ cellDisplay(row[c] ?? null, column, locale) }}
                     <span v-if="column.kind === 'percent' && typeof row[c] === 'object' && row[c] !== null"
                       class="share-track" aria-hidden="true">
                       <span :style="{ width: `${Math.max(0, Math.min(100, Number(row[c]?.value)))}%` }"></span>
@@ -124,13 +104,13 @@ async function copy(table: AnswerTable) {
               <dl v-for="(row, r) in visibleRows(block)" :key="r" class="record">
                 <div v-for="(column, c) in block.columns" :key="c">
                   <dt>{{ columnHeading(column) }}</dt>
-                  <dd :class="{ numeric: column.kind !== 'text' }">{{ cellDisplay(row[c] ?? null, column, effectiveLocale) }}</dd>
+                  <dd :class="{ numeric: column.kind !== 'text' }">{{ cellDisplay(row[c] ?? null, column, locale) }}</dd>
                 </div>
               </dl>
             </div>
           </div>
           <UButton v-if="block.rows.length > block.previewRows" variant="ghost" color="neutral" :aria-expanded="expanded.has(block)"
-            @click="toggleRows(block)">{{ expanded.has(block) ? words.collapse : words.show(block.rows.length) }}</UButton>
+            @click="toggleRows(block)">{{ expanded.has(block) ? t('common.ask.answer.collapse') : t('common.ask.answer.show', { count: block.rows.length }) }}</UButton>
         </template>
       </div>
       <p v-else-if="block.type === 'note'" class="subtle">{{ block.text }}</p>
@@ -144,11 +124,11 @@ async function copy(table: AnswerTable) {
       <details v-else class="answer-details" :data-kind="block.kind">
         <summary>{{ block.title }}</summary>
         <dl v-if="block.kind === 'calculation'">
-          <div><dt>{{ words.fields }}</dt><dd>{{ block.fields.join(' · ') }}</dd></div>
-          <div><dt>{{ words.filter }}</dt><dd>{{ block.filter }}</dd></div>
-          <div><dt>{{ words.formula }}</dt><dd>{{ block.formula }}</dd></div>
-          <div><dt>{{ words.scope }}</dt><dd>{{ block.scope }}</dd></div>
-          <div v-if="block.dateRange"><dt>{{ words.dates }}</dt><dd>{{ block.dateRange.join(' – ') }}</dd></div>
+          <div><dt>{{ t('common.ask.answer.fields') }}</dt><dd>{{ block.fields.join(' · ') }}</dd></div>
+          <div><dt>{{ t('common.ask.answer.filter') }}</dt><dd>{{ block.filter }}</dd></div>
+          <div><dt>{{ t('common.ask.answer.formula') }}</dt><dd>{{ block.formula }}</dd></div>
+          <div><dt>{{ t('common.ask.answer.scope') }}</dt><dd>{{ block.scope }}</dd></div>
+          <div v-if="block.dateRange"><dt>{{ t('common.ask.answer.dates') }}</dt><dd>{{ block.dateRange.join(' – ') }}</dd></div>
         </dl>
         <dl v-else>
           <div v-for="(group, i) in block.items" :key="i"><dt>{{ group.label }}</dt><dd>{{ group.values.join(' · ') }}</dd></div>

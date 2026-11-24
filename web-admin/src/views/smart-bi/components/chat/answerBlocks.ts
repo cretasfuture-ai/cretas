@@ -1,4 +1,5 @@
 import type { ChartConfig } from '@/api/smartbi';
+import { localeChain } from '@/i18n/localeRegistry';
 
 export interface FollowUp { label: string; question: string }
 type Cell = string | { value: number; display: string } | null;
@@ -121,12 +122,33 @@ export function columnHeading(column: AnswerTable['columns'][number]): string {
   return column.unit ? `${column.label} (${column.unit})` : column.label;
 }
 
-/** Localize separators without rounding the server's digits or changing the unit. */
+const displayFormats = new Map<string, {
+  formatter: Intl.NumberFormat;
+  group: string;
+  decimal: string;
+  digits: string[];
+}>();
+
+function displayFormat(locale: string) {
+  const cached = displayFormats.get(locale);
+  if (cached) return cached;
+  const formatter = new Intl.NumberFormat(localeChain(locale).map(entry => entry.intl), { useGrouping: true });
+  const parts = formatter.formatToParts(1234567.5);
+  const format = {
+    formatter,
+    group: parts.find(part => part.type === 'group')?.value ?? '',
+    decimal: parts.find(part => part.type === 'decimal')?.value ?? '.',
+    digits: Array.from({ length: 10 }, (_, digit) => formatter.format(digit)),
+  };
+  displayFormats.set(locale, format);
+  return format;
+}
+
+/** Localize the decimal text without converting it to a float or changing the unit. */
 export function localizeNumberDisplay(display: string, locale: string): string {
-  const group = locale.startsWith('it') ? '.' : ',';
-  const decimal = group === '.' ? ',' : '.';
   const match = /^([+−-]?)(\d+(?:[.,]\d+)*)/.exec(display);
   if (!match) return display;
+  const { formatter, group, decimal, digits } = displayFormat(locale);
   const sign = match[1]!;
   const number = match[2]!;
   const lastSeparator = Math.max(number.lastIndexOf('.'), number.lastIndexOf(','));
@@ -138,8 +160,9 @@ export function localizeNumberDisplay(display: string, locale: string): string {
     && !(number.includes('.') && number.includes(','));
   const fraction = lastSeparator >= 0 && !groupsOnly ? number.slice(lastSeparator + 1) : '';
   const integer = (fraction ? number.slice(0, lastSeparator) : number).replace(/[.,]/g, '');
-  return sign + integer.replace(/\B(?=(\d{3})+(?!\d))/g, group)
-    + (fraction ? decimal + fraction : '') + display.slice(match[0].length);
+  return sign + formatter.format(BigInt(integer))
+    + (fraction ? decimal + fraction.replace(/\d/g, digit => digits[Number(digit)]!) : '')
+    + display.slice(match[0].length);
 }
 
 export function cellDisplay(cell: Cell, column: AnswerTable['columns'][number], locale: string): string {
@@ -147,7 +170,7 @@ export function cellDisplay(cell: Cell, column: AnswerTable['columns'][number], 
   const display = typeof cell === 'string' ? cell : cell.display;
   if (column.kind === 'text') return display;
   const localized = localizeNumberDisplay(display, locale);
-  return column.kind === 'percent' && /\d$/.test(localized) ? `${localized}%` : localized;
+  return column.kind === 'percent' && /\d$/.test(display) ? `${localized}%` : localized;
 }
 
 export function excelTableRows(table: AnswerTable, notice: string) {
