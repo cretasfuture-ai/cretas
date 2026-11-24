@@ -1,0 +1,17 @@
+[
+  {"record_id":"repo-additive","label":"ADDITIVE_COMPLIANCE","text":"X 批次添加剂超限了吗","source":"V20260820_07"},
+  {"record_id":"repo-customer-create","label":"CUSTOMER_CREATE","text":"录入客户资料","source":"V20261118_61"},
+  {"record_id":"steve300-Q016-invoice","label":"FINANCE_INVOICE_REQUEST","text":"开票情况给我导","source":"steve300 baseline Q016 (previous first choice)"},
+  {"record_id":"repo-haccp","label":"HACCP_CHECKPOINT","text":"查 CCP 监控","source":"V20260820_07"},
+  {"record_id":"repo-employee-location","label":"HR_EMPLOYEE_WORK_LOCATION_QUERY","text":"员工在哪条产线","source":"V20261118_61"},
+  {"record_id":"repo-own-wage","label":"HR_MY_WAGE_QUERY","text":"我的工资条","source":"V20261118_61"},
+  {"record_id":"repo-demand-analysis","label":"PRODUCTION_DEMAND_ANALYSIS","text":"什么订单缺货要做","source":"V20260822_07"},
+  {"record_id":"repo-yield","label":"REPORT_BATCH_YIELD_RANK","text":"最近有哪些批次出成率异常","source":"PurchasePriceRiseAndSalesAmountRoutingContractTest"},
+  {"record_id":"repo-bom-cost","label":"REPORT_BOM_COST_RANK","text":"BOM成本最高的产品","source":"V20261115_11"},
+  {"record_id":"repo-labor-share","label":"REPORT_LABOR_COST_SHARE","text":"哪个产品人工占比高","source":"V20261115_11"},
+  {"record_id":"repo-sales-margin","label":"REPORT_SALES_MARGIN_SUMMARY","text":"本月销售额和毛利","source":"PurchasePriceRiseAndSalesAmountRoutingContractTest"},
+  {"record_id":"repo-rush-order","label":"SCHEDULING_RUSH_ORDER_ANALYSIS","text":"周五要交 2 吨酱牛肉急单, 原料够不够, 产线排不排得开?","source":"V20261118_55"},
+  {"record_id":"repo-ssop-plan","label":"SSOP_SCHEDULE_PLAN_CREATE","text":"安排清洁计划","source":"V20261118_61"},
+  {"record_id":"repo-supplier-qualification","label":"SUPPLIER_QUALIFICATION_ALERT","text":"哪些供应商资质要过期","source":"V20260821_34"},
+  {"record_id":"repo-warehouse-pending","label":"WAREHOUSE_TODAY_RECEIVING_PENDING","text":"查看今日 PO 待收","source":"V20260822_02"}
+]

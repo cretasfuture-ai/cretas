@@ -1,5 +1,6 @@
 """Contract tests for the reviewed factory intent retirement boundary."""
 import importlib
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -29,16 +30,39 @@ def test_packaged_catalog_matches_java_source_snapshot():
     assert catalog.PACKAGED_CATALOG_PATH.read_bytes() == catalog.JAVA_CATALOG_PATH.read_bytes()
 
 
-def test_generated_migration_does_not_accidentally_open_a_flyway_placeholder():
+def test_generated_migration_does_not_accidentally_open_a_flyway_placeholder(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[3]
     spec = importlib.util.spec_from_file_location(
         "factory_catalog_migration_generator", root / "scripts/ai/generate_factory_intent_migration.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # V51 is already applied. Reconstruct its historical wording separately
+    # from the current capability descriptions; still compare all other fields.
+    historical = module.TARGET.read_text(encoding="utf-8")
+    assert hashlib.sha256(historical.encode("utf-8")).hexdigest() == (
+        "3e90eeafba3644fef319962a6cd3f83dd3d2fe01477e57919e4a99cc735b3d9f"
+    )
+    frozen = json.loads(historical.split("$factory_catalog$", 2)[1])
+    wording_changed_after_v51 = {
+        "BALANCE_SHEET_QUERY", "BUSINESS_LINK_QUERY", "CASHFLOW_STATEMENT_QUERY",
+        "INCOME_STATEMENT_QUERY", "MATERIAL_BATCH_QUERY", "MATERIAL_TODAY_RECEIVING_QUERY",
+        "RECEIVE_QUALITY_CHECK_TODAY", "REPORT_DASHBOARD_OVERVIEW", "REPORT_FINANCE",
+        "WAREHOUSE_TODAY_RECEIVING_PENDING",
+    }
+    original_rows = {row["intent_code"]: row for row in frozen["canonical_intents"]}
+    current = json.loads(module.CATALOG.read_text(encoding="utf-8"))
+    for row in current["canonical_intents"]:
+        code = row["intent_code"]
+        if code in wording_changed_after_v51:
+            for field in ("intent_name", "description"):
+                row[field] = original_rows[code][field]
+    snapshot = tmp_path / "v51-catalog.json"
+    snapshot.write_text(json.dumps(current, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(module, "CATALOG", snapshot)
     rendered = module.render()
     assert "${" not in rendered
     assert "$factory_catalog$\n{" in rendered
-    assert module.TARGET.read_text(encoding="utf-8") == rendered
+    assert historical == rendered
 
 
 @pytest.mark.parametrize("retained", sorted(catalog.load_catalog()["reclassified"]))
