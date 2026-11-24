@@ -58,7 +58,7 @@ ORDER BY pr.receive_date, pr.id, pri.id LIMIT 10001
 """
 INVENTORY_SQL = """
 SELECT CURRENT_DATE AS "日期", COALESCE(NULLIF(BTRIM(rmt.name), ''), '未关联物料') AS "原料",
-       mb.quantity_unit AS "单位",
+       rmt.id AS "物料ID", mb.quantity_unit AS "单位",
        mb.receipt_quantity - COALESCE(mb.used_quantity,0) - COALESCE(mb.reserved_quantity,0) AS "库存数量",
        CURRENT_DATE - mb.inbound_date::date AS "库龄天数", mb.expire_date::date - CURRENT_DATE AS "距到期天数"
 FROM material_batches mb
@@ -77,6 +77,7 @@ FROM raw_material_types rmt
 LEFT JOIN material_batches mb ON mb.factory_id = rmt.factory_id AND mb.material_type_id = rmt.id
  AND mb.deleted_at IS NULL AND mb.status = 'AVAILABLE'
 WHERE rmt.factory_id = $1 AND rmt.deleted_at IS NULL AND rmt.is_active
+  AND ($2::text IS NULL OR rmt.id::text = $2)
 GROUP BY rmt.id, rmt.name, rmt.unit, rmt.min_stock, mb.quantity_unit
 ORDER BY rmt.id, mb.quantity_unit LIMIT 10001
 """
@@ -146,8 +147,8 @@ async def load_completed_batch_rows(factory_id, start, end):
     return await _tenant_rows(config.get_pg_pool, factory_id, PRODUCTION_ID_SQL, (factory_id, start, end))
 
 
-async def load_stock_minimums(factory_id):
-    rows = await _tenant_rows(config.get_cretas_pool, factory_id, STOCK_MINIMUM_SQL, (factory_id,))
+async def load_stock_minimums(factory_id, material_id=None):
+    rows = await _tenant_rows(config.get_cretas_pool, factory_id, STOCK_MINIMUM_SQL, (factory_id, material_id))
     if len(rows) > 10000:
         raise ValueError("Stock minimum source exceeds the row limit")
     return rows

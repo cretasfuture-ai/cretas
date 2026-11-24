@@ -28,7 +28,11 @@ WINDOW_CACHE_VERSION = 2
 _LAST_MONTH = ("上个月", "上月")
 _THIS_MONTH = ("本月", "这个月", "当月")
 _MONTHS = {*_LAST_MONTH, *_THIS_MONTH}
-_CURRENT_CALENDAR_ALIAS = re.compile(r"(?:当前|目前)(?P<unit>[月年])(?:度)?|本年度")
+_CURRENT_CALENDAR_WORD = r"(?:当前|目前)(?P<unit>[月年])(?:度)?|本年度"
+_CURRENT_CALENDAR_ALIAS = re.compile(
+    rf"(?:{_CURRENT_CALENDAR_WORD})(?=$|[\s，。？！、:：]|的|内|以来|起至今|上旬|中旬|下旬"
+    r"|(?:产量|生产|销量|销售|库存|在库|采购|入库|出库|发货|成本|收入|良品率|产销存|统计|合计|共))"
+)
 _DAY_WORDS = {"今天": 0, "昨天": 1, "昨日": 1, "前天": 2}
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _RECENT = re.compile(r"(?:最近|近|过去)\s*(\d{1,3}|[一二两三四五六七八九十])\s*(天|周|个星期)")
@@ -57,7 +61,8 @@ _CALENDAR_DATE = re.compile(r"(?<![\w-])(20\d{2})-(\d{2})-(\d{2})(?![\w-])", re.
 _QUARTER = re.compile(r"(?<![A-Za-z0-9_])Q([1-4])(?![A-Za-z0-9_]|\s*产品)", re.I)
 _PERIOD_PHRASE = re.compile(
     rf"{_DAY_PART}{_DATE_JOIN}(?:\d{{1,2}}月)?{_DAY_PART}"
-    rf"|(?:{MONTH.pattern}|{_CURRENT_CALENDAR_ALIAS.pattern})\s*(?:{_DAY_PART}(?!\s*\d+\s*[件盒袋箱包瓶个])|(?:上|中|下)旬|(?:前|后|上|下)半月|以来|起至今)"
+    rf"|(?:{MONTH.pattern}|{_CURRENT_CALENDAR_WORD})\s*(?:{_DAY_PART}(?!\s*\d+\s*[件盒袋箱包瓶个])|(?:上|中|下)旬|(?:前|后|上|下)半月|以来|起至今)"
+    r"|(?:(?:当前|目前|本)[月年](?:度)?均|年均|月均)"
     rf"|(?:过去|此前|未来|最近|近|(?<![目当以之])前(?=\s*{_CN_PERIOD_COUNT}))"
     rf"\s*(?:{_CN_PERIOD_COUNT}\s*)?个?(?:年|月|周(?!转|期)|星期|天)"
     r"|(?:上|下|前|后)半月|(?:月|年)(?:初|末|底)|[上下本这近]半年"
@@ -310,6 +315,20 @@ def stock_listing_mode(question: str) -> str | None:
 def stock_listing_sources(question: str) -> set[str]:
     sources = stock_sources(question)
     return {"inventory"} if sources == CURRENT_STOCK_SOURCES else sources
+
+
+def material_stock_listing(question: str) -> bool:
+    return bool(stock_listing_mode(question) and stock_listing_sources(question) == {"inventory"})
+
+
+def named_material_requested(question: str) -> bool:
+    """A named Chinese subject before the inventory predicate cannot fall back to all stock."""
+    prefix, _, _ = strip(question).partition("库存")
+    prefix = re.sub(r"^(?:(?:请问|请|帮我|看一下|看看|查看|查询|告诉我|的|现在|目前|当前)\s*)+", "", prefix.strip())
+    if re.fullmatch(r"(?:各(?:种)?|每种|全部|所有|哪些|哪个|哪种)?(?:物料|原材料?|材料)?(?:的)?", prefix):
+        return False
+    return bool(re.fullmatch(r"[\u3400-\u9fff][\u3400-\u9fffA-Za-z0-9·（）() -]*", prefix)
+                and not prefix.startswith(("低于", "哪些", "哪个", "哪种", "有没有", "是否", "还有", "按")))
 
 
 def requests_stock_snapshot(question: str) -> bool:
@@ -650,11 +669,18 @@ def production_totals(datasets: Iterable[Any]) -> list[dict[str, Any]]:
 
 
 def inbound_quantity_question(question: str, objects: set[str]) -> bool:
+    from .planner_catalog import stock_order
+
     return ("inbound" in objects and objects <= {"inbound", "purchase"}
             and stock_sources(question) & CURRENT_STOCK_SOURCES != {"finished-goods-inventory"}
             and not production_question(question) and not _OTHER_STOCK_METRIC.search(question)
+            and not stock_order(question)
             and not re.search(
-                r"价格|单价|均价|趋势|按(?:供应商|物料|原料)|\b(?:prices?|trend|by)\b|prezz|andamento|per fornitore",
+                r"价格|单价|均价|趋势|按(?:供应商|物料|原料)|(?:多少|几)(?:次|笔)|次数|笔数|平均|每次|占比|对比|比较"
+                r"|\b(?:prices?|trend|by|average|mean|per\s+(?:receipt|delivery)|number\s+of|how\s+often"
+                r"|how\s+many\s+(?:receipts?|deliveries|times|shipments?)|frequency|share|proportion|percentage|compare|versus)\b"
+                r"|prezz|andamento|per fornitore|\b(?:medi[aoei]|quant[ei]\s+volt[ae]|numero\s+di|frequenza"
+                r"|percentual[ei]|quota|confront\w*|rispetto\s+a)\b",
                 question, re.I,
             ))
 

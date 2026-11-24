@@ -6,11 +6,13 @@ from smartbi.services.external_production import SOURCE_KEY
 
 
 DEFAULT_CATALOG_LIMIT = 40
-_RANKING = r"排行|排名|\b(?:rank(?:ing)?|top)\b|classifica"
+_RANKING = r"排行|排名|\b(?:rank(?:ing)?|top|classifica)\b"
+_THRESHOLD = r"(?:最低|安全)库存"
+_NON_ORDER_PHRASE = re.compile(r"\b(?:at\s+(?:least|most)|most\s+recent)\b", re.I)
 _STOCK_ORDER = re.compile(
-    rf"(?P<low>库存不足|在库不足|低于(?:安全|最低)库存|\b(?:low on stock|low stock|shortages?)\b|scorte insufficienti|sotto scorta)"
-    rf"|(?P<least>最少|最低|\b(?:least|lowest|fewest)\b|meno|minor[ei])"
-    rf"|(?P<most>最多|最高|\b(?:most|highest|largest)\b|più|maggior[ei])"
+    rf"(?P<low>库存不足|在库不足|低于{_THRESHOLD}|{_THRESHOLD}\s*(?:够不够|是否达标)|\b(?:low on stock|low stock|shortages?|scorte insufficienti|sotto scorta)\b)"
+    rf"|(?P<least>最少|最低(?!库存)|\b(?:least|lowest|fewest|meno|minor[ei])\b)"
+    rf"|(?P<most>最多|最高|\b(?:most|highest|largest|più|maggior[ei])\b)"
     rf"|(?P<rank>{_RANKING})", re.I)
 
 # Match question language against server-owned metric IDs and labels. Separate
@@ -37,7 +39,7 @@ _FIELDS = ("familyId", "familyLabel", "metric", "domain", "sourceKey", "chartTyp
 
 
 def stock_order(question):
-    match = _STOCK_ORDER.search(question)
+    match = _STOCK_ORDER.search(_NON_ORDER_PHRASE.sub(" ", question))
     return match.lastgroup if match else None
 
 

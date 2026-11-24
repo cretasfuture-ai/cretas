@@ -258,9 +258,17 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     # before chart generation so a missing subject cannot silently become a
     # full-factory answer.
     stock_read_at = native_period.read_at() if request.include_current_stock else None
-    subjects = engine.analysis_subjects(datasets, can_price)
+    material_stock = bool(stock_ask and native_period.material_stock_listing(stock_ask.question))
+    subject_options = {'material_stock': True} if material_stock else {}
+    subjects = engine.analysis_subjects(datasets, can_price, **subject_options)
     scoped_datasets, subject_gap, scope_label = engine.scope_datasets(
-        datasets, request, subjects, can_price)
+        datasets, request, subjects, can_price, **subject_options)
+    if material_stock:
+        material_ids = {
+            str(value) for dataset in scoped_datasets if dataset.source.startswith("inventory ·")
+            for value in dataset.frame.get("物料ID", pd.Series(dtype=str)).dropna()
+        } if request.analysis_subject else set()
+        http_request.state.native_material_id = next(iter(material_ids)) if len(material_ids) == 1 else None
     stock_datasets = native_period.current_stock_datasets(scoped_datasets) if request.include_current_stock else []
     if stock_ask and native_period.stock_listing_mode(stock_ask.question):
         http_request.state.native_named_balances = native_period.named_stock_balances(scoped_datasets, stock_ask.question)
@@ -593,7 +601,10 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
                                            cost_upload_id=request.cost_upload_id)
     recommendation_data = _recommendation_body(await factory_recommendations(rec_request, http_request))['data']
     subjects = list(recommendation_data.get('subjects') or [])
-    resolved_subject, subject_error = conversation.resolve_subject(request.question, subjects, request.analysis_subject)
+    resolved_subject, subject_error = conversation.resolve_subject(
+        request.question, subjects, request.analysis_subject,
+        material_stock=source == 'business' and native_period.material_stock_listing(request.question),
+    )
     # Natural-language scope applies on the first turn as well as follow-ups.
     # Resolve it against the fresh authorized catalogue before returning or
     # invoking the planner; otherwise "去年/上个月" silently stayed current/all.
@@ -728,7 +739,10 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
         scope.pop(native_period.STOCK_KEY, None)
     # Resolve against the current authorized product catalogue, never a stale
     # context copy.  An unresolved turn cannot fall back to factory scope.
-    _, subject_error = conversation.resolve_subject(request.question, subjects, request.analysis_subject)
+    _, subject_error = conversation.resolve_subject(
+        request.question, subjects, request.analysis_subject,
+        material_stock=context.source == 'business' and native_period.material_stock_listing(request.question),
+    )
     if period_error:
         conversation.touch_context(context, request.question, [], unresolved_product=False,
                                     unresolved_period=True, period_error=period_error)
@@ -1125,8 +1139,13 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
 
             from smartbi.services.factory_charts import sources
 
+            material_id = getattr(http_request.state, 'native_material_id', None)
+            if effective_scope.get('analysis_subject') and not material_id:
+                _, prompt = native_period.stock_rephrase(request.question, locale)
+                return clarify('所选物料当前没有可按主体限定的明细数据。', prompt)
             try:
-                minimum_rows = await sources.load_stock_minimums(factory_id)
+                minimum_rows = await (sources.load_stock_minimums(factory_id, material_id) if material_id
+                                      else sources.load_stock_minimums(factory_id))
             except (RuntimeError, ValueError, OSError, PostgresError):
                 logger.warning('Stock minimum source unavailable', exc_info=True)
             else:

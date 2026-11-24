@@ -816,7 +816,8 @@ def joint_family_requirement(question: str) -> str:
     return next(iter(families)) if len(families) == 1 else ""
 
 
-def resolve_subject(question: str, subjects: Sequence[Mapping[str, Any]], explicit: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
+def resolve_subject(question: str, subjects: Sequence[Mapping[str, Any]], explicit: Optional[str] = None,
+                    *, material_stock: bool = False) -> tuple[Optional[str], Optional[str]]:
     """Resolve only an exact/unique authorized product; unknown is clarification."""
     entries = [(str(item.get("id")), str(item.get("label"))) for item in subjects if item.get("id") and item.get("label")]
     if explicit:
@@ -836,6 +837,8 @@ def resolve_subject(question: str, subjects: Sequence[Mapping[str, Any]], explic
         return sku_matches[0], None
     if sku_matches:
         return None, "问题中包含多个授权产品，请选择明确的产品"
+    if material_stock and native_period.named_material_requested(question):
+        return None, "问题中的物料不在当前工厂授权数据目录中"
     # A product/SKU marker makes an unknown product explicit.  Generic
     # analysis words are excluded so normal questions keep factory scope.
     generic = re.search(r"(?:按|以|从|看)?产品(?:维度|类别|名称|排名|比较|分析|成本|产量|质量)|哪个产品|哪些产品", question)
@@ -946,14 +949,18 @@ def scope_for_context(context: ConversationContext, question: str, explicit_subj
                       subjects: Sequence[Mapping[str, Any]] = (),
                       *, year: Optional[int] = None, period_type: Optional[str] = None,
                       start_month: Optional[int] = None, end_month: Optional[int] = None) -> tuple[dict[str, Any], Optional[str], Optional[str]]:
-    subject, subject_error = resolve_subject(question, subjects, explicit_subject)
+    from . import native_period
+
+    subject, subject_error = resolve_subject(
+        question, subjects, explicit_subject,
+        material_stock=context.source == "business" and native_period.material_stock_listing(question),
+    )
     period_question = question
     if subject:
         for item in subjects:
             if str(item.get("id")) == subject:
                 period_question = period_question.replace(str(item.get("label", "")), " ")
                 break
-    from . import native_period
     window_scope, period_error = native_period.resolve(period_question, context.scope, source=context.source)
     question_scope = window_scope
     if not period_error:
