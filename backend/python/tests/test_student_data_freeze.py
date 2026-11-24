@@ -94,7 +94,7 @@ def test_organizer_positive_controls_can_pass(row):
 
 
 def test_live_control_witness_does_not_count_broken_judge_as_a_pass():
-    for control in ('B-2593', 'D-2487'):
+    for control in ('B-2593', 'E-2153'):
         assert not student_freeze.control_witness(control, 'both_blind_mismatch', [{}, {}])
 
 

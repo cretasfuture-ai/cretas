@@ -207,6 +207,11 @@ DECISION_ACTS = {'s': 'select', 'n': 'continue', 'c': 'clarify', 'r': 'refuse', 
 AGGREGATIONS = {'s': 'sum', 'a': 'mean', 'l': 'min', 'h': 'max', 'n': 'count'}
 GRAINS = {'d': 'day', 'w': 'week', 'm': 'month'}
 QUALITY = ('clean', 'disclosure', 'artificial_contrast', 'manual', 'invalid')
+PAGE_CUES = {
+    'zh': ('下一页', '继续', '接着', '往下', '翻页', '后面的', '再往后'),
+    'en': ('next page', 'continue', 'show more', 'more results', 'keep going'),
+    'it': ('pagina successiva', 'prossima pagina', 'continua', 'avanti', 'altri risultati'),
+}
 
 
 def verification_format(kind):
@@ -313,6 +318,8 @@ def text_gate(row, text):
             return 'missing_filter_literal'
     if not plausible_script(row, text):
         return 'wrong_script'
+    if target['action'] == 'continue' and not has_page_cue(text, row['language']):
+        return 'missing_continuation_cue'
     description = row.get('evidence', {}).get('source_description', '')
     if description:
         message = copy_key(text)
@@ -324,6 +331,14 @@ def text_gate(row, text):
 
 def copy_key(text):
     return ''.join(c.casefold() for c in text if c.isalnum())
+
+
+def has_page_cue(text, language):
+    """A fresh business noun is not evidence for a relative result-page command."""
+    if language == 'zh':
+        return any(marker in text for marker in PAGE_CUES['zh'])
+    words = ' '.join(re.findall(r'[^\W\d_]+', text.casefold()))
+    return any(f' {marker} ' in f' {words} ' for marker in PAGE_CUES[language])
 
 
 def evaluate_candidate(row, text, answers, hashes, seen, near):
@@ -349,7 +364,7 @@ def evaluate_candidate(row, text, answers, hashes, seen, near):
             continue
         if row['target']['action'] == 'continue':
             cue = answer.get('cue')
-            if not isinstance(cue, str) or len(cue.strip()) < 2 or cue.strip() not in text:
+            if not isinstance(cue, str) or cue.strip() not in text or not has_page_cue(cue, row['language']):
                 continue
         matches += 1
     if not matches:
@@ -401,12 +416,12 @@ def validate_live_controls(model, out):
 
 
 def control_witness(case_id, reason, votes):
-    structural = {'A': 'count_non_entity', 'F': 'wrong_script', 'G': 'serialization_residue', 'H': 'catalog_copy'}
+    structural = {'A': 'count_non_entity', 'D': 'missing_continuation_cue', 'F': 'wrong_script',
+                  'G': 'serialization_residue', 'H': 'catalog_copy'}
     prefix = case_id.split('-', 1)[0]
     if prefix in structural:
         return reason == structural[prefix]
     accepted_reasons = {'B': {'both_blind_mismatch'}, 'C': {'quality_disclosure'},
-                        'D': {'both_blind_mismatch'},
                         'E': {'negated_aggregation', 'quality_artificial_contrast'}, 'good': {'both_blind_match'}}
     return reason in accepted_reasons[prefix] and all('outcome' in vote for vote in votes)
 
