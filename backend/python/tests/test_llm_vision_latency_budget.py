@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from auth_middleware import JWTAuthMiddleware
+from auth_middleware import ALL_FACTORIES_EGRESS_PREFIXES, JWTAuthMiddleware
 from common.llm_client import EgressRedactionError, _egress_factory
 from common.llm_redactor import _egress_detect_names
 import llm.api.endpoints as endpoints
@@ -33,8 +33,14 @@ def _client(headers=None) -> TestClient:
     return TestClient(app, headers=headers, raise_server_exceptions=False)
 
 
+def test_llm_visual_routes_are_outside_public_all_factories_mode() -> None:
+    for path in ("/api/llm/vision", "/api/llm/chat"):
+        assert not path.startswith(ALL_FACTORIES_EGRESS_PREFIXES)
+
+
 def test_vision_rejects_missing_factory_even_for_internal_calls() -> None:
     for headers in (
+        {},
         {"X-Factory-Id": "F006"},
         {"X-Internal-Secret": "vision-test-only"},
         {"X-Internal-Secret": "vision-test-only", "X-Factory-Id": "PLATFORM"},
@@ -53,13 +59,17 @@ def test_vision_rejects_missing_factory_even_for_internal_calls() -> None:
 
 @pytest.mark.parametrize("route", ["chat", "chat-stream", "tool-call", "intent-classify"])
 @pytest.mark.parametrize("media_type", ["image_url", "input_image", "input_file"])
-def test_json_media_cannot_use_factoryless_internal_identity(route, media_type) -> None:
+@pytest.mark.parametrize("headers", [{}, {"X-Internal-Secret": INTERNAL_HEADERS["X-Internal-Secret"]}])
+def test_json_media_requires_a_verified_factory(route, media_type, headers) -> None:
+    stream_calls = []
+
     async def stream(*_args, **_kwargs):
+        stream_calls.append(1)
         yield {"type": "delta", "text": "stub"}
 
     with mock.patch.object(endpoints, "call_chain", return_value={}) as call, \
             mock.patch.object(endpoints, "call_chain_stream", stream):
-        with _client({"X-Internal-Secret": INTERNAL_HEADERS["X-Internal-Secret"]}) as client:
+        with _client(headers) as client:
             response = client.post("/api/llm/" + route, json={
                 "messages": [{"role": "user", "content": [
                     {"type": media_type, "image_url": {"url": "data:image/png;base64,AA=="}},
@@ -68,6 +78,7 @@ def test_json_media_cannot_use_factoryless_internal_identity(route, media_type) 
     assert response.status_code == 503, response.text
     assert response.json()["data"]["reason"] == "EGRESS_REDACTION_FAILED"
     call.assert_not_awaited()
+    assert stream_calls == []
 
 
 def test_json_vision_and_text_keep_separate_egress_modes() -> None:

@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock
-
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from auth_middleware import JWTAuthMiddleware
+from common import llm_client, llm_router
 import food_kb.api.manual_chat as manual_chat
 
 
@@ -36,26 +35,67 @@ def _client():
     return TestClient(app)
 
 
-@pytest.mark.parametrize("path", ["/manual-chat", "/manual-chat/stream"])
-def test_screenshot_requires_a_verified_factory_before_ocr(path, monkeypatch):
-    ocr = AsyncMock(return_value="OCR must not run")
-    monkeypatch.setattr(manual_chat, "_ocr_extract_text", ocr)
-    monkeypatch.setattr(manual_chat, "get_knowledge_retriever", lambda: _Retriever())
-    answer = AsyncMock(return_value={"choices": [{"message": {"content": "stub answer"}}]})
-    monkeypatch.setattr("common.llm_router.call_chain", answer)
+@pytest.fixture
+def screenshot_calls(monkeypatch):
+    seen = {"lookups": [], "ocr": []}
 
-    async def stream(*_args, **_kwargs):
+    async def load_names():
+        seen["lookups"].append((
+            llm_client._egress_factory(),
+            llm_client._egress_all_factories.get(),
+        ))
+        return ["测试保密产品"]
+
+    async def complete(slot, payload, *_args, **_kwargs):
+        if slot == llm_router.SLOT.VL:
+            seen["ocr"].append((
+                payload["messages"][0]["content"][0]["image_url"]["url"],
+                await llm_client._names_for_this_request(),
+            ))
+            content = "OCR 批号 B123"
+        else:
+            assert "OCR 批号 B123" in payload["messages"][-1]["content"]
+            content = "stub answer"
+        return {"choices": [{"message": {"content": content}}]}
+
+    async def stream(_slot, payload, *_args, **_kwargs):
+        assert "OCR 批号 B123" in payload["messages"][-1]["content"]
         yield {"type": "delta", "text": "stub answer"}
 
-    monkeypatch.setattr("common.llm_router.call_chain_stream", stream)
+    monkeypatch.setattr(llm_client, "_protected_names_for_egress", load_names)
+    monkeypatch.setattr(manual_chat, "get_knowledge_retriever", lambda: _Retriever())
+    monkeypatch.setattr(llm_router, "_call_chain_attempts", complete)
+    monkeypatch.setattr(llm_router, "_call_chain_stream_attempts", stream)
+    return seen
+
+
+def _ask_about_screenshot(path, headers=None):
     response = _client().post(
         "/api/food-kb" + path,
-        headers={"X-Factory-Id": "F006"},
+        headers=headers,
         json={"question": "批次状态", "image_base64": "aGVsbG8="},
     )
-    assert response.status_code == 403, response.text
-    ocr.assert_not_awaited()
-    answer.assert_not_awaited()
+    assert response.status_code == 200, response.text
+    assert "stub answer" in response.text
+
+
+@pytest.mark.parametrize("path", ["/manual-chat", "/manual-chat/stream"])
+def test_anonymous_screenshot_uses_all_factory_redaction(path, screenshot_calls):
+    _ask_about_screenshot(path)
+    assert screenshot_calls["ocr"] == [
+        ("data:image/png;base64,aGVsbG8=", ["测试保密产品"]),
+    ]
+    assert screenshot_calls["lookups"] == [(None, True), (None, True)]
+
+
+@pytest.mark.parametrize("headers", [
+    {"X-Factory-Id": "F006"},
+    {"X-Factory-Id": "F006", "X-Internal-Secret": "incorrect-test-secret"},
+])
+def test_unverified_screenshot_headers_do_not_bind_factory(headers, screenshot_calls, monkeypatch):
+    monkeypatch.setenv("INTERNAL_API_SECRET", "manual-ocr-test-only")
+    _ask_about_screenshot("/manual-chat", headers=headers)
+    assert screenshot_calls["lookups"] == [(None, True), (None, True)]
 
 
 def test_manual_chat_has_no_retired_rag_surface():

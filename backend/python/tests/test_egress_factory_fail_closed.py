@@ -96,7 +96,7 @@ async def test_utterance_mode_is_the_known_exception(pool):
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_visual_chain_requires_a_single_factory_even_for_internal_jobs(pool, monkeypatch, streaming):
+async def test_visual_chain_requires_a_factory_or_all_factories_mode(pool, monkeypatch, streaming):
     from common import llm_router as router
 
     provider_calls = []
@@ -120,18 +120,62 @@ async def test_visual_chain_requires_a_single_factory_even_for_internal_jobs(poo
             return [event async for event in router.call_chain_stream(router.SLOT.VL, payload)]
         return await router.call_chain(router.SLOT.VL, payload)
 
-    with lc.all_factories_egress():
-        with pytest.raises(lc.EgressRedactionError, match="NoEgressFactoryError"):
-            await invoke()
+    with pytest.raises(lc.EgressRedactionError, match="NoEgressFactoryError"):
+        await invoke()
     assert pool.calls == provider_calls == []
+
+    with lc.all_factories_egress():
+        await invoke()
+    assert pool.calls == ["ALL"]
 
     token = _llm_factory.set("F006")
     try:
         await invoke()
     finally:
         _llm_factory.reset(token)
-    assert pool.calls == ["F006"]
-    assert provider_calls == ["stream" if streaming else "complete"]
+    assert pool.calls == ["ALL", "F006"]
+    assert provider_calls == ["stream" if streaming else "complete"] * 2
+
+
+async def test_visual_chain_blocks_egress_when_all_factories_lookup_fails(monkeypatch):
+    import smartbi.config as cfg
+    from common import llm_router as router
+    from common.process_secret_sql import ALL_FACTORIES_PROTECTED_NAMES_SQL
+
+    queries = []
+    provider_calls = []
+
+    class FailingPool:
+        def acquire(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def fetch(self, sql, *args):
+            queries.append((sql, args))
+            raise RuntimeError("protected names lookup unavailable")
+
+    async def get_pool():
+        return FailingPool()
+
+    async def complete(*args, **kwargs):
+        provider_calls.append(args)
+        return {}
+
+    monkeypatch.setattr(cfg, "get_cretas_pool", get_pool)
+    monkeypatch.setattr(router, "_call_chain_attempts", complete)
+    payload = {"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+    ]}]}
+    with lc.all_factories_egress():
+        with pytest.raises(lc.EgressRedactionError, match="RuntimeError"):
+            await router.call_chain(router.SLOT.VL, payload)
+    assert queries == [(ALL_FACTORIES_PROTECTED_NAMES_SQL, ())]
+    assert provider_calls == []
 
 
 # ------------------------------------------------------------------ auth_middleware 内部分支

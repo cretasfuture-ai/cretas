@@ -71,6 +71,7 @@ import httpx
 
 from common.llm_client import (
     EgressRedactionError,
+    _egress_all_factories,
     _egress_factory,
     current_egress_tokens,
     get_decision_http_client,
@@ -2774,8 +2775,13 @@ def is_vision_request(slot: SLOT, messages: List[Any]) -> bool:
 
 
 def _require_vision_factory(slot: SLOT, payload: Dict[str, Any]) -> None:
-    # System text may use all-factory redaction. A photo must have its own verified tenant.
-    if is_vision_request(slot, payload.get("messages") or []) and not _egress_factory():
+    # Public manual chat and authenticated internal callers can already have
+    # all-factory redaction enabled. The /api/llm endpoints check their own tenant.
+    if (
+        is_vision_request(slot, payload.get("messages") or [])
+        and not _egress_factory()
+        and not _egress_all_factories.get()
+    ):
         raise EgressRedactionError("NoEgressFactoryError")
 
 
