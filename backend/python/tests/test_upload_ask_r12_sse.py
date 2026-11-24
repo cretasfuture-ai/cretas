@@ -104,9 +104,11 @@ async def test_confidential_sends_no_upload_to_provider_or_cache(harness, factor
     assert not harness.pool.values
     harness.factory = "F006"
     harness.confidential = False
-    _, allowed = await harness.ask()
+    events, allowed = await harness.ask()
     assert allowed["success"] and allowed["uploadAskStatus"] == "result"
     assert "propose" in harness.calls and "plan_pick" in harness.calls
+    chunks = [text for event, text in events if event == "chunk"]
+    assert len(chunks) >= 2 and "".join(chunks) == allowed["answer"]
 
 
 async def test_cache_separates_route_language_and_user(harness):

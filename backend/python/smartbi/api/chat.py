@@ -4337,6 +4337,10 @@ async def _r12_upload_events(request, factory_id, user_id, upload_id, question, 
                 names = set(upload.frame.columns)
                 names.update(business_names(upload.frame.select_dtypes(exclude="number").to_dict("records")))
                 verifier = _ChineseAnswerStream(names)
+                # A rendered label/value line may contain only source names and
+                # units. Allow it to flow after the sentence check, even if the
+                # Chinese calculation label is on the following line.
+                verifier.has_chinese = True
                 # Forward each verified sentence or line as soon as it passes the guard.
                 for end in verifier.advance(answer):
                     fragment = answer[len(streamed):end]
