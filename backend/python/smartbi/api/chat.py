@@ -3037,11 +3037,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # ── Use default qwen-plus but with optimized params ──
             insight_gen = InsightGenerator()
 
-            # ── Build LEAN prompt: only data_summary + financial (skip KB, production, stat_digest) ──
-            data_summary = insight_gen._prepare_data_summary(
-                df, field_meta=field_meta if 'field_meta' in locals() else None)
-            financial_metrics = insight_gen._compute_financial_context(df)
-
             query = request.effective_query
             analysis_ctx = _build_analysis_ctx(query, request.context)
 
@@ -3427,6 +3422,28 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             )
             complete_chart_data = upload_grounding and full_source and len(_rl_df) == len(data)
 
+            data_summary = financial_metrics = ""
+            if _rl_text_answer is None:
+                summary_frame = df
+                if upload_grounding and not full_source:
+                    summary_frame = None
+                elif truncated_upload_chart and not complete_chart_data:
+                    summary_frame = coerce_numeric_columns(_rl_df.drop(columns=cols_to_drop, errors="ignore"))
+                if summary_frame is None:
+                    data_summary = "未取得整表统计。按已核验的计算结果回答，勿从样本推算。"
+                else:
+                    data_summary = insight_gen._prepare_data_summary(
+                        summary_frame, field_meta=_rl_fm, include_examples=not truncated_upload_chart)
+                    financial_metrics = insight_gen._compute_financial_context(summary_frame)
+
+            def clean_answer(text):
+                if not upload_grounding:
+                    return text
+                cleaned = _without_upload_sample_summary(text, query, truncated=truncated_upload_chart)
+                if text.strip() and not cleaned.strip():
+                    return _UPLOAD_NO_VERIFIED_SAMPLE[locale]
+                return cleaned
+
             # Bug #19 fix (Apr 17 2026): inject authoritative full-data aggregates
             # so LLM doesn't guess from 200-row sample.
             real_agg_block = ""
@@ -3456,11 +3473,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _sample_caveat = (
                 "，只用于了解字段样貌，禁止据此回答「哪一行/哪一天/哪个产品」" if _rl_active else ""
             )
+            summary_scope = "全表统计" if truncated_upload_chart else f"样本{_sample_caveat}"
             prompt = f"""{session_context_block}用户问题：{analysis_ctx}
 
 {field_summary}
 {capability_hint}
-## 数据概览 (样本{_sample_caveat})
+## 数据概览 ({summary_scope})
 {data_summary}
 {real_agg_block}{_rl_block}
 {financial_metrics}"""
@@ -3546,9 +3564,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     }
                 else:
                     yield _sse_event("status", "正在读取近期分析结果...")
-                    _ready_text = _llm_cache_hit["answer_text"]
-                    if truncated_upload_chart:
-                        _ready_text = _without_upload_sample_summary(_ready_text)
+                    _ready_text = clean_answer(_llm_cache_hit["answer_text"])
                     _ready_meta = {
                         "source": "llm_answer_cache",
                         "charts": _verified_upload_charts(_llm_cache_hit.get("charts", []), truncated_upload_chart),
@@ -3614,9 +3630,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             cached = await leases.enter_async_context(analysis_result(key))
             if cached.entry.hit:
                 hit = cached.entry.value
-                if truncated_upload_chart:
-                    hit = {**hit, "answer": _without_upload_sample_summary(hit["answer"]),
-                           "charts": _verified_upload_charts(hit.get("charts", []), True)}
+                if upload_grounding:
+                    hit = {**hit, "answer": clean_answer(hit["answer"]),
+                           "charts": _verified_upload_charts(hit.get("charts", []), truncated_upload_chart)}
                 _v2_writeback_bg(request.session_id, trusted_factory_id, trusted_session_user_id,
                                  query=request.effective_query, answer=hit["answer"], upload_id=validated_upload_id)
                 if upload_grounding and locale == DEFAULT_AI_LOCALE:
@@ -3751,8 +3767,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             prefix, _rl_df, locale, query=query, result=_rl_result, full_source=True,
                             include_notes=False, field_meta=_rl_fm,
                         )
-                        if truncated_upload_chart:
-                            checked = _without_upload_sample_summary(checked)
+                        if upload_grounding:
+                            checked = _without_upload_sample_summary(checked, query, truncated=truncated_upload_chart)
                         checked, _ = strip_unsupported_money_claims(checked, money_support)
                         if foreign_upload:
                             checked = plain_model_answer(checked)
@@ -3836,9 +3852,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
                 if _cache_fallback:
                     # Use cached answer instead of timeout message.
-                    _fb_text = _cache_fallback["answer_text"]
-                    if truncated_upload_chart:
-                        _fb_text = _without_upload_sample_summary(_fb_text)
+                    _fb_text = clean_answer(_cache_fallback["answer_text"])
                     _fb_note = (
                         "\n\n*(本次 AI 思考超时, 已显示 24 小时内对相同问题的历史回答. "
                         "如需最新分析请稍后重试或换种问法.)*"
@@ -3954,8 +3968,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             # 问题 51: 问题点名了维度/指标时, 用全量数据现算那一张图, 换掉
             # 「Top 5 省份」/前 50 行抽样饼图这类和问题对不上的图。
-            if truncated_upload_chart:
-                full_text = _without_upload_sample_summary(full_text)
+            full_text = clean_answer(full_text)
             original_answer = full_text
             missing_chart = grounding_failed = False
             try:
@@ -4303,12 +4316,37 @@ _UPLOAD_SAMPLE_SUMMARY = re.compile(
 )
 
 
-def _without_upload_sample_summary(answer: str) -> str:
-    """Remove generic detail-count/extrema sentences when the detail was sampled."""
-    if not _UPLOAD_SAMPLE_SUMMARY.search(answer):
+_UPLOAD_PREFIX_ROWS = re.compile(
+    r"前\s*(?P<zh>\d+)\s*(?:条|行)|\bfirst\s+(?P<en>\d+)\s+(?:rows?|records?|entries)\b|"
+    r"\bprim[ei]\s+(?P<it>\d+)\s+(?:righe|record|rilevazioni)\b", re.I,
+)
+_UPLOAD_SAMPLE_WORD = re.compile(r"样本|抽样|\b(?:sampl(?:e[sd]?|ing)|campion\w*)\b", re.I)
+_UPLOAD_NO_VERIFIED_SAMPLE = {
+    "zh-CN": "无法从上传表核实这项统计。",
+    "en-US": "This statistic could not be verified from the uploaded table.",
+    "it-IT": "Non è stato possibile verificare questa statistica nella tabella caricata.",
+}
+
+
+def _without_upload_sample_summary(answer: str, query: str, *, truncated: bool) -> str:
+    """Keep explicit requested row scopes and remove unsolicited sample-based figures."""
+    if not (_UPLOAD_PREFIX_ROWS.search(answer) or _UPLOAD_SAMPLE_WORD.search(answer)
+            or (truncated and _UPLOAD_SAMPLE_SUMMARY.search(answer))):
         return answer
-    return "".join(sentence for sentence in _upload_answer_sentences(answer)
-                   if not _UPLOAD_SAMPLE_SUMMARY.search(sentence))
+    requested = {match[match.lastgroup].lstrip("0") for match in _UPLOAD_PREFIX_ROWS.finditer(query or "")}
+
+    def sample_claim(sentence):
+        if truncated and _UPLOAD_SAMPLE_SUMMARY.search(sentence):
+            return True
+        scopes = list(_UPLOAD_PREFIX_ROWS.finditer(sentence))
+        numeric = re.search(r"(?<![A-Za-z0-9_-])\d", _UPLOAD_PREFIX_ROWS.sub("", sentence))
+        if not numeric:
+            return False
+        if scopes:
+            return any(match[match.lastgroup].lstrip("0") not in requested for match in scopes)
+        return bool(_UPLOAD_SAMPLE_WORD.search(sentence))
+
+    return "".join(sentence for sentence in _upload_answer_sentences(answer) if not sample_claim(sentence))
 
 
 def _verified_upload_charts(charts, truncated):

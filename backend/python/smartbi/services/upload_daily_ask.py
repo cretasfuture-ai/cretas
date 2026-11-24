@@ -64,10 +64,10 @@ _INTENSIVE = re.compile(
     r"单价|均价|平均|单位成本|单耗|温度|湿度|压力|库存|人数|价格|评分|指数|累计|余额|期末|"
     r"\b(?:unit (?:price|cost)|price|average|mean|temperature|humidity|pressure|stock|inventory|"
     r"headcount|rating|index|cumulative|running total|balance|prezzo|medi[oaie]|temperatura|umidità|"
-    r"pressione|giacenza|cumulativ\w*|saldo)\b", re.I,
+    r"pressione|giacenza|cumulativ\w*|saldo|costo unitario)\b", re.I,
 )
 _UNIT_HEADER = re.compile(r"^(?:单位|计量单位|unit|uom|unità|unità di misura)$", re.I)
-_UNIT_IN_FIELD = re.compile(r"(?<![A-Za-z])(?:kg|g|mg|lb|t|l|ml|kwh|usd|eur|cny)\b|公斤|千克|吨|元|卷|箱|件|批|升", re.I)
+_UNIT_IN_FIELD = re.compile(r"(?<![A-Za-z])(?:kg|g|mg|lb|t|l|ml|kwh|usd|eur|cny)\b|公斤|千克|吨|元|卷|箱|件|批|升|托盘", re.I)
 _USES_ROW_UNIT = re.compile(
     r"产量|数量|销量|出货量|入库量|出库量|用量|重量|\b(?:production|output|quantity|weight|volume|consumption|"
     r"produzione|quantità|peso|consumo)\b", re.I,
@@ -250,7 +250,40 @@ _DAILY_REFUSAL = {
 }
 _UNITS = {
     "公斤": ("kg", "kg"), "千克": ("kg", "kg"), "吨": ("t", "t"), "元": ("CNY", "CNY"),
-    "件": ("pcs", "pz"), "箱": ("boxes", "scatole"),
+    "件": ("pcs", "pz"), "箱": ("boxes", "scatole"), "托盘": ("pallet", "pallet"),
+}
+_UNIT_ALIASES = {alias.casefold(): names[0].casefold()
+                 for unit, names in _UNITS.items() for alias in (unit, *names)}
+
+
+def _unit_key(unit: str) -> str:
+    normalized = normalize("NFKC", unit).strip().casefold()
+    return _UNIT_ALIASES.get(normalized, normalized)
+
+
+def _declared_unit(metric: str) -> str:
+    metric = normalize("NFKC", metric)
+    match = list(_UNIT_IN_FIELD.finditer(metric))
+    return match[-1][0] if match and re.fullmatch(r"\s*\)?\s*", metric[match[-1].end():]) else ""
+
+
+def _non_additive_metric(metric: str) -> bool:
+    return bool(_INTENSIVE.search(normalize("NFKC", metric).replace("_", " "))) or is_rate_column(metric)
+
+
+def _non_additive_refusal(metric: str, locale: str) -> RowLevelOutcome:
+    template = {
+        "zh-CN": "「{metric}」不能直接相加，因此无法计算合计或按合计计算占比。",
+        "en-US": "Values in “{metric}” cannot be added directly, so a sum or share of the sum is unavailable.",
+        "it-IT": "I valori di «{metric}» non si possono sommare direttamente. Totale e quota sul totale non sono disponibili.",
+    }[locale]
+    return RowLevelOutcome("text_listing", template.format(metric=_display_label(_column_label(metric, locale))))
+
+
+_CONFLICTING_UNITS = {
+    "zh-CN": "行单位与列头的 {unit} 单位不一致，无法相加。",
+    "en-US": "Row units do not match the column header unit ({unit}), so the values cannot be added.",
+    "it-IT": "Le unità delle righe differiscono dall’unità dell’intestazione ({unit}). I valori non si possono sommare.",
 }
 
 
@@ -529,7 +562,7 @@ def _column_label(column: str, locale: str) -> str:
 def _localize_header_units(column, locale):
     if locale == "zh-CN":
         return column
-    return re.sub(r"([（(])\s*(公斤|千克|吨|元|件|箱)\s*([）)])",
+    return re.sub(r"([（(])\s*(公斤|千克|吨|元|件|箱|托盘)\s*([）)])",
                   lambda match: match[1] + _UNITS[match[2]][locale == "it-IT"] + match[3], column)
 
 
@@ -544,10 +577,11 @@ def _chart(kind, title, metric, unit, values):
 
 async def cached_upload_aggregate(question, frame, field_meta, locale, scope, upload_id, data_version):
     rollup = _prepare_upload_rollup(question, frame, field_meta, locale)
+    unit_check = any(_UNIT_HEADER.fullmatch(name) for name in frame) and any(_declared_unit(name) for name in frame)
     record, cache_fields = await cached_upload_answer(
         scope, question, upload_id, data_version, field_meta,
         rollup if rollup else lambda: answer_upload_aggregate(question, frame, field_meta, locale),
-        version=_ROLLUP_CACHE_VERSION if rollup else None,
+        version=_ROLLUP_CACHE_VERSION if rollup else "deterministic-v5-unit-check" if unit_check else None,
     )
     return RowLevelOutcome(**record) if record is not None else None, cache_fields
 
@@ -934,7 +968,7 @@ def validate_daily_plan(plan, question, frame, field_meta, *, infer_scope=False)
     identifiers = identifier_columns(frame.columns, field_meta, frame)
     measures = {col for col in frame if col not in dates and col not in identifiers and (
         is_rate_column(col) or (_metric_base(col).casefold() in _DAILY_SALES_HEADERS)
-        or (_ADDITIVE.search(col) and not _INTENSIVE.search(col))
+        or (_ADDITIVE.search(col) and not _non_additive_metric(col))
     ) and (not roles.get(col, {}).get("is_dimension") or roles[col].get("is_measure"))}
     if not infer_scope and metric not in measures:
         raise PlanError("Daily metric is not additive or a source-defined ratio")
@@ -1161,7 +1195,7 @@ _ROLLUP_FILTER_PREFIX = re.compile(r"^(?:per la|per il|for|only for)\s+(?P<condi
 _PRODUCT_WORDS = ("产品", "product", "products", "prodotto", "prodotti")
 _PRODUCT_ID_WORDS = ("产品id", "产品编码", "产品代码", "product id", "product ids", "codice prodotto", "id prodotto", "sku")
 _PRODUCTION_WORDS = ("产量", "生产量", "production", "production quantity", "output", "produzione", "quantità prodotta")
-_ROLLUP_CACHE_VERSION = "upload-rollup-r11"
+_ROLLUP_CACHE_VERSION = "upload-rollup-r11-review-v1"
 
 
 def upload_rollup_refusal(question, locale):
@@ -1290,8 +1324,8 @@ def _prepare_upload_rollup(question, frame, field_meta, locale) -> Callable[[], 
         return refuse if intent != "group" or relevant_group or ambiguous_group else None
 
     metric, group, period = matches[0]
-    if is_rate_column(metric):
-        return refuse
+    if _non_additive_metric(metric):
+        return partial(_non_additive_refusal, metric, locale)
     if intent in {"ties", "line"} and date_col is None:
         return refuse
     if calendar:
@@ -1419,9 +1453,12 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
     if not daily_mean and (_COMPLEX_SCOPE.search(bare) or not _QUESTION_FORMS[kind].fullmatch(form)):
         return None
     rate = is_rate_column(metric)
-    if rate and (not daily or anomaly or grouped_mean):
-        return None
-    if not rate and (_INTENSIVE.search(metric) or not _ADDITIVE.search(metric)):
+    if _non_additive_metric(metric):
+        if kind in {"total", "group"}:
+            return _non_additive_refusal(metric, locale)
+        if not rate or anomaly or grouped_mean:
+            return None
+    if not rate and not _ADDITIVE.search(metric):
         return None
     if anomaly and ("total" not in signals or any(_THRESHOLD_FIELD.search(name) or _REASON.search(name) for name in names)):
         return None
@@ -1506,9 +1543,16 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
     unit = "%" if rate else header_units[-1][0] if header_units else ""
     unit_columns = [name for name in frame.columns if _UNIT_HEADER.fullmatch(name)]
     good_total = kind == "total" and _metric_base(metric) == "良品数"
-    if not unit and unit_columns and (_USES_ROW_UNIT.search(metric) or good_total):
+    declared_unit = _declared_unit(metric)
+    if not rate and declared_unit and unit_columns:
+        unit = declared_unit
+        present = {_unit_key(str(value)) for value in source[unit_columns].to_numpy().flat
+                   if pd.notna(value) and str(value).strip()}
+        if present - {_unit_key(unit)}:
+            return RowLevelOutcome("text_listing", _CONFLICTING_UNITS[locale].format(unit=unit))
+    elif not unit and unit_columns and (_USES_ROW_UNIT.search(metric) or good_total):
         units = source[unit_columns[0]].astype("string").str.strip()
-        equivalent = units.str.casefold().replace({"千克": "kg", "公斤": "kg"})
+        equivalent = units.dropna().map(_unit_key)
         if len(unit_columns) != 1 or units.isna().any() or units.eq("").any() or equivalent.nunique() != 1:
             if not good_total:
                 return RowLevelOutcome("text_listing", message("mixed"))
