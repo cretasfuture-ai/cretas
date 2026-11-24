@@ -21,7 +21,7 @@ import math
 import re
 from datetime import date
 import time
-from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Sequence, Tuple
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
@@ -2846,6 +2846,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 data_version=validated_upload_id,
                                 locale=locale,
                                 verify_ask_language=True,
+                                names=business_names(request.data or request.fields),
                             ):
                                 full_text += chunk
                                 yield _sse_event("chunk", chunk)
@@ -2871,11 +2872,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         if locale != DEFAULT_AI_LOCALE:
                             yield _sse_event("error", MESSAGES[locale]["unavailable"])
                             return
-                        yield _sse_event("chunk", _CHINESE_ANSWER_UNAVAILABLE)
-                        yield _sse_event("done", {
-                            **_upload_grounding_fallback(_CHINESE_ANSWER_UNAVAILABLE, incomplete=True),
-                            **reason_fields("language_mismatch"),
-                        })
+                        for event in _incomplete_chinese_answer(
+                            full_text, _CHINESE_ANSWER_UNAVAILABLE, reason_fields("language_mismatch"),
+                        ):
+                            yield event
                         return
                     except Exception as e:
                         if locale != DEFAULT_AI_LOCALE:
@@ -3575,6 +3575,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _silent_timeout = False
             answer_names = business_names(data)
             foreign_upload = upload_grounding and locale != DEFAULT_AI_LOCALE
+            chinese_stream = (
+                _ChineseAnswerStream(answer_names) if locale == DEFAULT_AI_LOCALE and not upload_grounding else None
+            )
             # Chart reconciliation can replace the entire answer, and total
             # reconciliation needs to know which totals the model omitted.
             live_sentences = (upload_grounding and full_source
@@ -3589,12 +3592,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 system_role = output_prompt(system_role, locale)
 
             def verified_upload_fallback(reason):
-                if reason == "language_mismatch" and locale == DEFAULT_AI_LOCALE:
-                    notice = f"\n\n{_CHINESE_ANSWER_UNAVAILABLE}" if streamed else _CHINESE_ANSWER_UNAVAILABLE
-                    return _sse_event("done", {
-                        **_upload_grounding_fallback(streamed + notice, incomplete=True),
-                        **reason_fields(reason),
-                    })
                 if locale == DEFAULT_AI_LOCALE or not upload_grounding:
                     raise AnswerLanguageError
                 if reason == "language_mismatch":
@@ -3636,7 +3633,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 prompt, system_role, max_tokens=650 if upload_grounding and locale != DEFAULT_AI_LOCALE else 380,
                 temperature=0.2, completion=completion,
             )
-            if upload_grounding:
+            if upload_grounding or chinese_stream is not None:
                 leases.push_async_callback(model_chunks.aclose)
             while True:
                 deadline = None
@@ -3676,7 +3673,20 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         logger.warning("[stream] LLM soft deadline reached (%.1fs)", _elapsed)
                     break
                 full_text += chunk
-                if not upload_grounding and locale != DEFAULT_AI_LOCALE:
+                if chinese_stream is not None:
+                    try:
+                        for boundary in chinese_stream.advance(full_text):
+                            prefix, _ = strip_unsupported_money_claims(full_text[:boundary], money_support)
+                            if prefix.startswith(streamed) and prefix != streamed:
+                                yield _sse_event("chunk", prefix[len(streamed):])
+                                streamed = prefix
+                    except AnswerLanguageError:
+                        for event in _incomplete_chinese_answer(
+                            streamed, _CHINESE_ANSWER_UNAVAILABLE, reason_fields("language_mismatch"),
+                        ):
+                            yield event
+                        return
+                elif not upload_grounding:
                     yield _sse_event("chunk", chunk)
                 elif live_sentences:
                     closed, newline, open_line = full_text.rpartition("\n")
@@ -3722,8 +3732,16 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                     continue
                                 if foreign_upload:
                                     require_language(sentence, locale, names=answer_names)
-                                elif not valid_output(plain_model_answer(sentence), locale):
-                                    break
+                                else:
+                                    prose = _chinese_prose(sentence, answer_names)
+                                    if _has_foreign_sentence(prose):
+                                        for event in _incomplete_chinese_answer(
+                                            streamed, _CHINESE_ANSWER_UNAVAILABLE, reason_fields("language_mismatch"),
+                                        ):
+                                            yield event
+                                        return
+                                    if not _contains_chinese(prose):
+                                        break
                                 streamed += sentence
                                 yield _sse_event(verified_chunk_event, sentence)
                     except AnswerLanguageError:
@@ -3755,13 +3773,18 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     **reason_fields(generation_reason or "provider_incomplete"),
                 })
                 return
+            if chinese_stream is not None and (_llm_truncated or not completion.completed):
+                # Only the text already checked at a sentence boundary is safe to keep.
+                full_text = streamed
             if locale == DEFAULT_AI_LOCALE and full_text.strip():
                 try:
                     with measure("verification"):
                         _require_chinese_model_answer(full_text, answer_names)
                 except AnswerLanguageError:
-                    yield _sse_event("chunk", f"\n\n{_CHINESE_ANSWER_UNAVAILABLE}" if streamed else _CHINESE_ANSWER_UNAVAILABLE)
-                    yield verified_upload_fallback("language_mismatch")
+                    for event in _incomplete_chinese_answer(
+                        streamed, _CHINESE_ANSWER_UNAVAILABLE, reason_fields("language_mismatch"),
+                    ):
+                        yield event
                     return
 
             # v5 safety net (Apr 26 2026): detect silent 0-chunk LLM completion
@@ -3781,7 +3804,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 generation_reason = "provider_incomplete"
                 note = "\n\n" + _INCOMPLETE_ANALYSIS_NOTICE
                 full_text += note
-                yield _sse_event("chunk", note)
+                if chinese_stream is None:
+                    yield _sse_event("chunk", note)
 
             if _llm_truncated and not provider_incomplete:
                 # G2 (Apr 26 2026): try LLM-answer cache fallback BEFORE
@@ -3792,7 +3816,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 _cache_fallback = None
                 if (use_legacy_cache and request.allow_tenant_data_fallback
                         and _session_factory_id and request.effective_query
-                        and not chat_session_parent):
+                        and not chat_session_parent and not (chinese_stream is not None and streamed)):
                     try:
                         from smartbi.services.llm_answer_cache import LlmAnswerCache as _LAC_FB
                         from smartbi.services.query_normalizer import normalize_for_match
@@ -3818,9 +3842,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     full_text = _fb_text + _fb_note
                     # FE may have already received a partial chunk — emit a
                     # banner first to indicate the swap, then the cached text.
-                    yield _sse_event("chunk", "\n\n---\n\n")  # visual separator
-                    yield _sse_event("chunk", _fb_text)
-                    yield _sse_event("chunk", _fb_note)
+                    if chinese_stream is None:
+                        yield _sse_event("chunk", "\n\n---\n\n")  # visual separator
+                        yield _sse_event("chunk", _fb_text)
+                        yield _sse_event("chunk", _fb_note)
                     logger.info(
                         f"[stream] truncated LLM → cache fallback served "
                         f"(cached_hits={_cache_fallback['hit_count']})"
@@ -3837,12 +3862,14 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     # LLM produced 0 chars and no cache fallback — actionable msg.
                     _silent_msg = _INCOMPLETE_ANALYSIS_NOTICE
                     full_text = _silent_msg
-                    yield _sse_event("chunk", _silent_msg)
+                    if chinese_stream is None:
+                        yield _sse_event("chunk", _silent_msg)
                 else:
                     # Have partial answer — append truncation note.
                     _trunc_note = "\n\n*(分析超过 25 秒已截断, 可重问获取完整回答)*"
                     full_text += _trunc_note
-                    yield _sse_event("chunk", _trunc_note)
+                    if chinese_stream is None:
+                        yield _sse_event("chunk", _trunc_note)
 
             # ── Build charts in parallel (non-blocking) ──
             charts = []
@@ -4003,7 +4030,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 })
                 return
 
-            if charts and not upload_grounding:
+            if charts and not upload_grounding and chinese_stream is None:
                 yield _sse_event("charts", charts)
 
             # Phase 1 (Apr 23 2026): fire-and-forget log of this LLM fallback.
@@ -4110,16 +4137,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 require_language(full_text, locale, names=answer_names)
             stages["verification"] += time.perf_counter() - verification_started
 
-            if upload_grounding and not full_text.startswith(streamed):
+            if (upload_grounding or chinese_stream is not None) and not full_text.startswith(streamed):
                 if foreign_upload:
                     yield verified_upload_fallback("verification_failed")
                     return
-                notice = "\n\n未能核实完整答复。请缩小日期范围或明确要核对的指标后重试。"
-                yield _sse_event("chunk", notice)
-                yield _sse_event("done", {
-                    **_upload_grounding_fallback(streamed + notice, incomplete=True),
-                    **reason_fields("verification_failed"),
-                })
+                notice = "未能核实完整答复。请缩小日期范围或明确要核对的指标后重试。"
+                for event in _incomplete_chinese_answer(streamed, notice, reason_fields("verification_failed")):
+                    yield event
                 return
 
             if upload_grounding:
@@ -4128,8 +4152,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         yield _sse_event(verified_chunk_event, sentence)
                 if charts and not foreign_upload:
                     yield _sse_event("charts", charts)
-            elif locale == DEFAULT_AI_LOCALE:
-                yield _sse_event("chunk", full_text)
+            elif chinese_stream is not None:
+                if full_text != streamed:
+                    yield _sse_event("chunk", full_text[len(streamed):])
+                if charts:
+                    yield _sse_event("charts", charts)
 
             # v4 B2-B (Apr 26 2026): write LLM answer to cache BEFORE done
             # event — async generator gets cancelled by client right after
@@ -4289,15 +4316,85 @@ def _upload_answer_sentences(text: str) -> list[str]:
     return re.split(r"(?<=[。！？!?])(?![。！？!?」”）》】]|$)|(?<=\.)(?=\s)", text)
 
 
+_ANSWER_WORDS = re.compile(r"[^\W\d_]+")
+_ANSWER_SENTENCE_END = re.compile(r"""(?:[。！？!?]+|(?<!\d)\.(?!\w)|\.(?=\s))[」”）》】"')\]*]*""")
+_ANSWER_LABEL_VALUE = re.compile(r"[:：]\s*[+−-]?\d[\d.,]*(?:\s*[%\w]+)?[。.]?$")
+
+
+def _chinese_prose(text: str, names) -> str:
+    for name in sorted(names, key=len, reverse=True):
+        text = text.replace(name, "")
+    return plain_model_answer(text)
+
+
+def _contains_chinese(text: str) -> bool:
+    # Strip formatting and punctuation before consulting the shared Han check.
+    return valid_output("".join(_ANSWER_WORDS.findall(text)), DEFAULT_AI_LOCALE)
+
+
+def _chinese_answer_ends(text: str) -> Iterator[int]:
+    """Yield offsets of closed sentences and lines, keeping table rows intact."""
+    start = 0
+    for line in text.splitlines(keepends=True):
+        if not line.lstrip().startswith("|"):
+            for match in _ANSWER_SENTENCE_END.finditer(line):
+                yield start + match.end()
+        start += len(line)
+        if line.endswith("\n"):
+            yield start
+
+
+def _is_foreign_sentence(text: str) -> bool:
+    # A closed, substantial sentence is stronger evidence than a bare
+    # product label. Table cells and the label: number format are data.
+    sentence = text.strip().rstrip('」”）》】"\')]*')
+    if (not sentence.endswith((".", "。", "!", "?", "！", "？"))
+            or sentence.startswith("|") or _ANSWER_LABEL_VALUE.search(sentence)):
+        return False
+    words = _ANSWER_WORDS.findall(sentence)
+    return len(words) >= 6 and sum(map(len, words)) >= 20 and not _contains_chinese(sentence)
+
+
+def _has_foreign_sentence(text: str) -> bool:
+    start = 0
+    for end in _chinese_answer_ends(text):
+        if _is_foreign_sentence(text[start:end]):
+            return True
+        start = end
+    return _is_foreign_sentence(text[start:])
+
+
 def _require_chinese_model_answer(text: str, names=()) -> None:
-    prose = plain_model_answer(text)
-    if not valid_output(prose, DEFAULT_AI_LOCALE) or any(
-        valid_output(sentence, foreign, names=names)
-        for line in prose.splitlines() if not line.lstrip().startswith("|")
-        for sentence in _upload_answer_sentences(line)
-        for foreign in ("en-US", "it-IT")
-    ):
+    prose = _chinese_prose(text, names)
+    if (_ANSWER_WORDS.search(prose) and not _contains_chinese(prose)) or _has_foreign_sentence(prose):
         raise AnswerLanguageError
+
+
+class _ChineseAnswerStream:
+    """Keep ambiguous names before the first Chinese line in the pending prefix."""
+
+    def __init__(self, names):
+        self.names = names
+        self.checked = 0
+        self.has_chinese = False
+
+    def advance(self, text: str) -> Iterator[int]:
+        start = self.checked
+        for offset in _chinese_answer_ends(text[start:]):
+            end = start + offset
+            prose = _chinese_prose(text[self.checked:end], self.names)
+            if _is_foreign_sentence(prose):
+                raise AnswerLanguageError
+            self.checked = end
+            self.has_chinese |= _contains_chinese(prose)
+            if self.has_chinese:
+                yield end
+
+
+def _incomplete_chinese_answer(prefix: str, notice: str, reason: dict) -> Iterator[str]:
+    suffix = f"\n\n{notice}" if prefix else notice
+    yield _sse_event("chunk", suffix)
+    yield _sse_event("done", {**_upload_grounding_fallback(prefix + suffix, incomplete=True), **reason})
 
 
 _UPLOAD_SAMPLE_SUMMARY = re.compile(
@@ -4420,6 +4517,7 @@ async def _stream_llm_response(
     data_version=None,
     locale=DEFAULT_AI_LOCALE,
     verify_ask_language=False,
+    names=(),
 ) -> AsyncGenerator[str, None]:
     """
     Shared helper: calls InsightGenerator._call_llm_stream_text and yields SSE-formatted strings.
@@ -4428,7 +4526,9 @@ async def _stream_llm_response(
         SSE chunk events as text chunks arrive from the LLM.
         Caller is responsible for sending the final "done" and "error" events.
     """
-    key = result_key(scope, "chat-text-stream", (system_prompt, user_prompt, max_tokens, temperature, data_version),
+    name_scope = (sorted(names),) if verify_ask_language and locale == DEFAULT_AI_LOCALE and names else ()
+    key = result_key(scope, "chat-text-stream",
+                     (system_prompt, user_prompt, max_tokens, temperature, data_version, *name_scope),
                      prompt_version="chat-text-stream-v2" if verify_ask_language else "chat-text-stream-v1",
                      model_version="insights-routing-v1")
     async with analysis_result(key) as cached:
@@ -4436,31 +4536,40 @@ async def _stream_llm_response(
             yield cached.entry.value["text"]
         else:
             insight_gen = InsightGenerator()
-            chunks = []
             completion = StreamCompletion()
             if locale != DEFAULT_AI_LOCALE:
                 system_prompt = output_prompt(system_prompt, locale)
-            async for chunk in insight_gen._call_llm_stream_text(
+            chinese_stream = _ChineseAnswerStream(names) if locale == DEFAULT_AI_LOCALE and verify_ask_language else None
+            streamed_through = 0
+            text = ""
+            model_chunks = insight_gen._call_llm_stream_text(
                 user_prompt, system_prompt, max_tokens=max_tokens, temperature=temperature, completion=completion,
-            ):
-                chunks.append(chunk)
-                if locale == DEFAULT_AI_LOCALE and not verify_ask_language:
-                    yield chunk
-            text = "".join(chunks)
+            )
+            async with aclosing(model_chunks):
+                async for chunk in model_chunks:
+                    text += chunk
+                    if chinese_stream is not None:
+                        for boundary in chinese_stream.advance(text):
+                            yield text[streamed_through:boundary]
+                            streamed_through = boundary
+                    elif locale == DEFAULT_AI_LOCALE:
+                        yield chunk
             if locale != DEFAULT_AI_LOCALE:
                 if not completion.completed:
                     raise AnswerLanguageError
                 require_language(text, locale)
-            elif verify_ask_language:
-                _require_chinese_model_answer(text)
+            elif chinese_stream is not None and completion.completed:
+                _require_chinese_model_answer(text, names)
             if text.strip() and completion.completed:
                 await cached.store({"text": text})
             if not completion.completed:
                 if cache_fields is not None:
                     cache_fields["incomplete"] = True
                 yield "\n\n" + _INCOMPLETE_ANALYSIS_NOTICE
-            if locale != DEFAULT_AI_LOCALE or verify_ask_language:
+            if locale != DEFAULT_AI_LOCALE:
                 yield text
+            elif chinese_stream is not None and completion.completed and len(text) > streamed_through:
+                yield text[streamed_through:]
         if cache_fields is not None:
             cache_fields.update(cached.response_fields)
 

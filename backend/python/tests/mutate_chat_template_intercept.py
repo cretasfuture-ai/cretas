@@ -1,4 +1,4 @@
-"""Run five behavioral mutations in isolated pytest imports, without editing source.
+"""Run behavioral mutations in isolated pytest imports, without editing source.
 
 From backend/python: python -m tests.mutate_chat_template_intercept
 """
@@ -11,6 +11,7 @@ import sys
 CHAT = "smartbi.api.chat"
 FORMATTER = "smartbi.services.materialized_analytics.query_router"
 ROUTING_TEST = "tests/test_chat_template_intercept.py"
+LANGUAGE_TEST = "tests/test_chat_chinese_language.py"
 MUTATIONS = {
     "free-text-intercept": (
         CHAT, "matched_code = request.template_code",
@@ -30,6 +31,20 @@ MUTATIONS = {
     "unbounded-writeback": (
         CHAT, "await asyncio.wait_for(persist_turn(), timeout=_CHAT_WRITEBACK_TIMEOUT_S)",
         "await persist_turn()", "tests/test_chat_writeback_timeout.py -k stall",
+    ),
+    "buffer-chinese-until-complete": (
+        CHAT, "if self.has_chinese:", "if False:", f"{LANGUAGE_TEST} -k streams_closed",
+    ),
+    "drop-direct-business-names": (
+        CHAT, "names=business_names(request.data or request.fields),", "names=(),",
+        f"{LANGUAGE_TEST} -k exact_business_name",
+    ),
+    "classify-name-lines-as-foreign": (
+        CHAT, "    if (not sentence.endswith",
+        '    if any(valid_output(sentence, locale) for locale in ("en-US", "it-IT")):\n'
+        '        return True\n'
+        "    if (not sentence.endswith",
+        f"{LANGUAGE_TEST} -k keeps_menu_labels",
     ),
 }
 

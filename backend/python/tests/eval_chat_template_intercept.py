@@ -116,6 +116,20 @@ async def run(ref):
     app.add_middleware(JWTAuthMiddleware, jwt_secret=SECRET)
     app.include_router(chat.router, prefix="/api/chat")
     results = []
+    started = 0.0
+    first_chunk_ms = None
+
+    async def observe_app(scope, receive, send):
+        async def observe_send(message):
+            nonlocal first_chunk_ms
+            if first_chunk_ms is None and message["type"] == "http.response.body":
+                events = _parse_sse(message.get("body", b"").decode())
+                if any(kind == "chunk" and isinstance(value, str) and value.strip() for kind, value in events):
+                    first_chunk_ms = round((perf_counter() - started) * 1000)
+            await send(message)
+
+        await app(scope, receive, observe_send)
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(llm_router, "_build_chain", lambda _slot: [(account, MODEL)])
         patch.setattr("common.factory_secrecy._read", synthetic_settings)
@@ -130,12 +144,13 @@ async def run(ref):
         patch.setattr("smartbi.services.llm_fallback_logger.log_fallback", nothing)
         patch.setattr("smartbi.services.template_rag.cosine_topk", no_vectors)
         patch.setattr("smartbi.services.materialized_analytics.persistence.load_materialization_results", materialized)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=observe_app), base_url="http://test") as client:
             for question, *expected in CASES:
                 row_level_qa._PLAN_CACHE.clear()
                 get_cache().clear()
                 cache = MemoryCache()
                 patch.setattr("common.smartbi_analysis_cache.get_cache", lambda: cache)
+                first_chunk_ms = None
                 started, before = perf_counter(), len(observations)
                 response = await client.post("/api/chat/general-analysis-stream",
                                              json={"query": question, "sheet_id": "71"},
@@ -149,15 +164,20 @@ async def run(ref):
                          and min(positions) >= 0 and positions == sorted(positions))
                 result = dict(question=question, expected=expected, screen_pass=bool(score), answer=answer,
                               reason=done.get("incompleteReason"), source=done.get("source"), events=[k for k, _ in events],
+                              first_chunk_ms=first_chunk_ms,
                               ms=round((perf_counter() - started) * 1000), usage=observations[before:])
                 results.append(result)
                 print(json.dumps(result, ensure_ascii=False), flush=True)
                 # Leave room for the next request, including one answer and two planner calls.
-                if sum(i * 0.8 + o * 2.7 for i, o in observations) > 1_400_000:
+                if sum(i * 0.8 + o * 2.7 for i, o in observations) > 250_000:
                     raise SystemExit("Stopped at the per-arm evaluation cost cap")
     delays = sorted(row["ms"] for row in results)
+    first_delays = sorted(row["first_chunk_ms"] for row in results if row["first_chunk_ms"] is not None)
     print(json.dumps(dict(ref=ref, model=MODEL, n=len(results), screened=sum(row["screen_pass"] for row in results),
                           p50_ms=statistics.median(delays), p95_ms=delays[math.ceil(0.95 * len(delays)) - 1],
+                          first_chunk_n=len(first_delays),
+                          first_chunk_p50_ms=statistics.median(first_delays) if first_delays else None,
+                          first_chunk_p95_ms=first_delays[math.ceil(0.95 * len(first_delays)) - 1] if first_delays else None,
                           tokens_in=sum(i for i, _ in observations), tokens_out=sum(o for _, o in observations),
                           list_price_cny=sum(i * 0.8 + o * 2.7 for i, o in observations) / 1_000_000)))
     if not observations or not any(i for i, _ in observations):
