@@ -178,11 +178,14 @@ function insightFormat(locale: string) {
   const grouped = (value: number, min = 0, max = min) => new Intl.NumberFormat(intl, {
     minimumFractionDigits: min, maximumFractionDigits: max,
   }).format(value);
-  // Keep legacy rounding and precision for the same data in every locale.
+  const localizedAmount = (value: number, minimumFractionDigits = 0) =>
+    Math.abs(value) >= 100 ? grouped(value) : grouped(value, minimumFractionDigits, 2);
+
   const amount = (value: number) => {
+    if (!preserve) return localizedAmount(value);
     if (Math.abs(value) >= 10000) {
       const wan = Number((value / 10000).toFixed(2));
-      return preserve ? t('wan', { number: String(wan) }) : grouped(wan * 10000);
+      return t('wan', { number: String(wan) });
     }
     if (Math.abs(value) >= 100) return grouped(Math.round(value));
     return grouped(Number(value.toFixed(2)) || 0, 0, 2);
@@ -209,7 +212,7 @@ function insightFormat(locale: string) {
       year: 'numeric', month: 'short', ...(day ? { day: 'numeric' } : {}), timeZone: 'UTC',
     }).format(value);
   };
-  return { t, decimal, pct, points, grouped, amount, unit, quantity, date, preserve };
+  return { t, decimal, pct, points, grouped, localizedAmount, amount, unit, quantity, date, preserve };
 }
 
 type InsightFormat = ReturnType<typeof insightFormat>;
@@ -252,14 +255,14 @@ function isPctMetric(meta: ChartMeta): boolean {
 
 /** 一个值带单位的写法；pointUnit 是逐点单位（如单位成本的「盒」「kg」）。 */
 function fmtValue(format: InsightFormat, v: number, meta: ChartMeta, pointUnit?: string): string {
-  const { t, decimal, amount, unit, quantity, grouped } = format;
+  const { t, decimal, amount, unit, quantity, grouped, localizedAmount, preserve } = format;
   if (isPctMetric(meta)) return t('percent', { number: decimal(v, 1) });
   if (isMoneyMetric(meta)) {
     const money = t('money', { number: amount(v) });
     return pointUnit ? t('per', { amount: money, unit: unit(pointUnit) }) : money;
   }
   if (!pointUnit && FINANCE_METRICS.has(meta.yMetric) && meta.unit?.endsWith('元')) {
-    return t('yuanRounded', { number: grouped(v, 2), unit: unit(meta.unit) });
+    return t('yuanRounded', { number: preserve ? grouped(v, 2) : localizedAmount(v, 2), unit: unit(meta.unit) });
   }
   return quantity(amount(v), pointUnit ?? meta.unit ?? '', v);
 }
@@ -535,7 +538,7 @@ function buildRankingInsight(
   const prevTotals = chart.previous ? totalsByIndex(chart.previous.config) : [];
   const prevIdx = prevLabels.indexOf(top.label);
   const prevTop = prevIdx >= 0 ? prevTotals[prevIdx] : null;
-  const shareText = sumLike && !mixedUnits && total > 0 && group.length >= 3
+  const shareText = sumLike && !mixedUnits && total > 0 && group.length > 3
     ? t('ranking.topThree', { share: pct((group[0].value + group[1].value + group[2].value) / total) })
     : sumLike && !mixedUnits && total > 0
       ? t('ranking.topShare', { share: pct(top.value / total) })
@@ -729,11 +732,11 @@ export function buildKpiInsight(
 // FLOW family generator (漏斗 / 桑基：环节接环节)
 // ============================================================
 
-/** 环节读数照页面卡片 / 提示框的写法：千分位、最多两位小数，不缩写成「万」，保证和图上的数逐字一致。 */
-function fmtFlowValue({ t, grouped, quantity, preserve }: InsightFormat, stage: FlowStage): string {
+/** 保留既有中文环节读数。其他语言直接按原始数值格式化。 */
+function fmtFlowValue({ t, grouped, localizedAmount, quantity, preserve }: InsightFormat, stage: FlowStage): string {
   if (preserve && stage.display) return stage.display;
   const value = stage.value as number;
-  const number = grouped(Number(value.toFixed(2)), 0, 2);
+  const number = preserve ? grouped(Number(value.toFixed(2)), 0, 2) : localizedAmount(value);
   if (stage.money || stage.unit === '元' || stage.unit === '¥') return t('money', { number });
   return quantity(number, stage.unit ?? '', value);
 }

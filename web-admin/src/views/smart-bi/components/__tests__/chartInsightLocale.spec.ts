@@ -8,16 +8,79 @@ const chart: ChartWithMeta = { chartType: 'bar', meta, config: { series: [{ data
 
 describe('localized rule insight formatting', () => {
   it.each([
-    ['zh-CN', 'C01最高，1.35万kg，是平均的1.1倍，前三合计占100.0%；最低是B01，1.02万kg。'],
-    ['en-US', 'C01 led at 13,500 kg, or 1.1 times the average, with the top three accounting for 100.0% of the total; B01 was lowest at 10,200 kg.'],
-    ['it-IT', 'C01 è al primo posto con 13.500 kg, pari a 1,1 volte la media, con le prime tre voci pari al 100,0% del totale; B01 ha il valore più basso, pari a 10.200 kg.'],
-  ])('preserves the screenshot values and shares in %s', (locale, finding) => {
+    ['zh-CN', 'C01最高，1.35万kg，是平均的1.1倍，占合计38.0%；最低是B01，1.02万kg。'],
+    ['en-US', 'C01 led at 13,543 kg, or 1.1 times the average, accounting for 38.0% of the total; B01 was lowest at 10,217 kg.'],
+    ['it-IT', 'C01 è al primo posto con 13.543 kg, pari a 1,1 volte la media, pari al 38,0% del totale; B01 ha il valore più basso, pari a 10.217 kg.'],
+  ])('shows the leading share for three ranked items in %s', (locale, finding) => {
     const result = buildChartInsight({
       ...chart, meta: { ...meta, unit: 'kg' }, config: {
         xAxis: { data: ['A01', 'B01', 'C01'] }, series: [{ data: [11880, 10216.8, 13543.2] }],
       },
     }, perms, locale)!;
     expect(result.finding).toBe(finding);
+  });
+
+  it.each([
+    ['zh-CN', '前三合计占90.0%'],
+    ['en-US', 'the top three accounting for 90.0% of the total'],
+    ['it-IT', 'le prime tre voci pari al 90,0% del totale'],
+  ])('shows the top-three share for four ranked items in %s', (locale, share) => {
+    const result = buildChartInsight({
+      ...chart, config: { series: [{ data: [40, 30, 20, 10] }] },
+    }, perms, locale)!;
+    expect(result.finding).toContain(share);
+  });
+
+  it.each([
+    ['en-US', 13543.2, '13,543'],
+    ['en-US', 99999.6, '100,000'],
+    ['en-US', 123456.78, '123,457'],
+    ['en-US', -123456.5, '-123,457'],
+    ['it-IT', 13543.2, '13.543'],
+    ['it-IT', 99999.6, '100.000'],
+    ['it-IT', 123456.78, '123.457'],
+    ['it-IT', -123456.5, '-123.457'],
+  ])('rounds raw quantities and amounts to whole units in %s (%s)', (locale, value, number) => {
+    const trend: ChartWithMeta = {
+      chartType: 'line',
+      meta: { ...meta, xDim: 'time', aggregation: 'avg', unit: 'kg' },
+      config: { series: [{ data: [value, value, value] }] },
+    };
+    const english = locale === 'en-US';
+    const money = english ? `CN¥${number}` : `${number} CN¥`;
+    const scaled = `${number} × ${english ? '10,000' : '10.000'} CNY`;
+    const flatFinding = (amount: string) => english
+      ? `All 3 dates were around ${amount}, with a spread below 2%.`
+      : `Tutte le 3 date si attestano intorno a ${amount}, con uno scarto inferiore a 2%.`;
+
+    expect(buildChartInsight(trend, perms, locale)!.finding).toBe(flatFinding(`${number} kg`));
+    expect(buildChartInsight({
+      ...trend, meta: { ...trend.meta!, yMetric: 'revenue', unit: '元' },
+    }, perms, locale)!.finding).toBe(flatFinding(money));
+    expect(buildChartInsight({
+      ...trend, meta: { ...trend.meta!, yMetric: 'revenue', unit: '万元' },
+    }, perms, locale)!.finding).toBe(flatFinding(scaled));
+    for (const [unit, amount] of [['kg', `${number} kg`], ['元', money]]) {
+      expect(buildChartInsight({
+        ...chart, chartType: 'sankey',
+        flow: { kind: 'chain', stages: [{ label: 'Start', value, unit, display: 'legacy display' }] },
+      }, perms, locale)!.finding).toBe(`Start: ${amount}.`);
+    }
+  });
+
+  it('keeps the Chinese flow display and scaled currency precision byte-for-byte', () => {
+    const value = 13543.2;
+    expect(buildChartInsight({
+      ...chart, chartType: 'sankey',
+      flow: { kind: 'chain', stages: [{ label: 'A', value, unit: 'kg', display: '13,543.20kg' }] },
+    }, perms, 'zh-CN')!.finding).toBe('A13,543.20kg。');
+    expect(buildChartInsight({
+      ...chart, chartType: 'sankey', flow: { kind: 'chain', stages: [{ label: 'A', value, unit: 'kg' }] },
+    }, perms, 'zh-CN')!.finding).toBe('A13,543.2kg。');
+    expect(buildChartInsight({
+      ...chart, chartType: 'line', meta: { ...meta, xDim: 'time', yMetric: 'revenue', aggregation: 'avg', unit: '万元' },
+      config: { series: [{ data: [value, value, value] }] },
+    }, perms, 'zh-CN')!.finding).toBe('3个日期都在13,543.20 万元左右，最高最低相差不到2%。');
   });
 
   it.each([
