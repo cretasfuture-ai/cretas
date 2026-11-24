@@ -18,10 +18,11 @@ import json
 import logging
 import re
 from contextlib import nullcontext
-from dataclasses import dataclass, field
-from decimal import Decimal
+from dataclasses import asdict, dataclass, field, replace
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from itertools import islice
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence
 
 import pandas as pd
 
@@ -65,7 +66,10 @@ async def load_upload_frame(conn, upload_id: int, factory_id: str,
     )
     data = [json.loads(r["row_data"]) if isinstance(r["row_data"], str) else r["row_data"]
             for r in rows]
-    return pd.DataFrame(data)
+    frame = pd.DataFrame(data)
+    frame.attrs["source_sheet"] = upload_id
+    frame.attrs["source_columns"] = tuple(frame.columns)
+    return frame
 
 
 def all_field_names(field_meta: Optional[Sequence[dict]], df: Optional[pd.DataFrame]) -> List[str]:
@@ -167,7 +171,8 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 即使只写了编码而没有写字段名，也要按已列出的实际字段绑定。不要补猜取值。
 如果有第二个筛选条件或否定条件，输出 {{"intent":"none"}}，不能省略任何筛选。
 对于率，metric 填源表率列，程序仅按源表可验证的分子、分母计算。字段名必须原样取自列表。
-多指标、星期几或周末筛选、无法确认的指标或筛选，输出 {{"intent":"none"}}，不要替代。"""
+多指标或无法确认的指标或筛选，输出 {{"intent":"none"}}，不要替代。
+{_OPERATION_PROMPT}"""
     hint = ""
     if WEEK_ROLLUP_COL in df.columns and _WEEK_ASK_RE.search(question or ""):
         hint = (f"\n周汇总或排名使用「{WEEK_ROLLUP_COL}」分组。它是 ISO 周标签，"
@@ -195,10 +200,24 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 1. 问「最大/最小/最高/最低/哪一天/哪一行」且不要求分组汇总: 不写 group_by 和 metrics, 只写 sort_by + descending + limit(1) (服务端会返回整行)。
 2. 问「哪台/哪个产品 ... 最多/累计」: group_by + metrics(sum/count) + sort_by。
 3. 问「哪些 ... 没/超标/未」: 先用 filters 筛选, 再按需 group_by / 直接列行。
-4. 「率/占比」类: 不要对率列求 mean; 用 func=ratio, num/den 填组成它的数量列 (如 出成率=良品/(良品+废品+次品))。
+4. 同范围、同量纲的合计比用 func=ratio，num/den 填组成它的数量列，不对率列求 mean。份额或量纲率用下列 operation。
 5. 字段名必须原样取自上面的列表。数据里没有被问的指标 (如问产量但无产量列、问成本但无成本列): intent=no_metric。问题不需要查具体数据 (闲聊/泛泛总结): intent=none。
 6. 全部筛选/聚合都针对整张表, 不要自己估算数值。
-7. 问「一共/总共/合计/总计」: 要的是求和 (sum), 不是最大值; 不要只取排名第一的一项。"""
+7. 问「一共/总共/合计/总计」: 要的是求和 (sum), 不是最大值; 不要只取排名第一的一项。
+{_OPERATION_PROMPT}"""
+
+
+_OPERATION_PROMPT = """
+独立运算只输出 intent 和 operation，不能和 metrics 或 daily 混用。operation 的 kind 及字段：
+- share: numerator、denominator 各是 {col, filters?, window?}，分别求和后相除。同口径放 operation 的 filters/window，两侧独有条件只放各自作用域。
+- rate: 同 share 的两侧结构，另填 coverage ("independent" 分别合计有效值，"paired" 只合计双方都有值的同一行)，source_unit、output_unit（分子单位/分母单位）。
+- missing_count: col 为目标字段，predicate 为 is_null 或 present，filters 可带前提字段的 present；空串和空白为空，0 有值。
+- calendar: col 为度量字段，aggregate 为 sum、count、nunique、min 或 max，bucket 为 none、iso_week 或 month。min/max 用日期列时返回日期。
+- unsupported_calendar: 请求需要调休工作日历才可计算。
+filters 元素为 {col, op, value}，is_null/present 无 value。window 为 {col, start?, end?, weekdays?}，
+col 是日期字段，start/end 是 YYYY-MM-DD（含端点）；weekdays 用 ISO 1–7，周末填 [6,7]。
+calendar 必带 window，纯分桶只需日期列。不要省略作用域或推断数据里没有依据的字段、年份、单位。
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -764,6 +783,12 @@ def derive_ratio_from_header(col: str, columns: Sequence[str]) -> Optional[tuple
 
 def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
     """校验并规范化计划; 任何字段对不上都抛 PlanError (不猜)。"""
+    if "operation" in plan:
+        if set(plan) - {"intent", "operation"}:
+            raise PlanError("独立运算不能与普通或日级计划混用")
+        if not df.columns.is_unique:
+            raise PlanError("源表字段重名")
+        return {"operation": _validate_operation(plan["operation"], list(df.columns))}
     cols = [str(c) for c in df.columns]
     out: Dict[str, Any] = {"note": str(plan.get("note") or "").strip()}
     out["filters"] = []
@@ -799,6 +824,8 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
                 spec = {"func": "ratio", "num": derived[0], "den": derived[1],
                         "name": spec["name"],
                         "reweighted_from": spec["col"]}
+        if spec["func"] == "ratio" and sorted(spec["num"]) == sorted(spec["den"]):
+            raise PlanError("分子分母列与作用域相同，不能用同一口径除以自身")
         metrics.append(spec)
     out["metrics"] = metrics
     sb = plan.get("sort_by")
@@ -843,6 +870,7 @@ class ExecResult:
     asks_total: bool = False
     hash_cols: set = field(default_factory=set)      # 整列带「#」转义前缀的编码列: 展示时去掉一个 #
     incomplete_pair_coverage: Optional[tuple[int, int, int]] = None
+    facts: list[UploadFact] = field(default_factory=list)
 
 
 def strip_code_hash(s: str) -> str:
@@ -900,6 +928,10 @@ def _apply_filter(
 ) -> pd.Series:
     col, op, val = f["col"], f["op"], f["value"]
     s = df[col]
+    if op in ("is_null", "present"):
+        from smartbi.services.upload_ask.schema_card import present
+
+        return ~present(s) if op == "is_null" else present(s)
     if op in ("==", "!=") and isinstance(val, str) and (
         pd.api.types.is_string_dtype(s.dtype) or pd.api.types.is_datetime64_any_dtype(s.dtype)
     ):
@@ -943,8 +975,12 @@ def _apply_filter(
 def _metric_value(sub: pd.DataFrame, m: dict):
     func = m["func"]
     if func == "ratio":
-        num = sum(_to_num(sub[c]).sum() for c in m["num"])
-        den = sum(_to_num(sub[c]).sum() for c in m["den"])
+        columns = {col: _to_num(sub[col]).replace([float("inf"), -float("inf")], float("nan"))
+                   for col in set(m["num"] + m["den"])}
+        if any(not series.notna().any() for series in columns.values()):
+            return None
+        num = sum(columns[c].sum() for c in m["num"])
+        den = sum(columns[c].sum() for c in m["den"])
         return None if not den else num / den
     if func == "count":
         return int(len(sub)) if m["col"] is None else int(sub[m["col"]].notna().sum())
@@ -975,10 +1011,430 @@ def _fmt(v: Any, pct: bool = False, code: bool = False, strip_hash: bool = False
     return s if len(s) <= 40 else s[:40] + "…"
 
 
+@dataclass(frozen=True)
+class UploadWindow:
+    col: str
+    start: date | None = None
+    end: date | None = None
+    weekdays: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class UploadScope:
+    col: str
+    filters: tuple[tuple[str, str, Any], ...] = ()
+    window: UploadWindow | None = None
+
+
+@dataclass(frozen=True)
+class UploadOperation:
+    kind: Literal["share", "rate", "missing_count", "calendar", "unsupported_calendar"]
+    numerator: UploadScope | None = None
+    denominator: UploadScope | None = None
+    aggregate: str = "sum"
+    bucket: str = "none"
+    coverage: str = "independent"
+    source_unit: str = ""
+    output_unit: str = ""
+
+
+@dataclass(frozen=True)
+class UploadOperand:
+    scope: UploadScope
+    matched_rows: int
+    valid_rows: int
+    value: Decimal | int | str | None
+    covered_dates: tuple[str, str] | None
+    unit: str = ""
+
+
+@dataclass(frozen=True)
+class UploadFact:
+    id: str
+    sheet: int | None
+    source_fingerprint: str
+    operation: str
+    numerator: UploadOperand
+    denominator: UploadOperand | None
+    value: Decimal | int | str | None
+    unit: str
+    precision: int
+    group: tuple[tuple[str, str], ...] = ()
+    coverage: str = ""
+    source_dates: tuple[str, str] | None = None
+    unavailable: str = ""
+
+
+def _shape(value, allowed):
+    if not isinstance(value, dict) or set(value) - set(allowed.split()):
+        raise PlanError("运算参数无效")
+    return value
+
+
+def _window(raw, columns):
+    raw = _shape(raw, "col start end weekdays")
+    bounds = []
+    for key in ("start", "end"):
+        value = raw.get(key)
+        if value is None:
+            bounds.append(None)
+            continue
+        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise PlanError("日期边界须为 YYYY-MM-DD")
+        try:
+            bounds.append(date.fromisoformat(value))
+        except ValueError as exc:
+            raise PlanError("日期边界无效") from exc
+    weekdays = raw.get("weekdays", [])
+    if not isinstance(weekdays, list) or any(type(day) is not int or not 1 <= day <= 7 for day in weekdays):
+        raise PlanError("星期须使用 ISO 1–7")
+    start, end = bounds
+    if start and end and start > end:
+        raise PlanError("开始日期晚于结束日期")
+    days = tuple(sorted(set(weekdays)))
+    return UploadWindow(_resolve_col(raw.get("col"), columns), start, end, () if len(days) == 7 else days)
+
+
+def _scope(raw, columns, common=None):
+    scope_filters = list(common.filters) if common else []
+    filters = raw.get("filters", [])
+    if not isinstance(filters, list):
+        raise PlanError("filters 须为列表")
+    for item in filters:
+        item = _shape(item, "col op value")
+        col, op, value = _resolve_col(item.get("col"), columns), item.get("op"), item.get("value")
+        if op in ("present", "is_null"):
+            if "value" in item:
+                raise PlanError("空值谓词无需 value")
+        elif (op not in ("==", "!=", ">", ">=", "<", "<=", "contains")
+              or type(value) not in (str, int, float) or not str(value).strip()
+              or (isinstance(value, float) and not Decimal(str(value)).is_finite())):
+            raise PlanError("无效的筛选条件")
+        scope_filters.append((col, op, value.strip() if isinstance(value, str) else value))
+    window = _window(raw["window"], columns) if "window" in raw else None
+    if common and common.window:
+        shared = common.window
+        if window and window.col != shared.col:
+            raise PlanError("共同和独立窗口须使用同一日期列")
+        if window:
+            start = max(filter(None, (shared.start, window.start)), default=None)
+            end = min(filter(None, (shared.end, window.end)), default=None)
+            days = tuple(sorted(set(shared.weekdays or range(1, 8)) & set(window.weekdays or range(1, 8))))
+            if not days or (start and end and start > end):
+                raise PlanError("共同和独立窗口不相交")
+            window = UploadWindow(window.col, start, end, () if len(days) == 7 else days)
+        else:
+            window = shared
+    return UploadScope(_resolve_col(raw.get("col"), columns) if "col" in raw else "",
+                       tuple(dict.fromkeys(scope_filters)), window)
+
+
+def _same_scope(left, right):
+    return (left.col == right.col and frozenset(left.filters) == frozenset(right.filters)
+            and left.window == right.window)
+
+
+def _validate_operation(raw, columns):
+    if not isinstance(raw, dict):
+        raise PlanError("需要独立运算参数")
+    kind = raw.get("kind")
+    if kind == "unsupported_calendar":
+        _shape(raw, "kind")
+        return UploadOperation(kind)
+    if kind in ("share", "rate"):
+        _shape(raw, "kind filters window numerator denominator" +
+               (" coverage source_unit output_unit" if kind == "rate" else ""))
+        common = _scope(raw, columns)
+        left = _shape(raw.get("numerator"), "col filters window")
+        right = _shape(raw.get("denominator"), "col filters window")
+        _resolve_col(left.get("col"), columns)
+        _resolve_col(right.get("col"), columns)
+        numerator, denominator = _scope(left, columns, common), _scope(right, columns, common)
+        if _same_scope(numerator, denominator):
+            raise PlanError("分子分母列与作用域相同，不能用同一口径除以自身")
+        if kind == "share":
+            return UploadOperation(kind, numerator, denominator)
+        coverage = raw.get("coverage")
+        if coverage not in ("independent", "paired"):
+            raise PlanError("率须注明有效行覆盖策略")
+        source, output = (_rate_unit(raw.get(key)) for key in ("source_unit", "output_unit"))
+        _rate_factor(source, output)
+        return UploadOperation(kind, numerator, denominator, coverage=coverage, source_unit=source, output_unit=output)
+    if kind == "missing_count":
+        _shape(raw, "kind col filters window predicate")
+        _resolve_col(raw.get("col"), columns)
+        target = _scope(raw, columns)
+        predicate = raw.get("predicate")
+        if predicate not in ("is_null", "present"):
+            raise PlanError("缺值计数须声明 is_null 或 present")
+        scope = UploadScope(target.col, (*target.filters, (target.col, predicate, None)), target.window)
+        return UploadOperation(kind, scope, aggregate="count_rows")
+    if kind == "calendar":
+        _shape(raw, "kind col filters window aggregate bucket")
+        _resolve_col(raw.get("col"), columns)
+        scope = _scope(raw, columns)
+        agg, bucket = raw.get("aggregate"), raw.get("bucket", "none")
+        if not scope.window or agg not in ("sum", "count", "nunique", "min", "max") or bucket not in ("none", "iso_week", "month"):
+            raise PlanError("日历运算需要有效的日期窗口、运算与分桶")
+        return UploadOperation(kind, scope, aggregate=agg, bucket=bucket)
+    raise PlanError("不支持的独立运算")
+
+
+# Registered units and their scales relative to the base unit of each dimension.
+_RATE_UNITS = {
+    "kg": ("mass", "1"), "g": ("mass", ".001"), "t": ("mass", "1000"),
+    "s": ("time", "1"), "min": ("time", "60"), "h": ("time", "3600"),
+    "kWh": ("energy", "1"), "Wh": ("energy", ".001"), "pcs": ("count", "1"),
+}
+_RATE_UNIT_ALIASES = {
+    "公斤": "kg", "千克": "kg", "克": "g", "吨": "t", "秒": "s", "分钟": "min",
+    "小时": "h", "minutes": "min", "minute": "min", "hours": "h", "hour": "h",
+    "seconds": "s", "second": "s", "度": "kWh", "千瓦时": "kWh", "件": "pcs",
+    **{unit.casefold(): unit for unit in _RATE_UNITS},
+}
+
+
+def _rate_unit(raw):
+    terms = raw.split("/") if isinstance(raw, str) else []
+    if len(terms) != 2 or any(term.strip().casefold() not in _RATE_UNIT_ALIASES for term in terms):
+        raise PlanError("不支持的量纲率单位")
+    return "/".join(_RATE_UNIT_ALIASES[term.strip().casefold()] for term in terms)
+
+
+def _rate_factor(source, output):
+    src_num, src_den = (_RATE_UNITS[unit] for unit in source.split("/"))
+    out_num, out_den = (_RATE_UNITS[unit] for unit in output.split("/"))
+    if src_num[0] != out_num[0] or src_den[0] != out_den[0]:
+        raise PlanError("率的输入和输出单位量纲不一致")
+    return Decimal(src_num[1]) / Decimal(out_num[1]) * Decimal(out_den[1]) / Decimal(src_den[1])
+
+
+def _source_unit(frame, col, roles):
+    if not col:
+        return ""
+    from smartbi.services.upload_daily_ask import _declared_unit, _unit_key, _UNIT_HEADER, _USES_ROW_UNIT
+
+    suffix = re.search(r"[（(]([^()（）]+)[）)]\s*$", col)
+    declared = roles.get(col, {}).get("unit") or _declared_unit(col)
+    if not declared and suffix:
+        declared = _RATE_UNIT_ALIASES.get(suffix[1].strip().casefold(), "")
+    if declared:
+        return _RATE_UNIT_ALIASES.get(str(declared).casefold(), str(declared))
+    unit_columns = [name for name in frame.columns if _UNIT_HEADER.fullmatch(name)]
+    if len(unit_columns) == 1 and (roles.get(col, {}).get("uses_row_unit") or _USES_ROW_UNIT.search(col)
+                                   or _metric_base(col) == "良品数"):
+        raw_units = frame[unit_columns[0]].astype("string").str.strip()
+        units = raw_units.dropna().map(_unit_key).unique()
+        if len(units) == 1 and units[0] and raw_units.notna().all():
+            return units[0]
+    return ""
+
+
+def _date_range(days):
+    if days is None or not days.notna().any():
+        return None
+    return days.min().date().isoformat(), days.max().date().isoformat()
+
+
+def _select_upload_scope(frame, scope, roles, hash_cols, source_days):
+    days = source_days
+    selected = pd.Series(True, index=frame.index)
+    if scope.window:
+        window = scope.window
+        _, days = _date_column(frame[[window.col]], list(roles.values()), allow_missing=True)
+        if days is None or not days.notna().any():
+            raise PlanError(f"日期字段「{window.col}」没有有效日期")
+        selected &= days.notna()
+        if window.start:
+            selected &= days.dt.date.ge(window.start)
+        if window.end:
+            selected &= days.dt.date.le(window.end)
+        if window.weekdays:
+            selected &= (days.where(selected).dt.weekday + 1).isin(window.weekdays)
+    for col, op, val in scope.filters:
+        selected &= _apply_filter(frame, {"col": col, "op": op, "value": val},
+                                  role=roles.get(col), hash_escaped=col in hash_cols)
+    return selected, days
+
+
+def _fact_source(frame):
+    from common.smartbi_analysis_cache import fingerprint
+
+    columns = list(frame.attrs.get("source_columns", frame.columns))
+    return frame.attrs.get("source_sheet"), fingerprint((columns, frame[columns].to_dict("records")))
+
+
+def _upload_fact(source, operation, numerator, denominator, value, unit, precision, **kwargs):
+    from common.smartbi_analysis_cache import fingerprint
+
+    fact = UploadFact("", *source, operation, numerator, denominator, value, unit, precision, **kwargs)
+    return replace(fact, id="upload-" + fingerprint(asdict(fact)))
+
+
+def _execute_operation(frame, operation, roles, hash_cols):
+    from smartbi.services.upload_ask.schema_card import numeric, present
+
+    if operation.kind == "unsupported_calendar":
+        return ExecResult([], [], len(frame), 0, mode="unsupported_calendar")
+    # Distinct physical rows must remain distinct under paired coverage and bucket alignment.
+    if not frame.index.is_unique:
+        frame = frame.reset_index(drop=True)
+    scope = operation.numerator
+    _, source_days = _date_column(frame, list(roles.values()), allow_missing=True)
+    mask, days = _select_upload_scope(frame, scope, roles, hash_cols, source_days)
+    source = _fact_source(frame)
+
+    def operand(side, rows, side_days, value, valid, unit=""):
+        return UploadOperand(side, int(rows.sum()), valid, value,
+                             _date_range(side_days[rows] if side_days is not None else None), unit)
+
+    if operation.denominator:
+        other = operation.denominator
+        den_mask, den_days = _select_upload_scope(frame, other, roles, hash_cols, source_days)
+        left_unit = _source_unit(frame.loc[mask], scope.col, roles)
+        right_unit = _source_unit(frame.loc[den_mask], other.col, roles)
+        if operation.kind == "rate" and (left_unit, right_unit) != tuple(operation.source_unit.split("/")):
+            raise PlanError("源列单位无法验证，不能计算量纲率")
+        if operation.kind == "share" and scope.col != other.col and (not left_unit or left_unit != right_unit):
+            raise PlanError("不同列的占比必须有一致的源单位")
+        left = frame.loc[mask, scope.col].map(numeric).dropna()
+        right = frame.loc[den_mask, other.col].map(numeric).dropna()
+        if operation.coverage == "paired":
+            # Pair only rows eligible on both sides and with two numeric values.
+            paired = left.index.intersection(right.index)
+            left, right = left.loc[paired], right.loc[paired]
+        num = operand(scope, mask, days, sum(left) if len(left) else None, len(left), left_unit)
+        den = operand(other, den_mask, den_days, sum(right) if len(right) else None, len(right), right_unit)
+        reason = "no_coverage" if not num.valid_rows or not den.valid_rows else "zero_denominator" if not den.value else ""
+        unit = "%" if operation.kind == "share" else operation.output_unit
+        factor = _rate_factor(operation.source_unit, operation.output_unit) if operation.kind == "rate" else 1
+        value = None if reason else num.value * factor / den.value
+        facts = [_upload_fact(source, operation.kind, num, den, value, unit, 2, coverage=operation.coverage,
+                              source_dates=_date_range(days), unavailable=reason)]
+    else:
+        if operation.bucket == "month":
+            keys = days[mask].dt.strftime("%Y-%m")
+        elif operation.bucket == "iso_week":
+            iso = days[mask].dt.isocalendar()
+            keys = iso.year.astype(str) + "-W" + iso.week.astype(str).str.zfill(2)
+        else:
+            keys = pd.Series("", index=frame.index[mask])
+        facts = []
+        for key in sorted(keys.unique()) if len(keys) else [""]:
+            rows = mask & keys.reindex(frame.index).eq(key)
+            values = frame.loc[rows, scope.col]
+            agg = operation.aggregate
+            unit = ""
+            if agg == "count_rows":
+                valid = int(rows.sum())
+                value, unit = valid, "rows"
+            elif agg in ("count", "nunique"):
+                data = values[present(values)]
+                valid = len(data)
+                value, unit = (valid if agg == "count" else data.nunique()), "rows" if agg == "count" else "distinct"
+            elif agg in ("min", "max") and scope.window and scope.col == scope.window.col:
+                data = days[rows]
+                valid = len(data)
+                value, unit = (getattr(data, agg)().date().isoformat() if valid else None), "date"
+            else:
+                data = values.map(numeric).dropna()
+                valid = len(data)
+                value = {"sum": sum, "min": min, "max": max}[agg](data) if valid else None
+                unit = _source_unit(frame.loc[rows], scope.col, roles)
+            numerator = operand(scope, rows, days, value, valid, unit)
+            group = ((operation.bucket, key),) if key else ()
+            facts.append(_upload_fact(source, agg, numerator, None, value, unit, 2 if isinstance(value, Decimal) else 0,
+                                      group=group, source_dates=_date_range(days),
+                                      unavailable="no_coverage" if value is None else ""))
+    return ExecResult(["value"], [[fact.value] for fact in facts], len(frame), int(mask.sum()), mode="operation", facts=facts)
+
+
+_FACT_LABELS = {
+    "zh-CN": ("分子/取值", "分母", "条件", "请求窗口", "实际覆盖", "全表覆盖", "命中/有效行", "来源工作表", "结果"),
+    "en-US": ("Numerator/input", "Denominator", "Filters", "Requested window", "Matched coverage", "Source coverage",
+              "Matched/valid rows", "Source sheet", "Result"),
+    "it-IT": ("Numeratore/dato", "Denominatore", "Filtri", "Intervallo richiesto", "Copertura selezionata",
+              "Copertura della fonte", "Righe selezionate/valide", "Foglio di origine", "Risultato"),
+}
+_FACT_UNAVAILABLE = {
+    "no_coverage": ("不可算：没有有效数据", "Unavailable: no valid data", "Non calcolabile: mancano dati validi"),
+    "zero_denominator": ("不可算：分母为零", "Unavailable: zero denominator", "Non calcolabile: denominatore zero"),
+    "adjusted_workdays": ("无法确定调休工作日：当前数据不含调休工作日历",
+                          "Adjusted workdays require a work calendar that is absent from the source",
+                          "I giorni lavorativi compensativi richiedono un calendario assente dalla fonte"),
+}
+
+
+def _format_fact_number(value, unit, precision, locale="zh-CN"):
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return "—"
+    number = Decimal(str(value))
+    if unit == "%":
+        number *= 100
+    # Same localized separators and half-up precision as chart facts.
+    with localcontext() as context:
+        context.prec = max(28, abs(number.adjusted()) + precision + 3)
+        rendered = format(number.quantize(Decimal(1).scaleb(-precision), rounding=ROUND_HALF_UP), ",f")
+    if locale == "it-IT":
+        rendered = rendered.translate(str.maketrans(",.", ".,"))
+    if locale == "zh-CN":
+        unit = {"rows": "行", "distinct": "项", "kWh/min": "度/分钟", "kWh/h": "度/小时"}.get(unit, unit)
+    return rendered + ("%" if unit == "%" else f" {unit}" if unit else "")
+
+
+def _fact_window(window):
+    if window is None:
+        return "—"
+    days = f" ISO {','.join(map(str, window.weekdays))}" if window.weekdays else ""
+    return f"{window.col} [{window.start or '…'}, {window.end or '…'}]{days}"
+
+
+def render_upload_facts(facts, locale="zh-CN", *, for_prompt=False):
+    labels = _FACT_LABELS.get(locale, _FACT_LABELS["zh-CN"])
+    lang = {"en-US": 1, "it-IT": 2}.get(locale, 0)
+    num, den, filters, window, covered, source_dates, rows, sheet, result = labels
+    lines = []
+    for fact in facts:
+        value = (_FACT_UNAVAILABLE[fact.unavailable][lang] if fact.unavailable else
+                 _format_fact_number(fact.value, fact.unit, fact.precision, locale))
+        group = " · ".join(f"{key}={val}" for key, val in fact.group)
+        provenance = f" | {fact.id}" if for_prompt else ""
+        lines.append(f"{result} · {fact.operation} {group} = {value}{provenance}")
+        for label, operand in ((num, fact.numerator), (den, fact.denominator)):
+            if operand is None:
+                continue
+            scope = operand.scope
+            conditions = ", ".join(f"{col} {op}" + (f" {val!r}" if val is not None else "")
+                                   for col, op, val in scope.filters)
+            subtotal = _format_fact_number(operand.value, operand.unit, fact.precision, locale)
+            lines.append(f"{label} {scope.col} = {subtotal} | {filters} {conditions or '—'} | "
+                         f"{window} {_fact_window(scope.window)} | {covered} {operand.covered_dates or '—'} | "
+                         f"{rows} {operand.matched_rows}/{operand.valid_rows}")
+        if fact.coverage:
+            label = ("有效行策略", "Coverage strategy", "Criterio di copertura")[lang]
+            lines.append(f"{label}: {fact.coverage}")
+    if facts:
+        source = facts[0]
+        digest = f" | SHA-256 {source.source_fingerprint}" if for_prompt else ""
+        lines.insert(0, f"{sheet} {source.sheet if source.sheet is not None else '—'}{digest}")
+        if source.source_dates:
+            lines.insert(1, f"{source_dates} {source.source_dates[0]} – {source.source_dates[1]}")
+    return "\n".join(lines)
+
+
 def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
                  field_meta: Optional[Sequence[dict]] = None, strict_values: bool = True) -> ExecResult:
     roles = {f.get("original_name"): f for f in (field_meta or [])}
     hash_cols = {c for c in df.columns if hash_escaped_column(df[c], roles.get(c))}
+    if "operation" in plan:
+        return _execute_operation(df, plan["operation"], roles, hash_cols)
+    for metric in plan["metrics"]:
+        if metric["func"] == "ratio":
+            units = {_source_unit(df, col, roles) for col in metric["num"] + metric["den"]} - {""}
+            if len(units) > 1:
+                raise PlanError("不同源单位的比率需要显式量纲率与换算")
     res = _execute_plan(df, plan, question, strict_values, roles, hash_cols)
     res.asks_total = asks_total(question)
     res.code_cols = set(identifier_columns(res.columns, field_meta, df))
@@ -991,6 +1447,47 @@ def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
           and WEEK_ROLLUP_COL not in res.group_by):
         res.notes.append("本结果未按 ISO 周汇总，回答不得把逐日数据或全表合计当作周结果")
     return res
+
+
+def _legacy_aggregate_facts(df, groups, metrics, filters, roles):
+    source = _fact_source(df)
+    _, days = _date_column(df, list(roles.values()), allow_missing=True)
+    source_cover = _date_range(days)
+    conditions = tuple((f["col"], f["op"], f["value"]) for f in filters)
+    facts = []
+    for group, sub, values in groups:
+        coverage = _date_range(days.loc[sub.index] if days is not None else None)
+
+        def operand(cols, value, valid, unit=""):
+            return UploadOperand(UploadScope(" + ".join(cols), conditions), len(sub), valid, value, coverage, unit)
+
+        for metric, value in zip(metrics, values):
+            func = metric["func"]
+            if pd.isna(value) or (isinstance(value, float) and not Decimal(str(value)).is_finite()):
+                value = None
+            den, unit = None, ""
+            if func == "ratio":
+                sides = []
+                for names in (metric["num"], metric["den"]):
+                    data = sub[names].apply(_to_num).replace([float("inf"), -float("inf")], float("nan"))
+                    valid = data.notna()
+                    units = {_source_unit(sub, name, roles) for name in names} - {""}
+                    sides.append(operand(names, float(data.sum().sum()) if valid.any().all() else None,
+                                         int(valid.any(axis=1).sum()), next(iter(units)) if len(units) == 1 else ""))
+                num, den = sides
+                unit = "%"
+            else:
+                col = metric["col"]
+                unit = ("rows" if func == "count" else "distinct" if func == "nunique" else _source_unit(sub, col, roles))
+                count = (len(sub) if col is None else int(sub[col].notna().sum()) if func in ("count", "nunique")
+                         else int(_to_num(sub[col]).notna().sum()))
+                num = operand([col] if col else [], value, count, unit)
+            reason = ("zero_denominator" if den and den.value == 0 and num.value is not None else "no_coverage") if value is None else ""
+            precision = 0 if func in ("count", "nunique") else 2
+            facts.append(_upload_fact(source, func, num, den, value, unit, precision, group=group,
+                                      source_dates=source_cover, unavailable=reason,
+                                      coverage="independent" if den else ""))
+    return facts
 
 
 def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bool,
@@ -1022,8 +1519,10 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
 
     if gb and metrics:
         recs = []
+        grouped_frames = {}
         for key, sub in work.groupby(gb, dropna=True, sort=False):
             key = key if isinstance(key, tuple) else (key,)
+            grouped_frames[key] = sub
             recs.append(list(key) + [_metric_value(sub, m) for m in metrics])
         cols = gb + [m["name"] for m in metrics]
         out = pd.DataFrame(recs, columns=cols)
@@ -1034,6 +1533,9 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         # astype(object): 混合 int/float 列 .values 会整体升成 float (编码 22002 -> 22002.0 -> 22,002)
         res = ExecResult(cols, shown.astype(object).values.tolist(), total, matched, fdesc, notes,
                          group_by=gb, mode="grouped", metric_functions={m["name"]: m["func"] for m in metrics})
+        res.facts = _legacy_aggregate_facts(
+            df, ((tuple(zip(gb, map(str, row[:len(gb)]))), grouped_frames[tuple(row[:len(gb)])], row[len(gb):])
+                 for row in res.rows), metrics, plan["filters"], roles)
         if len(gb) == len(metrics) == 1 and metrics[0]["func"] == "count" and metrics[0]["col"] is None:
             res.verification_scope = (work, metrics[0])
         if asks_total(question):
@@ -1078,6 +1580,7 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         vals = [_metric_value(work, m) for m in metrics]
         res = ExecResult([m["name"] for m in metrics], [vals], total, matched, fdesc, notes,
                          mode="aggregate", metric_functions={m["name"]: m["func"] for m in metrics})
+        res.facts = _legacy_aggregate_facts(df, [((), work, vals)], metrics, plan["filters"], roles)
         if len(metrics) == 1 and metrics[0]["func"] in ("count", "sum") and vals[0] is not None:
             res.verification_scope = (work, metrics[0])
         res.pct_cols = {m["name"] for m in metrics if m["func"] == "ratio"}
@@ -1144,6 +1647,12 @@ def _is_long_text(s: pd.Series) -> bool:
 
 
 def render_block(question: str, res: ExecResult) -> str:
+    if res.mode == "unsupported_calendar":
+        return _FACT_UNAVAILABLE["adjusted_workdays"][0]
+    if res.mode == "operation":
+        return ("## 全表精确计算事实\n"
+                "使用同一事实的数值和口径，保留单位、窗口和覆盖。分子分母是计算依据，不能替代结果。\n"
+                + render_upload_facts(res.facts, for_prompt=True))
     pct = res.pct_cols
     head = "| " + " | ".join(res.columns) + " |"
     sep = "|" + "---|" * len(res.columns)
@@ -1177,6 +1686,9 @@ def render_block(question: str, res: ExecResult) -> str:
         lines.append(f"口径: {n}")
     if res.breakdown:
         lines.append(res.breakdown)
+    if res.facts:
+        lines.append("### 上表的计算口径")
+        lines.append(render_upload_facts(res.facts, for_prompt=True))
     return "\n".join(lines) + "\n"
 
 
@@ -1425,6 +1937,7 @@ class RowLevelOutcome:
     charts: List[dict] = field(default_factory=list)
     blocks: Optional[dict] = None
     missing: Optional[str] = None
+    facts: list[UploadFact] = field(default_factory=list)
 
 
 def _production_detail_answer(
@@ -1629,7 +2142,7 @@ async def _answer_row_plan(question, df, field_names, llm_call, field_meta, uplo
             answer, charts = _plan_item_week_answer(res, vplan["descending"], month)
         elif vplan["plan_item_comparison"]:
             answer = _plan_item_comparison_answer(res, month)
-        return RowLevelOutcome("computed", render_block(question, res), plan=vplan, result=res,
+        return RowLevelOutcome("computed", render_block(question, res), plan=vplan, result=res, facts=res.facts,
                                answer=answer, charts=charts)
 
     return await _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer)
@@ -1712,7 +2225,7 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
             # 只缓存「严格校验也通过」的计划: 取值确实存在于这份数据。第二次 (非严格) 才跑通的不缓存,
             # 否则同一个零结果问题第二次会因命中缓存而与第一次不同。
             _plan_cache_put(cache_key, raw)
-        return RowLevelOutcome("computed", render_block(question, res), plan=vplan, result=res)
+        return RowLevelOutcome("computed", render_block(question, res), plan=vplan, result=res, facts=res.facts)
 
 
 # 只在相同租户、上传、表结构与原问题下复用已严格执行的计划。

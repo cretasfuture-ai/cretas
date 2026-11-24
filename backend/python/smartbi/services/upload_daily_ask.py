@@ -21,7 +21,8 @@ from smartbi.services.materialized_analytics.compute.polars_backend import _META
 from smartbi.services.question_chart import _QUERY_DIM_WORDS, dimension_column, is_rate_column, is_product_revenue_share
 from smartbi.services.row_level_qa import (
     MAX_TIE_ROWS, PlanError, RowLevelOutcome, _apply_filter, _date_column, _has_date_role, _metric_base,
-    all_field_names, hash_escaped_column, identifier_columns, strip_code_hash, validate_plan,
+    all_field_names, execute_plan, hash_escaped_column, identifier_columns, render_upload_facts, strip_code_hash,
+    validate_plan, _FACT_UNAVAILABLE,
 )
 
 
@@ -1104,6 +1105,19 @@ def validate_daily_plan(plan, question, frame, field_meta, *, infer_scope=False)
 
 
 def answer_daily_plan(plan, question, frame, field_meta, locale, *, infer_scope=False):
+    if "operation" in plan:
+        validated = validate_plan(plan, frame)
+        operation = validated["operation"]
+        if operation.kind not in {"calendar", "unsupported_calendar"}:
+            raise PlanError("日级统计需要日历或日级计划")
+        if operation.kind == "calendar" and (_daily_stats(question) != {"total"} or operation.aggregate != "sum"):
+            raise PlanError("日历总量计划不能替代逐日平均或极值")
+        result = execute_plan(frame, validated, field_meta=field_meta)
+        if result.mode == "unsupported_calendar":
+            lang = {"en-US": 1, "it-IT": 2}.get(locale, 0)
+            return RowLevelOutcome("computed", answer=_FACT_UNAVAILABLE["adjusted_workdays"][lang])
+        return RowLevelOutcome("computed", result=result, facts=result.facts,
+                               answer=render_upload_facts(result.facts, locale))
     parsed = validate_daily_plan(plan, question, frame, field_meta, infer_scope=infer_scope)
     if parsed["signals"] == {"total"} and parsed["bucket"] is None:
         parsed["group"] = parsed["date_col"]
