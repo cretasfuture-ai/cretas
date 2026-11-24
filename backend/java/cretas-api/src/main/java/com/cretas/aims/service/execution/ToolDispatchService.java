@@ -87,6 +87,11 @@ public class ToolDispatchService {
     static final String PARAM_EGRESS_SITE = "tool-param-extraction";
     private static final java.util.Set<String> VOUCHER_REPORT_TOOLS = java.util.Set.of(
             "income_statement_query", "balance_sheet_query", "cashflow_statement_query");
+    private static final java.time.ZoneId PURCHASE_FACTORY_ZONE = java.time.ZoneId.of("Asia/Shanghai");
+    @Autowired(required = false)
+    @org.springframework.beans.factory.annotation.Qualifier("purchaseQueryClock")
+    private java.time.Clock purchaseQueryClock = java.time.Clock.system(PURCHASE_FACTORY_ZONE);
+
     private java.time.Clock receiptClock = java.time.Clock.systemDefaultZone();
     private final ToolCallRedundancyService redundancyService;
     private final SelfCorrectionService selfCorrectionService;
@@ -717,9 +722,14 @@ public class ToolDispatchService {
                 params.put(TimeRangeFilter.SAID, params.get("startDate") + "~" + params.get("endDate"));
             }
             com.cretas.aims.util.DateRangeUtils.DateRange orderWindow = null;
-            if (!writeOperation && !boundConfirmation && "order_list".equals(tool.getToolName())) {
+            boolean purchaseRead = "purchase_order_list".equals(tool.getToolName())
+                    || "purchase_order_period_summary".equals(tool.getToolName());
+            if (!writeOperation && !boundConfirmation && (purchaseRead || "order_list".equals(tool.getToolName()))) {
                 try {
-                    orderWindow = TimeRangeFilter.explicitCalendarRange(originalInput, LocalDate.now());
+                    orderWindow = purchaseRead
+                            ? TimeRangeFilter.orderRangeFromSentence(originalInput,
+                                    LocalDate.now(purchaseQueryClock.withZone(PURCHASE_FACTORY_ZONE)))
+                            : TimeRangeFilter.explicitCalendarRange(originalInput, LocalDate.now());
                 } catch (java.time.format.DateTimeParseException invalidDate) {
                     return readTurnRefusal(intent, "FAILED", "参数验证失败: 订单日期无效，请换一种说法，给出具体日期或起止日期。");
                 }

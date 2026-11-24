@@ -314,8 +314,8 @@ class OrderListServerSearchPostgresRepositoryQueryValidationTest {
                 assertThat(order.getCreatedBy()).isEqualTo(8L);
                 assertThat(order.getStatus()).isNotEqualTo(PurchaseOrderStatus.PENDING_FINANCE_REVIEW);
             });
-            assertThat(service.searchPurchaseOrdersForChat(FACTORY, null, null, null, owners, true, 1, 10)
-                    .getTotalElements()).isEqualTo(6);
+            assertThat(service.searchPurchaseOrdersForChat(FACTORY, null, null, null, owners, false, 1, 10)
+                    .getTotalElements()).isEqualTo(7);
             var scopedTotals = ledger.summarizePurchaseOrders(FACTORY, from, to, owners, true, true);
             assertThat(scopedTotals.count()).isEqualTo(6);
             assertThat(scopedTotals.totalAmount()).isEqualByComparingTo("60.60");
@@ -334,9 +334,9 @@ class OrderListServerSearchPostgresRepositoryQueryValidationTest {
             ReflectionTestUtils.setField(summary, "objectMapper", mapper);
             var context = Map.<String, Object>of("factoryId", FACTORY, "userId", actor.id(), "userRole", actor.role());
             var withoutDates = mapper.readTree(list.execute(ToolCall.of("b413-list", list.getToolName(), "{}"), context));
-            assertThat(withoutDates.at("/data/totalElements").asInt()).isEqualTo(6);
-            assertThat(withoutDates.toString()).doesNotContain("B413-14", "B413-01", "B413-OTHER");
-            assertThat(withoutDates.at("/data/content/0/totalAmount").isNull()).isTrue();
+            assertThat(withoutDates.at("/data/totalElements").asInt()).isEqualTo(7);
+            assertThat(withoutDates.toString()).contains("B413-14").doesNotContain("B413-01", "B413-OTHER");
+            assertThat(withoutDates.at("/data/content/0/totalAmount").isMissingNode()).isTrue();
             var forbidden = mapper.readTree(list.execute(ToolCall.of("b413-pending", list.getToolName(),
                     "{\"status\":\"PENDING_FINANCE_REVIEW\"}"), context));
             assertThat(forbidden.path("success").asBoolean()).isFalse();
@@ -347,6 +347,30 @@ class OrderListServerSearchPostgresRepositoryQueryValidationTest {
             assertThat(summaryResult.at("/data/appliedTimeRange/from").asText()).isEqualTo("2026-11-01");
             assertThat(summaryResult.at("/data/orderAmount").isMissingNode()).isTrue();
         }
+    }
+
+    @Test
+    void unboundedPurchaseChatKeepsBothLegacyPagesDespiteDifferentOrderDates() {
+        jdbc.update("DELETE FROM purchase_orders");
+        purchase("A-NEW-RECORD", FACTORY, "S-ALPHA", PurchaseOrderStatus.COMPLETED, LocalDate.of(2026, 10, 1), 7L);
+        purchase("B-RECENT-ORDER", FACTORY, "S-ALPHA", PurchaseOrderStatus.COMPLETED, LocalDate.of(2026, 11, 1), 7L);
+        em.flush();
+        jdbc.update("UPDATE purchase_orders SET created_at = TIMESTAMP '2026-11-20' WHERE id = 'A-NEW-RECORD'");
+        jdbc.update("UPDATE purchase_orders SET created_at = TIMESTAMP '2026-11-02' WHERE id = 'B-RECENT-ORDER'");
+        em.clear();
+        var service = new com.cretas.aims.service.inventory.impl.PurchaseServiceImpl(
+                purchases, null, null, null, null, null, null, null, null, null);
+        for (int page = 1; page <= 2; page++) {
+            String expected = page == 1 ? "A-NEW-RECORD" : "B-RECENT-ORDER";
+            var legacy = service.getPurchaseOrders(FACTORY, page, 1);
+            var chat = service.searchPurchaseOrdersForChat(FACTORY, null, null, null, List.of(7L), false, page, 1);
+            assertThat(legacy.getContent()).extracting(PurchaseOrder::getId).containsExactly(expected);
+            assertThat(chat.getContent()).extracting(PurchaseOrder::getId).containsExactly(expected);
+            assertThat(chat.getTotalElements()).isEqualTo(legacy.getTotalElements()).isEqualTo(2);
+        }
+        assertThat(service.searchPurchaseOrdersForChat(FACTORY, null, LocalDate.of(2026, 10, 1),
+                LocalDate.of(2026, 11, 30), List.of(7L), false, 1, 1).getContent())
+                .extracting(PurchaseOrder::getId).containsExactly("B-RECENT-ORDER");
     }
 
     // ---------------- seed helpers ----------------

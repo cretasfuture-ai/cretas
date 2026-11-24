@@ -9,9 +9,8 @@ import com.cretas.aims.entity.enums.PurchaseOrderStatus;
 import com.cretas.aims.entity.inventory.PurchaseOrder;
 import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.security.PriceSensitive;
-import com.cretas.aims.security.PriceSensitiveContext;
 import com.cretas.aims.service.impl.PermissionServiceImpl;
-import com.fasterxml.jackson.core.type.TypeReference;
+import com.cretas.aims.entity.inventory.PurchaseOrderItem;
 import com.cretas.aims.service.inventory.PurchaseService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -20,6 +19,7 @@ import org.springframework.stereotype.Component;
 import java.time.LocalDate;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,7 +42,7 @@ public class PurchaseOrderListTool extends AbstractBusinessTool {
     @Override
     public String getDescription() {
         return "列出本厂向供应商下的采购订单，或查询采购订单单数（筛选后总数）。"
-                + "可按下单日期 orderDate（含首尾日）和状态筛选，按下单日期倒序分页。"
+                + "可按状态和下单日期 orderDate（含首尾日）筛选，有日期范围时按下单日期倒序分页。"
                 + "期间下单金额使用采购订单期间汇总。";
     }
 
@@ -93,26 +93,48 @@ public class PurchaseOrderListTool extends AbstractBusinessTool {
         String statusStr = getString(params, "status");
 
         var access = rowScope.recordAccessForExecution(factoryId, getUserId(context), getUserRole(context));
-        // 与采购台账一样按当前在册角色拦截待财审，覆盖显式状态和普通列表。
+        // 显式筛选待财审沿用原有二次权限检查。
         FinanceReviewStatusGuard.check(statusStr, access.role(), "采购单");
         PurchaseOrderStatus status = statusStr == null || statusStr.isBlank()
                 ? null : PurchaseOrderStatus.valueOf(statusStr);
         LocalDate from = TimeRangeFilter.parseDate(params.get("startDate"), "startDate");
         LocalDate to = TimeRangeFilter.parseDate(params.get("endDate"), "endDate");
+        boolean excludePendingFinanceReview = (from != null || to != null)
+                && !PermissionServiceImpl.canViewFinanceReview(access.role());
         PageResponse<PurchaseOrder> result = purchaseService.searchPurchaseOrdersForChat(factoryId, status, from, to,
-                access.creatorIds(), !PermissionServiceImpl.canViewFinanceReview(access.role()), page, size);
-        List<?> rows = result.getContent() != null ? result.getContent() : List.of();
-        if (!rows.isEmpty() && (!access.factoryUser() || !replyShowsPriceSpec(context, PriceSensitive.PURCHASE))) {
-            // MCP can invoke this executor directly. Apply the same Jackson annotations before rows leave the tool.
-            try (var ignored = PriceSensitiveContext.scoped(true)) {
-                rows = objectMapper.convertValue(rows, new TypeReference<List<Map<String, Object>>>() {});
-            }
-        }
+                access.creatorIds(), excludePendingFinanceReview, page, size);
+        List<PurchaseOrder> orders = result.getContent() != null ? result.getContent() : List.of();
+        boolean showPrice = access.factoryUser() && replyShowsPriceSpec(context, PriceSensitive.PURCHASE);
+        List<?> rows = showPrice ? orders : orders.stream().map(PurchaseOrderListTool::withoutPrices).toList();
         Map<String, Object> data = buildPageResult(rows, result);
         if (from != null && to != null) {
             data.put(TimeRangeFilter.APPLIED, Map.of("from", from.toString(), "to", to.toString()));
         }
         return data;
+    }
+
+    private static Map<String, Object> withoutPrices(PurchaseOrder order) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", order.getId());
+        row.put("orderNumber", order.getOrderNumber());
+        row.put("supplierId", order.getSupplierId());
+        row.put("supplierName", order.getSupplierName());
+        row.put("orderDate", order.getOrderDate());
+        // Keep the enum typed until the shared price guard has checked the entity-shaped row.
+        row.put("status", order.getStatus());
+        row.put("items", order.getItems().stream().map(PurchaseOrderListTool::withoutItemPrices).toList());
+        return row;
+    }
+
+    private static Map<String, Object> withoutItemPrices(PurchaseOrderItem item) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", item.getId());
+        row.put("materialTypeId", item.getMaterialTypeId());
+        row.put("quantity", item.getQuantity());
+        row.put("unit", item.getUnit());
+        row.put("receivedQuantity", item.getReceivedQuantity());
+        row.put("quantityToPriceFactor", item.getQuantityToPriceFactor());
+        return row;
     }
 
     /** spec §8.2 只读查询, 无副作用 */

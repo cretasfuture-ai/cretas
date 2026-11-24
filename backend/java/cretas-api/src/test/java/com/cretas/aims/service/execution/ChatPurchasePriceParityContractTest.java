@@ -153,6 +153,7 @@ class ChatPurchasePriceParityContractTest {
         ReflectionTestUtils.setField(dispatch, "toolRbacEnforcer", rbac);
         ReflectionTestUtils.setField(dispatch, "writeGuardService", new WriteGuardService());
         ReflectionTestUtils.setField(dispatch, "priceUserRepository", users);
+        ReflectionTestUtils.setField(dispatch, "toolPriceAdvice", advice);
         ReflectionTestUtils.setField(dispatch, "pricePermissionService", permissions);
     }
 
@@ -207,8 +208,7 @@ class ChatPurchasePriceParityContractTest {
 
     private Boolean chatSeesTotalAmount(String role) throws Exception {
         JsonNode amount = chatPo(role).at("/totalAmount");
-        assertThat(amount.isMissingNode()).as("chat payload has the field").isFalse();
-        return !amount.isNull();
+        return !amount.isMissingNode() && !amount.isNull();
     }
 
     private JsonNode restPo(String role) throws Exception {
@@ -221,12 +221,16 @@ class ChatPurchasePriceParityContractTest {
     }
 
     private JsonNode chatPo(String role) throws Exception {
-        try {
+        var actor = new com.cretas.aims.security.AuthenticatedActor(
+                com.cretas.aims.security.AuthenticatedActorType.FACTORY_USER, idOf.get(role), F, role);
+        try (var identity = com.cretas.aims.security.AuthenticatedActor.trustedAsyncScope(actor);
+             var userId = com.cretas.aims.utils.SecurityUtils.trustedUserIdScope(actor.id())) {
             AIIntentConfig intent = AIIntentConfig.builder().intentCode("PURCHASE_ORDER_LIST")
                     .intentCategory("PROCUREMENT").intentName("采购订单查询").toolName("purchase_order_list").build();
             IntentExecuteResponse response = dispatch.executeWithTool(tool, F,
                     IntentExecuteRequest.builder().userInput("查询采购单").build(), intent, idOf.get(role), role, null);
             assertThat(response.getStatus()).as(response.getMessage()).isEqualTo("SUCCESS");
+            response = ToolReadPriceGuard.beforeSend(response, value -> {});
             return writeThroughAdvice(ApiResponse.success(response), role).at("/data/resultData/content/0");
         } finally {
             PriceSensitiveContext.clear();

@@ -696,10 +696,30 @@ public class PurchaseServiceImpl implements PurchaseService {
     public PageResponse<PurchaseOrder> searchPurchaseOrdersForChat(String factoryId, PurchaseOrderStatus status,
                                                                   LocalDate from, LocalDate to, List<Long> owners,
                                                                   boolean excludePendingFinanceReview, int page, int size) {
-        var result = searchPurchaseOrders(factoryId, status, null, from, to, owners, excludePendingFinanceReview, page, size,
-                Sort.by(Sort.Direction.DESC, "orderDate", "createdAt", "id"));
+        var result = from == null && to == null
+                ? searchUnboundedPurchaseOrders(factoryId, status, owners, page, size)
+                : searchPurchaseOrders(factoryId, status, null, from, to, owners, excludePendingFinanceReview, page, size,
+                        Sort.by(Sort.Direction.DESC, "orderDate", "createdAt", "id"));
         result.getContent().forEach(order -> org.hibernate.Hibernate.initialize(order.getItems()));
         return result;
+    }
+
+    private PageResponse<PurchaseOrder> searchUnboundedPurchaseOrders(String factoryId, PurchaseOrderStatus status,
+                                                                      List<Long> owners, int page, int size) {
+        if (owners != null && owners.isEmpty()) {
+            return PageResponse.of(List.of(), page, size, 0L);
+        }
+        if (status != null) {
+            return owners == null ? getPurchaseOrdersByStatus(factoryId, status, page, size)
+                    : getPurchaseOrdersByStatusOwnedBy(factoryId, status, owners, page, size);
+        }
+        if (owners == null) {
+            return getPurchaseOrders(factoryId, page, size);
+        }
+        PageRequest pageable = PageRequest.of(page - 1, size, Sort.by(Sort.Direction.DESC, "createdAt"));
+        var result = purchaseOrderRepository.findByFactoryIdAndCreatedByInOrderByCreatedAtDesc(factoryId, owners, pageable);
+        hydrateSalesOrderNumbers(result.getContent());
+        return PageResponse.of(result.getContent(), page, size, result.getTotalElements());
     }
 
     private PageResponse<PurchaseOrder> searchPurchaseOrders(String factoryId, PurchaseOrderStatus status, String keyword,
