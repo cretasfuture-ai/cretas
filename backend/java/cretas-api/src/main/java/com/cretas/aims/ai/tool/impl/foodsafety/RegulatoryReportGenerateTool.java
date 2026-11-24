@@ -7,7 +7,7 @@ import com.cretas.aims.entity.foodsafety.RecallEvent;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.foodsafety.RecallActionRepository;
 import com.cretas.aims.repository.foodsafety.RecallEventRepository;
-import com.cretas.aims.service.OssService;
+import com.cretas.aims.service.foodsafety.RegulatoryReportAttachment;
 import com.cretas.aims.service.foodsafety.RegulatoryReportPdfService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -57,7 +57,7 @@ public class RegulatoryReportGenerateTool extends AbstractBusinessTool {
     private RegulatoryReportPdfService regulatoryReportPdfService;
 
     @Autowired
-    private OssService ossService;
+    private RegulatoryReportAttachment reportAttachment;
 
     @Override
     public String getToolName() {
@@ -175,8 +175,9 @@ public class RegulatoryReportGenerateTool extends AbstractBusinessTool {
             pdfBytes = pdfBytesArr.length;
             String filename = event.getEventCode() + ".pdf";
             try {
-                pdfUrl = ossService.uploadBytes(pdfBytesArr,
-                        "regulatory-reports", factoryId, filename, "application/pdf");
+                reportAttachment.store(factoryId, recallEventId, userId, filename, pdfBytesArr);
+                pdfUrl = "/api/mobile/" + factoryId + "/quality-recalls/" + recallEventId
+                        + "/regulatory-report/download-url";
                 pdfStatus = "UPLOADED";
             } catch (UnsupportedOperationException ossDisabled) {
                 // OSS 未启用 (NoOpOssServiceImpl 抛此异常) — PDF 已生成但不可托管
@@ -230,7 +231,7 @@ public class RegulatoryReportGenerateTool extends AbstractBusinessTool {
         data.put("actionHint", "/quality/recall/" + recallEventId + "?tab=report");
 
         String pdfMsg = pdfUrl != null
-                ? String.format("PDF 已生成 (%d bytes) → %s", pdfBytes, pdfUrl)
+                ? String.format("PDF 已生成 (%d bytes)", pdfBytes)
                 : ("UPLOADED".equals(pdfStatus)
                         ? "PDF 已上传"
                         : "PDF 状态: " + pdfStatus);

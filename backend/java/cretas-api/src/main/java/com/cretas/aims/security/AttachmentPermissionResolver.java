@@ -136,6 +136,18 @@ public class AttachmentPermissionResolver {
         require(user, entityType, true);
     }
 
+    public void requireDisposalWrite(User user) {
+        if (user == null) throw new BusinessException(401, com.cretas.aims.i18n.ErrorMessages.text("auth.signIn"));
+        if (isAdmin(user)) return;
+        boolean allowed;
+        try {
+            allowed = permissionService.hasAnyPermission(user, "quality:read_write", "warehouse:read_write");
+        } catch (RuntimeException e) {
+            allowed = false;
+        }
+        if (!allowed) throw com.cretas.aims.service.attachment.AttachmentObjectScope.bindingDenied();
+    }
+
     /**
      * Resolve the authenticated user from {@code request.userId} set by
      * {@link com.cretas.aims.config.JwtAuthInterceptor}. Returns {@code null} when

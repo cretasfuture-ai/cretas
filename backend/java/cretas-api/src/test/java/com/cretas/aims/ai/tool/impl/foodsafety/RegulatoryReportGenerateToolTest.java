@@ -53,6 +53,8 @@ class RegulatoryReportGenerateToolTest {
 
     @Mock
     private OssService ossService;
+    @Mock
+    private com.cretas.aims.service.attachment.AttachmentService attachmentService;
 
     @Spy
     private ObjectMapper objectMapper = new ObjectMapper();
@@ -60,6 +62,8 @@ class RegulatoryReportGenerateToolTest {
     @BeforeEach
     void setUp() throws Exception {
         injectField(tool, "objectMapper", objectMapper);
+        injectField(tool, "reportAttachment",
+                new com.cretas.aims.service.foodsafety.RegulatoryReportAttachment(attachmentService, ossService));
     }
 
     @Test
@@ -93,11 +97,12 @@ class RegulatoryReportGenerateToolTest {
         byte[] fakePdf = "%PDF-1.4\nfake binary\n%%EOF".getBytes();
         when(regulatoryReportPdfService.generatePdf(any(RecallEvent.class), any()))
                 .thenReturn(fakePdf);
-        when(ossService.uploadBytes(any(byte[].class), org.mockito.ArgumentMatchers.eq("regulatory-reports"),
+        String stored = "https://cretas-media-a.oss-cn-shanghai.aliyuncs.com/F006/regulatory-reports/100/file.pdf";
+        when(ossService.uploadBytes(any(byte[].class), org.mockito.ArgumentMatchers.eq("regulatory-reports/100"),
                 org.mockito.ArgumentMatchers.eq(FACTORY_ID),
                 org.mockito.ArgumentMatchers.eq("RECALL-20260518-001.pdf"),
                 org.mockito.ArgumentMatchers.eq("application/pdf")))
-                .thenReturn("https://cretas-media.oss-cn-shanghai.aliyuncs.com/F006/regulatory-reports/2026/05/21/uuid_RECALL-20260518-001.pdf");
+                .thenReturn(stored);
 
         Map<String, Object> params = Map.of("recallEventId", EVENT_ID);
         Map<String, Object> result = invoke("doExecute", FACTORY_ID, params, ctx());
@@ -112,7 +117,12 @@ class RegulatoryReportGenerateToolTest {
         // Sprint 9 P1.2 — PDF + OSS 验证
         assertEquals("UPLOADED", data.get("pdfStatus"));
         assertNotNull(data.get("pdfUrl"));
-        assertTrue(((String) data.get("pdfUrl")).contains("RECALL-20260518-001.pdf"));
+        assertEquals("/api/mobile/F006/quality-recalls/100/regulatory-report/download-url", data.get("pdfUrl"));
+        verify(attachmentService).registerServerOwnedReference(org.mockito.ArgumentMatchers.eq(FACTORY_ID),
+                org.mockito.ArgumentMatchers.argThat(request ->
+                        "REGULATORY_REPORT:100".equals(request.getEntityId())
+                                && stored.equals(request.getFileUrl())
+                                && "RECALL-20260518-001.pdf".equals(request.getFileName())), anyLong());
         assertEquals(fakePdf.length, data.get("pdfBytes"));
 
         verify(recallActionRepository, times(1)).save(any(RecallAction.class));
@@ -120,6 +130,7 @@ class RegulatoryReportGenerateToolTest {
         verify(regulatoryReportPdfService, times(1)).generatePdf(any(RecallEvent.class), any());
         verify(ossService, times(1)).uploadBytes(any(byte[].class), anyString(), anyString(),
                 anyString(), anyString());
+        verify(ossService, org.mockito.Mockito.never()).signBusinessRead(anyString(), anyString(), any(String[].class));
         assertEquals("REPORTED", event.getStatus());
     }
 

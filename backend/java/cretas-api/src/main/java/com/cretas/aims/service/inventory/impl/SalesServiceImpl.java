@@ -718,6 +718,7 @@ public class SalesServiceImpl implements SalesService {
         order.setOrderDate(request.getOrderDate() != null ? request.getOrderDate() : java.time.LocalDate.now());
         order.setRequiredDeliveryDate(request.getRequiredDeliveryDate());
         order.setDeliveryAddress(request.getDeliveryAddress());
+        applyContractFile(order, factoryId, userId, request.getContractFileUrl(), request.getContractFileName());
         order.setDiscountAmount(request.getDiscountAmount() != null ? request.getDiscountAmount() : BigDecimal.ZERO);
         order.setRemark(appendCreditNote(request.getRemark(), creditNote));
         resolveSalespersonField(order, request.getSalesperson(), factoryId);
@@ -2557,6 +2558,11 @@ public class SalesServiceImpl implements SalesService {
         }
         if (request.getDeliveryAddress() != null) {
             order.setDeliveryAddress(request.getDeliveryAddress());
+        }
+        if (request.getContractFileUrl() != null) {
+            Long actorId = com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution()
+                    .map(com.cretas.aims.security.AuthenticatedActor::id).orElse(null);
+            applyContractFile(order, factoryId, actorId, request.getContractFileUrl(), request.getContractFileName());
         }
         if (request.getRemark() != null) {
             order.setRemark(request.getRemark());
@@ -4571,6 +4577,12 @@ public class SalesServiceImpl implements SalesService {
     public SalesDeliveryRecord uploadDeliverySignature(String factoryId, String deliveryId,
                                                         List<String> photoUrls, String signedByName, String remark) {
         SalesDeliveryRecord record = getDeliveryRecordById(factoryId, deliveryId);
+        if (photoUrls != null) {
+            Long actorId = com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution()
+                    .map(com.cretas.aims.security.AuthenticatedActor::id).orElse(null);
+            photoUrls.forEach(url -> com.cretas.aims.service.attachment.AttachmentObjectScope
+                    .requireUploadedFileOwner(factoryId, "signatures", actorId, url));
+        }
         // 将 photoUrls 存为简单 JSON 数组字符串 (避免注入 ObjectMapper)
         String json = "[]";
         if (photoUrls != null && !photoUrls.isEmpty()) {
@@ -4593,6 +4605,14 @@ public class SalesServiceImpl implements SalesService {
     }
 
     // ==================== 成品库存 ====================
+
+    private void applyContractFile(SalesOrder order, String factoryId, Long actorId, String url, String name) {
+        if (Objects.equals(url, order.getContractFileUrl())) return;
+        com.cretas.aims.service.attachment.AttachmentObjectScope.requireUploadedFileOwner(
+                factoryId, "contracts", actorId, url);
+        order.setContractFileUrl(url == null || url.isBlank() ? null : url);
+        order.setContractFileName(order.getContractFileUrl() == null ? null : name);
+    }
 
     @Override
     public PageResponse<FinishedGoodsBatch> getFinishedGoodsBatches(String factoryId, int page, int size) {

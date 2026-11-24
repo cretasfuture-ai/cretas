@@ -34,14 +34,15 @@ class InvoiceDownloadUrlContractTest {
         when(orders.findById("SO-1")).thenReturn(Optional.of(order));
     }
     @Test void signsStoredPdfAfterSourceOrderAuthorizationAndDisablesCaching() throws Exception {
-        when(oss.generatePresignedUrl(invoice.getInvoicePdfUrl(), 300)).thenReturn("https://example.invalid/fresh.pdf");
+        when(oss.signBusinessRead("TEST-A", invoice.getInvoicePdfUrl(), "files/invoices"))
+                .thenReturn("https://example.invalid/fresh.pdf");
         var response = controller.downloadUrl("TEST-A", "INV-1");
         assertThat(response.getStatusCode().value()).isEqualTo(200);
         assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
         assertThat(response.getBody()).isEqualTo(java.util.Map.of("success", true, "data", java.util.Map.of("url", "https://example.invalid/fresh.pdf")));
         var sequence = inOrder(scope, oss);
         sequence.verify(scope).assertCanAccess("TEST-A", 7L);
-        sequence.verify(oss).generatePresignedUrl(invoice.getInvoicePdfUrl(), 300);
+        sequence.verify(oss).signBusinessRead("TEST-A", invoice.getInvoicePdfUrl(), "files/invoices");
         assertThat(InvoiceController.class.getMethod("downloadUrl", String.class, String.class)
                 .getAnnotation(RequirePermission.class).value()).containsExactly("finance:read_write", "finance:read", "sales:read_write", "sales:read");
     }
@@ -81,6 +82,12 @@ class InvoiceDownloadUrlContractTest {
         assertThatThrownBy(() -> controller.downloadUrl("TEST-A", "INV-1")).isInstanceOf(BusinessException.class);
         verifyNoInteractions(oss);
         invoice.setInvoicePdfUrl("https://example.invalid/stored.pdf");
-        assertThatThrownBy(() -> controller.downloadUrl("TEST-A", "INV-1")).isInstanceOf(BusinessException.class).hasMessageContaining("生成失败");
+        when(oss.signBusinessRead("TEST-A", invoice.getInvoicePdfUrl(), "files/invoices"))
+                .thenThrow(new BusinessException(503, "附件暂时打不开").withCode("OSS_READ_UNAVAILABLE"));
+        assertThatThrownBy(() -> controller.downloadUrl("TEST-A", "INV-1"))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(503);
+                    assertThat(error.getErrorCode()).isEqualTo("OSS_READ_UNAVAILABLE");
+                });
     }
 }
