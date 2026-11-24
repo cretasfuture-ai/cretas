@@ -12,6 +12,7 @@ import com.cretas.aims.repository.inventory.ReturnOrderRepository;
 import com.cretas.aims.repository.inventory.SalesDeliveryRecordRepository;
 import com.cretas.aims.repository.inventory.SalesOrderRepository;
 import com.cretas.aims.security.BusinessRowScope;
+import com.cretas.aims.security.AuthenticatedActor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Component;
@@ -60,6 +61,13 @@ public class FinanceRowScopeQuery {
     /** Finance record lists and ledger totals apply inherited non-ALL scopes too. */
     public List<Long> recordCreators(String factoryId) {
         return BusinessRowScope.recordCreators(businessRowScope, factoryId);
+    }
+
+    public List<Long> recordCreatorsForActor(String factoryId, AuthenticatedActor actor) {
+        if (businessRowScope == null) {
+            throw new BusinessException(503, "数据范围组件未就绪，访问已停止");
+        }
+        return businessRowScope.recordCreatorIdsForActor(factoryId, actor);
     }
 
     public void requireOwner(String factoryId, Long owner) {

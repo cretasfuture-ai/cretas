@@ -36,19 +36,19 @@ public class BusinessRowScope {
         }
         AuthenticatedActor actor = AuthenticatedActor.current(request)
                 .orElseThrow(() -> new BusinessException(401,"缺少已认证数据访问身份"));
-        if (actor.hasFactoryBypass()) {
-            request.setAttribute(key,new Snapshot(factoryId,null));
-            return null;
-        }
-        if (actor.isPlatformAdmin() || !factoryId.equals(actor.factoryId()))
-            throw new BusinessException(403,"无权访问其他工厂数据");
-        DataScopeContext context = resolver.resolve(actor.id());
-        if (context == null || !factoryId.equals(context.getFactoryId()))
-            throw new BusinessException(403,"无有效工厂数据身份");
-        List<Long> ids = context.getScope() == DataScope.ALL ? null
-                : List.copyOf(resolver.resolveCreatedByChain(context));
+        List<Long> ids = recordCreatorIdsForActor(factoryId, actor);
         request.setAttribute(key,new Snapshot(factoryId,ids));
         return ids;
+    }
+
+    /** Use the record policy for a typed actor captured by a read worker. */
+    public List<Long> recordCreatorIdsForActor(String factoryId, AuthenticatedActor actor) {
+        if (actor.hasFactoryBypass()) return null;
+        if (actor.isPlatformAdmin() || !factoryId.equals(actor.factoryId()))
+            throw new BusinessException(403,"无权访问其他工厂数据");
+        DataScopeContext context = factoryContext(actor.id(), factoryId, resolver);
+        return context.getScope() == DataScope.ALL ? null
+                : List.copyOf(resolver.resolveCreatedByChain(context));
     }
 
     public static List<Long> resolve(HttpServletRequest request, String factoryId,

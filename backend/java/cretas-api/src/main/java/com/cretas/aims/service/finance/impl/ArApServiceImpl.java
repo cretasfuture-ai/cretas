@@ -1648,7 +1648,22 @@ public class ArApServiceImpl implements ArApService {
 
     @Override
     public Map<String, Object> getFinanceRecordOverview(String factoryId) {
+        var actor = com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution().orElse(null);
+        if (actor != null && org.springframework.web.context.request.RequestContextHolder.getRequestAttributes() == null) {
+            if (financeRowScopeQuery == null) {
+                throw new BusinessException(503, "数据范围组件未就绪，访问已停止");
+            }
+            return buildFinanceOverview(factoryId, financeRowScopeQuery.recordCreatorsForActor(factoryId, actor));
+        }
         return buildFinanceOverview(factoryId, recordScopeOwners(factoryId));
+    }
+
+    private static BigDecimal sumPrepayments(List<Object[]> counterpartyRows) {
+        return counterpartyRows.stream()
+                .map(row -> row[2] instanceof BigDecimal value ? value : BigDecimal.ZERO)
+                .filter(value -> value.signum() < 0)
+                .map(BigDecimal::negate)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
     }
 
     private Map<String, Object> buildFinanceOverview(String factoryId, List<Long> owners) {
@@ -1673,6 +1688,7 @@ public class ArApServiceImpl implements ArApService {
             overview.put("supplierCount", 0L);
             overview.put("transactionsByType", List.of());
             overview.put("customerPrepayments", BigDecimal.ZERO);
+            overview.put("supplierPrepayments", BigDecimal.ZERO);
             overview.put("ledgerEntryCount", 0L);
             overview.put("hasLedgerEntries", false);
             return overview;
@@ -1733,11 +1749,8 @@ public class ArApServiceImpl implements ArApService {
         overview.put("receivableCount", receivableCounterpartyCount);
         // 客户预收 = 挂账净额为负的客户 (先收款后发货)。totalReceivable 是净额, 已抵减这部分;
         // 单独给出是为了让经营分析页说清「应收净额里抵掉了多少预收」, 与本页同一份挂账数据。
-        overview.put("customerPrepayments", receivableRows.stream()
-                .map(row -> row[2] instanceof BigDecimal value ? value : BigDecimal.ZERO)
-                .filter(value -> value.signum() < 0)
-                .map(BigDecimal::negate)
-                .reduce(BigDecimal.ZERO, BigDecimal::add));
+        overview.put("customerPrepayments", sumPrepayments(receivableRows));
+        overview.put("supplierPrepayments", sumPrepayments(payableRows));
 
         // 🔴 2026-08-28 逐屏走查: 屏上「本月交易笔数 0 / 客户 0 / 供应商 0」, 而正下方
         //   「交易记录 共 32 条」全在本月 —— **同屏自相矛盾**。

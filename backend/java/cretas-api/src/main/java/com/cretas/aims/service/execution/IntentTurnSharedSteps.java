@@ -226,6 +226,13 @@ public final class IntentTurnSharedSteps {
             return;
         }
         sanitizeInternalReasoningLeak(response);
+        String arApNotice = com.cretas.aims.service.report.ArApReportProjection.noticeInToolResult(
+                response.getResultData());
+        if (arApNotice != null) {
+            response.setMessage(arApNotice);
+            response.setFormattedText(arApNotice);
+            return;
+        }
         String currentFT = response.getFormattedText();
         String msg = response.getMessage();
         boolean ftMissing = currentFT == null;
