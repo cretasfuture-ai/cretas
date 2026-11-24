@@ -20,10 +20,9 @@ import com.cretas.aims.ai.tool.gateway.ToolExecutionSource;
 import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.ai.tool.impl.foodsafety.BatchTraceByCustomerDateTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialExpiringAlertTool;
-import com.cretas.aims.ai.tool.impl.material.MaterialBatchQueryTool;
 import com.cretas.aims.ai.tool.impl.report.ReportBatchYieldRankTool;
 import com.cretas.aims.config.IntentKnowledgeBase;
-import com.cretas.aims.config.NamedReadPhrases;
+import com.cretas.aims.config.BusinessQueryPhrases;
 import com.cretas.aims.config.TimeNormalizationRules;
 import com.cretas.aims.dev.faultinjection.ToolExecutionFaultInjector;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
@@ -92,6 +91,7 @@ public class ToolDispatchService {
             "^(?:(?:查一下|查询|查看|看一下|查|看|请问)\\h*)?"
                     + "(?:(?:这|那|某|该)(?:一)?(?:个|家|种|项)?)?"
                     + "(?<type>物料|原材料|原料|客户)(?:的)?(?:档案|资料)[？?。！!]*$");
+    private java.time.Clock receiptClock = java.time.Clock.systemDefaultZone();
     private final ToolCallRedundancyService redundancyService;
     private final SelfCorrectionService selfCorrectionService;
     private final CorrectionAgentService correctionAgentService;
@@ -198,11 +198,6 @@ public class ToolDispatchService {
     }
 
     // ==================== INTENT-DISTILL D1: 只读参数来源与分页 ====================
-
-    private static boolean namedRequest(String input, NamedReadPhrases.Domain domain) {
-        return NamedReadPhrases.archiveTarget(input, domain).isPresent()
-                || !NamedReadPhrases.explicitNames(input, domain).isEmpty();
-    }
 
     /**
      * 本轮来源: 请求 context、本轮原话的状态 / 分页、(上一步已放好的) 本轮原话时间。原话要分页而工具不支持分页时,
@@ -697,26 +692,25 @@ public class ToolDispatchService {
                     && tool instanceof ReportBatchYieldRankTool candidate ? candidate : null;
             var explicitLossWindow = lossAnomalyTool == null
                     ? null : PhraseShortcutEligibility.explicitLossAnomalyWindow(originalInput);
-            MaterialBatchQueryTool materialBatchTool = !writeOperation && !boundConfirmation
-                    && tool instanceof MaterialBatchQueryTool batch ? batch : null;
-            boolean materialBatchRead = materialBatchTool != null;
-            boolean namedBatch = materialBatchRead && MaterialBatchQueryTool.isNamedBatchQuestion(originalInput);
-            var receiptQuestion = materialBatchRead ? MaterialBatchQueryTool.parseReceiptQuestion(originalInput) : Optional.<MaterialBatchQueryTool.ReceiptQuestion>empty();
-            boolean datedBatch = receiptQuestion.isPresent();
-            boolean materialReplay = materialBatchRead && Boolean.TRUE.equals(params.get(ReadPaginationSupport.REPLAY_KEY));
-            var spokenBatchNumber = materialBatchRead ? MaterialBatchQueryTool.spokenBatchNumber(originalInput) : Optional.<String>empty();
+            Optional<String> receiptDate = !writeOperation && !boundConfirmation
+                    && "material_batch_query".equals(tool.getToolName())
+                    ? BusinessQueryPhrases.materialReceiptDate(originalInput) : Optional.empty();
+            boolean datedBatch = receiptDate.isPresent();
             if (datedBatch) {
-                if (!materialReplay) {
-                    try {
-                        materialBatchTool.bindReceiptWindow(receiptQuestion.get(), params);
-                    } catch (java.time.format.DateTimeParseException invalidDate) {
-                        return readTurnRefusal(intent, "FAILED", "入库日期无效，请核对开始和结束日期。");
+                if (Boolean.TRUE.equals(params.get(ReadPaginationSupport.REPLAY_KEY))) {
+                    if (blank(params.get("startDate")) || blank(params.get("endDate"))) {
+                        return readTurnRefusal(intent, "PAGINATION_REFUSED", "缺少上次入库日期范围，请重新查询。");
                     }
-                } else if (!blank(params.get("startDate")) && !blank(params.get("endDate"))) {
-                    params.put(TimeRangeFilter.SAID, params.get("startDate") + "~" + params.get("endDate"));
                 } else {
-                    return readTurnRefusal(intent, "PAGINATION_REFUSED", "缺少上次入库日期范围，请重新查询。");
+                    try {
+                        var window = TimeRangeFilter.orderRangeFromSentence(receiptDate.get(), LocalDate.now(receiptClock));
+                        params.put("startDate", window.getStartDate().toString());
+                        params.put("endDate", window.getEndDate().toString());
+                    } catch (java.time.format.DateTimeParseException invalidDate) {
+                        return readTurnRefusal(intent, "FAILED", "入库日期无效，请核对后重试。");
+                    }
                 }
+                params.put(TimeRangeFilter.SAID, params.get("startDate") + "~" + params.get("endDate"));
             }
             com.cretas.aims.util.DateRangeUtils.DateRange orderWindow = null;
             if (!writeOperation && !boundConfirmation && "order_list".equals(tool.getToolName())) {
@@ -805,7 +799,7 @@ public class ToolDispatchService {
                 // 2.6. 从预处理结果中提取时间范围
                 // 用户原话里根本没说时间 (预处理按上下文补出的日期不算「你说的」): 不带时间参数, 也不出「不能按时间筛选」提示
                 if (traceDay == null && !expiryWindowBound && explicitLossWindow == null && orderWindow == null
-                        && !datedBatch && !materialReplay && pq.hasTimeRange()
+                        && !datedBatch && pq.hasTimeRange()
                         && com.cretas.aims.ai.tool.TimeRangeFilter.mentionsTime(request.getUserInput())) {
                     TimeNormalizationRules.TimeRange timeRange = pq.getPrimaryTimeRange();
                     if (timeRange != null && timeRange.isValid()) {
@@ -825,18 +819,7 @@ public class ToolDispatchService {
             Map<String, ReadTurnParameters.Source> readSources = new java.util.LinkedHashMap<>();
             java.util.Set<String> readDoNotInherit = new java.util.HashSet<>();
             if (readTurn) {
-                if (namedBatch || datedBatch || spokenBatchNumber.isPresent()) {
-                    readDoNotInherit.addAll(List.of("materialName", "materialTypeId", "batchNumber"));
-                }
-                if (!materialReplay && blank(params.get("batchNumber")) && spokenBatchNumber.isPresent()) {
-                    params.put("batchNumber", spokenBatchNumber.get());
-                    readSources.put("batchNumber", ReadTurnParameters.Source.CURRENT_TURN);
-                }
-                if (materialBatchRead && MaterialBatchQueryTool.requiresBatchName(originalInput)
-                        && blank(params.get("materialName")) && blank(params.get("materialTypeId"))
-                        && blank(params.get("batchNumber"))) {
-                    return readTurnRefusal(intent, "NEED_CLARIFICATION", "请说清要查询的物料名称。");
-                }
+                if (datedBatch) readDoNotInherit.addAll(List.of("materialName", "materialTypeId", "batchNumber"));
                 IntentExecuteResponse refusal = prepareReadTurn(tool, intent, request, userInputToUse, params,
                         readSources, readDoNotInherit);
                 if (refusal != null) return refusal;
@@ -872,9 +855,8 @@ public class ToolDispatchService {
             }
 
             // 2.8. LLM 提取剩余参数
-            // 完整的单一损耗问句只指定区间和视图，直接使用已绑定的参数。
-            Map<String, Object> llmExtractedParams = boundConfirmation || explicitLossWindow != null
-                    || namedBatch || datedBatch || materialReplay || spokenBatchNumber.isPresent()
+            // 整句入库日和明确损耗区间已经绑定参数。
+            Map<String, Object> llmExtractedParams = boundConfirmation || explicitLossWindow != null || datedBatch
                     ? new HashMap<>()
                     : extractParametersWithLLM(factoryId, userInputToUse, tool, params);
             if (readTurn) llmExtractedParams = withoutModelPaging(llmExtractedParams, readSources);
@@ -944,14 +926,7 @@ public class ToolDispatchService {
 
             // 4. 冗余检查 (ET-Agent 行为校准)
             String sessionId = request.getSessionId() != null ? request.getSessionId() : "default";
-            boolean namedRead = switch (tool.getToolName()) {
-                case "customer_search" -> !blank(params.get("keyword"))
-                        || namedRequest(originalInput, NamedReadPhrases.Domain.CUSTOMER);
-                case "material_batch_query" -> namedBatch || !blank(params.get("materialName"))
-                        || namedRequest(originalInput, NamedReadPhrases.Domain.MATERIAL);
-                case null, default -> false;
-            };
-            boolean boundRead = namedRead || datedBatch || spokenBatchNumber.isPresent() || orderWindow != null;
+            boolean boundRead = datedBatch || orderWindow != null;
             // The session/parameter key has no current voucher scope. Even for the same user,
             // scope can change between turns, and old entries predate voucher filtering.
             boolean cacheableRead = !writeOperation && !boundRead && !SupplierComparisonReadIntent.TOOL.equals(tool.getToolName())

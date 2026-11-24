@@ -139,21 +139,6 @@ class ReadTurnParameterEntryContractTest {
 
     @ParameterizedTest
     @EnumSource(Entry.class)
-    void namedReadBypassesOldUnfilteredToolCache(Entry entry) throws Exception {
-        Harness h = new Harness(entry);
-        String text = "查询火星牛肉的批次";
-        h.recognize(text, h.materialBatches);
-        when(h.redundancy.isRedundant(eq(SESSION), eq("material_batch_query"), anyMap())).thenReturn(true);
-        when(h.redundancy.getCachedResult(eq(SESSION), eq("material_batch_query"), anyMap()))
-                .thenReturn(Optional.of("{\"success\":true,\"message\":\"STALE-UNFILTERED\"}"));
-        var result = h.say(text);
-        assertThat(result.getMessage()).contains("本厂没有找到", "火星牛肉").doesNotContain("STALE-UNFILTERED");
-        verify(h.redundancy, never()).isRedundant(eq(SESSION), eq("material_batch_query"), anyMap());
-        org.mockito.Mockito.verifyNoInteractions(h.materials);
-    }
-
-    @ParameterizedTest
-    @EnumSource(Entry.class)
     void removedWeightRoutesKeepMainReply(Entry entry) throws Exception {
         Harness h = new Harness(entry);
         for (var question : Map.of("本月入库重量", h.inventoryReport, "本月成品入库总重量是多少公斤", h.abacaWeight,
@@ -173,15 +158,20 @@ class ReadTurnParameterEntryContractTest {
 
     @ParameterizedTest
     @EnumSource(Entry.class)
-    void namedReadStillRetriesAndRunsD7WithoutCaching(Entry entry) throws Exception {
+    void exactReceiptReadStillRetriesAndRunsD7WithoutCaching(Entry entry) throws Exception {
         Harness h = new Harness(entry);
-        String text = "查询火星牛肉的批次";
+        String text = "今天入库的原料批次";
         h.recognize(text, h.materialBatches);
+        var today = LocalDate.now();
+        when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
+                eq(new MaterialBatchListFilter(null, today, today)))).thenReturn(PageResponse.of(
+                        List.of(MaterialBatchDTO.builder().batchNumber("RECEIPT-TODAY").build()), 1, 20, 1L));
         org.mockito.Mockito.doThrow(new IllegalStateException("temporary fixture failure")).doCallRealMethod()
                 .when(h.materialTool).execute(any(), anyMap());
         when(h.correction.analyzeAndCorrect(eq(text), eq("material_batch_query"), anyMap(),
                 eq("temporary fixture failure"), any(), eq(1)))
-                .thenReturn(CorrectionAgentService.CorrectionResult.withCorrection("retry", Map.of(), "RETRY", null, 1));
+                .thenAnswer(call -> CorrectionAgentService.CorrectionResult.withCorrection("retry",
+                        Map.copyOf(call.<Map<String, Object>>getArgument(2)), "RETRY", null, 1));
         org.mockito.Mockito.doReturn(false).when(h.dispatch).isResultClearlyValid(anyString());
         when(h.validator.validate(eq(text), eq("material_batch_query"), anyMap(), anyString()))
                 .thenReturn(ToolResultValidatorService.ValidationResult.valid());
@@ -193,7 +183,8 @@ class ReadTurnParameterEntryContractTest {
         when(h.redundancy.getCachedResult(eq(SESSION), eq("material_batch_query"), anyMap()))
                 .thenReturn(java.util.Optional.of("{\"success\":true,\"message\":\"旧的全量批次\"}"));
         var reply = h.say(text);
-        assertThat(reply.getMessage()).contains("本厂没有找到", "火星牛肉").doesNotContain("旧的全量批次");
+        assertThat(h.mapper.writeValueAsString(reply.getResultData())).contains("RECEIPT-TODAY");
+        assertThat(reply.getMessage()).doesNotContain("旧的全量批次");
         verify(h.materialTool, times(2)).execute(any(), anyMap());
         verify(h.validator).validate(eq(text), eq("material_batch_query"), anyMap(), anyString());
         verify(h.redundancy, never()).isRedundant(eq(SESSION), eq("material_batch_query"), anyMap());
@@ -205,15 +196,14 @@ class ReadTurnParameterEntryContractTest {
     @EnumSource(Entry.class)
     void receiptPaginationKeepsAbsoluteDatesAfterMidnight(Entry entry) throws Exception {
         Harness h = new Harness(entry);
-        String text = "给我查昨天~今天入库的原料批次";
+        String text = "今天入库的原料批次";
         var utc = java.time.ZoneOffset.UTC;
         var beforeMidnight = LocalDate.of(2026, 11, 24);
-        var dayOne = beforeMidnight.minusDays(1);
-        ReflectionTestUtils.setField(h.materialTool, "receiptClock",
+        ReflectionTestUtils.setField(h.dispatch, "receiptClock",
                 java.time.Clock.fixed(beforeMidnight.atTime(23, 59).toInstant(utc), utc));
         h.recognize(text, h.materialBatches);
         h.recognize("下一页", h.paginationNext);
-        var filter = new MaterialBatchListFilter(null, dayOne, beforeMidnight);
+        var filter = new MaterialBatchListFilter(null, beforeMidnight, beforeMidnight);
         when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class), eq(filter))).thenAnswer(call -> {
             PageRequest page = call.getArgument(1);
             return PageResponse.of(List.of(MaterialBatchDTO.builder().batchNumber("RECEIPT-" + page.getPage()).build()),
@@ -221,9 +211,9 @@ class ReadTurnParameterEntryContractTest {
         });
         var first = h.say(text);
         var snapshot = h.mapper.valueToTree(first.getMetadata().get("readQuery")).path("params");
-        assertThat(snapshot.path("startDate").asText()).isEqualTo(dayOne.toString());
+        assertThat(snapshot.path("startDate").asText()).isEqualTo(beforeMidnight.toString());
         assertThat(snapshot.path("endDate").asText()).isEqualTo(beforeMidnight.toString());
-        ReflectionTestUtils.setField(h.materialTool, "receiptClock",
+        ReflectionTestUtils.setField(h.dispatch, "receiptClock",
                 java.time.Clock.fixed(beforeMidnight.plusDays(1).atStartOfDay().toInstant(utc), utc));
         var second = h.say("下一页");
         assertThat(h.mapper.writeValueAsString(second.getResultData())).contains("RECEIPT-2").doesNotContain("RECEIPT-1");

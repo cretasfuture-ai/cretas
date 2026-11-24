@@ -3,6 +3,7 @@ package com.cretas.aims.service.execution;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.impl.crm.CustomerSearchTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialBatchQueryTool;
+import com.cretas.aims.config.BusinessQueryPhrases;
 import com.cretas.aims.config.IntentKnowledgeBase.QuestionType;
 import com.cretas.aims.controller.AIIntentConfigController;
 import com.cretas.aims.dto.common.PageRequest;
@@ -27,6 +28,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.http.MediaType;
@@ -69,29 +72,36 @@ class NamedReadParameterPrecedenceEntryContractTest {
         harness.sse.destroy();
     }
 
-    @Test
-    void unknownBatchNamesNeverFallThroughToAllBatches() throws Exception {
-        var batches = materialTool();
-        for (String text : List.of("查询火星牛肉的批次", "查询不存在的物料批次，物料名称是火星牛肉")) {
-            bothEntries(text, Map.of(), () -> clearInvocations(batches), wire -> {
-                assertThat(wire).contains("本厂没有找到", "火星牛肉").doesNotContain("SYN-BEAN-1", "SYN-NUT-1");
-                verifyNoInteractions(batches);
-            });
-        }
+    private record LegacyBatchQuestion(String text, String materialId, String status, boolean today, List<String> rows) {}
+
+    private static List<LegacyBatchQuestion> legacyBatchQuestions() {
+        return List.of(
+                new LegacyBatchQuestion("查询今天入库的青豆的批次", "M1", null, true, List.of("SYN-BEAN-1")),
+                new LegacyBatchQuestion("查一下板栗已过期的批次", "M2", "EXPIRED", false, List.of("SYN-NUT-1")),
+                new LegacyBatchQuestion("查询可用库存的原料批次", null, "AVAILABLE", false,
+                        List.of("SYN-BEAN-1", "SYN-HAZEL-1", "SYN-PEANUT-1")),
+                new LegacyBatchQuestion("麻烦看下青豆的批次", "M1", null, false, List.of("SYN-BEAN-1")),
+                new LegacyBatchQuestion("请帮忙查询青豆的原料批次", "M1", null, false, List.of("SYN-BEAN-1")),
+                new LegacyBatchQuestion("查看 SKU-NUT2 的批次", "M5", null, false, List.of("SYN-HAZEL-1")),
+                new LegacyBatchQuestion("查看 RM-NUT2 的批次", "M6", null, false, List.of("SYN-PEANUT-1")),
+                new LegacyBatchQuestion("查看 SYN-BEAN-1", null, null, false,
+                        List.of("SYN-BEAN-1", "SYN-NUT-1", "SYN-HAZEL-1", "SYN-PEANUT-1")));
     }
 
-    @Test
-    void naturalBatchNameSelectsOnlyThatMaterial() throws Exception {
-        var batches = materialTool();
-        assertBatch(batches, "查一下演示·鲜牛腱的批次", Map.of(), "SYN-BEEF-1", "M5", null, null, null, null);
-    }
-
-    @Test
-    void missingBatchNameAsksForTheName() throws Exception {
-        var batches = materialTool();
-        bothEntries("查询这个物料的批次", Map.of(), () -> clearInvocations(batches), "NEED_CLARIFICATION", wire -> {
-            assertThat(wire).contains("物料名称").doesNotContain("SYN-BEAN-1", "SYN-NUT-1", "SYN-BEEF-1");
-            verifyNoInteractions(batches);
+    @ParameterizedTest
+    @MethodSource("legacyBatchQuestions")
+    void modifiedBatchQuestionsKeepMainRoutingAndRows(LegacyBatchQuestion question) throws Exception {
+        LocalDate date = question.today() ? LocalDate.now() : null;
+        var batches = materialTool(true);
+        bothEntries(question.text(), Map.of(), () -> clearInvocations(batches, harness.recognizer), wire -> {
+            var numbers = java.util.regex.Pattern.compile("\"batchNumber\"\\s*:\\s*\"([A-Z0-9-]+)\"")
+                    .matcher(wire).results().map(match -> match.group(1)).distinct().toList();
+            assertThat(numbers).as(question.text()).containsExactlyInAnyOrderElementsOf(question.rows());
+            assertThat(harness.recognitionCalls()).isEqualTo(1);
+            verify(batches).getMaterialBatchList(eq(actor.factoryId()), argThat(req ->
+                            req.getKeyword() == null && java.util.Objects.equals(req.getStatus(), question.status())),
+                    eq(new MaterialBatchListFilter(question.materialId(), date, date)));
+            verifyNoMoreInteractions(batches);
         });
     }
 
@@ -121,13 +131,19 @@ class NamedReadParameterPrecedenceEntryContractTest {
         harness.recognizerAnswers(IntentMatchResult.builder().matchMethod(IntentMatchResult.MatchMethod.NONE)
                 .questionType(QuestionType.OPERATIONAL_COMMAND).build());
         LocalDate today = LocalDate.now();
-        bothEntries("今天入库的物料批次", Map.of(), () -> clearInvocations(batches, harness.recognizer), wire -> {
-            assertThat(wire).contains("material_batch_query", "SYN-BEAN-1")
-                    .doesNotContain("NEED_CLARIFICATION", "SYN-NUT-1", "SYN-BEEF-1");
-            assertThat(harness.recognitionCalls()).isZero();
-            verify(batches).getMaterialBatchList(eq(actor.factoryId()), any(PageRequest.class),
-                    eq(new MaterialBatchListFilter(null, today, today)));
-        });
+        for (String exact : List.of("今天入库的物料批次", "material batches received today", "lotti di materie prime ricevuti oggi")) {
+            bothEntries(exact, Map.of(), () -> clearInvocations(batches, harness.recognizer), wire -> {
+                assertThat(wire).contains("material_batch_query", "SYN-BEAN-1")
+                        .doesNotContain("NEED_CLARIFICATION", "SYN-NUT-1");
+                assertThat(harness.recognitionCalls()).isZero();
+                verify(batches).getMaterialBatchList(eq(actor.factoryId()), any(PageRequest.class),
+                        eq(new MaterialBatchListFilter(null, today, today)));
+            });
+        }
+        for (String modified : List.of("给我查今天入库的原料批次", "今天入库的可用原料批次",
+                "show material batches received today", "mostra lotti di materie prime ricevuti oggi")) {
+            assertThat(BusinessQueryPhrases.materialReceiptDate(modified)).as(modified).isEmpty();
+        }
         for (String write : List.of("今天入库一批牛肉", "登记今天入库的物料批次", "把今天入库的批次删掉")) {
             boolean deletion = write.contains("删");
             String code = deletion ? "MATERIAL_BATCH_DELETE" : "MATERIAL_BATCH_CREATE";
@@ -236,18 +252,28 @@ class NamedReadParameterPrecedenceEntryContractTest {
     }
 
     private MaterialBatchService materialTool() {
+        return materialTool(false);
+    }
+
+    private MaterialBatchService materialTool(boolean legacyComparison) {
         var directory = mock(FactoryEntityDirectoryRepository.class);
-        when(directory.findMaterialRows(actor.factoryId())).thenReturn(List.of(
+        var materials = new java.util.ArrayList<>(List.of(
                 new Object[]{"M1", "青豆", "RM-BEAN", "配料", "kg", true},
-                new Object[]{"M2", "板栗", "RM-NUT", "配料", "kg", true},
-                new Object[]{"M3", "过期", "RM-COLLISION", "配料", "kg", true},
-                new Object[]{"M4", "SYN-BEAN-1", "RM-BATCH-COLLISION", "配料", "kg", true},
-                new Object[]{"M5", "演示·鲜牛腱", "RM-BEEF", "配料", "kg", true}));
+                new Object[]{"M2", "板栗", "RM-NUT", "配料", "kg", true}));
         var batches = mock(MaterialBatchService.class);
         var today = LocalDate.now();
-        var rows = List.of(new Batch("M1", "青豆", "SYN-BEAN-1", "AVAILABLE", today),
-                new Batch("M2", "板栗", "SYN-NUT-1", "EXPIRED", today.minusDays(30)),
-                new Batch("M5", "演示·鲜牛腱", "SYN-BEEF-1", "AVAILABLE", today.minusDays(31)));
+        var rows = new java.util.ArrayList<>(List.of(new Batch("M1", "青豆", "SYN-BEAN-1", "AVAILABLE", today),
+                new Batch("M2", "板栗", "SYN-NUT-1", "EXPIRED", today.minusDays(30))));
+        if (legacyComparison) {
+            materials.add(new Object[]{"M5", "榛子", "SKU-NUT2", "配料", "kg", true});
+            materials.add(new Object[]{"M6", "花生", "RM-NUT2", "配料", "kg", true});
+            rows.add(new Batch("M5", "榛子", "SYN-HAZEL-1", "AVAILABLE", today));
+            rows.add(new Batch("M6", "花生", "SYN-PEANUT-1", "AVAILABLE", today));
+        } else {
+            materials.add(new Object[]{"M3", "过期", "RM-COLLISION", "配料", "kg", true});
+            materials.add(new Object[]{"M4", "SYN-BEAN-1", "RM-BATCH-COLLISION", "配料", "kg", true});
+        }
+        when(directory.findMaterialRows(actor.factoryId())).thenReturn(materials);
         when(batches.getMaterialBatchList(eq(actor.factoryId()), any(PageRequest.class), any(MaterialBatchListFilter.class)))
                 .thenAnswer(call -> {
                     var matching = rows.stream().filter(row -> row.matches(call.getArgument(1), call.getArgument(2)))
@@ -264,7 +290,7 @@ class NamedReadParameterPrecedenceEntryContractTest {
     private void assertBatch(MaterialBatchService batches, String text, Map<String, String> params, String expected,
                              String materialId, String keyword, String status, LocalDate from, LocalDate to) throws Exception {
         bothEntries(text, params, () -> clearInvocations(batches), wire -> {
-            var ids = List.of("SYN-BEAN-1", "SYN-NUT-1", "SYN-BEEF-1").stream().filter(wire::contains).toList();
+            var ids = List.of("SYN-BEAN-1", "SYN-NUT-1").stream().filter(wire::contains).toList();
             assertThat(ids).as(text).isEqualTo(expected == null ? List.of() : List.of(expected));
             verify(batches).getMaterialBatchList(eq(actor.factoryId()), argThat(request ->
                             java.util.Objects.equals(keyword, request.getKeyword()) && java.util.Objects.equals(status, request.getStatus())),

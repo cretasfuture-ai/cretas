@@ -161,18 +161,6 @@ public final class TimeRangeFilter {
         return ORDER_TIME_HINT.matcher(text).find() || RELATIVE_TIME.containsTimeExpression(text);
     }
 
-    /** Distinguish a complete date qualifier from a business name that happens to contain a time word. */
-    public static boolean isStandaloneTimeExpression(String input) {
-        if (input == null || input.isBlank()) return false;
-        String text = Normalizer.normalize(input.strip(), Normalizer.Form.NFKC);
-        String calendar = text.replaceFirst("\\h*期间$", "");
-        if (CALENDAR_RANGE.matcher(calendar).matches() || SINGLE_CALENDAR_DAY.matcher(calendar).matches()
-                || CALENDAR_MONTH.matcher(calendar).matches()) return true;
-        var relative = RELATIVE_TIME.extractAndReplace(text, LocalDate.now().atTime(LocalTime.NOON));
-        return relative.getExtractedRanges().size() == 1
-                && NORMALIZED_TIME_SPAN.matcher(relative.getProcessedText()).replaceAll("").isBlank();
-    }
-
     /** The order list must resolve a time phrase from the original text or ask for a valid date. */
     public static DateRangeUtils.DateRange orderRangeFromSentence(String input, LocalDate today) {
         if (!mentionsOrderTime(input)) return null;

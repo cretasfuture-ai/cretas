@@ -525,12 +525,13 @@ class ClarificationToolRbacParityContractTest {
             assertThat(branches.stream().map(IfTree::getCondition).map(ClarificationToolRbacParityContractTest::conjuncts)
                     .filter(terms -> terms.stream().anyMatch(term -> term.startsWith("redundancyService.isRedundant("))))
                     .as("会话缓存读取受同一个开关约束").singleElement().satisfies(terms ->
-                            assertThat(terms).contains("cacheableRead"));
+                            assertThat(terms).as("会话缓存读取先检查资格").startsWith("cacheableRead"));
             assertThat(branches.stream().filter(branch -> branch.getThenStatement().toString().contains("redundancyService.cacheResult("))
                     .map(IfTree::getCondition).map(ClarificationToolRbacParityContractTest::conjuncts)
                     .filter(terms -> terms.contains("toolSucceeded")))
                     .as("会话缓存写入受同一个开关约束").singleElement().satisfies(terms ->
-                            assertThat(terms).contains("cacheableRead", "savedRecord != null", "resultJson != null"));
+                            assertThat(terms).as("会话缓存写入先检查资格").startsWith("cacheableRead")
+                                    .contains("savedRecord != null", "resultJson != null"));
         }
     }
 
