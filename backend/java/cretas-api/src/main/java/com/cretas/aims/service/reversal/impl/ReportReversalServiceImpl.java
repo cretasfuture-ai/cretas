@@ -9,6 +9,7 @@ import com.cretas.aims.entity.ProductionSettlementConsumption;
 import com.cretas.aims.entity.ReportReversalLog;
 import com.cretas.aims.dto.production.WipOutHistoryRepairRequestDTO;
 import com.cretas.aims.dto.production.WipOutHistoryRepairResultDTO;
+import com.cretas.aims.dto.processentry.ProcessSheetRowRequest;
 import com.cretas.aims.entity.SemiFinishedInventory;
 import com.cretas.aims.entity.SemiFinishedInventoryTransaction;
 import com.cretas.aims.entity.processentry.ProcessSheetRow;
@@ -36,11 +37,15 @@ import com.cretas.aims.repository.workprocess.WorkProcessTaskRepository;
 import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
 import com.cretas.aims.entity.enums.NotificationType;
 import com.cretas.aims.service.NotificationService;
+import com.cretas.aims.service.processentry.ProcessSheetOutputGroup;
 import com.cretas.aims.service.reversal.ReportReversalService;
 import com.cretas.aims.service.reversal.ReversalConsumptionCleanupService;
 import com.cretas.aims.service.wip.WipLedgerEntries;
+import com.cretas.aims.service.wip.WipInventoryService;
+import com.cretas.aims.service.yield.PendingInterimFeedService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import jakarta.persistence.EntityManager;
@@ -185,6 +190,15 @@ public class ReportReversalServiceImpl implements ReportReversalService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ProcessSheetRowRepository processSheetRowRepository;
 
+    @Autowired(required = false)
+    private com.cretas.aims.service.processentry.WorkflowTaskProgressWriter workflowTaskProgressWriter;
+
+    @Autowired(required = false)
+    private PendingInterimFeedService pendingInterimFeedService;
+
+    @Autowired(required = false)
+    private com.cretas.aims.repository.workflow.ProductionWorkflowInstanceRepository workflowInstanceRepository;
+
     /** 还回正式报工时扣掉的回料 (与 consumeClerkSemiStrict 成对); field-inject 同上, 缺失时 ①.0 loud-fail。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.service.wip.WipInventoryService wipInventoryService;
@@ -272,8 +286,18 @@ public class ReportReversalServiceImpl implements ReportReversalService {
         }
 
         // 加载批次获取 planId (G2 需要)
-        ProductionBatch batch = batchRepo.findByIdAndFactoryId(batchId, factoryId)
-                .orElseThrow(() -> new BusinessException(404, "生产批次不存在: " + batchId));
+        ProductionBatch batch = batchRepo.findByIdAndFactoryId(batchId, factoryId).orElse(null);
+        if (batch == null && currentReports.isEmpty()) {
+            // 逐道物化批次随报工软删；重复请求仍从同厂的 DONE 单读回原结果。
+            return reversalLogRepo.findByBatchIdAndReversalScopeAndDeletedAtIsNull(
+                            batchId, ReportReversalLog.ReversalScope.WHOLE_ORDER)
+                    .filter(reversal -> factoryId.equals(reversal.getFactoryId()))
+                    .filter(reversal -> reversal.getStatus() == ReportReversalLog.ReversalStatus.DONE)
+                    .orElseThrow(() -> new BusinessException(404, "生产批次不存在: " + batchId));
+        }
+        if (batch == null) {
+            throw new BusinessException(404, "生产批次不存在: " + batchId);
+        }
 
         // G2: 成品出货检查
         if (batch.getProductionPlanId() != null) {
@@ -369,7 +393,7 @@ public class ReportReversalServiceImpl implements ReportReversalService {
         boolean hasReports = !reports.isEmpty();
         // 逐道报工 (工序录入表) 的批次可能一条 production_reports 都没有, 但录入行已物化入账
         // (在制品入库 / 领用) —— 那不是 no-op, 必须走 executeReversal 才撤得掉。
-        boolean hasProcessRows = !hasReports && processSheetRowRepository != null
+        boolean hasProcessRows = processSheetRowRepository != null
                 && !rowsOfReversedStep(factoryId, batchId, batch.getProductionPlanId()).isEmpty();
 
         // ---- SP12 快速撤回路径判断 ----
@@ -640,7 +664,7 @@ public class ReportReversalServiceImpl implements ReportReversalService {
         restoreReworkConsumedAtSubmit(factoryId, batchId, log_, revertedTxnIds);
 
         // ①.1 软删除逐道录入物化行。取消计划的兜底门禁会读取这些行，必须与 YIELD 报工同进退。
-        softDeleteProcessSheetRows(factoryId, batchId, log_.getPlanId(), now);
+        List<ProcessSheetRow> reversedRows = softDeleteProcessSheetRows(factoryId, batchId, log_.getPlanId(), now);
 
         // ①.2 作废这一批物化出来的在制物料批 (WIP-CLK-*): 行和报工都没了, 它们留着就是一批
         //     能被选去投料的「不存在的料」(2026-10-28 F006 撤回 #22 实测残留 40kg)。
@@ -838,6 +862,10 @@ public class ReportReversalServiceImpl implements ReportReversalService {
             }
             reopenPlanAndBatchAfterSettlementReversal(settlementScope);
         }
+
+        reverseClerkPoolOutputs(factoryId, log_, reversedRows, revertedTxnIds);
+        recomputeClerkTaskProgress(factoryId, log_.getPlanId(), reversedRows);
+        retireClerkMaterialization(factoryId, batchId, reversedRows, now);
 
         // ④ 更新 ReportReversalLog → DONE
         log_.setStatus(ReportReversalLog.ReversalStatus.DONE);
@@ -1746,14 +1774,14 @@ public class ReportReversalServiceImpl implements ReportReversalService {
         return m;
     }
 
-    private void softDeleteProcessSheetRows(String factoryId, Long batchId, String planId,
-                                            LocalDateTime deletedAt) {
+    private List<ProcessSheetRow> softDeleteProcessSheetRows(String factoryId, Long batchId, String planId,
+                                                             LocalDateTime deletedAt) {
         if (processSheetRowRepository == null || batchId == null) {
-            return;
+            return List.of();
         }
         List<ProcessSheetRow> rows = rowsOfReversedStep(factoryId, batchId, planId);
         if (rows.isEmpty()) {
-            return;
+            return rows;
         }
         for (ProcessSheetRow row : rows) {
             row.setDeletedAt(deletedAt);
@@ -1761,6 +1789,124 @@ public class ReportReversalServiceImpl implements ReportReversalService {
         processSheetRowRepository.saveAll(rows);
         log.info("[SP2] 撤回软删逐道录入行: factoryId={} planId={} batchId={} rows={}",
                 factoryId, planId, batchId, rows.size());
+        return rows;
+    }
+
+    private void recomputeClerkTaskProgress(String factoryId, String planId, List<ProcessSheetRow> reversedRows) {
+        if (planId == null || reversedRows.isEmpty() || workflowTaskProgressWriter == null) {
+            return;
+        }
+        Set<Integer> processOrders = new HashSet<>();
+        for (ProcessSheetRow row : reversedRows) {
+            if (ProcessSheetRow.SUBMISSION_DRAFT.equals(row.getSubmissionStatus()) || "DRAFT".equals(row.getRowStatus())) {
+                continue;
+            }
+            Integer order = row.getProcessOrder();
+            if (order == null) {
+                order = readReversedRowPayload(row).getProcessOrder();
+            }
+            if (order != null) {
+                processOrders.add(order);
+            }
+        }
+        // 工序实际量挂在计划的 Workflow 运行批次。被物化出来的逐道生产批次通常没有这条任务。
+        workflowTaskProgressWriter.recomputeAfterReversal(factoryId, planId, processOrders);
+    }
+
+    private void retireClerkMaterialization(String factoryId, Long batchId, List<ProcessSheetRow> rows,
+                                            LocalDateTime deletedAt) {
+        if (workflowInstanceRepository == null || rows.stream().noneMatch(row -> batchId.equals(row.getBatchId())
+                && !ProcessSheetRow.SUBMISSION_DRAFT.equals(row.getSubmissionStatus())
+                && !"DRAFT".equals(row.getRowStatus()))) {
+            return;
+        }
+        batchRepo.findByIdAndFactoryId(batchId, factoryId)
+                .filter(batch -> batch.getBatchNumber() != null
+                        && (batch.getBatchNumber().startsWith("CLK-B-") || batch.getBatchNumber().startsWith("CLK-W-")))
+                .filter(batch -> workflowInstanceRepository.findByFactoryIdAndProductionBatchId(factoryId, batchId).isEmpty())
+                .ifPresent(batch -> {
+                    // 逐道行的派生批次仍参与计划成本取数，单删报工会留下批次产量、设备和其它成本尾数。
+                    batch.setDeletedAt(deletedAt);
+                    batchRepo.save(batch);
+                });
+    }
+
+    /** 与逐道录入的即时半成品入库成对。结单/小结生成的独立库存切片走它们已有的撤回入口。 */
+    private void reverseClerkPoolOutputs(String factoryId, ReportReversalLog reversal, List<ProcessSheetRow> reversedRows,
+                                         List<Long> revertedTxnIds) {
+        List<ProcessSheetRow> outputs = reversedRows.stream()
+                .filter(row -> ProcessSheetRow.STATUS_SAVED_SFI.equals(row.getRowStatus()))
+                .filter(row -> !ProcessSheetRow.SUBMISSION_DRAFT.equals(row.getSubmissionStatus()))
+                .sorted(Comparator.comparing(ProcessSheetRow::getBatchNumber, Comparator.nullsFirst(Comparator.naturalOrder())))
+                .toList();
+        for (ProcessSheetRow row : outputs) {
+            ProcessSheetRowRequest output = readReversedRowPayload(row);
+            String anchor = row.getBatchNumber();
+            BigDecimal quantity = output.getOutputQuantity();
+            if (wipInventoryService == null || anchor == null || output.getProductTypeId() == null
+                    || !anchor.equals(WipInventoryService.clerkSemiAnchor(row.getPlanId(), output.getProductTypeId()))
+                    || !positive(quantity) || !Boolean.TRUE.equals(output.getMultiOutputMember())
+                    || output.getCostAllocationBasis() == null) {
+                throw malformedWipTransaction("逐道半成品入库的数量或成本来源无法核实，不能撤回: rowId="
+                        + row.getId(), "PROCESS_SHEET_OUTPUT_UNPROVEN");
+            }
+            SemiFinishedInventory pool = wipRepo
+                    .findForUpdateByFactoryIdAndIntermediateBatchNoAndDeletedAtIsNull(factoryId, anchor)
+                    .orElseThrow(() -> malformedWipTransaction("逐道半成品入库批次不存在: " + anchor, "WIP_NOT_FOUND"));
+            BigDecimal pendingReports = reportRepo.sumPendingInputBySourceWipNo(factoryId, anchor, null);
+            var pending = pendingInterimFeedService == null ? PendingInterimFeedService.Snapshot.empty()
+                    : pendingInterimFeedService.pendingSemiFeedSnapshot(factoryId);
+            // 池的扣减并不记录具体产出行，不能因余额仍够就假定被领走的是另一笔。
+            if (positive(pool.getConsumedQuantity()) || positive(pendingReports)
+                    || pending.isUnresolved(anchor) || positive(pending.pendingOf(anchor))) {
+                throw malformedWipTransaction("同一半成品池有下游领用，无法确认这笔产出仍在库: " + anchor,
+                        "DOWNSTREAM_CONSUMED");
+            }
+            if (pool.getAdjustmentQuantity() != null && pool.getAdjustmentQuantity().signum() != 0) {
+                throw malformedWipTransaction("半成品池存在盘点调整，无法确认这笔产出的库存: " + anchor,
+                        "WIP_ADJUSTMENT_PRESENT");
+            }
+            BigDecimal stockQuantity = quantity.setScale(2, RoundingMode.HALF_UP);
+            if (quantity.compareTo(stockQuantity) != 0) {
+                BigDecimal ledgerQuantity = txnRepo.findBySemiFinishedIdOrderByCreatedAtAsc(pool.getId()).stream()
+                        .filter(txn -> factoryId.equals(txn.getFactoryId()))
+                        .filter(txn -> "IN".equals(txn.getTxnType())
+                                || ("REVERSE".equals(txn.getTxnType()) && txn.getQuantity().signum() < 0))
+                        .map(SemiFinishedInventoryTransaction::getQuantity).reduce(BigDecimal.ZERO, BigDecimal::add);
+                if (quantity.compareTo(ledgerQuantity) != 0 || pool.getProducedQuantity() == null
+                        || stockQuantity.compareTo(pool.getProducedQuantity()) != 0) {
+                    throw malformedWipTransaction("同池多笔入库的数量舍入无法归到这条报工: " + anchor,
+                            "PROCESS_SHEET_OUTPUT_UNPROVEN");
+                }
+            }
+            assertNoOutstandingSample(factoryId, pool);
+            if (pool.getUnitCost() == null && pool.getAccumulatedCost() != null
+                    && pool.getProducedQuantity() != null && pool.getProducedQuantity().compareTo(quantity) > 0) {
+                throw malformedWipTransaction("半成品池含未知成本，无法确认冲销后的单价: " + anchor,
+                        "PROCESS_SHEET_OUTPUT_UNPROVEN");
+            }
+            BigDecimal allocated = output.getAllocatedCost();
+            BigDecimal postedCost = allocated == null ? null
+                    : allocated.divide(quantity, 4, RoundingMode.HALF_UP).multiply(quantity)
+                            .setScale(2, RoundingMode.HALF_UP);
+            Long txnId = wipInventoryService.reverseClerkOutputForReport(
+                    factoryId, anchor, quantity, postedCost, reversalOperatorId(reversal),
+                    WipInventoryService.clerkHoldRef(row.getPlanId(), row.getProcessCode(), row.getClientRowId()),
+                    reversal.getId());
+            if (txnId == null) {
+                throw malformedWipTransaction("逐道半成品入库冲销未生成流水: " + anchor, "WIP_LEDGER_INCOMPLETE");
+            }
+            revertedTxnIds.add(txnId);
+        }
+    }
+
+    private ProcessSheetRowRequest readReversedRowPayload(ProcessSheetRow row) {
+        try {
+            return payloadMapper().readValue(row.getRowPayload(), ProcessSheetRowRequest.class);
+        } catch (Exception e) {
+            throw malformedWipTransaction("撤回的逐道报工行载荷无法解析: rowId=" + row.getId(),
+                    "PROCESS_SHEET_PAYLOAD_INVALID");
+        }
     }
 
     /**
@@ -1780,18 +1926,26 @@ public class ReportReversalServiceImpl implements ReportReversalService {
         if (candidates == null || candidates.isEmpty()) {
             return List.of();
         }
-        Set<String> entryKeys = new java.util.HashSet<>();
+        Set<ProcessSheetOutputGroup> groups = new HashSet<>();
         List<ProcessSheetRow> selected = new ArrayList<>();
         for (ProcessSheetRow row : candidates) {
             if (row != null && batchId.equals(row.getBatchId())) {
                 selected.add(row);
-                entryKeys.add(entryKey(row));
+                ProcessSheetOutputGroup.of(row).ifPresent(groups::add);
             }
         }
         for (ProcessSheetRow row : candidates) {
-            if (row != null && row.getBatchId() == null && entryKeys.contains(entryKey(row))) {
-                selected.add(row);
+            if (row == null || batchId.equals(row.getBatchId())
+                    || ProcessSheetRow.SUBMISSION_DRAFT.equals(row.getSubmissionStatus())
+                    || ProcessSheetOutputGroup.of(row).filter(groups::contains).isEmpty()) {
+                continue;
             }
+            if (row.getBatchId() != null) {
+                throw new BusinessException(409, "同一报工组有多个已物化批次，无法只撤回其中一批")
+                        .withCode("PROCESS_SHEET_MULTI_BATCH_REVERSAL_REQUIRED")
+                        .withHint("请核对同次报工的所有产出，联系管理员处理整组撤回");
+            }
+            selected.add(row);
         }
         return selected;
     }
@@ -1801,12 +1955,6 @@ public class ReportReversalServiceImpl implements ReportReversalService {
         return ex.getApprovedBy() == null && ex.getApprovedAt() == null
                 && !Boolean.TRUE.equals(ex.getFastPath())
                 && (ex.getRevertedTxnIds() == null || ex.getRevertedTxnIds().isEmpty());
-    }
-
-    private static String entryKey(ProcessSheetRow row) {
-        String client = row.getClientRowId() == null ? "" : row.getClientRowId();
-        int hash = client.indexOf('#');
-        return row.getProcessOrder() + "|" + (hash >= 0 ? client.substring(0, hash) : client);
     }
 
     /**

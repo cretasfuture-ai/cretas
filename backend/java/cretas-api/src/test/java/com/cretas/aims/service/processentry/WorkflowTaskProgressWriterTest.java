@@ -51,7 +51,9 @@ class WorkflowTaskProgressWriterTest {
         rowRepository = mock(ProcessSheetRowRepository.class);
         // 一级缓存 / refresh 的真实行为由 WorkflowTaskProgressWriterStaleStatusTest (真 JPA) 钉住; 这里只测聚合。
         writer = new WorkflowTaskProgressWriter(taskRepository, rowRepository, mapper,
-                mock(jakarta.persistence.EntityManager.class));
+                mock(jakarta.persistence.EntityManager.class),
+                mock(com.cretas.aims.service.workflow.WorkflowClerkSheetService.class),
+                mock(com.cretas.aims.repository.ProductionReportRepository.class));
         first = task(101L, "node-1");
         target = task(102L, "node-2");
         when(taskRepository.findByFactoryIdAndWorkflowInstanceIdOrderByProcessOrderAsc(FACTORY, 31L))

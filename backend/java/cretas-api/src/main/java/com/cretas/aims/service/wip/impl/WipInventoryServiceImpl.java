@@ -1484,8 +1484,15 @@ public class WipInventoryServiceImpl implements WipInventoryService {
     @Transactional
     public void reverseClerkOutput(String factoryId, String intermediateBatchNo, BigDecimal qty,
                                    BigDecimal totalCost, Long operatorId, String qcHoldRef) {
+        reverseClerkOutputForReport(factoryId, intermediateBatchNo, qty, totalCost, operatorId, qcHoldRef, null);
+    }
+
+    @Override
+    @Transactional
+    public Long reverseClerkOutputForReport(String factoryId, String intermediateBatchNo, BigDecimal qty,
+                                           BigDecimal totalCost, Long operatorId, String qcHoldRef, Long reversalLogId) {
         if (qty == null || qty.signum() <= 0) {
-            return;
+            return null;
         }
         SemiFinishedInventory sfi = wipRepo
                 .findForUpdateByFactoryIdAndIntermediateBatchNoAndDeletedAtIsNull(factoryId, intermediateBatchNo)
@@ -1497,7 +1504,9 @@ public class WipInventoryServiceImpl implements WipInventoryService {
         BigDecimal produced = nz(sfi.getProducedQuantity());
         BigDecimal consumed = nz(sfi.getConsumedQuantity());
         BigDecimal adj = nz(sfi.getAdjustmentQuantity());
-        BigDecimal newProduced = produced.subtract(qty);
+        // 流水冲回原始入账量；整单撤回已在上游核对余额列两位小数对应的实际入库增量。
+        BigDecimal stockQty = reversalLogId == null ? qty : qty.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal newProduced = produced.subtract(stockQty);
         BigDecimal newAvailable = SemiFinishedInventory.balanceOf(newProduced, consumed, adj);
         if (newAvailable.signum() < 0) {
             // 🔴 冲销会致负库存 (禁止降级): loud-fail, 不产 phantom。
@@ -1554,7 +1563,7 @@ public class WipInventoryServiceImpl implements WipInventoryService {
         // ⛔ 不按撤销量直接扣行上的待检: 锚点行累加多笔, A 已放行、B 待检时删 A 会把 B 的待检抵消掉。
         // 没有凭据 = 认不出是哪一笔 ⇒ 一律不解除 (保守; 待检数量封顶为余额)。
         if (qcHoldRef != null && semiQcHoldLots != null) {
-            semiQcHoldLots.unwindForRef(sfi, qcHoldRef, qty);
+            semiQcHoldLots.unwindForRef(sfi, qcHoldRef, stockQty);
         }
         // 成本冲销 (诚实): totalCost null → accumulatedCost 未曾加此段, 不减; 否则减去确切金额。
         BigDecimal acc = sfi.getAccumulatedCost();
@@ -1583,17 +1592,20 @@ public class WipInventoryServiceImpl implements WipInventoryService {
                 .semiFinishedId(sfi.getId())
                 .txnType(SemiFinishedInventoryTransaction.TxnType.REVERSE)
                 .sourceType(SemiFinishedInventoryTransaction.SourceType.REVERSAL)
-                .sourceRef("interim-settle-reverse-in:" + intermediateBatchNo)
+                .sourceRef(reversalLogId == null ? "interim-settle-reverse-in:" + intermediateBatchNo
+                        : "reversal-log:" + reversalLogId)
                 .quantity(qty.negate())                 // IN 冲销 = 负量
-                .unitCostAtTxn(sfi.getUnitCost())
+                .unitCostAtTxn(reversalLogId == null ? sfi.getUnitCost()
+                        : totalCost == null ? null : totalCost.divide(qty, 6, RoundingMode.HALF_UP))
                 .balanceAfter(newAvailable)
                 .balanceCostAfter(sfi.getUnitCost())
                 .operatorId(operatorId)
                 .build();
-        txnRepo.save(revTxn);
+        SemiFinishedInventoryTransaction saved = txnRepo.save(revTxn);
         log.info("[interim-reverse] reverseClerkOutput SFI IN 冲销: factory={}, batchNo={}, qty={}, "
                         + "newProduced={}, newAvailable={}, unitCost={}",
                 factoryId, intermediateBatchNo, qty, newProduced, newAvailable, sfi.getUnitCost());
+        return reversalLogId == null ? null : saved.getId();
     }
 
     /**

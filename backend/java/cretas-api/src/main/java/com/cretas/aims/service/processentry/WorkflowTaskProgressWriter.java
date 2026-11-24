@@ -1,13 +1,17 @@
 package com.cretas.aims.service.processentry;
 
 import com.cretas.aims.dto.processentry.ProcessSheetRowRequest;
+import com.cretas.aims.dto.workflow.WorkflowClerkSheetConfigDTO;
+import com.cretas.aims.entity.ProductionReport;
 import com.cretas.aims.entity.processentry.ProcessSheetRow;
 import com.cretas.aims.entity.workprocess.WorkProcessTask;
 import com.cretas.aims.event.WorkflowTaskProgressRequestedEvent;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.ProcessSheetRowRepository;
+import com.cretas.aims.repository.ProductionReportRepository;
 import com.cretas.aims.repository.workprocess.WorkProcessTaskRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.cretas.aims.service.workflow.WorkflowClerkSheetService;
 import jakarta.persistence.EntityManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -42,8 +46,8 @@ import java.util.Set;
  * <p><b>诚实 null</b>: 没有有效行 → null (回到「未报」, ⛔ 不写 0); 有效行里产出量缺失 / payload 读不出 /
  * 单位不一致 → null + WARN (⛔ 不拿部分合计冒充全量)。
  *
- * <p><b>状态</b>: 只在事件 {@code markCompleted} 时置 COMPLETED (沿用旧语义: 首行保存即完成);
- * 删除 / 撤回触发的重算不动状态。COMPLETED 的语义本次不改。
+ * <p><b>状态</b>: 首条有效报工使任务完成。整单撤回最后一条有效报工时沿用撤回状态机，
+ * 把 COMPLETED 复位到 PENDING。普通行编辑和草稿重算保留状态。
  */
 @Slf4j
 @Service
@@ -54,9 +58,98 @@ public class WorkflowTaskProgressWriter {
     private final ProcessSheetRowRepository rowRepository;
     private final ObjectMapper objectMapper;
     private final EntityManager entityManager;
+    private final WorkflowClerkSheetService workflowSheetService;
+    private final ProductionReportRepository reportRepository;
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void stamp(WorkflowTaskProgressRequestedEvent event) {
+        WorkProcessTask task = lockTask(event);
+        Progress progress = aggregatePrimaryOutput(event);
+        // 保存事件可能在整单撤回之后才被处理。此时不能拿旧完成信号重新关闭任务。
+        if (event.markCompleted() && !progress.hasEffectiveRows()) {
+            return;
+        }
+        BigDecimal quantity = progress.hasEffectiveRows() ? progress.quantity()
+                : appProgress(event.factoryId(), task.getId()).quantity();
+        task.setActualQuantity(quantity);
+        if (event.markCompleted() && !task.getStatus().isTerminal()) {
+            task.setStatus(WorkProcessTask.Status.COMPLETED);
+        }
+        taskRepository.saveAndFlush(task);
+        log.info("[workflow-progress] 重算工序产量: plan={}, node={}, processOrder={}, triggerRowQty={}, total={}, markCompleted={}",
+                event.planId(), event.workflowNodeId(), event.processOrder(), event.actualQuantity(),
+                quantity, event.markCompleted());
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recomputeAfterReversal(String factoryId, String planId, Set<Integer> processOrders) {
+        if (processOrders.isEmpty()) {
+            return;
+        }
+        WorkflowClerkSheetConfigDTO config = workflowSheetService.getWorkflowSheetConfig(factoryId, planId);
+        if (config == null) {
+            return;
+        }
+        for (var descriptor : config.getProcesses().stream()
+                .filter(d -> d.getWorkflowNodeId() != null && processOrders.contains(d.getProcessOrder()))
+                .sorted(java.util.Comparator.comparing(WorkflowClerkSheetConfigDTO.ProcessDescriptor::getProcessOrder))
+                .toList()) {
+            var event = eventOf(factoryId, planId, config, descriptor);
+            WorkProcessTask task = lockTask(event);
+            Progress progress = aggregatePrimaryOutput(event);
+            BigDecimal quantity = progress.quantity();
+            if (!progress.hasEffectiveRows()) {
+                AppProgress app = appProgress(factoryId, task.getId());
+                quantity = app.quantity();
+                if (quantity == null && task.getStatus() == WorkProcessTask.Status.COMPLETED) {
+                    task.setStatus(app.hasReports() ? WorkProcessTask.Status.IN_PROGRESS : WorkProcessTask.Status.PENDING);
+                    task.setCompletedBy(null);
+                    task.setCompletedAt(null);
+                }
+            }
+            task.setActualQuantity(quantity);
+            taskRepository.saveAndFlush(task);
+        }
+    }
+
+    /** App 已持有计划与任务锁，沿用逐道投影，避免无产出的 App 阶段覆盖现有逐道合计。 */
+    public BigDecimal quantityAfterAppReport(String factoryId, String planId, WorkProcessTask task) {
+        WorkflowClerkSheetConfigDTO config = workflowSheetService.getWorkflowSheetConfig(factoryId, planId);
+        if (config != null && Objects.equals(config.getWorkflowInstanceId(), task.getWorkflowInstanceId())) {
+            var descriptor = config.getProcesses().stream()
+                    .filter(d -> Objects.equals(d.getWorkflowNodeId(), task.getWorkflowNodeId()))
+                    .findFirst();
+            if (descriptor.isPresent()) {
+                Progress progress = aggregatePrimaryOutput(eventOf(factoryId, planId, config, descriptor.get()));
+                if (progress.hasEffectiveRows()) {
+                    return progress.quantity();
+                }
+            }
+        }
+        return appProgress(factoryId, task.getId()).quantity();
+    }
+
+    private static WorkflowTaskProgressRequestedEvent eventOf(
+            String factoryId, String planId, WorkflowClerkSheetConfigDTO config,
+            WorkflowClerkSheetConfigDTO.ProcessDescriptor descriptor) {
+        String primaryPort = descriptor.getOutput() == null ? null : descriptor.getOutput().getWorkflowPortId();
+        return new WorkflowTaskProgressRequestedEvent(factoryId, planId, config.getWorkflowInstanceId(),
+                descriptor.getWorkflowNodeId(), descriptor.getProcessOrder(), null, primaryPort, false);
+    }
+
+    private record AppProgress(BigDecimal quantity, boolean hasReports) {}
+
+    private AppProgress appProgress(String factoryId, Long taskId) {
+        // App 报工按任务关联，可能留在另一批次。没有逐道行时继续使用已存在的 App 产出。
+        List<ProductionReport> active = reportRepository.findYieldReportsByTask(factoryId, taskId).stream()
+                .filter(report -> !"REJECTED".equalsIgnoreCase(report.getApprovalStatus())).toList();
+        BigDecimal quantity = active.stream()
+                .map(ProductionReport::getOutputQuantity).filter(Objects::nonNull)
+                .reduce(BigDecimal::add).orElse(null);
+        return new AppProgress(quantity, !active.isEmpty());
+    }
+
+    private WorkProcessTask lockTask(WorkflowTaskProgressRequestedEvent event) {
         WorkProcessTask located = taskRepository
                 .findByFactoryIdAndWorkflowInstanceIdOrderByProcessOrderAsc(
                         event.factoryId(), event.workflowInstanceId())
@@ -77,23 +170,17 @@ public class WorkflowTaskProgressWriter {
         //    (无 @Version / @DynamicUpdate) ⇒ 两次查询之间别人改过的 status 会被写回旧值。
         //    ⇒ 拿到锁之后从数据库重读一次。由 WorkflowTaskProgressWriterStaleStatusTest 钉住。
         entityManager.refresh(task);
-
-        BigDecimal total = aggregatePrimaryOutput(event);
-        task.setActualQuantity(total);
-        if (event.markCompleted()) {
-            task.setStatus(WorkProcessTask.Status.COMPLETED);
-        }
-        taskRepository.saveAndFlush(task);
-        log.info("[workflow-progress] 重算工序产量: plan={}, node={}, processOrder={}, triggerRowQty={}, total={}, markCompleted={}",
-                event.planId(), event.workflowNodeId(), event.processOrder(), event.actualQuantity(),
-                total, event.markCompleted());
+        return task;
     }
 
+    private record Progress(BigDecimal quantity, boolean hasEffectiveRows) {}
+
     /** 该工序节点全部有效行的主产出合计; 没有有效行 / 读不全 / 单位不一 → null。 */
-    BigDecimal aggregatePrimaryOutput(WorkflowTaskProgressRequestedEvent event) {
+    private Progress aggregatePrimaryOutput(WorkflowTaskProgressRequestedEvent event) {
         List<ProcessSheetRow> rows = rowRepository.findByFactoryIdAndPlanId(event.factoryId(), event.planId());
         BigDecimal total = BigDecimal.ZERO;
         int counted = 0;
+        boolean hasRows = false;
         Set<String> units = new LinkedHashSet<>();
         for (ProcessSheetRow row : rows) {
             if ((row.getProcessOrder() != null && !row.getProcessOrder().equals(event.processOrder()))
@@ -104,17 +191,20 @@ public class WorkflowTaskProgressWriter {
             if (payload == null) {
                 log.warn("[workflow-progress] 行 payload 读不出, 本道产量记为未知: plan={}, rowId={}, clientRowId={}",
                         event.planId(), row.getId(), row.getClientRowId());
-                return null;
+                return new Progress(null, true);
             }
             Integer order = row.getProcessOrder() != null ? row.getProcessOrder() : payload.getProcessOrder();
-            if (!Objects.equals(order, event.processOrder())
-                    || !isPrimaryOutput(payload, event.primaryOutputPortId())) {
+            if (!Objects.equals(order, event.processOrder())) {
+                continue;
+            }
+            hasRows = true;
+            if (!isPrimaryOutput(payload, event.primaryOutputPortId())) {
                 continue;
             }
             if (payload.getOutputQuantity() == null) {
                 log.warn("[workflow-progress] 有效行缺产出量, 本道产量记为未知: plan={}, rowId={}, clientRowId={}",
                         event.planId(), row.getId(), row.getClientRowId());
-                return null;
+                return new Progress(null, true);
             }
             total = total.add(payload.getOutputQuantity());
             counted++;
@@ -122,14 +212,14 @@ public class WorkflowTaskProgressWriter {
             units.add(unit == null ? "" : unit.trim().toLowerCase(Locale.ROOT));
         }
         if (counted == 0) {
-            return null;
+            return new Progress(null, hasRows);
         }
         if (units.size() > 1) {
             log.warn("[workflow-progress] 同一工序有效行单位不一致 {}, 不相加: plan={}, processOrder={}",
                     units, event.planId(), event.processOrder());
-            return null;
+            return new Progress(null, true);
         }
-        return total;
+        return new Progress(total, true);
     }
 
     private static boolean isEffective(ProcessSheetRow row) {
