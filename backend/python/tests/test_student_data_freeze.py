@@ -57,6 +57,7 @@ def test_fingerprint_near_neighbor_and_backtranslation_controls():
     assert evaluate_candidate(row, text, [wrong, wrong], {}, set(), None)[1] == 'both_blind_mismatch'
     assert evaluate_candidate(row, text, [decoded, wrong], {}, set(), None) == ('human', 'one_blind_match')
     assert evaluate_candidate(row, text, [wrong, decoded], {}, set(), None) == ('human', 'one_blind_match')
+    assert evaluate_candidate(row, text, [decoded, dict(decoded, language='it')], {}, set(), None)[0] == 'human'
 
 
 def vote(row, **kwargs):
@@ -78,6 +79,7 @@ def test_organizer_a_h_bad_samples_fail_closed(row):
         first['outcome'] = second['outcome'] = actual
     if case == 'C':
         first['quality'] = 'disclosure'
+        second['quality'] = 'artificial_contrast'
     if case == 'E':
         second['negated_aggregation'] = 'min'
     result, reason = evaluate_candidate(row, row['utterance'], [first, second], {}, set(), None)

@@ -336,8 +336,9 @@ def evaluate_candidate(row, text, answers, hashes, seen, near):
         return 'reject', 'negated_aggregation'
     bad = {a.get('quality') for a in answers} & (set(QUALITY) - {'clean'})
     if bad:
-        return 'reject', 'quality_' + min(bad)
-    if any(a.get('language') in {*LANGUAGES, 'other'} and a['language'] != row['language'] for a in answers):
+        return 'reject', 'quality_' + next(flag for flag in QUALITY if flag in bad)
+    observed_languages = {a.get('language') for a in answers} & {*LANGUAGES, 'other'}
+    if observed_languages and row['language'] not in observed_languages:
         return 'reject', 'language_mismatch'
     matches = 0
     for answer in answers:
