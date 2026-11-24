@@ -1649,11 +1649,6 @@ public class ArApServiceImpl implements ArApService {
     }
 
     @Override
-    public Map<String, Object> getFinanceRecordOverview(String factoryId) {
-        return buildFinanceOverview(factoryId, recordScopeOwners(factoryId));
-    }
-
-    @Override
     public Map<String, Object> getFinanceRecordOverview(String factoryId, com.cretas.aims.security.ArApAmountAccess.Decision access) {
         List<Long> owners = access.requireOwners(factoryId);
         return buildFinanceOverview(factoryId, access.wholeFactory() ? null : owners);

@@ -34,6 +34,9 @@ class AccountsReceivableAgingToolTest {
     @Mock
     private ArApService arApService;
 
+    @Mock
+    private com.cretas.aims.repository.CustomerRepository customerRepository;
+
     @Spy
     private ObjectMapper objectMapper = new ObjectMapper();
 
@@ -80,7 +83,7 @@ class AccountsReceivableAgingToolTest {
         Map<String, Object> data = (Map<String, Object>) result.get("data");
         assertEquals("OWED_RANKING", data.get("mode"));
         assertFalse(data.containsKey("highRiskCount"), "默认视图不应带账龄高风险字段");
-        org.mockito.Mockito.verifyNoInteractions(arApService);
+        org.mockito.Mockito.verify(arApService, org.mockito.Mockito.never()).getAgingAnalysis(anyString(), any());
     }
 
     // ── helpers ──

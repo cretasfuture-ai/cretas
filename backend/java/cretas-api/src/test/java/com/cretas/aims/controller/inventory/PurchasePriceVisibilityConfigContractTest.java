@@ -1,5 +1,7 @@
 package com.cretas.aims.controller.inventory;
 
+import com.cretas.aims.security.AuthenticatedActorType;
+import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.config.PermissionInterceptor;
 import com.cretas.aims.config.PriceSensitiveContextFilter;
 import com.cretas.aims.controller.CustomerController;
@@ -764,7 +766,8 @@ class PurchasePriceVisibilityConfigContractTest {
     }
 
     private MvcResult call(long userId, MockHttpServletRequestBuilder request) throws Exception {
-        return mvc.perform(request.requestAttr("userId", userId)).andReturn();
+        return mvc.perform(request.requestAttr("userId", userId)
+                .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, userId, F, null))).andReturn();
     }
 
     private void user(long id, String factoryId, String role) {
@@ -775,6 +778,7 @@ class PurchasePriceVisibilityConfigContractTest {
         u.setRoleCode(role);
         u.setIsActive(true);
         when(users.findById(id)).thenReturn(Optional.of(u));
+        org.mockito.Mockito.lenient().when(users.findByIdAndFactoryId(id, factoryId)).thenReturn(Optional.of(u));
     }
 
     private static PurchaseOrder order() {

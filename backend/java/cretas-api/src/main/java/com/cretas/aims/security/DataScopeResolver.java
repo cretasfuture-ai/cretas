@@ -158,6 +158,7 @@ public class DataScopeResolver {
 
     private DataScope resolveLegacyScope(String roleCode, boolean strict) {
         if (roleCode == null || roleCode.isEmpty()) {
+            if (strict) throw new IllegalStateException("Ledger role scope is missing");
             return DataScope.ALL;
         }
 
@@ -166,6 +167,9 @@ public class DataScopeResolver {
             Optional<RoleDefinition> roleDefOpt = roleDefinitionRepository.findByRoleCode(roleCode);
             if (roleDefOpt.isPresent()) {
                 String dbValue = roleDefOpt.get().getDataScope();
+                if (strict && (dbValue == null || dbValue.isBlank())) {
+                    throw new IllegalStateException("Configured ledger role scope is missing");
+                }
                 if (dbValue != null && !dbValue.isEmpty()) {
                     try {
                         return DataScope.valueOf(dbValue);
@@ -238,6 +242,7 @@ public class DataScopeResolver {
             String configured = jdbcTemplate.queryForObject(
                     "SELECT data_scope FROM factory_role_data_scopes WHERE factory_id=? AND role_code=?",
                     String.class, factoryId, roleCode);
+            if (strict && configured == null) throw new IllegalStateException("Configured factory ledger scope is missing");
             if (configured != null) {
                 DataScope result = DataScope.valueOf(configured);
                 if (result == DataScope.CUSTOM) throw new IllegalArgumentException("unsupported scope");

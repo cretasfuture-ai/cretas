@@ -16,6 +16,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.LocalDate;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -84,6 +85,25 @@ class OperatingReportEgressRedactionTest {
 
         assertThat(prompt.getValue()).doesNotContain("张记食品", "秘制酱牛肉", "王建国", "13812345678")
                 .contains("经营指标快照");
+    }
+
+    @Test
+    void scheduledModelAndSavedSnapshotExcludeLedgerWhenNoReadAuthorityWasCollected() throws Exception {
+        when(processSecret.protectedProductNames("F006")).thenReturn(Set.of());
+        OperatingReportGenerator g = generator();
+        var amount = new BigDecimal("91823.57");
+        when(collector.collect(any(), eq("daily"), eq(day), eq(day))).thenReturn(new OperatingReportAssembler.Input(
+                "daily", day, day, "2026-01-01T20:00:00Z", List.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(),
+                Map.of(), List.of(Map.of("total", amount, "days91_120", amount)), Map.of(), List.of(), Map.of()));
+        ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
+        when(model.chatForAnalysis(any(), anyString(), prompt.capture(), isNull()))
+                .thenReturn(OperatingReportTestResponse.completed());
+        g.scheduled("F006", "daily", day, day);
+
+        var persisted = ArgumentCaptor.forClass(OperatingReportSnapshot.class);
+        verify(store).save(eq("F006"), persisted.capture(), eq(true));
+        assertThat(prompt.getValue()).doesNotContain("91823.57", "aging.days91_120").contains("经营指标快照");
+        assertThat(codec.encode(persisted.getValue())).doesNotContain("91823.57", "\"id\":\"aging\"");
     }
 
     @Test

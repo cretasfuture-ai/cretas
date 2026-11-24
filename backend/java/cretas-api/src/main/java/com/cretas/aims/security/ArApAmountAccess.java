@@ -11,6 +11,7 @@ import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /** A permission and ledger scope bound to one typed actor, tenant and read turn. */
@@ -34,7 +35,7 @@ public class ArApAmountAccess {
         public boolean wholeFactory() { return scope == Scope.FACTORY; }
 
         public List<Long> requireOwners(String targetFactory) {
-            if (!visible() || !targetFactory.equals(factoryId)) {
+            if (!visible() || targetFactory == null || !targetFactory.equals(factoryId)) {
                 throw new BusinessException(403, deniedMessage());
             }
             return owners;
@@ -53,7 +54,7 @@ public class ArApAmountAccess {
         Decision carried = WORKER.get();
         var denied = new Decision(factoryId, actor, Scope.DENIED, List.of());
         if (carried != null) {
-            return java.util.Objects.equals(actor, carried.actor()) && java.util.Objects.equals(factoryId, carried.factoryId())
+            return Objects.equals(actor, carried.actor()) && Objects.equals(factoryId, carried.factoryId())
                     ? carried : denied;
         }
         if (actor == null || factoryId == null || factoryId.isBlank()) return denied;
@@ -81,7 +82,7 @@ public class ArApAmountAccess {
     /** Capture request-scoped read authority for workers with no servlet request. */
     public Runnable capture(Runnable work) {
         var decision = WORKER.get();
-        if (decision != null) return carry(decision, work);
+        if (decision != null) return carry(current(decision.factoryId()), work);
         if (!(RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attributes)) return work;
         var request = attributes.getRequest();
         var actor = AuthenticatedActor.current(request).orElse(null);

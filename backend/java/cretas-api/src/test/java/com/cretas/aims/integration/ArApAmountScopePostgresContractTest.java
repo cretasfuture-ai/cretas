@@ -51,6 +51,7 @@ import com.cretas.aims.service.execution.ToolDispatchService;
 import com.cretas.aims.service.finance.FinanceRowScopeQuery;
 import com.cretas.aims.service.finance.FinancePaymentReferenceLock;
 import com.cretas.aims.service.finance.impl.ArApServiceImpl;
+import com.cretas.aims.service.finance.ArApService;
 import com.cretas.aims.service.impl.PermissionServiceImpl;
 import com.cretas.aims.service.impl.ReportServiceImpl;
 import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
@@ -127,7 +128,8 @@ import static org.springframework.test.web.servlet.setup.MockMvcBuilders.standal
         properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create",
                 "spring.sql.init.mode=never", "spring.jpa.database-platform=org.hibernate.dialect.PostgreSQLDialect",
                 "spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.PostgreSQLDialect",
-                "spring.jpa.show-sql=false", "management.endpoint.health.validate-group-membership=false"})
+                "spring.jpa.show-sql=false", "spring.datasource.hikari.maximum-pool-size=3",
+                "management.endpoint.health.validate-group-membership=false"})
 @ActiveProfiles("test")
 @EnabledIfEnvironmentVariable(named = "CRETAS_WORKFLOW_PG_VERIFY", matches = "true")
 class ArApAmountScopePostgresContractTest {
@@ -223,6 +225,7 @@ class ArApAmountScopePostgresContractTest {
 
     @Autowired private JdbcTemplate jdbc;
     @Autowired private UserRepository users;
+    @Autowired private CustomerRepository customers;
     @Autowired private FactoryModuleConfigRepository configs;
     @Autowired private PermissionServiceImpl permissions;
     @Autowired private PermissionInterceptor permissionInterceptor;
@@ -282,12 +285,18 @@ class ArApAmountScopePostgresContractTest {
         ReflectionTestUtils.setField(production, "arApReportProjection", projection);
         ReportExportServiceImpl exports = new ReportExportServiceImpl(production, null, null, null, null, null, null);
         reports = new ReportServiceImpl(null, exports, production, null, null);
-        var arApController = new ArApController(ledger, mapper, null, null, null);
+        var mobile = mock(com.cretas.aims.service.MobileService.class);
+        var writer = new com.cretas.aims.dto.user.UserDTO();
+        writer.setId(priceHidden.id());
+        when(mobile.getUserFromToken("fixture")).thenReturn(writer);
+        var arApController = new ArApController(ledger, mapper, mobile, null, null);
         ReflectionTestUtils.setField(arApController, "amountAccess", amountAccess);
-        var creditService = new com.cretas.aims.service.crm.impl.CustomerCreditCheckServiceImpl(creditCustomers());
+        var creditFixture = creditCustomers().findByIdAndFactoryId("CREDIT", FACTORY);
+        when(customers.findByIdAndFactoryId("CREDIT", FACTORY)).thenReturn(creditFixture);
+        var creditService = new com.cretas.aims.service.crm.impl.CustomerCreditCheckServiceImpl(customers);
         http = standaloneSetup(new ReportController(reports, null, null, null, null), arApController,
                 new com.cretas.aims.controller.CustomerCreditController(creditService))
-                .setControllerAdvice(advice)
+                .setControllerAdvice(advice, new com.cretas.aims.exception.GlobalExceptionHandler())
                 .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper))
                 .addInterceptors(permissionInterceptor)
                 .build();
@@ -421,15 +430,31 @@ class ArApAmountScopePostgresContractTest {
 
     @Test
     void creditPrecheckReturnsOnlyTheDecisionForSales() throws Exception {
+        var sales = user("sales_manager");
         var request = get("/api/mobile/{factoryId}/customers/CREDIT/credit-status", FACTORY)
-                .param("requestedAmount", "10000").requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, priceHidden)
-                .requestAttr("userId", priceHidden.id());
+                .param("requestedAmount", "10000").requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, sales)
+                .requestAttr("userId", sales.id());
         JsonNode result = mapper.readTree(http.perform(request).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8)).path("data");
         assertThat(result.path("exceeds").asBoolean()).isTrue();
         assertThat(result.path("used").isNumber()).isFalse();
         assertThat(result.path("available").isNumber()).isFalse();
         assertThat(result.path("suggestedAction").isTextual()).isFalse();
+    }
+
+    @Test
+    void rejectedPaymentReturnsBusinessErrorWithoutDisclosingTheBalance() throws Exception {
+        grants.setRoleModuleOverride(Map.of("viewer", Map.of("finance", "rw")));
+        configs.save(grants);
+        long before = ledgerRows.count();
+        var reply = http.perform(post("/api/mobile/{factoryId}/finance/receivable/payment", FACTORY)
+                        .header("Authorization", "Bearer fixture")
+                        .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, priceHidden).requestAttr("userId", priceHidden.id())
+                        .contentType("application/json").content("{\"counterpartyId\":\"CREDIT\",\"amount\":10000}"))
+                .andExpect(status().isConflict()).andReturn().getResponse();
+        assertThat(reply.getContentAsString(StandardCharsets.UTF_8))
+                .contains("超过应收余额").doesNotContain("9823.57", "9,823.57");
+        assertThat(ledgerRows.count()).isEqualTo(before);
     }
 
     @Test
@@ -450,7 +475,15 @@ class ArApAmountScopePostgresContractTest {
         for (String view : List.of("aging", "overdue")) {
             var response = stream(tool, intent, UUID.randomUUID().toString(), finance, view);
             assertThat(response.getStatus()).as(response.getMessage()).isIn("SUCCESS", "COMPLETED");
-            assertThat(mapper.writeValueAsString(response)).contains("12345.67").doesNotContain("9777.99");
+            var json = mapper.writeValueAsString(response);
+            assertThat(json).doesNotContain("9777.99", "other-owner");
+            if ("aging".equals(view)) {
+                assertThat(json).contains("12345.67");
+            } else {
+                var data = mapper.valueToTree(response.getResultData()).path("data");
+                assertThat(data.path("overdueDocumentCount").asInt()).isEqualTo(1);
+                assertThat(data.path("collectFirst").path(0).path("transactionNumber").asText()).isEqualTo("ar");
+            }
         }
         var restricted = stream(tool, intent, UUID.randomUUID().toString(), finance, "owed");
         assertThat(mapper.writeValueAsString(restricted)).contains("scopeRestricted").doesNotContain("9777.99");
@@ -466,6 +499,8 @@ class ArApAmountScopePostgresContractTest {
         }
         assertThat(mapper.writeValueAsString(future.get(5, java.util.concurrent.TimeUnit.SECONDS)))
                 .contains("12345.67").doesNotContain("9777.99");
+        jdbc.update("UPDATE factory_role_data_scopes SET data_scope=NULL WHERE factory_id=?", FACTORY);
+        assertThat(getData(finance, "finance/overview").path("arApAmountNotice").asText()).isEqualTo(DENIED);
     }
 
     @Test
