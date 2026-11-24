@@ -887,6 +887,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from smartbi.services.ai_levels import AILevelMiddleware  # noqa: E402
+
+app.add_middleware(AILevelMiddleware)
+
 # JWT Authentication Middleware
 # Uses pure ASGI middleware (not BaseHTTPMiddleware) for reliable interception.
 # Must be added AFTER CORS so CORS headers are set on 401 responses too.
@@ -920,6 +924,9 @@ app.include_router(platform_callback.router)
 app.include_router(ml.router, prefix="/api/ml", tags=["ML"])
 app.include_router(linucb.router, prefix="/api/linucb", tags=["LinUCB"])
 app.include_router(chat.router, prefix="/api/chat", tags=["Chat"])
+from smartbi.api.ai_levels import router as ai_levels_router  # noqa: E402
+
+app.include_router(ai_levels_router)
 app.include_router(cross_sheet.router, prefix="/api/smartbi", tags=["Cross-Sheet Analysis"])
 app.include_router(yoy.router, prefix="/api/smartbi", tags=["YoY Comparison"])
 app.include_router(statistical.router, prefix="/api/statistical", tags=["Statistical Analysis"])

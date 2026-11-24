@@ -195,7 +195,13 @@ def compute_input_hash(input_text: str) -> str:
     """sha256(input_text) — faithful to the materializer's hash so the
     content-hash teacher-output cache stays consistent. Stable: same input →
     same hash."""
-    return hashlib.sha256((input_text or "").encode("utf-8")).hexdigest()
+    from common.ai_level_context import current_level_turn
+    turn = current_level_turn.get()
+    material = input_text or ""
+    if turn is not None:
+        version = turn.route.version if turn.route else "legacy"
+        material = json.dumps((turn.factory, str(turn.id), turn.actual, version, material), ensure_ascii=False)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 async def persist_distillation_sample(
@@ -248,6 +254,10 @@ async def persist_distillation_sample(
         return
     # Guard the NOT NULL columns: never attempt an INSERT we know will fail.
     if not input_text or not teacher_output:
+        return
+    from common.ai_level_context import current_level_turn
+    turn = current_level_turn.get()
+    if turn is not None and turn.no_capture:
         return
     ok, factory_id = _resolve_capture_factory(factory_id)
     if not ok:
@@ -321,6 +331,8 @@ async def persist_distillation_sample(
                 metadata = {**(metadata or {}), **tags}
             input_hash = compute_input_hash(input_text)
             codes_str = ",".join(template_codes) if template_codes else None
+            if turn is not None:
+                metadata = {**(metadata or {}), "aiLevel": turn.evidence()}
             metadata_json = (
                 json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
             )

@@ -1067,6 +1067,8 @@ class ChartInsightService:
             logger.error("[chart-insight] generation failed", exc_info=error)
 
     async def _generate_insight(self, resolved_ctx: ChartInsightContext, *, serve_corpus: bool = True) -> InsightResult | InsightUnavailable:
+        from common.ai_level_context import cache_identity
+        serve_corpus = serve_corpus and cache_identity() is None
         effective_factory_id = resolved_ctx.factory_id
         # Demo/common-chart flywheel: serve accepted corpus rows or deterministic
         # templates before any LLM budget gate. This keeps demo chart narration useful

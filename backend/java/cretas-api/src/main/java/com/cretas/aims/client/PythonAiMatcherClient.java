@@ -136,6 +136,10 @@ public class PythonAiMatcherClient {
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.set("X-Internal-Secret", internalSecret);
         headers.set("X-Factory-Id", request.getFactoryId());
+        if (request.getUserId() != null) {
+            headers.set("X-User-Id", request.getUserId());
+        }
+        AiLevelRequest.forward(headers);
 
         HttpEntity<PythonIntentMatchRequest> entity = new HttpEntity<>(request, headers);
         String url = baseUrl + "/api/ai/intent/match";

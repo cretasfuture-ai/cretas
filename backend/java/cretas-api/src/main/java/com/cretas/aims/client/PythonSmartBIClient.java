@@ -600,6 +600,8 @@ public class PythonSmartBIClient {
                     .post(RequestBody.create(JSON, requestJson)), !withoutCapture);
             if (withoutCapture) {
                 builder.header(NO_CAPTURE_HEADER, "1");
+            } else {
+                AiLevelRequest.forward(builder);
             }
 
             PythonGeneralAnalysisResponse response = executeWithRetry(
@@ -637,6 +639,7 @@ public class PythonSmartBIClient {
                 .url(url)
                 .header("Accept", "text/event-stream")
                 .post(RequestBody.create(JSON, requestJson)), true);
+        AiLevelRequest.forward(builder);
 
         if (!circuitBreaker.isCallPermitted()) {
             throw new IOException("Python SmartBI general analysis stream is unavailable");
@@ -2521,6 +2524,7 @@ public class PythonSmartBIClient {
         Request.Builder builder = identity.apply(new Request.Builder()
                 .url(url)
                 .post(RequestBody.create(JSON, objectMapper.writeValueAsString(request))), true);
+        AiLevelRequest.forward(builder);
         String authorization = currentRequestAuthorization(identity.factoryId(), userId);
         if (authorization != null) builder.header("Authorization", authorization);
         if (correlationId != null && !correlationId.isBlank()) {

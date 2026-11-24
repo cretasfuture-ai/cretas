@@ -60,6 +60,7 @@ from smartbi.services.insights.answer_language import (
 from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, request_ai_locale, valid_output
 from common.locale import CONTENT_LANGUAGE
 from common.smartbi_analysis_cache import analysis_result, cached_response, fingerprint, request_scope, result_key
+from common.ai_level_context import cache_identity, note_cache_hit
 from common.llm_router import is_complete_finish_reason, text_with_finish_reason
 
 # Cache
@@ -2358,7 +2359,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     # (matched_code stays None until first call).
                     if matched_code is None:
                         matched_code = await match_template_hybrid(user_q, pool)
-                    if (matched_code and not selected_rollup
+                    if (matched_code and not selected_rollup and cache_identity() is None
                             and not (product_share and product_revenue_share_month(user_q) is not None)):
                         # Factory-scoped load
                         from smartbi.services.materialized_analytics.persistence import (
@@ -2442,6 +2443,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                     )
                                 except (asyncio.TimeoutError, Exception):
                                     tpl_log_id = None
+                                note_cache_hit()
                                 yield _sse_event("done", {
                                     "success": True,
                                     "answer": answer_text,

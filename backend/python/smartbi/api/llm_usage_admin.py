@@ -41,7 +41,7 @@ async def summary(days: int = Query(7, ge=1, le=90)) -> Dict[str, Any]:
              avg(latency_ms)::int AS avg_ms,
              sum(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors
            FROM smart_bi_llm_usage
-           WHERE ts > NOW() - INTERVAL '1 day' * $1""",
+           WHERE provider <> '__turn__' AND ts > NOW() - INTERVAL '1 day' * $1""",
         days,
     )
     today = await _fetch(
@@ -50,7 +50,7 @@ async def summary(days: int = Query(7, ge=1, le=90)) -> Dict[str, Any]:
              sum(total_tokens) AS total_tok,
              sum(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors
            FROM smart_bi_llm_usage
-           WHERE ts >= date_trunc('day', NOW())""",
+           WHERE provider <> '__turn__' AND ts >= date_trunc('day', NOW())""",
     )
     return {"window_days": days, "window": rows[0] if rows else {}, "today": today[0] if today else {}}
 
@@ -66,7 +66,7 @@ async def by_model(days: int = Query(7, ge=1, le=90)) -> List[Dict[str, Any]]:
              avg(latency_ms)::int AS avg_ms,
              sum(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors
            FROM smart_bi_llm_usage
-           WHERE ts > NOW() - INTERVAL '1 day' * $1
+           WHERE provider <> '__turn__' AND ts > NOW() - INTERVAL '1 day' * $1
            GROUP BY provider, model
            ORDER BY total_tok DESC NULLS LAST""",
         days,
@@ -82,7 +82,7 @@ async def by_caller(days: int = Query(7, ge=1, le=90)) -> List[Dict[str, Any]]:
              avg(latency_ms)::int AS avg_ms,
              sum(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors
            FROM smart_bi_llm_usage
-           WHERE ts > NOW() - INTERVAL '1 day' * $1
+           WHERE provider <> '__turn__' AND ts > NOW() - INTERVAL '1 day' * $1
            GROUP BY caller, model
            ORDER BY total_tok DESC NULLS LAST""",
         days,
@@ -97,6 +97,7 @@ async def recent(limit: int = Query(100, ge=1, le=1000)) -> List[Dict[str, Any]]
              latency_ms, status_code, factory_id,
              LEFT(error_snippet, 200) AS error_snippet
            FROM smart_bi_llm_usage
+           WHERE provider <> '__turn__'
            ORDER BY ts DESC
            LIMIT $1""",
         limit,
@@ -113,7 +114,7 @@ async def hourly(hours: int = Query(24, ge=1, le=168)) -> List[Dict[str, Any]]:
              count(*) AS calls,
              sum(total_tokens) AS total_tok
            FROM smart_bi_llm_usage
-           WHERE ts > NOW() - INTERVAL '1 hour' * $1
+           WHERE provider <> '__turn__' AND ts > NOW() - INTERVAL '1 hour' * $1
            GROUP BY date_trunc('hour', ts), model
            ORDER BY hour ASC""",
         hours,
@@ -135,7 +136,7 @@ async def by_factory(days: int = Query(7, ge=1, le=90)) -> List[Dict[str, Any]]:
              sum(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors,
              max(ts) AS last_call_at
            FROM smart_bi_llm_usage
-           WHERE ts > NOW() - INTERVAL '1 day' * $1
+           WHERE provider <> '__turn__' AND ts > NOW() - INTERVAL '1 day' * $1
            GROUP BY factory_id
            ORDER BY total_tok DESC NULLS LAST""",
         days,
@@ -155,7 +156,7 @@ async def by_factory_model(
                  sum(total_tokens) AS total_tok,
                  avg(latency_ms)::int AS avg_ms
                FROM smart_bi_llm_usage
-               WHERE ts > NOW() - INTERVAL '1 day' * $1 AND factory_id = $2
+               WHERE provider <> '__turn__' AND ts > NOW() - INTERVAL '1 day' * $1 AND factory_id = $2
                GROUP BY factory_id, provider, model, caller
                ORDER BY total_tok DESC NULLS LAST""",
             days, factory_id,
@@ -165,7 +166,7 @@ async def by_factory_model(
              count(*) AS calls,
              sum(total_tokens) AS total_tok
            FROM smart_bi_llm_usage
-           WHERE ts > NOW() - INTERVAL '1 day' * $1
+           WHERE provider <> '__turn__' AND ts > NOW() - INTERVAL '1 day' * $1
            GROUP BY factory_id, provider, model
            ORDER BY factory_id, total_tok DESC NULLS LAST""",
         days,
@@ -183,7 +184,7 @@ async def by_provider_account(days: int = Query(7, ge=1, le=90)) -> List[Dict[st
              avg(latency_ms)::int AS avg_ms,
              sum(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors
            FROM smart_bi_llm_usage
-           WHERE ts > NOW() - INTERVAL '1 day' * $1
+           WHERE provider <> '__turn__' AND ts > NOW() - INTERVAL '1 day' * $1
            GROUP BY provider
            ORDER BY total_tok DESC NULLS LAST""",
         days,

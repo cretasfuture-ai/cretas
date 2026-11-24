@@ -1218,7 +1218,7 @@ public class AIEnterpriseService {
         // 工艺保密按调用者裁剪: 把请求线程上的调用者带进流式工作线程 (取不到 = 按无权处理)
         com.cretas.aims.security.AuthenticatedActor streamCaller =
                 com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution().orElse(null);
-        sseExecutor.execute(RequestLocaleContext.capture(() -> {
+        sseExecutor.execute(RequestLocaleContext.capture(com.cretas.aims.client.AiLevelRequest.capture(() -> {
           try (com.cretas.aims.security.AuthenticatedActor.ActorScope callerScope =
                        com.cretas.aims.security.AuthenticatedActor.trustedAsyncScope(streamCaller);
                // 流式在执行线程上跑, 不在请求里: 这一次流式分析结束时写一条 (调用者已带进来)
@@ -1369,7 +1369,7 @@ public class AIEnterpriseService {
                 }
             }
           }
-        }));
+        })));
 
         // 设置超时和完成回调
         emitter.onTimeout(() -> {

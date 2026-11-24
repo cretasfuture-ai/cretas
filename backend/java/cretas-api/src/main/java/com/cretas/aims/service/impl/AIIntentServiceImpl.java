@@ -86,6 +86,8 @@ public class AIIntentServiceImpl implements AIIntentService {
      */
     @Autowired(required = false)
     private IntentResultCache intentResultCache;
+    @Autowired(required = false)
+    private com.cretas.aims.service.intent.AiLevelIntentCachePolicy levelCachePolicy;
 
     /**
      * spec §8.2 识别层候选过滤器。required=false 以免裸构造的单测被迫提供。
@@ -447,10 +449,13 @@ public class AIIntentServiceImpl implements AIIntentService {
             // Context-dependent restaurant turns must use the legacy pipeline because it owns
             // conversation-memory coreference. Python carries neither sessionId nor entity slots.
             if (!requiresSessionContext) {
+            boolean levelResolutionRequired = levelCachePolicy != null && levelCachePolicy.bypassLegacyCache(factoryId);
+            boolean bypassLegacyCache = contextual || levelResolutionRequired;
+            boolean legacyLevelAllowed = false;
                 // 1) Cache check — short-circuits both Python and legacy
                 //    带上下文的轮次跳过: 缓存键不含上下文, 读到的是别人上一次说同一句话的结果。
             try {
-                IntentMatchResult cached = contextual ? null
+                IntentMatchResult cached = bypassLegacyCache ? null
                         : intentResultCache.get(userInput, factoryId, role, businessType);
                 if (cached != null) {
                     log.debug("IntentResultCache hit for query='{}' factoryId={}", userInput, factoryId);
@@ -534,7 +539,8 @@ public class AIIntentServiceImpl implements AIIntentService {
                 }
                 if (pyResult != null && pyResult.hasMatch()) {
                     try {
-                        if (!contextual) {
+                        if (!bypassLegacyCache && (pyResult.getDecisionTrace() == null
+                                || !pyResult.getDecisionTrace().containsKey("aiLevel"))) {
                             intentResultCache.put(userInput, factoryId, role, businessType, pyResult);
                         }
                     } catch (Exception cachePutEx) {
@@ -556,6 +562,16 @@ public class AIIntentServiceImpl implements AIIntentService {
                     com.cretas.aims.service.intent.flywheel.IntentFlywheelTurnContext.noteRecognition(pyResult);
                     return pyResult;
                 }
+                if (pyResult != null && pyResult.getDecisionTrace() != null
+                        && pyResult.getDecisionTrace().get("aiLevel") instanceof Map<?, ?> level
+                        && level.get("actualLevel") instanceof String actual) {
+                    if (!"legacy".equals(actual)) {
+                        // A configured decision must stay within the selected chain.
+                        return applyAccessModeFilter(pyResult, factoryId, mode, userPermissions);
+                    }
+                    Object reason = level.get("reason");
+                    legacyLevelAllowed = "shadow".equals(reason) || "invalid_level".equals(reason);
+                }
                 log.info("Python matcher returned empty for query='{}' — falling back to legacy pipeline",
                         userInput);
             } catch (Exception e) {
@@ -563,6 +579,10 @@ public class AIIntentServiceImpl implements AIIntentService {
                         userInput, e.getMessage());
                 legacyReason = com.cretas.aims.service.intent.LegacyIntentExitMetrics.exceptionReason(
                         "python_exception", e);
+            }
+            if (levelResolutionRequired && !legacyLevelAllowed) {
+                recordStageHit("PYTHON_LEVEL_UNAVAILABLE");
+                return IntentMatchResult.empty(userInput);
             }
             } else {
                 log.debug("Restaurant contextual reference bypasses Python matcher/cache: query='{}', sessionId={}",

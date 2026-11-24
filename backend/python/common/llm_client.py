@@ -118,7 +118,14 @@ class _RedactingLLMClient:
 
     async def post(self, url: Any, *, json: Any = None, **kwargs: Any):  # noqa: A002
         json, tokens = await self._redact(url, json)
-        response = await self._inner.post(url, json=json, **kwargs)
+        from common.llm_metrics import begin_level_attempt, finish_level_attempt
+        attempt = begin_level_attempt(url, json)
+        response = None
+        try:
+            response = await self._inner.post(url, json=json, **kwargs)
+        finally:
+            finish_level_attempt(attempt, failed=response is None,
+                                 status_code=None if response is None else response.status_code)
         return _restored_response(response, tokens)
 
     def stream(self, method: Any, url: Any, *, json: Any = None, **kwargs: Any):  # noqa: A002
@@ -211,6 +218,10 @@ _PROTECTED_NAMES_TIMEOUT_S = 5.0
 
 async def _egress_redaction_on(factory_id: str) -> bool:
     """该厂「出外脱敏」(c) 是否开着 (缓存不超过 5 秒; 读不到 = 开)。只在工厂已知时问 —— 工厂不明照旧拒发。"""
+    from common.ai_level_context import current_level_turn
+    turn = current_level_turn.get()
+    if turn and (turn.protected or turn.route):
+        return True
     from common import factory_secrecy
     return await factory_secrecy.egress_redaction_on(factory_id)
 
@@ -228,8 +239,8 @@ async def _names_for_this_request() -> list:
     已知例外 (有意保留, Steve 2026-10-29 裁定): 意图识别把用户原话连同其中的工艺保密产品名不脱敏发给
     外部模型 (下面原话模式返回空名单); 除意图识别以外的所有外发一律把保密产品名换代号。
     Java 侧同一例外在 LlmEgressGuard.utterance; 说明见 docs/security/process-secret-ai-egress.md。"""
-    from common.llm_redactor import _egress_detect_names
-    if not _egress_detect_names.get():
+    from common.llm_redactor import detect_egress_names
+    if not detect_egress_names():
         # 已知例外 (Steve 2026-10-29): 意图识别原话模式保留保密产品原名, 故意返回空名单
         return []
     prefetched = _prefetched_names.get()
@@ -307,14 +318,31 @@ class _RedactingStream:
     def __init__(self, client: "_RedactingLLMClient", method: Any, url: Any, json_payload: Any, kwargs: dict):
         self._client, self._method, self._url, self._json, self._kwargs = client, method, url, json_payload, kwargs
         self._cm = None
+        self._attempt = None
+        self._status = None
 
     async def __aenter__(self):
         payload, _tokens = await self._client._redact(self._url, self._json)
+        from common.llm_metrics import begin_level_attempt, finish_level_attempt
         self._cm = self._client._inner.stream(self._method, self._url, json=payload, **self._kwargs)
-        return await self._cm.__aenter__()
+        self._attempt = begin_level_attempt(self._url, payload)
+        try:
+            response = await self._cm.__aenter__()
+            self._status = response.status_code
+            return response
+        except BaseException:
+            finish_level_attempt(self._attempt, failed=True)
+            raise
 
     async def __aexit__(self, *exc):
-        return await self._cm.__aexit__(*exc) if self._cm is not None else False
+        from common.llm_metrics import finish_level_attempt
+        failed = True
+        try:
+            result = await self._cm.__aexit__(*exc)
+            failed = exc[0] is not None
+            return result
+        finally:
+            finish_level_attempt(self._attempt, failed=failed, status_code=self._status)
 
 
 def _ensure_inner_client() -> httpx.AsyncClient:
