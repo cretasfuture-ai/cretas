@@ -31,6 +31,7 @@
 
 import { i18n } from '@/i18n';
 import { defaultLocale, localeChain } from '@/i18n/localeRegistry';
+import { requestLanguage } from '@/i18n/network';
 
 // ============================================================
 // Contracts (locked — mirrors plan U2 §契约)
@@ -1365,7 +1366,7 @@ export async function fetchTier2Insight(
       factory_id: factoryId,
       series_values: seriesValues,
       series_labels: seriesLabels,
-      ...(meta.unit === '万元' && { series_unit: meta.unit }),
+      ...(meta.unit === '万元' && requestLanguage() !== defaultLocale && { series_unit: meta.unit }),
     };
 
     // Auth header — same pattern as getPythonAuthHeaders() in common.ts

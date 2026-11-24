@@ -63,7 +63,7 @@ _POISON_VERB_RE = re.compile(r"复制|引流|加大|扩张|推广")
 
 # Default promote threshold (retained for test import compatibility)
 DEFAULT_PROMOTE_THRESHOLD = 3
-CHART_PROMPT_VERSION = "chart-insight-v5"
+CHART_PROMPT_VERSION = "chart-insight-v4"
 CHART_MODEL_VERSION = "chart-insight-routing-v1"
 
 
@@ -663,7 +663,8 @@ def _validate_claims(
     full_prose = " ".join(prose_fields)
     if ctx.locale != DEFAULT_AI_LOCALE and _AMBIGUOUS_RATIO_RE.search(full_prose):
         return None
-    scaled_yuan = ctx.series_unit == "万元" and ctx.locale != DEFAULT_AI_LOCALE
+    scaled_yuan = (ctx.series_unit == "万元" and ctx.locale != DEFAULT_AI_LOCALE
+                   and ctx.permission_tier != "finance_hidden")
     if scaled_yuan and _WAN_MULTIPLICATION.search(full_prose):
         return None
 
@@ -891,7 +892,8 @@ def _chart_data(ctx: ChartInsightContext) -> dict:
         "series_values": ctx.series_values,
         "series_labels": ctx.series_labels,
         "data_version": ctx.data_version,
-        **({"series_unit": ctx.series_unit} if ctx.series_unit else {}),
+        **({"series_unit": "万元"} if ctx.locale != DEFAULT_AI_LOCALE and ctx.series_unit == "万元"
+           and ctx.permission_tier != "finance_hidden" else {}),
     }
 
 

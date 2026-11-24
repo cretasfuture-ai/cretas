@@ -57,18 +57,70 @@ _COST_COLUMN_WORDS = ("销售成本", "成本")
 _NOT_MEASURE_WORDS = ("单价", "价格", "单位", "币种", "率", "%")
 
 _SHARE_WORDS = ("占比", "份额", "构成", "比例", "比重", "分布", "结构")
-_FOREIGN_PRODUCT_SHARE = re.compile(
-    r"(?=.*\b(?:products?|prodott[oi])\b)(?=.*\b(?:shares?|percentage|quot[ae]|percentuale)\b)"
-    r"(?=.*\b(?:sales|revenue|vendite|fatturato|ricavi)\b)", re.I,
-)
 _REVENUE = re.compile(r"销售额|销售金额|销售收入|营收|营业额|营业收入|\b(?:sales|revenue|vendite|fatturato|ricavi)\b", re.I)
+PRODUCT_SHARE_CACHE_VERSION = "share-v2"
+_SHARE_MONTH_NAMES = {
+    "en": "january february march april may june july august september october november december".split(),
+    "it": "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre".split(),
+}
+_SHARE_MONTHS = {name: index for names in _SHARE_MONTH_NAMES.values() for index, name in enumerate(names, 1)}
+_EN_MONTH = "|".join(_SHARE_MONTH_NAMES["en"])
+_IT_MONTH = "|".join(_SHARE_MONTH_NAMES["it"])
+_EN_SALES = r"(?:sales revenue|sales|revenue)"
+_EN_SHARE = r"(?:share|percentage|breakdown|composition)"
+_IT_SALES = r"(?:vendite|fatturato|ricavi)"
+_PRODUCT_SHARE_QUESTIONS = (
+    re.compile(
+        r"(?:(?P<month>1[0-2]|0?[1-9])\s*月(?:份)?[，,：:\s]*)?"
+        r"(?:各个?|每个|全部|所有)\s*产品\s*(?:的\s*)?(?:销售额|销售金额|销售收入|营收|营业额|营业收入)"
+        r"\s*(?:的\s*)?(?:占比|构成|份额|比例)(?:\s*(?:是)?多少)?"
+        r"(?:\s*[（(]\s*(?P<end_month>1[0-2]|0?[1-9])\s*月(?:份)?\s*[）)])?"
+        r"(?:[？?，,。\s]*(?:请\s*)?(?:用图表展示|用图展示|画饼图|画环形图|用饼图展示))?[？?。.!！\s]*"
+    ),
+    re.compile(
+        rf"(?:(?:in|for)\s+(?P<month>{_EN_MONTH})[,\s]+)?"
+        rf"(?:(?:what (?:is|was) (?:the )?)?{_EN_SALES} {_EN_SHARE} (?:by product|(?:for|of) (?:each product|every product|all products))"
+        rf"|(?:what (?:is|was) (?:the )?)?{_EN_SHARE} of {_EN_SALES} (?:by product|(?:for|of) (?:each product|every product|all products))"
+        rf"|what {_EN_SHARE} of {_EN_SALES} does (?:each|every) product account for"
+        rf"|(?:what (?:is|was) )?(?:each|every) product['’]s (?:{_EN_SHARE} of {_EN_SALES}|{_EN_SALES} {_EN_SHARE}))"
+        rf"(?:\s+(?:in|for)\s+(?P<end_month>{_EN_MONTH}))?"
+        r"(?:[,.?\s]+(?:please )?(?:show|draw|plot)(?: it| this)? (?:as |in |with )?(?:a |the )?(?:pie chart|doughnut chart|donut chart|chart))?[.?!\s]*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?:(?:a|in|per)\s+(?P<month>{_IT_MONTH})[,\s]+)?"
+        rf"(?:(?:qual (?:è|era) )?(?:la )?(?:quota|percentuale|ripartizione|composizione) "
+        rf"(?:delle |del |dei |di )?{_IT_SALES} (?:per prodotto|(?:di|per) (?:ogni|ciascun) prodotto|di tutti i prodotti))"
+        rf"(?:\s+(?:a|in|per)\s+(?P<end_month>{_IT_MONTH}))?"
+        r"(?:[,.?\s]+(?:per favore[, ]+)?(?:mostra(?:lo|la)?|disegna|visualizza) (?:in |con )?un grafico(?: a torta| ad anello)?)?[.?!\s]*",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _product_share_match(query: str) -> Optional[re.Match]:
+    for pattern in _PRODUCT_SHARE_QUESTIONS:
+        match = pattern.fullmatch((query or "").strip())
+        if match and not (match["month"] and match["end_month"]):
+            return match
+    return None
 
 
 def is_product_revenue_share(query: str) -> bool:
-    return bool(_FOREIGN_PRODUCT_SHARE.search(query) or (
-        asked_dimension(query) == "product" and _REVENUE.search(query)
-        and any(word in query for word in _SHARE_WORDS)
-    ))
+    """Match only a complete, standalone request for revenue share across all products."""
+    return _product_share_match(query) is not None
+
+
+def product_revenue_share_month(query: str) -> Optional[int]:
+    match = _product_share_match(query)
+    if not match:
+        return None
+    month = match["month"] or match["end_month"]
+    if month:
+        return int(month) if month.isdecimal() else _SHARE_MONTHS[month.casefold()]
+    return None
+
+
 _MONTH_RE = re.compile(r"(?<![\d年-])(1[0-2]|0?[1-9])\s*月(?:份)?(?!\s*\d{1,2}\s*[日号])")
 _DATE_COLUMN_WORDS = ("日期", "时间", "date", "Date", "月份")
 
@@ -546,7 +598,7 @@ def plan_question_chart(query: str, sample_df) -> Optional[Dict[str, Any]]:
     measure = _measure_column(sample_df, query)
     if not measure or (product_share and not _REVENUE.search(measure)):
         return None
-    month = asked_month(query)
+    month = product_revenue_share_month(query) if product_share else asked_month(query)
     date_col = _date_column(sample_df) if month is not None else None
     if month is not None and not date_col:
         return None
@@ -800,7 +852,8 @@ async def build_question_chart_for_upload(conn, upload_id: int, factory_id: str,
         """,
         *params,
     )
-    groups = [(r["label"], r["total"]) for r in rows if r["total"] is not None]
+    groups = [(r["label"], r["total"] if plan.get("product_share") else float(r["total"]))
+              for r in rows if r["total"] is not None]
     return chart_from_groups(plan, groups, year, sum(int(r["n"]) for r in rows), locale=locale)
 
 
@@ -858,7 +911,8 @@ def adapt_category_distribution(payload: Dict[str, Any], query: str) -> Dict[str
     primary = _primary_dim_of(data, all_dims, shares)
     asked_label = DIM_LABELS.get(semantic, semantic)
 
-    if target and is_product_revenue_share(query) and _REVENUE.search(measure) and not asked_month(query):
+    if (target and is_product_revenue_share(query) and _REVENUE.search(measure)
+            and product_revenue_share_month(query) is None):
         groups = [(row.get("label"), row["total"]) for row in all_dims.get(target, [])
                   if isinstance(row, dict) and row.get("total") is not None]
         chart = chart_from_groups({"dimension": target, "measure": measure, "product_share": True}, groups, None, 0)

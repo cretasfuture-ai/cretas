@@ -46,7 +46,9 @@ from services.insight_dimensions import (
 )
 from services.insight_generator import InsightGenerator
 from smartbi.services.insights.llm_client import StreamCompletion
-from smartbi.services.question_chart import explicitly_requested_metrics
+from smartbi.services.question_chart import (
+    PRODUCT_SHARE_CACHE_VERSION, explicitly_requested_metrics, is_product_revenue_share, product_revenue_share_month,
+)
 from smartbi.services.insight_price_visibility import (
     OPERATING_MEASURE, can_view_insight_prices, contains_amount, contains_amount_label, redact_amounts,
     restricted_chat_scope,
@@ -1403,7 +1405,7 @@ async def _general_analysis(
     use_legacy_cache = (locale == DEFAULT_AI_LOCALE and not no_capture
                         and not getattr(http_request.state, "auth_method", None))
     cache_key = _make_chat_cache_key(
-        "general_analysis_v4" if request.allow_tenant_data_fallback and not request.data else "general_analysis_v2",
+        "general_analysis_v3" if request.allow_tenant_data_fallback and not request.data else "general_analysis",
         factory_id=trusted_factory_id,
         trusted_user_id=trusted_user_key,
         trusted_role=trusted_role or "__LEAST_PRIVILEGE__",
@@ -1416,6 +1418,7 @@ async def _general_analysis(
         query=request.effective_query,
         data=request.data,
         context=analysis_context,
+        **({"share_version": PRODUCT_SHARE_CACHE_VERSION} if is_product_revenue_share(request.effective_query) else {}),
     ) if use_legacy_cache else None
     cached = _chat_cache_get(cache_key)
     if cached is not None:
@@ -1870,6 +1873,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
     from smartbi.agent.synthesis_router import match_factory_synthesis
 
     user_question = (request.effective_query or "").strip()
+    product_share = is_product_revenue_share(user_question)
     production_synthesis = (validated_upload_id is None and not request.data and request.allow_tenant_data_fallback
                             and match_factory_synthesis(user_question)
                             and await is_factory_synthesis(trusted_factory_id))
@@ -2352,7 +2356,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     # (matched_code stays None until first call).
                     if matched_code is None:
                         matched_code = await match_template_hybrid(user_q, pool)
-                    if matched_code:
+                    if matched_code and not (product_share and product_revenue_share_month(user_q) is not None):
                         # Factory-scoped load
                         from smartbi.services.materialized_analytics.persistence import (
                             load_materialization_results
@@ -3507,6 +3511,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         _lac_svc = LlmAnswerCache(_lac_pool)
                         _llm_cache_hit = await _lac_svc.get(
                             _session_factory_id, _normalized_q, upload_id, upload_grounding=upload_grounding,
+                            product_share=product_share,
                         )
                         if _llm_cache_hit:
                             logger.info(
@@ -3583,8 +3588,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                              (data, prompt, system_role, upload_id,
                               *(("upload-grounding-v8",) if upload_grounding else ()),
                               trusted_session_user_id if chat_session_parent else None,
-                              *(("upload-language-v6",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
-                             prompt_version="chat-general-sse-v4" if upload_grounding else "chat-general-sse-v2",
+                              *(("upload-language-v6",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ()),
+                              *((PRODUCT_SHARE_CACHE_VERSION,) if product_share else ())),
+                             prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
                              model_version="insights-routing-v1",
                              question=request.effective_query)
             cached = await leases.enter_async_context(analysis_result(key))
@@ -3800,6 +3806,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             _norm_q_fb = normalize_for_match(request.effective_query)
                             _cache_fallback = await _LAC_FB(_fb_pool).get(
                                 _session_factory_id, _norm_q_fb, upload_id, upload_grounding=upload_grounding,
+                                product_share=product_share,
                             )
                     except Exception as _fb_err:
                         logger.warning(f"[stream] cache fallback lookup failed: {_fb_err}")
@@ -4143,6 +4150,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             charts=charts,
                             warning=_guard_warning,
                             upload_grounding=upload_grounding,
+                            product_share=product_share,
                         ))
                 except Exception as _lac_w_err:
                     logger.warning(f"[llm-cache] writeback failed (non-fatal): {_lac_w_err}")
