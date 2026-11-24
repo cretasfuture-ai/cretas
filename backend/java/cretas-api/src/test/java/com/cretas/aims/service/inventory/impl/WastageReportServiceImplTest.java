@@ -140,11 +140,32 @@ class WastageReportServiceImplTest {
         verify(wastageReportRepo, never()).save(any());
     }
 
-    @Test
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "F006/attachments/2026/11/24/archived.jpg",
+            "F999/attachments/proof/wastage/uploader/42/2026/11/24/new.jpg"
+    })
+    void createRejectsReferencesOutsideTheActorsProofDirectory(String reference) {
+        var request = buildReq(WastageReport.TrackType.WAREHOUSE);
+        request.setWarehouseId("WH-001");
+        request.setPhotoUrls("[\"" + reference + "\"]");
+
+        assertThatThrownBy(() -> service.create(FACTORY_ID, request, USER_ID))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        denied -> assertThat(denied.getErrorCode()).isEqualTo("OSS_BINDING_DENIED"));
+        verify(wastageReportRepo, never()).save(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "https://oss.example.com/photo1.jpg",
+            "F006/attachments/proof/wastage/uploader/42/2026/11/24/own.jpg"
+    })
     @DisplayName("T3: 有照片 + 有效数据 → 创建 DRAFT 报损单")
-    void create_validRequest_returnsDraft() {
+    void create_validRequest_returnsDraft(String reference) {
         CreateWastageReportRequest req = buildReq(WastageReport.TrackType.WAREHOUSE);
-        req.setPhotoUrls("[\"https://oss.example.com/photo1.jpg\"]");
+        String photoUrls = "[\"" + reference + "\"]";
+        req.setPhotoUrls(photoUrls);
         req.setWarehouseId("WH-001"); // WAREHOUSE 轨必填
 
         MaterialBatch batch = new MaterialBatch();
@@ -162,6 +183,7 @@ class WastageReportServiceImplTest {
 
         assertThat(result).isNotNull();
         assertThat(result.getStatus()).isEqualTo("DRAFT");
+        assertThat(result.getPhotoUrls()).isEqualTo(photoUrls);
         verify(wastageReportRepo).save(any());
     }
 

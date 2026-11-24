@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.Locale;
 
 /** The upload grant determines which reader can later use the stored object. */
 public record AttachmentObjectScope(Long ownerId, EntityType entityType, String entityId, Purpose purpose) {
@@ -69,14 +70,24 @@ public record AttachmentObjectScope(Long ownerId, EntityType entityType, String 
         }
     }
 
-    /** New proof references may be saved only by the actor who received the corresponding PUT grant. */
+    /** The dated attachment directory is readable on existing records only. */
     public static void requireProofOwner(String factoryId, Purpose purpose, Long ownerId, String stored) {
         if (stored == null || stored.isBlank()) return;
         String path = readPath(stored);
-        if (path == null || !path.contains("/attachments/proof/")) return;
+        if (path == null) return;
+        String lowerPath = path.toLowerCase(Locale.ROOT);
+        int directoryStart = lowerPath.indexOf('/', 1);
+        boolean attachmentKey = directoryStart >= 0 && lowerPath.startsWith("/attachments/", directoryStart);
+        if (!attachmentKey && !lowerPath.contains("/attachments/proof/")) return;
+
+        // Use the exact tenant and uploader prefix. OSS object keys are case sensitive.
         String expected = "/" + factoryId + "/" + purpose.directory() + "/uploader/" + ownerId + "/";
-        if (ownerId == null || !path.startsWith(expected) || hasSuffix(stored)) {
-            throw bindingDenied();
+        if (ownerId == null || !path.startsWith(expected) || hasSuffix(stored)
+                || path.indexOf('\\') >= 0 || path.chars().anyMatch(Character::isISOControl)
+                || java.util.Arrays.stream(path.substring(expected.length()).split("/", -1))
+                        .anyMatch(part -> part.isEmpty() || part.equals(".") || part.equals(".."))) {
+            throw new BusinessException(403, ErrorMessages.text("oss.proofUploadRequired"))
+                    .withCode("OSS_BINDING_DENIED");
         }
     }
 
