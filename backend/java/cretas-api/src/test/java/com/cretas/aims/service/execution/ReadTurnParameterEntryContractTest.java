@@ -6,14 +6,12 @@ import com.cretas.aims.ai.capability.FactoryCapabilityPackSelector;
 import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolRbacEnforcer;
-import com.cretas.aims.ai.tool.ToolRbacGuard;
 import com.cretas.aims.ai.tool.ToolRegistry;
 import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.ai.tool.impl.crm.OrderListTool;
 import com.cretas.aims.ai.tool.impl.factorycatalog.ProductSalesRankingTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialBatchQueryTool;
 import com.cretas.aims.ai.tool.impl.material.AbacaWeightSummaryTool;
-import com.cretas.aims.ai.tool.impl.material.InboundWeightSummary;
 import com.cretas.aims.ai.tool.impl.report.ReportInventoryTool;
 import com.cretas.aims.config.ColloquialMappings;
 import com.cretas.aims.config.DashScopeConfig;
@@ -32,15 +30,12 @@ import com.cretas.aims.entity.conversation.ConversationMemory;
 import com.cretas.aims.entity.enums.FactoryType;
 import com.cretas.aims.entity.enums.SalesOrderStatus;
 import com.cretas.aims.entity.inventory.SalesOrder;
-import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
-import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
 import com.cretas.aims.repository.AIAnalysisResultRepository;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.conversation.ConversationMemoryRepository;
 import com.cretas.aims.repository.inventory.SalesOrderItemRepository;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
-import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.service.AIIntentService;
 import com.cretas.aims.service.AgentOrchestrator;
 import com.cretas.aims.service.AgenticRAGRouterService;
@@ -69,7 +64,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -145,152 +139,6 @@ class ReadTurnParameterEntryContractTest {
 
     @ParameterizedTest
     @EnumSource(Entry.class)
-    void rawInboundWeightUsesReceiptQuantityAcrossAllPages(Entry entry) throws Exception {
-        Harness h = new Harness(entry);
-        String text = "本月原料入库重量是多少";
-        h.recognize(text, h.materialBatches);
-        var filter = new MaterialBatchListFilter(null, thisMonthStart, thisMonthEnd);
-        when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class), eq(filter)))
-                .thenAnswer(call -> {
-                    PageRequest page = call.getArgument(1);
-                    if (page.getPage() == 1) {
-                        return PageResponse.of(java.util.Collections.nCopies(page.getSize(), receipt("2", "kg")),
-                                1, page.getSize(), page.getSize() + 3L);
-                    }
-                    return PageResponse.of(List.of(receipt("5", "kg"), receipt("500", "g"), receipt("7", "box")),
-                            2, page.getSize(), page.getSize() + 3L);
-                });
-        var result = h.say(text);
-        assertThat(result.getStatus()).as(result.getMessage()).isEqualTo("SUCCESS");
-        var request = ArgumentCaptor.forClass(PageRequest.class);
-        verify(h.materials, times(2)).getMaterialBatchList(eq(FACTORY), request.capture(), eq(filter));
-        int firstPageSize = request.getAllValues().getFirst().getSize();
-        assertThat(result.getMessage()).contains((firstPageSize * 2 + 5) + " kg", "500 g", "无法确认重量");
-    }
-
-    @ParameterizedTest
-    @MethodSource("stockedQuestions")
-    void totalAndFinishedInboundQuestionsUseStockedBatches(Entry entry, boolean finishedOnly) throws Exception {
-        Harness h = new Harness(entry);
-        String text = finishedOnly ? "本月成品入库总重量是多少公斤" : "本月入库重量";
-        h.recognize(text, finishedOnly ? h.abacaWeight : h.inventoryReport);
-        when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
-                eq(new MaterialBatchListFilter(null, thisMonthStart, thisMonthEnd))))
-                .thenReturn(PageResponse.of(List.of(receipt("8", "公斤")), 1, 100, 1L));
-        when(h.finishedGoods.findByFactoryIdOrderByCreatedAtDesc(eq(FACTORY), any()))
-                .thenReturn(new org.springframework.data.domain.PageImpl<>(List.of(
-                        stocked(today, "17", "kg", "AVAILABLE"),
-                        stocked(today, "20", "g", "DEPLETED"),
-                        stocked(today, "6", "case", "AVAILABLE"),
-                        stocked(today, "90", "kg", "REVERSED"),
-                        stocked(thisMonthStart.minusDays(1), "200", "kg", "AVAILABLE"))));
-        var result = h.say(text);
-        assertThat(result.getFormattedText()).contains("成品入库：", "17 kg", "20 g", "无法确认重量")
-                .doesNotContain("25 kg", "库存总价值", "批次号");
-        var totals = h.mapper.valueToTree(result.getResultData()).path("inboundWeightByUnit");
-        assertThat(totals.path("finishedGoods").path("weightByUnit").path("kg").asInt()).isEqualTo(17);
-        if (finishedOnly) {
-            assertThat(totals.has("rawMaterials")).isFalse();
-        } else {
-            assertThat(result.getFormattedText()).contains("原料入库：8 kg");
-            assertThat(totals.path("rawMaterials").path("weightByUnit").path("kg").asInt()).isEqualTo(8);
-            assertThat(totals.has("kg")).isFalse();
-        }
-        verify(h.finishedGoods).findByFactoryIdOrderByCreatedAtDesc(eq(FACTORY), any());
-        verify(h.materials, times(finishedOnly ? 0 : 1)).getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
-                eq(new MaterialBatchListFilter(null, thisMonthStart, thisMonthEnd)));
-        org.mockito.Mockito.verifyNoInteractions(h.reportService);
-    }
-
-    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> stockedQuestions() {
-        return java.util.Arrays.stream(Entry.values()).flatMap(entry -> java.util.stream.Stream.of(
-                org.junit.jupiter.params.provider.Arguments.of(entry, false),
-                org.junit.jupiter.params.provider.Arguments.of(entry, true)));
-    }
-
-    @ParameterizedTest
-    @EnumSource(Entry.class)
-    void finishedInboundRespectsTheFinishedGoodsPermissionAndOwnerScope(Entry entry) throws Exception {
-        Harness h = new Harness(entry);
-        String text = "本月成品入库总重量是多少公斤";
-        h.recognize(text, h.abacaWeight);
-        org.mockito.Mockito.doReturn(false).when(h.finishedReadPermissions).hasAnyPermission(anyMap(), any(String[].class));
-        var denied = h.say(text);
-        assertThat(denied.getStatus()).isEqualTo("PERMISSION_DENIED");
-        org.mockito.Mockito.verifyNoInteractions(h.finishedGoods);
-        org.mockito.Mockito.doReturn(true).when(h.finishedReadPermissions).hasAnyPermission(anyMap(), any(String[].class));
-        when(h.rowScope.creatorIdsForExecution(FACTORY, USER, ROLE)).thenReturn(List.of(USER));
-        when(h.finishedGoods.findByFactoryIdAndCreatedByInOrderByCreatedAtDesc(eq(FACTORY), eq(List.of(USER)), any()))
-                .thenReturn(new org.springframework.data.domain.PageImpl<>(List.of(stocked(today, "7", "kg", "AVAILABLE"))));
-        var allowed = h.say(text);
-        assertThat(allowed.getFormattedText()).contains("7 kg", "仅含你有权查看的批次");
-        assertThat(h.mapper.valueToTree(allowed.getResultData()).path("inboundWeightByUnit")
-                .path("finishedGoods").path("restrictedToVisibleRows").asBoolean()).isTrue();
-        verify(h.finishedGoods).findByFactoryIdAndCreatedByInOrderByCreatedAtDesc(eq(FACTORY), eq(List.of(USER)), any());
-        verify(h.finishedGoods, never()).findByFactoryIdOrderByCreatedAtDesc(anyString(), any());
-    }
-
-    @ParameterizedTest
-    @EnumSource(Entry.class)
-    void reroutedRawQuestionRequiresCanonicalIntentPermission(Entry entry) throws Exception {
-        Harness h = new Harness(entry);
-        String text = "本月原料入库重量";
-        h.inventoryReport.setRequiredPermission("finance:read");
-        h.materialBatches.setRequiredPermission("warehouse:read");
-        h.allowedIntentPermissionCodes = java.util.Set.of("finance:read");
-        h.recognize(text, h.inventoryReport);
-        var denied = h.say(text);
-        assertThat(denied.getStatus()).isEqualTo("PERMISSION_DENIED");
-        assertThat(denied.getIntentCode()).isEqualTo("MATERIAL_BATCH_QUERY");
-        org.mockito.Mockito.verifyNoInteractions(h.materials, h.finishedGoods, h.reportService);
-    }
-
-    @ParameterizedTest
-    @EnumSource(Entry.class)
-    void canonicalToolPermissionStillAppliesAfterIntentPermissionSucceeds(Entry entry) throws Exception {
-        Harness h = new Harness(entry);
-        String text = "本月原料入库重量";
-        h.recognize(text, h.inventoryReport);
-        when(h.toolRbac.check(org.mockito.ArgumentMatchers.argThat(tool ->
-                "material_batch_query".equals(tool.getToolName())), anyMap()))
-                .thenReturn(ToolRbacEnforcer.Decision.deny("原料批次读取权限不足", java.util.Set.of("warehouse:read")));
-        var denied = h.say(text);
-        assertThat(denied.getStatus()).isEqualTo("PERMISSION_DENIED");
-        assertThat(denied.getMessage()).contains("原料批次读取权限不足");
-        org.mockito.Mockito.verifyNoInteractions(h.materials, h.finishedGoods, h.reportService);
-    }
-
-    @ParameterizedTest
-    @EnumSource(Entry.class)
-    void unrestrictedQuestionKeepsRawResultWhenFinishedPermissionIsDenied(Entry entry) throws Exception {
-        Harness h = new Harness(entry);
-        String text = "本月入库重量";
-        h.recognize(text, h.inventoryReport);
-        org.mockito.Mockito.doReturn(false).when(h.finishedReadPermissions).hasAnyPermission(anyMap(), any(String[].class));
-        when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
-                eq(new MaterialBatchListFilter(null, thisMonthStart, thisMonthEnd))))
-                .thenReturn(PageResponse.of(List.of(receipt("8", "kg")), 1, 100, 1L));
-        var result = h.say(text);
-        assertThat(result.getStatus()).isEqualTo("SUCCESS");
-        assertThat(result.getFormattedText()).contains("原料入库：8 kg", "成品入库：当前账号没有权限");
-        var totals = h.mapper.valueToTree(result.getResultData()).path("inboundWeightByUnit");
-        assertThat(totals.path("finishedGoods").path("status").asText()).isEqualTo("PERMISSION_DENIED");
-        assertThat(totals.path("finishedGoods").has("weightByUnit")).isFalse();
-        org.mockito.Mockito.verifyNoInteractions(h.finishedGoods);
-    }
-
-    private static FinishedGoodsBatch stocked(LocalDate date, String quantity, String unit, String status) {
-        FinishedGoodsBatch batch = new FinishedGoodsBatch();
-        batch.setFactoryId(FACTORY);
-        batch.setCreatedAt(date.atStartOfDay());
-        batch.setProducedQuantity(new BigDecimal(quantity));
-        batch.setUnit(unit);
-        batch.setStatus(status);
-        return batch;
-    }
-
-    @ParameterizedTest
-    @EnumSource(Entry.class)
     void namedReadBypassesOldUnfilteredToolCache(Entry entry) throws Exception {
         Harness h = new Harness(entry);
         String text = "查询火星牛肉的批次";
@@ -304,9 +152,78 @@ class ReadTurnParameterEntryContractTest {
         org.mockito.Mockito.verifyNoInteractions(h.materials);
     }
 
-    private static MaterialBatchDTO receipt(String quantity, String unit) {
-        return MaterialBatchDTO.builder().receiptQuantity(new BigDecimal(quantity))
-                .quantityUnit(unit).currentQuantity(BigDecimal.ZERO).build();
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void removedWeightRoutesKeepMainReply(Entry entry) throws Exception {
+        Harness h = new Harness(entry);
+        for (var question : Map.of("本月入库重量", h.inventoryReport, "本月成品入库总重量是多少公斤", h.abacaWeight,
+                "本月原料入库重量是多少", h.materialBatches).entrySet()) {
+            h.recognize(question.getKey(), question.getValue());
+            var reply = h.say(question.getKey());
+            var evidence = Map.of("entry", entry.name(), "question", question.getKey(), "intent", reply.getIntentCode(),
+                    "status", reply.getStatus(), "text", reply.getMessage(), "formatted",
+                    java.util.Objects.toString(reply.getFormattedText(), ""));
+            System.out.println("B291_PARITY " + h.mapper.writer().with(com.fasterxml.jackson.core.JsonGenerator.Feature.ESCAPE_NON_ASCII)
+                    .writeValueAsString(evidence));
+            assertThat(reply.getIntentCode()).isEqualTo(question.getValue().getIntentCode());
+            assertThat(h.mapper.writeValueAsString(reply.getResultData())).doesNotContain("inboundWeightByUnit");
+        }
+        verify(h.reportService).getInventoryReport(eq(FACTORY), any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void namedReadStillRetriesAndRunsD7WithoutCaching(Entry entry) throws Exception {
+        Harness h = new Harness(entry);
+        String text = "查询火星牛肉的批次";
+        h.recognize(text, h.materialBatches);
+        org.mockito.Mockito.doThrow(new IllegalStateException("temporary fixture failure")).doCallRealMethod()
+                .when(h.materialTool).execute(any(), anyMap());
+        when(h.correction.analyzeAndCorrect(eq(text), eq("material_batch_query"), anyMap(),
+                eq("temporary fixture failure"), any(), eq(1)))
+                .thenReturn(CorrectionAgentService.CorrectionResult.withCorrection("retry", Map.of(), "RETRY", null, 1));
+        org.mockito.Mockito.doReturn(false).when(h.dispatch).isResultClearlyValid(anyString());
+        when(h.validator.validate(eq(text), eq("material_batch_query"), anyMap(), anyString()))
+                .thenReturn(ToolResultValidatorService.ValidationResult.valid());
+        var savedCall = new com.cretas.aims.entity.calibration.ToolCallRecord();
+        savedCall.setId(1L);
+        when(h.redundancy.recordToolCall(any())).thenReturn(savedCall);
+        var reply = h.say(text);
+        assertThat(reply.getMessage()).contains("本厂没有找到", "火星牛肉");
+        verify(h.materialTool, times(2)).execute(any(), anyMap());
+        verify(h.validator).validate(eq(text), eq("material_batch_query"), anyMap(), anyString());
+        verify(h.redundancy, never()).isRedundant(eq(SESSION), eq("material_batch_query"), anyMap());
+        verify(h.redundancy, never()).cacheResult(eq(SESSION), eq("material_batch_query"), anyMap(), anyString(), eq(1L));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void receiptPaginationKeepsAbsoluteDatesAfterMidnight(Entry entry) throws Exception {
+        Harness h = new Harness(entry);
+        String text = "给我查昨天~今天入库的原料批次";
+        var utc = java.time.ZoneOffset.UTC;
+        var beforeMidnight = LocalDate.of(2026, 11, 24);
+        var dayOne = beforeMidnight.minusDays(1);
+        ReflectionTestUtils.setField(h.materialTool, "receiptClock",
+                java.time.Clock.fixed(beforeMidnight.atTime(23, 59).toInstant(utc), utc));
+        h.recognize(text, h.materialBatches);
+        h.recognize("下一页", h.paginationNext);
+        var filter = new MaterialBatchListFilter(null, dayOne, beforeMidnight);
+        when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class), eq(filter))).thenAnswer(call -> {
+            PageRequest page = call.getArgument(1);
+            return PageResponse.of(List.of(MaterialBatchDTO.builder().batchNumber("RECEIPT-" + page.getPage()).build()),
+                    page.getPage(), page.getSize(), page.getSize() + 1L);
+        });
+        var first = h.say(text);
+        var snapshot = h.mapper.valueToTree(first.getMetadata().get("readQuery")).path("params");
+        assertThat(snapshot.path("startDate").asText()).isEqualTo(dayOne.toString());
+        assertThat(snapshot.path("endDate").asText()).isEqualTo(beforeMidnight.toString());
+        ReflectionTestUtils.setField(h.materialTool, "receiptClock",
+                java.time.Clock.fixed(beforeMidnight.plusDays(1).atStartOfDay().toInstant(utc), utc));
+        var second = h.say("下一页");
+        assertThat(h.mapper.writeValueAsString(second.getResultData())).contains("RECEIPT-2").doesNotContain("RECEIPT-1");
+        verify(h.materials).getMaterialBatchList(eq(FACTORY),
+                org.mockito.ArgumentMatchers.argThat(page -> page.getPage() == 2), eq(filter));
     }
 
     // ------------------------------------------------------------------ 只改时间, 状态沿用
@@ -605,11 +522,10 @@ class ReadTurnParameterEntryContractTest {
         private final ToolRegistry registry = mock(ToolRegistry.class);
         private final SalesService sales = mock(SalesService.class);
         private final MaterialBatchService materials = mock(MaterialBatchService.class);
-        private final FinishedGoodsBatchRepository finishedGoods = mock(FinishedGoodsBatchRepository.class);
-        private final ToolRbacGuard finishedReadPermissions = mock(ToolRbacGuard.class);
-        private final BusinessRowScope rowScope = mock(BusinessRowScope.class);
         private final ToolRbacEnforcer toolRbac = mock(ToolRbacEnforcer.class);
-        private java.util.Set<String> allowedIntentPermissionCodes = java.util.Set.of();
+        private final MaterialBatchQueryTool materialTool = org.mockito.Mockito.spy(new MaterialBatchQueryTool());
+        private final CorrectionAgentService correction = mock(CorrectionAgentService.class);
+        private final ToolResultValidatorService validator = mock(ToolResultValidatorService.class);
         private final ReportService reportService = mock(ReportService.class);
         private final ToolCallRedundancyService redundancy = mock(ToolCallRedundancyService.class);
         private final ProductSalesRankingService ranking = mock(ProductSalesRankingService.class);
@@ -649,7 +565,6 @@ class ReadTurnParameterEntryContractTest {
 
             OrderListTool orderTool = new OrderListTool(sales);
             ReflectionTestUtils.setField(orderTool, "objectMapper", mapper);
-            MaterialBatchQueryTool materialTool = new MaterialBatchQueryTool();
             ReportInventoryTool inventory = new ReportInventoryTool();
             ReflectionTestUtils.setField(inventory, "objectMapper", mapper);
             ReflectionTestUtils.setField(inventory, "reportService", reportService);
@@ -658,10 +573,6 @@ class ReadTurnParameterEntryContractTest {
             when(reportService.getInventoryReport(eq(FACTORY), any())).thenReturn(Map.of("totalValue", 144628.28));
             ReflectionTestUtils.setField(materialTool, "objectMapper", mapper);
             ReflectionTestUtils.setField(materialTool, "materialBatchService", materials);
-            when(finishedReadPermissions.hasAnyPermission(anyMap(), any(String[].class))).thenReturn(true);
-            when(rowScope.creatorIdsForExecution(FACTORY, USER, ROLE)).thenReturn(null);
-            ReflectionTestUtils.setField(materialTool, "inboundWeightSummary",
-                    new InboundWeightSummary(materials, finishedGoods, finishedReadPermissions, rowScope));
             ReflectionTestUtils.setField(materialTool, "entityResolver", new com.cretas.aims.service.entity.FactoryEntityResolver(
                     org.mockito.Mockito.mock(com.cretas.aims.repository.FactoryEntityDirectoryRepository.class),
                     org.mockito.Mockito.mock(com.cretas.aims.repository.intent.FlywheelMasterDataRepository.class)));
@@ -706,10 +617,9 @@ class ReadTurnParameterEntryContractTest {
                     any(), any(), any())).thenAnswer(call -> matched(call.getArgument(0, String.class)));
 
             when(redundancy.isRedundant(anyString(), anyString(), anyMap())).thenReturn(false);
-            dispatch = new ToolDispatchService(registry, mapper, mock(DashScopeClient.class), redundancy,
-                    mock(SelfCorrectionService.class), mock(CorrectionAgentService.class),
-                    mock(ExternalVerifierService.class), mock(ToolResultValidatorService.class),
-                    mock(ParameterExtractionLearningService.class));
+            dispatch = org.mockito.Mockito.spy(new ToolDispatchService(registry, mapper, mock(DashScopeClient.class), redundancy,
+                    mock(SelfCorrectionService.class), correction, mock(ExternalVerifierService.class), validator,
+                    mock(ParameterExtractionLearningService.class)));
             ReflectionTestUtils.setField(dispatch, "writeGuardService", new WriteGuardService());
             when(toolRbac.check(any(), anyMap())).thenReturn(ToolRbacEnforcer.Decision.allow());
             ReflectionTestUtils.setField(dispatch, "toolRbacEnforcer", toolRbac);
@@ -723,13 +633,8 @@ class ReadTurnParameterEntryContractTest {
             when(priceView.maskedViewFor(any(), any())).thenAnswer(call -> call.getArgument(0));
             ReflectionTestUtils.setField(formatter, "priceView", priceView);
 
-            IntentPermissionGate gate = new IntentPermissionGate();
-            ToolRbacGuard intentRbac = mock(ToolRbacGuard.class);
-            when(intentRbac.hasAnyPermission(anyMap(), any(String[].class))).thenAnswer(call ->
-                    java.util.Arrays.stream((String[]) call.getRawArguments()[1]).anyMatch(allowedIntentPermissionCodes::contains));
-            ReflectionTestUtils.setField(gate, "rbacGuard", intentRbac);
-            ReflectionTestUtils.setField(dispatch, "intentPermissionGate", gate);
-            ReflectionTestUtils.setField(dispatch, "aiIntentService", recognizer);
+            IntentPermissionGate gate = mock(IntentPermissionGate.class);
+            when(gate.check(any(), any(), anyString())).thenReturn(IntentPermissionGate.PermissionCheck.allowed());
             BusinessTypeGate businessTypeGate = mock(BusinessTypeGate.class);
             when(businessTypeGate.check(anyString(), any())).thenReturn(Optional.empty());
             when(businessTypeGate.resolveDomain(FACTORY)).thenReturn("FACTORY");

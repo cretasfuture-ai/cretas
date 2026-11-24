@@ -83,6 +83,8 @@ class MaterialBatchChatStatusContractTest {
 
     @Autowired private MaterialBatchRepository repo;
     @Autowired private JdbcTemplate jdbcTemplate;
+    @Autowired private com.cretas.aims.repository.FactoryEntityDirectoryRepository directory;
+    @Autowired private com.cretas.aims.repository.RawMaterialTypeRepository materialTypes;
 
     private final ObjectMapper mapper = new ObjectMapper();
     private DashScopeClient llm;
@@ -132,6 +134,28 @@ class MaterialBatchChatStatusContractTest {
     @AfterEach
     void clearScope() {
         DataScopeContext.pop();
+    }
+
+    @Test
+    void storedMaterialCodeAndNaturalBatchNumberFindActualDatabaseRows() throws Exception {
+        var material = new com.cretas.aims.entity.RawMaterialType();
+        material.setId("MT-MBC-1");
+        material.setFactoryId(F);
+        material.setCode("RM-NUT2");
+        material.setName("板栗");
+        material.setUnit("kg");
+        materialTypes.saveAndFlush(material);
+        ReflectionTestUtils.setField(tool, "entityResolver", new com.cretas.aims.service.entity.FactoryEntityResolver(
+                directory, mock(com.cretas.aims.repository.intent.FlywheelMasterDataRepository.class)));
+
+        var byMaterial = ask("查询物料RM-NUT2批次");
+        assertThat(((Number) byMaterial.get("totalElements")).longValue()).isEqualTo(TOTAL);
+        assertThat(byMaterial.get("queryConditions")).isInstanceOfSatisfying(Map.class,
+                fields -> assertThat(fields.get("materialTypeId")).isEqualTo("MT-MBC-1"));
+        var byBatch = ask("查看 BN-C0 的批次");
+        assertThat(((Number) byBatch.get("totalElements")).longValue()).isEqualTo(1L);
+        assertThat(byBatch.get("content")).isInstanceOfSatisfying(List.class, rows ->
+                assertThat(rows).anySatisfy(row -> assertThat(((Map<?, ?>) row).get("id")).isEqualTo("C0")));
     }
 
     @ParameterizedTest(name = "「{0}」→ 只回 {1}")

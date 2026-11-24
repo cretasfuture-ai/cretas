@@ -21,7 +21,6 @@ import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.ai.tool.impl.foodsafety.BatchTraceByCustomerDateTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialExpiringAlertTool;
 import com.cretas.aims.ai.tool.impl.material.MaterialBatchQueryTool;
-import com.cretas.aims.ai.tool.impl.material.InboundWeightSummary;
 import com.cretas.aims.ai.tool.impl.report.ReportBatchYieldRankTool;
 import com.cretas.aims.config.IntentKnowledgeBase;
 import com.cretas.aims.config.NamedReadPhrases;
@@ -34,7 +33,6 @@ import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.entity.calibration.CorrectionRecord;
 import com.cretas.aims.entity.calibration.ToolCallRecord;
 import com.cretas.aims.entity.config.AIIntentConfig;
-import com.cretas.aims.service.AIIntentService;
 import com.cretas.aims.service.ConversationService;
 import com.cretas.aims.service.ParameterExtractionLearningService;
 import com.cretas.aims.service.PreviewTokenService;
@@ -146,13 +144,6 @@ public class ToolDispatchService {
     @Autowired
     private com.cretas.aims.ai.tool.ToolRbacEnforcer toolRbacEnforcer;
 
-    @Autowired
-    @org.springframework.context.annotation.Lazy
-    private AIIntentService aiIntentService;
-
-    @Autowired
-    private IntentPermissionGate intentPermissionGate;
-
     // 一线角色 AI 写操作开放名单 (owner 2026-10-06: 先收窄, 管理端可开放)。执行与预览两个入口都问它,
     // 未开放的写操作连确认卡都不出。required=true: 生产上由 Spring 保证接上; 只有裸构造的单测里为 null。
     @Autowired
@@ -199,34 +190,7 @@ public class ToolDispatchService {
                 request.setReadTurnSnapshot(null);
                 request.setReadTurnNotices(null);
             }
-            if (request != null && !Boolean.TRUE.equals(request.getPreviewOnly()) && InboundWeightSummary.matches(request.getUserInput())
-                    && List.of("report_inventory", "abaca_weight_summary").contains(tool.getToolName())
-                    && tool.getAccessMode() == ToolExecutor.AccessMode.READ && !writeGuardService.isWriteIntent(intent)) {
-                var batchTool = toolRegistry.getExecutor("material_batch_query").orElse(null);
-                if (!(batchTool instanceof MaterialBatchQueryTool)) {
-                    return readTurnRefusal(intent, "FAILED", "入库重量查询暂不可用。");
-                }
-                var batchIntent = aiIntentService.getIntentByCode(factoryId, "MATERIAL_BATCH_QUERY")
-                        .filter(candidate -> Boolean.TRUE.equals(candidate.getIsActive())
-                                && batchTool.getToolName().equals(candidate.getToolName())
-                                && !writeGuardService.isWriteIntent(candidate))
-                        .orElse(null);
-                if (batchIntent == null) {
-                    return readTurnRefusal(intent, "FAILED", "入库重量查询暂不可用。");
-                }
-                var permission = intentPermissionGate.check(batchIntent, userId, userRole);
-                if (permission.isDenied() || (permission.isLegacy()
-                        && !aiIntentService.hasPermission(factoryId, batchIntent.getIntentCode(), userRole))) {
-                    return readTurnRefusal(batchIntent, "PERMISSION_DENIED", "当前账号没有查询原料批次的权限。");
-                }
-                tool = batchTool;
-                intent = batchIntent;
-            }
             IntentExecuteResponse response = executeWithToolInScope(tool, factoryId, request, intent, userId, userRole, matchResult);
-            if (response.getResultData() instanceof Map<?, ?> data && data.containsKey(InboundWeightSummary.TOTALS)) {
-                // The batch tool supplies a complete reply; select the shared generic formatter.
-                response.setIntentCategory("QUERY");
-            }
             attachReadQuery(request, response);
             attachReadNotices(request, response);
             return response;
@@ -733,10 +697,27 @@ public class ToolDispatchService {
                     && tool instanceof ReportBatchYieldRankTool candidate ? candidate : null;
             var explicitLossWindow = lossAnomalyTool == null
                     ? null : PhraseShortcutEligibility.explicitLossAnomalyWindow(originalInput);
-            boolean materialBatchRead = !writeOperation && !boundConfirmation && tool instanceof MaterialBatchQueryTool;
-            boolean inboundWeight = materialBatchRead && InboundWeightSummary.matches(originalInput);
+            MaterialBatchQueryTool materialBatchTool = !writeOperation && !boundConfirmation
+                    && tool instanceof MaterialBatchQueryTool batch ? batch : null;
+            boolean materialBatchRead = materialBatchTool != null;
             boolean namedBatch = materialBatchRead && MaterialBatchQueryTool.isNamedBatchQuestion(originalInput);
-            boolean datedBatch = materialBatchRead && MaterialBatchQueryTool.isDatedBatchQuestion(originalInput);
+            var receiptQuestion = materialBatchRead ? MaterialBatchQueryTool.parseReceiptQuestion(originalInput) : Optional.<MaterialBatchQueryTool.ReceiptQuestion>empty();
+            boolean datedBatch = receiptQuestion.isPresent();
+            boolean materialReplay = materialBatchRead && Boolean.TRUE.equals(params.get(ReadPaginationSupport.REPLAY_KEY));
+            var spokenBatchNumber = materialBatchRead ? MaterialBatchQueryTool.spokenBatchNumber(originalInput) : Optional.<String>empty();
+            if (datedBatch) {
+                if (!materialReplay) {
+                    try {
+                        materialBatchTool.bindReceiptWindow(receiptQuestion.get(), params);
+                    } catch (java.time.format.DateTimeParseException invalidDate) {
+                        return readTurnRefusal(intent, "FAILED", "入库日期无效，请核对开始和结束日期。");
+                    }
+                } else if (!blank(params.get("startDate")) && !blank(params.get("endDate"))) {
+                    params.put(TimeRangeFilter.SAID, params.get("startDate") + "~" + params.get("endDate"));
+                } else {
+                    return readTurnRefusal(intent, "PAGINATION_REFUSED", "缺少上次入库日期范围，请重新查询。");
+                }
+            }
             com.cretas.aims.util.DateRangeUtils.DateRange orderWindow = null;
             if (!writeOperation && !boundConfirmation && "order_list".equals(tool.getToolName())) {
                 try {
@@ -823,7 +804,8 @@ public class ToolDispatchService {
 
                 // 2.6. 从预处理结果中提取时间范围
                 // 用户原话里根本没说时间 (预处理按上下文补出的日期不算「你说的」): 不带时间参数, 也不出「不能按时间筛选」提示
-                if (traceDay == null && !expiryWindowBound && explicitLossWindow == null && orderWindow == null && pq.hasTimeRange()
+                if (traceDay == null && !expiryWindowBound && explicitLossWindow == null && orderWindow == null
+                        && !datedBatch && !materialReplay && pq.hasTimeRange()
                         && com.cretas.aims.ai.tool.TimeRangeFilter.mentionsTime(request.getUserInput())) {
                     TimeNormalizationRules.TimeRange timeRange = pq.getPrimaryTimeRange();
                     if (timeRange != null && timeRange.isValid()) {
@@ -839,12 +821,16 @@ public class ToolDispatchService {
 
             // 2.65. INTENT-DISTILL D1: 只读查询的参数来源 (本轮 > 同一目标已确认 > 默认) 与程序绑定的分页
             boolean readTurn = !writeOperation && !boundConfirmation
-                    && !inboundWeight && tool.getAccessMode() == ToolExecutor.AccessMode.READ;
+                    && tool.getAccessMode() == ToolExecutor.AccessMode.READ;
             Map<String, ReadTurnParameters.Source> readSources = new java.util.LinkedHashMap<>();
             java.util.Set<String> readDoNotInherit = new java.util.HashSet<>();
             if (readTurn) {
-                if (namedBatch || datedBatch) {
+                if (namedBatch || datedBatch || spokenBatchNumber.isPresent()) {
                     readDoNotInherit.addAll(List.of("materialName", "materialTypeId", "batchNumber"));
+                }
+                if (!materialReplay && blank(params.get("batchNumber")) && spokenBatchNumber.isPresent()) {
+                    params.put("batchNumber", spokenBatchNumber.get());
+                    readSources.put("batchNumber", ReadTurnParameters.Source.CURRENT_TURN);
                 }
                 if (materialBatchRead && MaterialBatchQueryTool.requiresBatchName(originalInput)
                         && blank(params.get("materialName")) && blank(params.get("materialTypeId"))
@@ -887,7 +873,8 @@ public class ToolDispatchService {
 
             // 2.8. LLM 提取剩余参数
             // 完整的单一损耗问句只指定区间和视图，直接使用已绑定的参数。
-            Map<String, Object> llmExtractedParams = boundConfirmation || explicitLossWindow != null || inboundWeight || namedBatch || datedBatch
+            Map<String, Object> llmExtractedParams = boundConfirmation || explicitLossWindow != null
+                    || namedBatch || datedBatch || materialReplay || spokenBatchNumber.isPresent()
                     ? new HashMap<>()
                     : extractParametersWithLLM(factoryId, userInputToUse, tool, params);
             if (readTurn) llmExtractedParams = withoutModelPaging(llmExtractedParams, readSources);
@@ -964,7 +951,7 @@ public class ToolDispatchService {
                         || namedRequest(originalInput, NamedReadPhrases.Domain.MATERIAL);
                 case null, default -> false;
             };
-            boolean boundRead = namedRead || datedBatch || orderWindow != null || inboundWeight;
+            boolean boundRead = namedRead || datedBatch || spokenBatchNumber.isPresent() || orderWindow != null;
             // The session/parameter key has no current voucher scope. Even for the same user,
             // scope can change between turns, and old entries predate voucher filtering.
             boolean cacheableRead = !writeOperation && !boundRead && !SupplierComparisonReadIntent.TOOL.equals(tool.getToolName())
@@ -999,7 +986,7 @@ public class ToolDispatchService {
 
             // 5. 执行 Tool（带自动重试）
             // A write may have committed before a transport/verification error. Never retry it.
-            final int MAX_RETRIES = writeOperation || boundRead ? 1 : 3;
+            final int MAX_RETRIES = writeOperation ? 1 : 3;
             String resultJson = null;
             // 工具里按口径判定为可见、已写出的价格属性 (响应层对这一份结果不再按键名剥, 见 PriceSensitiveContext)
             java.util.Set<String> visiblePriceKeys = java.util.Set.of();

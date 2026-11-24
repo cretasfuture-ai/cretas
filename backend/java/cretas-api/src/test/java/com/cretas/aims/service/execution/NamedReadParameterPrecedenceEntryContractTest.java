@@ -129,8 +129,17 @@ class NamedReadParameterPrecedenceEntryContractTest {
                     eq(new MaterialBatchListFilter(null, today, today)));
         });
         for (String write : List.of("今天入库一批牛肉", "登记今天入库的物料批次", "把今天入库的批次删掉")) {
-            bothEntries(write, Map.of(), () -> clearInvocations(batches, harness.recognizer), null, wire -> {
-                assertThat(wire).doesNotContain("material_batch_query", "SYN-BEAN-1");
+            boolean deletion = write.contains("删");
+            String code = deletion ? "MATERIAL_BATCH_DELETE" : "MATERIAL_BATCH_CREATE";
+            String tool = deletion ? "material_batch_delete" : "material_batch_create";
+            var writeIntent = harness.intent(code, code, tool, ToolExecutor.AccessMode.WRITE);
+            harness.toolPreviewsSuccessfully(tool);
+            harness.recognizerAnswers(IntentMatchResult.builder().bestMatch(writeIntent).confidence(0.99)
+                    .matchMethod(IntentMatchResult.MatchMethod.LLM).questionType(QuestionType.OPERATIONAL_COMMAND).build());
+            bothEntries(write, Map.of(), () -> clearInvocations(batches, harness.recognizer, harness.toolRegistry),
+                    null, wire -> {
+                assertThat(wire).contains(code).doesNotContain("material_batch_query", "SYN-BEAN-1");
+                verify(harness.toolRegistry, atLeastOnce()).getExecutor(tool);
                 verifyNoInteractions(batches);
             });
         }
