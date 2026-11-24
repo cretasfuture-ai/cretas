@@ -766,8 +766,10 @@ class PurchasePriceVisibilityConfigContractTest {
     }
 
     private MvcResult call(long userId, MockHttpServletRequestBuilder request) throws Exception {
-        return mvc.perform(request.requestAttr("userId", userId)
-                .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, userId, F, null))).andReturn();
+        request.requestAttr("userId", userId);
+        users.findById(userId).ifPresent(user -> request.requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE,
+                new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, userId, user.getFactoryId(), user.getRoleCode())));
+        return mvc.perform(request).andReturn();
     }
 
     private void user(long id, String factoryId, String role) {

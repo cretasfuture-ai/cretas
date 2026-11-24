@@ -53,7 +53,7 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class SkillExecutorImpl implements SkillExecutor {
 
-    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess arApAmounts;
 
     private final ToolRegistry toolRegistry;

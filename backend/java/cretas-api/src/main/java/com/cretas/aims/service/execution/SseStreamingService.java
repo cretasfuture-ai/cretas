@@ -81,7 +81,7 @@ public class SseStreamingService {
 
     private static final long SSE_TIMEOUT_MS = 120_000L;
 
-    private final StreamExecutor sseExecutor = new StreamExecutor();
+    private final ExecutorService sseExecutor = new StreamExecutor();
 
     private final class StreamExecutor extends ThreadPoolExecutor {
         private StreamExecutor() {
@@ -94,11 +94,7 @@ public class SseStreamingService {
 
         @Override
         public void execute(Runnable work) {
-            executeCaptured(arApAmountAccess == null ? work : arApAmountAccess.capture(work));
-        }
-
-        private void executeCaptured(Runnable work) {
-            super.execute(work);
+            super.execute(arApAmountAccess == null ? work : arApAmountAccess.capture(work));
         }
     }
 
@@ -362,7 +358,7 @@ public class SseStreamingService {
         // userId 来自控制器已认证的请求, 在工作线程上绑成「可信用户」作用域, 结束时还原 (线程池复用线程)。
         var actor = com.cretas.aims.security.AuthenticatedActor.fromCurrentRequest().orElse(null);
         var ledgerDecision = arApAmountAccess == null ? null : arApAmountAccess.forActor(factoryId, actor);
-        sseExecutor.executeCaptured(RequestLocaleContext.capture(com.cretas.aims.security.ArApAmountAccess.carry(ledgerDecision, () -> {
+        Runnable streamWork = RequestLocaleContext.capture(com.cretas.aims.security.ArApAmountAccess.carry(ledgerDecision, () -> {
             // 工作线程上的深层外发按路径上的工厂脱敏 (平台账号替某厂对话时同样按那家, Steve 2026-10-29)
             try (var actorScope = com.cretas.aims.security.AuthenticatedActor.trustedAsyncScope(actor);
                  SecurityUtils.Scope ignored = SecurityUtils.trustedUserIdScope(userId);
@@ -376,7 +372,10 @@ public class SseStreamingService {
                     recordStreamedFactoryTrace(emitter, factoryId, userId, userRole, startedNanos);
                 }
             }
-        })));
+        }));
+        try (var ledgerScope = com.cretas.aims.security.ArApAmountAccess.bind(ledgerDecision)) {
+            sseExecutor.execute(streamWork);
+        }
 
         return emitter;
     }
