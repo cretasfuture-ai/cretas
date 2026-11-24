@@ -46,6 +46,7 @@ public interface ProductionBatchRepository extends JpaRepository<ProductionBatch
                 WHERE b.factory_id = :factoryId AND b.deleted_at IS NULL AND b.status = 'COMPLETED'
                   AND b.batch_type <> 'CLERK_WIP' AND b.good_quantity > 0 AND trim(b.unit) <> ''
                   AND b.end_time >= :from AND b.end_time < :until
+                  AND b.start_time < b.end_time
                   AND b.product_type_id NOT IN (:hiddenProducts)
                   AND (b.production_plan_id IS NULL OR b.production_plan_id NOT IN (:hiddenPlans))
             ), attribution AS (
@@ -53,7 +54,9 @@ public interface ProductionBatchRepository extends JpaRepository<ProductionBatch
                 FROM output o
                 JOIN line_schedules s ON (s.batch_id = o.id OR
                     (s.batch_id IS NULL AND s.production_plan_id = o.production_plan_id
-                        AND (o.start_time IS NULL OR s.actual_end_time IS NULL OR s.actual_end_time >= o.start_time)))
+                        AND o.start_time IS NOT NULL AND o.start_time < o.end_time
+                        AND s.actual_start_time < s.actual_end_time
+                        AND s.actual_start_time < o.end_time AND s.actual_end_time > o.start_time))
                 JOIN scheduling_plans p ON p.id = s.plan_id AND p.factory_id = :factoryId
                     AND p.deleted_at IS NULL AND p.status NOT IN ('draft', 'cancelled')
                 WHERE s.status <> 'cancelled' AND s.actual_start_time <= o.end_time

@@ -21,7 +21,7 @@ def test_reviewed_catalog_counts_and_alias_are_stable():
     assert {code: cat["canonical"][code]["tool_name"] for code in (
         "PRODUCTION_BATCH_COUNT_QUERY", "PRODUCTION_LINE_OUTPUT_RANK", "PRODUCTION_PLAN_OPEN_LIST",
     )} == {
-        "PRODUCTION_BATCH_COUNT_QUERY": "report_production",
+        "PRODUCTION_BATCH_COUNT_QUERY": "production_batch_count",
         "PRODUCTION_LINE_OUTPUT_RANK": "production_line_output_rank",
         "PRODUCTION_PLAN_OPEN_LIST": "production_plan_open_list",
     }

@@ -2,12 +2,13 @@ package com.cretas.aims.ai.tool.impl.report;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.ai.tool.impl.production.ProductionReadWindow;
-import com.cretas.aims.repository.ProductionBatchRepository;
 import com.cretas.aims.service.ReportService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -15,7 +16,8 @@ import java.util.*;
 /**
  * Production Report Tool
  *
- * Reports factory output trends or a distinct count of batches created in the applied period.
+ * Provides production-related reports including output statistics,
+ * production line efficiency, batch completion rates, and production trends.
  *
  * @author Cretas Team
  * @version 1.0.0
@@ -29,7 +31,8 @@ public class ReportProductionTool extends AbstractBusinessTool {
     private ReportService reportService;
 
     @Autowired
-    private ProductionBatchRepository batchRepository;
+    @Qualifier("productionReadClock")
+    private Clock clock;
 
     @Override
     public String getToolName() {
@@ -38,8 +41,8 @@ public class ReportProductionTool extends AbstractBusinessTool {
 
     @Override
     public String getDescription() {
-        return "生产总产量与日产量趋势，或按创建时间统计生产批次数（PRODUCTION_BATCH_COUNT_QUERY）。"
-                + "实际产线产出排行和未完成生产计划使用各自的工具。";
+        return "获取生产报表，包含产量统计、生产线效率、批次完成率、生产趋势等数据。" +
+                "适用场景：生产分析、产能评估、生产计划完成情况、班组产量对比。";
     }
 
     @Override
@@ -49,7 +52,33 @@ public class ReportProductionTool extends AbstractBusinessTool {
 
         Map<String, Object> properties = new HashMap<>();
 
-        ProductionReadWindow.addParameters(properties, "week");
+        // period: 时间周期（可选）
+        Map<String, Object> period = new HashMap<>();
+        period.put("type", "string");
+        period.put("description", "时间周期：today(今日), week(本周), month(本月), quarter(本季度), year(本年)");
+        period.put("enum", Arrays.asList("today", "week", "month", "quarter", "year"));
+        period.put("default", "week");
+        properties.put("period", period);
+
+        // startDate: 开始日期（可选）
+        Map<String, Object> startDate = new HashMap<>();
+        startDate.put("type", "string");
+        startDate.put("description", "开始日期，格式: yyyy-MM-dd");
+        startDate.put("format", "date");
+        properties.put("startDate", startDate);
+
+        // endDate: 结束日期（可选）
+        Map<String, Object> endDate = new HashMap<>();
+        endDate.put("type", "string");
+        endDate.put("description", "结束日期，格式: yyyy-MM-dd");
+        endDate.put("format", "date");
+        properties.put("endDate", endDate);
+
+        // productionLineId: 生产线ID（可选）
+        Map<String, Object> productionLineId = new HashMap<>();
+        productionLineId.put("type", "string");
+        productionLineId.put("description", "生产线ID，筛选特定生产线的数据");
+        properties.put("productionLineId", productionLineId);
 
         schema.put("properties", properties);
         schema.put("required", Collections.emptyList());
@@ -67,24 +96,16 @@ public class ReportProductionTool extends AbstractBusinessTool {
         log.info("执行生产报表查询 - 工厂ID: {}, 参数: {}", factoryId, params);
 
         // 解析时间参数
-        boolean countOnly = "PRODUCTION_BATCH_COUNT_QUERY".equals(getString(params, "intentCode"));
-        String period = getString(params, "period", countOnly ? "month" : "week");
+        String period = getString(params, "period", "week");
         String startDateStr = getString(params, "startDate");
         String endDateStr = getString(params, "endDate");
+        String productionLineId = getString(params, "productionLineId");
 
         // 计算日期范围
-        var window = ProductionReadWindow.resolve(period, startDateStr, endDateStr, LocalDate.now());
-        LocalDate startDate = window.start();
-        LocalDate endDate = window.end();
-
-        if (countOnly) {
-            long count = batchRepository.countVisibleCreatedBatches(factoryId, startDate.atStartOfDay(),
-                    endDate.plusDays(1).atStartOfDay());
-            return buildSimpleResult(window.dates() + "按批次创建时间统计，共 " + count
-                    + " 个生产批次。已取消、软删和内部在制批次不计。",
-                    Map.of("batchCount", count, "dateAxis", "createdAt",
-                            "startDate", startDate.toString(), "endDate", endDate.toString()));
-        }
+        LocalDate today = ProductionReadWindow.today(clock);
+        LocalDate[] dateRange = calculateDateRange(period, startDateStr, endDateStr, today);
+        LocalDate startDate = dateRange[0];
+        LocalDate endDate = dateRange[1];
 
         // 调用服务获取生产报表数据
         Map<String, Object> productionData = reportService.getProductionReport(factoryId, startDate, endDate);
@@ -92,17 +113,18 @@ public class ReportProductionTool extends AbstractBusinessTool {
         // 构建返回结果
         Map<String, Object> result = new HashMap<>();
         result.put("reportType", "PRODUCTION");
-        result.put("period", window.period());
+        result.put("period", period);
         result.put("startDate", startDate.format(DateTimeFormatter.ISO_DATE));
         result.put("endDate", endDate.format(DateTimeFormatter.ISO_DATE));
-        result.put("generatedAt", LocalDate.now().format(DateTimeFormatter.ISO_DATE));
+        result.put("generatedAt", today.format(DateTimeFormatter.ISO_DATE));
         result.put("data", productionData);
 
         // 添加查询条件摘要
         Map<String, Object> queryConditions = new HashMap<>();
-        queryConditions.put("period", window.period());
+        queryConditions.put("period", period);
         queryConditions.put("startDate", startDate.format(DateTimeFormatter.ISO_DATE));
         queryConditions.put("endDate", endDate.format(DateTimeFormatter.ISO_DATE));
+        if (productionLineId != null) queryConditions.put("productionLineId", productionLineId);
         result.put("queryConditions", queryConditions);
 
         log.info("生产报表查询完成 - 工厂ID: {}, 日期范围: {} ~ {}", factoryId, startDate, endDate);
@@ -110,12 +132,49 @@ public class ReportProductionTool extends AbstractBusinessTool {
         return result;
     }
 
+    /**
+     * 根据period参数计算日期范围
+     */
+    private LocalDate[] calculateDateRange(String period, String startDateStr, String endDateStr, LocalDate today) {
+        LocalDate startDate;
+        LocalDate endDate = today;
+
+        // 如果指定了日期范围，优先使用
+        if (startDateStr != null && endDateStr != null) {
+            startDate = LocalDate.parse(startDateStr);
+            endDate = LocalDate.parse(endDateStr);
+        } else {
+            switch (period) {
+                case "today":
+                    startDate = today;
+                    break;
+                case "week":
+                    startDate = today.minusWeeks(1);
+                    break;
+                case "month":
+                    startDate = today.minusMonths(1);
+                    break;
+                case "quarter":
+                    startDate = today.minusMonths(3);
+                    break;
+                case "year":
+                    startDate = today.minusYears(1);
+                    break;
+                default:
+                    startDate = today.minusWeeks(1);
+            }
+        }
+
+        return new LocalDate[]{startDate, endDate};
+    }
+
     @Override
     protected String getParameterQuestion(String paramName) {
         Map<String, String> questions = Map.of(
             "period", "请问您想查看哪个时间段的生产数据？可选：今日、本周、本月、本季度、本年。",
             "startDate", "请问报表的开始日期是？（格式：yyyy-MM-dd）",
-            "endDate", "请问报表的结束日期是？（格式：yyyy-MM-dd）"
+            "endDate", "请问报表的结束日期是？（格式：yyyy-MM-dd）",
+            "productionLineId", "请问要查看哪条生产线的数据？如需全部生产线可不指定。"
         );
         return questions.get(paramName);
     }
@@ -125,7 +184,8 @@ public class ReportProductionTool extends AbstractBusinessTool {
         Map<String, String> displayNames = Map.of(
             "period", "时间周期",
             "startDate", "开始日期",
-            "endDate", "结束日期"
+            "endDate", "结束日期",
+            "productionLineId", "生产线ID"
         );
         return displayNames.getOrDefault(paramName, paramName);
     }

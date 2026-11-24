@@ -2,13 +2,19 @@ package com.cretas.aims.ai.tool.impl.production;
 
 import com.cretas.aims.exception.BusinessException;
 
+import java.time.Clock;
 import java.time.DayOfWeek;
+import java.time.ZoneId;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Map;
 
 public record ProductionReadWindow(LocalDate start, LocalDate end, String period) {
+    public static LocalDate today(Clock clock) {
+        return LocalDate.ofInstant(clock.instant(), ZoneId.of("Asia/Shanghai"));
+    }
+
     public static void addParameters(Map<String, Object> properties, String defaultPeriod) {
         properties.put("period", Map.of("type", "string", "default", defaultPeriod,
                 "enum", List.of("today", "week", "last_week", "month", "last_month", "quarter", "year"),

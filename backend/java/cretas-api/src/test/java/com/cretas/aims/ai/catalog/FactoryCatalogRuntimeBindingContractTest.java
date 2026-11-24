@@ -60,7 +60,7 @@ class FactoryCatalogRuntimeBindingContractTest {
                 .hasSize(278)
                 .containsAll(canonicalReclassifiedCodes);
         // +4 工具名: customer_create (之前没有意图绑定) / my_wage_query / employee_work_location_query / ssop_schedule_plan
-        assertThat(catalog.toolNames).hasSize(263);
+        assertThat(catalog.toolNames).hasSize(264);
         assertThat(metadata.keySet()).containsAll(catalog.toolNames);
 
         ToolRegistry toolRegistry = register(metadata.values());

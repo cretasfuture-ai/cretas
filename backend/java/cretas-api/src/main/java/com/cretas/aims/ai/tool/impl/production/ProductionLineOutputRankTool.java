@@ -4,11 +4,12 @@ import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.repository.ProductionBatchRepository.LineOutput;
 import com.cretas.aims.service.execution.ToolDispatchService;
 import com.cretas.aims.service.production.ProductionLineOutputReadService;
-import lombok.RequiredArgsConstructor;
+import com.cretas.aims.security.FactoryModuleAccess;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -17,9 +18,17 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 @Component
-@RequiredArgsConstructor
 public class ProductionLineOutputRankTool extends AbstractBusinessTool {
     private final ProductionLineOutputReadService output;
+    private final FactoryModuleAccess modules;
+    private final Clock clock;
+
+    public ProductionLineOutputRankTool(ProductionLineOutputReadService output, FactoryModuleAccess modules,
+                                        @Qualifier("productionReadClock") Clock clock) {
+        this.output = output;
+        this.modules = modules;
+        this.clock = clock;
+    }
 
     @Override
     public String getToolName() {
@@ -42,8 +51,9 @@ public class ProductionLineOutputRankTool extends AbstractBusinessTool {
 
     @Override
     protected Map<String, Object> doExecute(String factoryId, Map<String, Object> params, Map<String, Object> context) {
+        modules.requireForExecution(factoryId, "scheduling");
         var window = ProductionReadWindow.resolve(getString(params, "period", "week"),
-                getString(params, "startDate"), getString(params, "endDate"), LocalDate.now());
+                getString(params, "startDate"), getString(params, "endDate"), ProductionReadWindow.today(clock));
         int topN = Math.clamp(getInteger(params, "topN", 1), 1, 100);
         var groups = output.rankCompletedOutput(factoryId, window.start(), window.end())
                 .stream().collect(Collectors.groupingBy(LineOutput::getUnit, LinkedHashMap::new, Collectors.toList()));

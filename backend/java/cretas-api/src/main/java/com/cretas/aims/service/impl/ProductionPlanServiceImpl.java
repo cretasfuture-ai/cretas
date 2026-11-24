@@ -59,7 +59,7 @@ import com.cretas.aims.entity.enums.SalesOrderStatus;
 import com.cretas.aims.service.LinkArrayService;
 import com.cretas.aims.service.ProductionPlanService;
 import com.cretas.aims.service.SchedulingService;
-import com.cretas.aims.service.UserModuleAccessService;
+import com.cretas.aims.security.FactoryModuleAccess;
 import com.cretas.aims.service.scheduling.PendingForceInsertSlotRelease;
 import com.cretas.aims.service.alerts.InventoryLowStockEventPublisher;
 import com.cretas.aims.service.factory.WarehouseResolver;
@@ -504,10 +504,7 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
     private BusinessRowScope businessRowScope;
 
     @Autowired
-    private com.cretas.aims.service.config.FactoryConfigService productionPlanFactoryConfig;
-
-    @Autowired
-    private UserModuleAccessService userModuleAccessService;
+    private FactoryModuleAccess productionModuleAccess;
 
     private List<Long> visiblePlanCreators(String factoryId) {
         return BusinessRowScope.creators(businessRowScope, factoryId);
@@ -3368,16 +3365,7 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
     public List<PlanStatusSummary> getProductionPlansByStatusForExecution(String factoryId,
             Collection<ProductionPlanStatus> statuses, Long userId, String userRole) {
         List<Long> creatorIds = businessRowScope.creatorIdsForExecution(factoryId, userId, userRole);
-        if (!productionPlanFactoryConfig.isModuleEnabled(factoryId, "production_plan")) {
-            throw new BusinessException(403, "本厂未启用生产计划模块");
-        }
-        boolean factoryBypass = com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution()
-                .map(com.cretas.aims.security.AuthenticatedActor::hasFactoryBypass).orElse(false);
-        if (!factoryBypass && userRepository.findByIdAndFactoryId(userId, factoryId)
-                .filter(user -> Boolean.TRUE.equals(user.getIsActive()))
-                .filter(user -> userModuleAccessService.canAccessModule(user, "production_plan")).isEmpty()) {
-            throw new BusinessException(403, "当前账号无权查看生产计划");
-        }
+        productionModuleAccess.requireForExecution(factoryId, "production_plan");
         Specification<ProductionPlan> status = (root, query, cb) -> root.get("status").in(statuses);
         var builder = entityManager.getCriteriaBuilder();
         var query = builder.createQuery(PlanStatusSummary.class);

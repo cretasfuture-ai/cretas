@@ -2,7 +2,17 @@ package com.cretas.aims.service.execution;
 
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolRbacEnforcer;
-import com.cretas.aims.ai.tool.impl.report.ReportProductionTool;
+import com.cretas.aims.ai.tool.ToolRbacGuard;
+import com.cretas.aims.ai.tool.impl.production.ProductionBatchCountTool;
+import com.cretas.aims.ai.tool.impl.production.ProductionReadWindow;
+import com.cretas.aims.config.ModuleEnabledInterceptor;
+import com.cretas.aims.controller.ProcessingController;
+import com.cretas.aims.entity.UserModuleAccess;
+import com.cretas.aims.security.AuthenticatedActorType;
+import com.cretas.aims.security.FactoryModuleAccess;
+import com.cretas.aims.repository.UserModuleAccessRepository;
+import com.cretas.aims.service.PermissionService;
+import com.cretas.aims.service.impl.UserModuleAccessServiceImpl;
 import com.cretas.aims.ai.tool.impl.production.ProductionLineOutputRankTool;
 import com.cretas.aims.ai.tool.impl.production.ProductionPlanOpenListTool;
 import com.cretas.aims.config.IntentKnowledgeBase.QuestionType;
@@ -12,8 +22,6 @@ import com.cretas.aims.dto.ai.PreprocessedQuery;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.DataScope;
-import com.cretas.aims.entity.enums.ProductionPlanStatus;
-import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.integration.DisposablePostgresTargetGuard;
 import com.cretas.aims.repository.ProductionBatchRepository;
 import com.cretas.aims.repository.ProductionPlanRepository;
@@ -22,7 +30,6 @@ import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.security.DataScopeContext;
 import com.cretas.aims.security.DataScopeResolver;
-import com.cretas.aims.service.UserModuleAccessService;
 import com.cretas.aims.service.config.FactoryConfigService;
 import com.cretas.aims.service.impl.ProductionPlanServiceImpl;
 import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
@@ -34,6 +41,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.web.method.HandlerMethod;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -57,19 +73,27 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.time.LocalDate;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @DataJpaTest(showSql = false, properties = {"spring.jpa.hibernate.ddl-auto=none", "spring.flyway.enabled=false"})
 @ActiveProfiles("test")
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @EnabledIfEnvironmentVariable(named = "CRETAS_WORKFLOW_PG_VERIFY", matches = "true")
 @ContextConfiguration(classes = ProductionReadViewPostgresRepositoryQueryValidationTest.JpaConfig.class)
@@ -77,6 +101,15 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
     private static final String FACTORY = "F006";
     private static final String SCHEMA = "b414_" + UUID.randomUUID().toString().replace("-", "");
     private static final ObjectMapper MAPPER = new ObjectMapper().findAndRegisterModules();
+
+    private static final Clock NOVEMBER_CLOCK = Clock.fixed(Instant.parse("2026-11-25T02:00:00Z"), ZoneOffset.UTC);
+    private static final AuthenticatedActor SAME = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER,
+            1707L, FACTORY, "viewer");
+    private static final AuthenticatedActor FOREIGN = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER,
+            1708L, "FOREIGN", "viewer");
+    private static final AuthenticatedActor PLATFORM = new AuthenticatedActor(AuthenticatedActorType.PLATFORM_ADMIN,
+            1709L, null, "platform_admin");
+    private AccessFixture access;
 
     @Autowired JdbcTemplate jdbc;
     @Autowired ProductionBatchRepository batches;
@@ -89,6 +122,13 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
             includeFilters = @Filter(type = FilterType.ASSIGNABLE_TYPE,
                     classes = {ProductionBatchRepository.class, ProductionPlanRepository.class}))
     static class JpaConfig {}
+
+    @BeforeEach
+    void fixture() {
+        jdbc.execute("TRUNCATE processing_stage_records, line_schedules, production_batches, production_lines, "
+                + "scheduling_plans, production_plans, ai_intent_configs, factory_role_data_scopes");
+        access = new AccessFixture(SAME, true, Set.of("production:read", "scheduling:read"), null);
+    }
 
     @BeforeAll
     static void createSchema() throws Exception {
@@ -167,16 +207,28 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
                 VALUES (101, ?, 1, 'SLICING', now(), now()), (102, ?, 1, 'PACKAGING', now(), now())
                 """, FACTORY, FACTORY);
 
-        var tool = new ReportProductionTool();
-        ReflectionTestUtils.setField(tool, "batchRepository", batches);
+        var tool = new ProductionBatchCountTool(batches, access.modules, NOVEMBER_CLOCK);
         JsonNode result = execute(tool, "PRODUCTION_BATCH_COUNT_QUERY", "本月生产批次有几个",
                 Map.of(), "2026-11-01", "2026-11-30");
         assertThat(result.findValue("batchCount").asLong()).isEqualTo(2);
+        var pageComparison = jdbc.queryForMap("""
+                WITH page_rows AS (
+                    SELECT id, status, batch_type
+                    FROM production_batches
+                    WHERE factory_id = ? AND deleted_at IS NULL
+                      AND created_at >= TIMESTAMP '2026-11-01' AND created_at < TIMESTAMP '2026-12-01'
+                )
+                SELECT count(DISTINCT id) AS all_rows,
+                       count(DISTINCT id) FILTER (WHERE status <> 'CANCELLED' AND batch_type <> 'CLERK_WIP') AS filtered
+                FROM page_rows
+                """, FACTORY);
+        assertThat(pageComparison).containsEntry("all_rows", 4L)
+                .containsEntry("filtered", result.findValue("batchCount").asLong());
         assertThat(result.findValue("dateAxis").asText()).isEqualTo("createdAt");
         assertThat(result.findValue("startDate").asText()).isEqualTo("2026-11-01");
         assertThat(result.findValue("endDate").asText()).isEqualTo("2026-11-30");
         assertThat(result.path("formattedText").asText())
-                .contains("2026-11-01", "2026-11-30", "按批次创建时间", "2 个").doesNotContain("本周", "kg");
+                .contains("2026-11-01", "2026-11-30", "按批次创建时间", "2 个", "内部在制", "批次页全部列表").doesNotContain("本周", "kg");
     }
 
     @Test
@@ -198,16 +250,12 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
         schedule("S15", "B", 15, true);
         schedule("S16A", "A", 16, true);
         schedule("S16B", "B", 16, true);
-        jdbc.update("""
-                INSERT INTO line_schedules
-                    (id, plan_id, production_plan_id, production_line_id, status, version, actual_start_time)
-                VALUES ('APS-S17', 'SP', 'APS-17', 'A', 'completed', 0, '2026-11-16 08:00:00')
-                """);
+        planSchedule("APS-S17", "APS-17", "A", "2026-11-16 08:00:00", "2026-11-16 10:00:00");
 
         var exclusions = mock(ProcessSecretAggregateExclusions.class);
         when(exclusions.forCurrentCaller(FACTORY, "production_line_output_rank"))
                 .thenReturn(ProcessSecretAggregateExclusions.Scope.EMPTY);
-        var tool = new ProductionLineOutputRankTool(new ProductionLineOutputReadService(batches, exclusions));
+        var tool = new ProductionLineOutputRankTool(new ProductionLineOutputReadService(batches, exclusions), access.modules, NOVEMBER_CLOCK);
         JsonNode result = execute(tool, "PRODUCTION_LINE_OUTPUT_RANK", "上周哪条线出得最多",
                 Map.of(), "2026-11-16", "2026-11-22");
         var ranks = result.findValue("rankingsByUnit");
@@ -242,48 +290,26 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
         plan("EXCLUDE-OWNER", FACTORY, "PLANNED", 22, false);
         plan("EXCLUDE-FACTORY", "FOREIGN", "PLANNED", 11, false);
         var resolver = mock(DataScopeResolver.class);
-        var scope = new BusinessRowScope(resolver, jdbc);
-        var users = mock(UserRepository.class);
-        var factoryConfig = mock(FactoryConfigService.class);
-        var userModules = mock(UserModuleAccessService.class);
-        var service = new ProductionPlanServiceImpl(plans, batches, null, null, null, null, null,
-                null, null, null, users, null, null, null);
-        ReflectionTestUtils.setField(service, "businessRowScope", scope);
-        ReflectionTestUtils.setField(service, "entityManager", entityManager);
-        ReflectionTestUtils.setField(service, "productionPlanFactoryConfig", factoryConfig);
-        ReflectionTestUtils.setField(service, "userModuleAccessService", userModules);
-        var actor = new StreamTurnCollectorEntryParityContractTest.Harness(
-                StreamTurnCollectorEntryParityContractTest.Entry.EXECUTE).actor();
-        var user = new User();
-        user.setId(actor.id());
-        user.setFactoryId(FACTORY);
-        user.setIsActive(true);
-        jdbc.update("INSERT INTO factory_role_data_scopes (factory_id, role_code) VALUES (?, ?)", FACTORY, actor.role());
-        var actorScope = DataScopeContext.builder().factoryId(FACTORY).userId(actor.id()).roleCode(actor.role())
+        var service = planService(access, resolver);
+        jdbc.update("INSERT INTO factory_role_data_scopes (factory_id, role_code) VALUES (?, ?)", FACTORY, SAME.role());
+        var actorScope = DataScopeContext.builder().factoryId(FACTORY).userId(SAME.id()).roleCode(SAME.role())
                 .scope(DataScope.CUSTOM).build();
-        when(resolver.resolve(actor.id())).thenReturn(actorScope);
+        when(resolver.resolve(SAME.id())).thenReturn(actorScope);
         when(resolver.resolveCreatedByChain(actorScope)).thenReturn(List.of(11L));
-        when(users.findByIdAndFactoryId(actor.id(), FACTORY)).thenReturn(Optional.of(user));
-        when(factoryConfig.isModuleEnabled(FACTORY, "production_plan")).thenReturn(true);
-        when(userModules.canAccessModule(user, "production_plan")).thenReturn(true);
 
         JsonNode result = execute(new ProductionPlanOpenListTool(service), "PRODUCTION_PLAN_OPEN_LIST",
                 "哪些生产计划还没完成", Map.of());
         verify(resolver).resolveCreatedByChain(actorScope);
-        verify(userModules).canAccessModule(user, "production_plan");
         assertThat(result.findValue("totalCount").asInt()).isEqualTo(4);
         assertThat(result.findValuesAsText("planNumber")).containsExactly(
                 "OPEN-PAUSED", "OPEN-PENDING", "OPEN-PLANNED", "OPEN-WORK");
         assertThat(result.toString()).doesNotContain("EXCLUDE-", "actualMaterialCost", "unitCost");
-        when(userModules.canAccessModule(user, "production_plan")).thenReturn(false);
-        assertThatThrownBy(() -> service.getProductionPlansByStatusForExecution(
-                FACTORY, List.of(ProductionPlanStatus.PLANNED), actor.id(), actor.role()))
-                .isInstanceOf(BusinessException.class).hasMessageContaining("无权查看生产计划");
+
     }
 
     @Test
     void additiveRegistrationIsIdempotentAndDoesNotChangeExistingConfig() {
-        var script = new ClassPathResource("db/flyway/V20261125_82__production_read_view_intents.sql");
+        var script = new ClassPathResource("db/flyway/V20261125_414__production_read_view_intents.sql");
         jdbc.execute((java.sql.Connection connection) -> {
             ScriptUtils.executeSqlScript(connection, script);
             return null;
@@ -294,19 +320,23 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
             return null;
         });
         assertThat(jdbc.queryForList("SELECT tool_name FROM ai_intent_configs ORDER BY tool_name", String.class))
-                .containsExactly("production_line_output_rank", "production_plan_open_list", "report_production");
+                .containsExactly("production_batch_count", "production_line_output_rank", "production_plan_open_list");
         assertThat(jdbc.queryForObject("SELECT is_active FROM ai_intent_configs WHERE intent_code = "
                 + "'PRODUCTION_PLAN_OPEN_LIST'", Boolean.class)).isFalse();
     }
 
     private JsonNode execute(ToolExecutor tool, String code, String question, Map<String, Object> params,
                              String... dateRange) throws Exception {
+        return execute(tool, code, question, params, Entry.WORKBENCH, true, dateRange);
+    }
+
+    private JsonNode execute(ToolExecutor tool, String code, String question, Map<String, Object> params,
+                             Entry entry, boolean allowed, String... dateRange) throws Exception {
         var h = new StreamTurnCollectorEntryParityContractTest.Harness(StreamTurnCollectorEntryParityContractTest.Entry.EXECUTE);
         try {
             h.useRealDispatch();
-            var rbac = mock(ToolRbacEnforcer.class);
-            when(rbac.check(any(), anyMap())).thenReturn(ToolRbacEnforcer.Decision.allow());
-            ReflectionTestUtils.setField(h.toolDispatch, "toolRbacEnforcer", rbac);
+            h.actorOverride = access.actor;
+            ReflectionTestUtils.setField(h.toolDispatch, "toolRbacEnforcer", access.rbac);
             when(h.priceView.maskedViewFor(any(), any())).thenAnswer(invocation -> invocation.getArgument(0));
             var formatter = new ResultFormatterServiceImpl();
             ReflectionTestUtils.setField(formatter, "priceView", h.priceView);
@@ -314,6 +344,8 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
                     invocation -> formatter.formatAndSet(invocation.getArgument(0), invocation.getArgument(1)));
             ReflectionTestUtils.setField(tool, "objectMapper", MAPPER);
             var config = h.intent(code, code, tool.getToolName(), ToolExecutor.AccessMode.READ);
+            config.setRequiredPermission(null);
+            when(h.recognizer.hasPermission(code, access.actor.role())).thenReturn(config.getRequiredRoles() == null);
             when(h.toolRegistry.getExecutor(tool.getToolName())).thenReturn(Optional.of(tool));
             var decision = IntentMatchResult.builder().userInput(question).bestMatch(config)
                     .matchMethod(IntentMatchResult.MatchMethod.LLM).confidence(0.99)
@@ -330,13 +362,33 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
             when(jwt.getRoleFromToken("test-only")).thenReturn(actor.role());
             var mvc = MockMvcBuilders.standaloneSetup(new AIIntentConfigController(
                     h.recognizer, h.facade(), null, null, null, jwt, h.configService)).build();
-            var result = mvc.perform(post("/api/mobile/{factory}/ai-intents/execute", FACTORY)
+            Map<String, Object> body = new HashMap<>(Map.of("userInput", question, "context", params));
+            if (entry != Entry.EXECUTE) body.put("mode", "READ");
+            var action = mvc.perform(post("/api/mobile/{factory}/ai-intents/execute"
+                            + (entry == Entry.STREAM ? "/stream" : ""), FACTORY)
                             .header("Authorization", "Bearer test-only").requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor)
-                            .contentType("application/json").content(MAPPER.writeValueAsBytes(
-                                    Map.of("userInput", question, "mode", "READ", "context", params))))
-                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
-            var response = MAPPER.readTree(result).path("data");
+                            .contentType("application/json").content(MAPPER.writeValueAsBytes(body)))
+                    .andExpect(status().isOk());
+            String result;
+            JsonNode response;
+            if (entry == Entry.STREAM) {
+                var exchange = action.andExpect(request().asyncStarted()).andReturn();
+                exchange.getAsyncResult(10000);
+                result = mvc.perform(asyncDispatch(exchange)).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+                var frame = Arrays.stream(result.split("\\R\\R"))
+                        .filter(event -> event.startsWith("event:result") || event.startsWith("event:error"))
+                        .findFirst().orElseThrow(() -> new AssertionError(result));
+                var data = frame.lines().filter(line -> line.startsWith("data:")).findFirst().orElseThrow();
+                response = MAPPER.readTree(data.substring("data:".length()));
+            } else {
+                result = action.andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+                response = MAPPER.readTree(result).path("data");
+            }
             assertThat(h.recognitionCalls()).isEqualTo(1);
+            if (!allowed) {
+                assertThat(response.path("status").asText()).as(result).isIn("PERMISSION_DENIED", "NO_PERMISSION");
+                return response;
+            }
             assertThat(response.path("intentCode").asText()).as(result).isEqualTo(code);
             assertThat(response.path("status").asText()).as(result).isEqualTo("SUCCESS");
             if (dateRange.length != 0) {
@@ -351,15 +403,194 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
         }
     }
 
+    private enum Entry { EXECUTE, STREAM, WORKBENCH }
+
+    private static final class AccessFixture {
+        final AuthenticatedActor actor;
+        final UserRepository users = mock(UserRepository.class);
+        final FactoryConfigService factories = mock(FactoryConfigService.class);
+        final UserModuleAccessServiceImpl userModules;
+        final FactoryModuleAccess modules;
+        final ToolRbacEnforcer rbac = new ToolRbacEnforcer();
+
+        AccessFixture(AuthenticatedActor actor, boolean enabled, Set<String> granted,
+                      UserModuleAccess.AccessType override) {
+            this.actor = actor;
+            when(factories.isModuleEnabled(eq(FACTORY), anyString())).thenReturn(enabled);
+            var permissions = mock(PermissionService.class);
+            when(permissions.hasAnyPermission(any(User.class), any(String[].class))).thenAnswer(call ->
+                    Arrays.stream((String[]) call.getRawArguments()[1]).anyMatch(granted::contains));
+            var overrides = mock(UserModuleAccessRepository.class);
+            userModules = new UserModuleAccessServiceImpl(overrides, permissions);
+            modules = new FactoryModuleAccess(factories, userModules, users);
+            if (!actor.isPlatformAdmin()) {
+                var user = new User();
+                user.setId(actor.id());
+                user.setRoleCode(actor.role());
+                user.setFactoryId(actor.factoryId());
+                user.setIsActive(true);
+                when(users.findById(actor.id())).thenReturn(Optional.of(user));
+                if (override != null) {
+                    var row = new UserModuleAccess();
+                    row.setAccessType(override);
+                    when(overrides.findActive(eq(actor.factoryId()), eq(actor.id().toString()), anyString()))
+                            .thenReturn(Optional.of(row));
+                }
+            }
+            var guard = new ToolRbacGuard();
+            ReflectionTestUtils.setField(guard, "userRepository", users);
+            ReflectionTestUtils.setField(guard, "permissionService", permissions);
+            ReflectionTestUtils.setField(rbac, "rbacGuard", guard);
+        }
+    }
+
+    private ProductionPlanServiceImpl planService(AccessFixture fixture, DataScopeResolver resolver) {
+        var service = new ProductionPlanServiceImpl(plans, batches, null, null, null, null, null,
+                null, null, null, fixture.users, null, null, null);
+        ReflectionTestUtils.setField(service, "businessRowScope", new BusinessRowScope(resolver, jdbc));
+        ReflectionTestUtils.setField(service, "entityManager", entityManager);
+        ReflectionTestUtils.setField(service, "productionModuleAccess", fixture.modules);
+        return service;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"missing,false", "disabled,false", "finance,false", "foreign,false", "platform,true", "ordinary,true"})
+    void batchCountRespectsSameModuleAsBatchPage(String scenario, boolean allowed) throws Exception {
+        batch(92, FACTORY, "COMPLETED", "REGULAR", "2026-11-20 07:00:00", "2026-11-20 12:00:00",
+                "kg", 100, false, null);
+        var actor = switch (scenario) {
+            case "foreign" -> FOREIGN;
+            case "platform" -> PLATFORM;
+            default -> SAME;
+        };
+        Set<String> codes = switch (scenario) {
+            case "missing" -> Set.of();
+            case "finance" -> Set.of("finance:read");
+            default -> Set.of("production:read");
+        };
+        access = new AccessFixture(actor, !scenario.equals("disabled"), codes, null);
+        var page = new ModuleEnabledInterceptor(access.factories, access.userModules, access.users, MAPPER);
+        var route = new HandlerMethod(mock(ProcessingController.class), ProcessingController.class
+                .getMethod("getBatchesWithClerkWip", String.class, String.class, Long.class, Boolean.class,
+                        String.class, Integer.class, Integer.class));
+        var req = new MockHttpServletRequest("GET", "/api/mobile/" + FACTORY + "/processing/batches-with-clerk-wip");
+        req.setAttribute(AuthenticatedActor.REQUEST_ATTRIBUTE, actor);
+        var pageResponse = new MockHttpServletResponse();
+        assertThat(page.preHandle(req, pageResponse, route)).isEqualTo(allowed);
+        assertThat(pageResponse.getStatus()).isEqualTo(allowed ? 200 : scenario.equals("disabled") ? 400 : 403);
+        var tool = new ProductionBatchCountTool(batches, access.modules, NOVEMBER_CLOCK);
+        var reply = execute(tool, "PRODUCTION_BATCH_COUNT_QUERY", "本月生产批次有几个",
+                Map.of(), Entry.WORKBENCH, allowed, "2026-11-01", "2026-11-30");
+        if (allowed) assertThat(reply.findValue("batchCount").asLong()).isEqualTo(1);
+        else assertThat(reply.findValue("batchCount")).isNull();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void rankingAndOpenPlansCheckRbacAndModulesOnEveryEntry(Entry entry) throws Exception {
+        line("A", "一线");
+        batch(71, FACTORY, "COMPLETED", "REGULAR", "2026-11-20 08:00:00", "2026-11-20 12:00:00",
+                "kg", 7, false, null);
+        schedule("S71", "A", 71, true);
+        plan("OPEN-ENTRY", FACTORY, "PLANNED", 11, false);
+        for (String scenario : List.of("ordinary", "module-deny", "disabled", "finance", "foreign", "platform")) {
+            var actor = switch (scenario) {
+                case "foreign" -> FOREIGN;
+                case "platform" -> PLATFORM;
+                default -> SAME;
+            };
+            Set<String> codes = scenario.equals("finance") ? Set.of("finance:read")
+                    : Set.of("production:read", "scheduling:read");
+            access = new AccessFixture(actor, !scenario.equals("disabled"), codes,
+                    scenario.equals("module-deny") ? UserModuleAccess.AccessType.DENY : null);
+            // The central production permission-code gate requires a factory user for ranking.
+            boolean rankAllowed = scenario.equals("ordinary");
+            boolean planAllowed = rankAllowed || scenario.equals("platform");
+            var exclusions = mock(ProcessSecretAggregateExclusions.class);
+            when(exclusions.forCurrentCaller(FACTORY, "production_line_output_rank"))
+                    .thenReturn(ProcessSecretAggregateExclusions.Scope.EMPTY);
+            var rank = new ProductionLineOutputRankTool(new ProductionLineOutputReadService(batches, exclusions),
+                    access.modules, NOVEMBER_CLOCK);
+            var rankReply = execute(rank, "PRODUCTION_LINE_OUTPUT_RANK", "上周哪条线出得最多",
+                    Map.of(), entry, rankAllowed, "2026-11-16", "2026-11-22");
+            var resolver = mock(DataScopeResolver.class);
+            when(resolver.resolve(actor.id())).thenReturn(DataScopeContext.builder().factoryId(actor.factoryId())
+                    .userId(actor.id()).roleCode(actor.role()).scope(DataScope.ALL).build());
+            var planTool = new ProductionPlanOpenListTool(planService(access, resolver));
+            var planReply = execute(planTool, "PRODUCTION_PLAN_OPEN_LIST", "哪些生产计划还没完成",
+                    Map.of(), entry, planAllowed);
+            if (rankAllowed) {
+                assertThat(rankReply.findValue("rankingsByUnit").path("kg").get(0).path("quantity").asInt()).isEqualTo(7);
+            } else {
+                assertThat(rankReply.findValue("rankingsByUnit")).isNull();
+            }
+            if (planAllowed) {
+                assertThat(planReply.findValuesAsText("planNumber")).containsExactly("OPEN-ENTRY");
+            } else {
+                assertThat(planReply.findValue("items")).isNull();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"historical,false", "missing-start,false", "missing-end,false", "missing-schedule-end,false",
+            "overlap,true", "ambiguous,false"})
+    void planLevelScheduleRequiresProvableOverlap(String scenario, boolean ranked) {
+        line("A", "一线");
+        line("B", "二线");
+        batch(91, FACTORY, "COMPLETED", "REGULAR", "2026-11-20 07:00:00", "2026-11-20 12:00:00",
+                "kg", 100, false, "PLAN-REUSED");
+        if (scenario.equals("missing-start")) jdbc.update("UPDATE production_batches SET start_time=NULL WHERE id=91");
+        if (scenario.equals("missing-end")) jdbc.update("UPDATE production_batches SET end_time=NULL WHERE id=91");
+        if (scenario.equals("historical")) {
+            planSchedule("OLD", "PLAN-REUSED", "A", "2026-10-19 08:00:00", "2026-10-19 12:00:00");
+        } else {
+            planSchedule("S91", "PLAN-REUSED", "A", "2026-11-20 08:00:00",
+                    scenario.equals("missing-schedule-end") ? null : "2026-11-20 10:00:00");
+        }
+        if (scenario.equals("ambiguous")) {
+            planSchedule("S92", "PLAN-REUSED", "B", "2026-11-20 09:00:00", "2026-11-20 11:00:00");
+        }
+        var results = batches.rankCompletedLineOutput(FACTORY, LocalDate.of(2026, 11, 16).atStartOfDay(),
+                LocalDate.of(2026, 11, 23).atStartOfDay(), List.of("__none__"), List.of("__none__"));
+        if (ranked) {
+            assertThat(results).singleElement().satisfies(row -> {
+                assertThat(row.getLineId()).isEqualTo("A");
+                assertThat(row.getQuantity()).isEqualByComparingTo("100");
+            });
+        } else {
+            assertThat(results).as(scenario).isEmpty();
+        }
+    }
+
+    @Test
+    void factoryClockChoosesDecemberAtShanghaiMidnight() throws Exception {
+        batch(93, FACTORY, "PLANNED", "REGULAR", "2026-12-01 00:00:00", null, "kg", 0, false, null);
+        var boundary = Clock.fixed(Instant.parse("2026-11-30T16:00:00Z"), ZoneOffset.UTC);
+        var tool = new ProductionBatchCountTool(batches, access.modules, boundary);
+        var result = execute(tool, "PRODUCTION_BATCH_COUNT_QUERY", "查询生产批次数量", Map.of());
+        assertThat(result.findValue("startDate").asText()).isEqualTo("2026-12-01");
+        assertThat(result.findValue("batchCount").asLong()).isEqualTo(1);
+    }
+
+    @Test
+    void shanghaiClockChoosesCrossYearNaturalWeek() {
+        var boundary = Clock.fixed(Instant.parse("2026-12-31T16:00:00Z"), ZoneOffset.UTC);
+        assertThat(ProductionReadWindow.today(boundary)).isEqualTo(LocalDate.of(2027, 1, 1));
+        var week = ProductionReadWindow.resolve("week", null, null, ProductionReadWindow.today(boundary));
+        assertThat(week.start()).isEqualTo(LocalDate.of(2026, 12, 28));
+        assertThat(week.end()).isEqualTo(LocalDate.of(2027, 1, 3));
+    }
+
     private void batch(long id, String factory, String status, String batchType, String created, String ended,
                        String unit, int good, boolean deleted, String plan) {
         jdbc.update("""
                 INSERT INTO production_batches
                     (id, factory_id, batch_number, product_type_id, production_plan_id, status, batch_type,
-                     created_at, updated_at, end_time, unit, good_quantity, quantity, cost_incomplete, deleted_at)
-                VALUES (?, ?, ?, 'PT', ?, ?, ?, CAST(? AS timestamp), now(), CAST(? AS timestamp), ?, ?, 1, false,
+                     created_at, updated_at, start_time, end_time, unit, good_quantity, quantity, cost_incomplete, deleted_at)
+                VALUES (?, ?, ?, 'PT', ?, ?, ?, CAST(? AS timestamp), now(), CAST(? AS timestamp), CAST(? AS timestamp), ?, ?, 1, false,
                         CASE WHEN ? THEN now() END)
-                """, id, factory, "B" + id, plan, status, batchType, created, ended, unit, good, deleted);
+                """, id, factory, "B" + id, plan, status, batchType, created, created, ended, unit, good, deleted);
     }
 
     private void line(String id, String name) {
@@ -368,14 +599,27 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
     }
 
     private void schedule(String id, String line, long batchId, boolean actual) {
-        jdbc.update("""
-                INSERT INTO scheduling_plans (id, factory_id, plan_date, status, created_at, updated_at)
-                VALUES ('SP', ?, '2026-11-16', 'completed', now(), now()) ON CONFLICT (id) DO NOTHING
-                """, FACTORY);
+        scheduleHeader();
         jdbc.update("""
                 INSERT INTO line_schedules (id, plan_id, production_line_id, batch_id, status, version, actual_start_time)
                 VALUES (?, 'SP', ?, ?, ?, 0, CASE WHEN ? THEN TIMESTAMP '2026-11-15 12:00:00' END)
                 """, id, line, batchId, actual ? "completed" : "pending", actual);
+    }
+
+    private void scheduleHeader() {
+        jdbc.update("""
+                INSERT INTO scheduling_plans (id, factory_id, plan_date, status, created_at, updated_at)
+                VALUES ('SP', ?, '2026-11-16', 'completed', now(), now()) ON CONFLICT (id) DO NOTHING
+                """, FACTORY);
+    }
+
+    private void planSchedule(String id, String planId, String line, String from, String to) {
+        scheduleHeader();
+        jdbc.update("""
+                INSERT INTO line_schedules
+                    (id, plan_id, production_plan_id, production_line_id, status, version, actual_start_time, actual_end_time)
+                VALUES (?, 'SP', ?, ?, 'completed', 0, CAST(? AS timestamp), CAST(? AS timestamp))
+                """, id, planId, line, from, to);
     }
 
     private void plan(String number, String factory, String status, long creator, boolean deleted) {
