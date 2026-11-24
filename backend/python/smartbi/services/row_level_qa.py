@@ -20,7 +20,7 @@ import re
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal
 from itertools import islice
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence
 
@@ -1526,6 +1526,8 @@ _FACT_UNAVAILABLE = {
 
 
 def _format_fact_number(value, unit, precision, locale="zh-CN", *, as_fraction=False):
+    from smartbi.services.insights.chart_facts import format_fact_number
+
     if isinstance(value, str):
         return value
     if value is None:
@@ -1533,12 +1535,7 @@ def _format_fact_number(value, unit, precision, locale="zh-CN", *, as_fraction=F
     number = Decimal(str(value))
     if unit == "%" and as_fraction:
         number *= 100
-    # Same localized separators and half-up precision as chart facts.
-    with localcontext() as context:
-        context.prec = max(28, abs(number.adjusted()) + precision + 3)
-        rendered = format(number.quantize(Decimal(1).scaleb(-precision), rounding=ROUND_HALF_UP), ",f")
-    if locale == "it-IT":
-        rendered = rendered.translate(str.maketrans(",.", ".,"))
+    rendered = format_fact_number(number, precision, locale)
     if locale == "zh-CN":
         unit = {"rows": "行", "distinct": "项", "kWh/min": "度/分钟", "kWh/h": "度/小时"}.get(unit, unit)
     return rendered + ("%" if unit == "%" else f" {unit}" if unit else "")

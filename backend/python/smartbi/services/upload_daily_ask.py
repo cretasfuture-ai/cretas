@@ -1103,7 +1103,7 @@ def answer_daily_plan(plan, question, frame, field_meta, locale, *, infer_scope=
         if result.mode == "unsupported_calendar":
             lang = {"en-US": 1, "it-IT": 2}.get(locale, 0)
             return RowLevelOutcome("computed", answer=_FACT_UNAVAILABLE["adjusted_workdays"][lang])
-        return RowLevelOutcome("computed", result=result, facts=result.facts,
+        return RowLevelOutcome("computed", plan=validated, result=result, facts=result.facts,
                                answer=render_upload_facts(result.facts, locale))
     parsed = validate_daily_plan(plan, question, frame, field_meta, infer_scope=infer_scope)
     if parsed["signals"] == {"total"} and parsed["bucket"] is None:

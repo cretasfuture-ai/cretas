@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 if TYPE_CHECKING:
     from .chart_insight_service import ChartInsightContext
@@ -197,6 +197,14 @@ _DIRECTIONS = {"up": ("上升 {v}", "up {v}", "in aumento di {v}"),
                "flat": ("持平", "unchanged", "invariato")}
 
 
+def format_fact_number(value: Decimal, precision: int, locale: str) -> str:
+    with localcontext() as context:
+        context.prec = max(28, abs(value.adjusted()) + precision + 3)
+        rounded = value.quantize(Decimal(1).scaleb(-precision), rounding=ROUND_HALF_UP)
+    number = format(rounded, ",f")
+    return number.translate(str.maketrans(",.", ".,")) if locale == "it-IT" else number
+
+
 def render_fact(fact: ChartFact, locale: str, *, prefix: bool = True) -> str:
     lang = {"zh-CN": 0, "en-US": 1, "it-IT": 2}.get(locale, 0)
     directional = fact.relation.startswith(("first_last_", "adjacent_"))
@@ -205,12 +213,7 @@ def render_fact(fact: ChartFact, locale: str, *, prefix: bool = True) -> str:
     if lang and display_unit in {"亿元", "万元", "元", "¥", "￥"}:
         value *= {"亿元": 100000000, "万元": 10000}.get(display_unit, 1)
         display_unit = "CNY"
-    with localcontext() as context:
-        context.prec = max(28, abs(value.adjusted()) + fact.precision + 3)
-        rounded = value.quantize(Decimal(1).scaleb(-fact.precision), rounding=ROUND_HALF_UP)
-    number = format(rounded, ",f")
-    if lang == 2:
-        number = number.translate(str.maketrans(",.", ".,"))
+    number = format_fact_number(value, fact.precision, locale)
     unit = ((" 个百分点", " percentage points", " punti percentuali")[lang]
             if display_unit == "pp" else "" if display_unit in {"", "multiple"}
             else "%" if display_unit == "%" else f" {display_unit}")
@@ -226,7 +229,18 @@ def render_fact(fact: ChartFact, locale: str, *, prefix: bool = True) -> str:
     return f"{f'{label} · ' if prefix else ''}{sentence}{'。' if lang == 0 else '.'}"
 
 
-def select_facts(facts: list[ChartFact], answer: dict | None) -> list[tuple[ChartFact, str]]:
+class SelectableFact(Protocol):
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def direction(self) -> str: ...
+
+
+Fact = TypeVar("Fact", bound=SelectableFact)
+
+
+def select_facts(facts: list[Fact], answer: dict | None) -> list[tuple[Fact, str]]:
     """Each row is independent. No model-supplied prose is ever sent to the renderer."""
     rows = answer.get("selections") if answer else None
     if not isinstance(rows, list):

@@ -1264,11 +1264,12 @@ _OPERATING_DIMENSIONS = {
 }
 
 
-def _restricted_operating_rows(rows) -> list[dict]:
+def _restricted_operating_rows(rows, *, sample_only=True) -> list[dict]:
     from smartbi.api.gold_reads import _apply_rbac_strip
 
     restricted = []
-    for row in (rows or [])[:200]:
+    rows = rows or []
+    for row in rows[:200] if sample_only else rows:
         if not isinstance(row, dict):
             continue
         projected = {}
@@ -1286,11 +1287,56 @@ def _restricted_operating_rows(rows) -> list[dict]:
     return restricted
 
 
+async def _select_upload_facts(generator, prompt, system):
+    answer, reason = await text_with_finish_reason(generator._call_llm(prompt, system, max_tokens=450))
+    return answer if is_complete_finish_reason(reason) else ""
+
+
+async def _bound_upload_json(request, factory_id, upload_id, locale, *, restricted=False, query=None):
+    from functools import partial
+    from smartbi.config import get_pg_pool
+    from smartbi.services.row_level_qa import all_field_names, answer_row_level, load_upload_frame
+    from smartbi.services.upload_answer_binding import bind_upload_answer, unavailable_upload_answer
+    from smartbi.services.upload_daily_ask import answer_upload_aggregate, daily_request
+
+    started = time.monotonic()
+    query = request.effective_query if query is None else query
+    reason = "restricted" if restricted else "no_source"
+    bound = unavailable_upload_answer(locale, reason)
+    if query and upload_id is not None:
+        try:
+            pool = await get_pg_pool()
+            if pool is not None:
+                async with pool.acquire() as conn:
+                    frame = await load_upload_frame(conn, upload_id, factory_id)
+                if restricted:
+                    import pandas as pd
+
+                    frame = pd.DataFrame(_restricted_operating_rows(frame.to_dict("records"), sample_only=False))
+                if not frame.empty:
+                    select = partial(_select_upload_facts, InsightGenerator())
+                    outcome = None if restricted else answer_upload_aggregate(query, frame, None, locale)
+                    if outcome is None:
+                        outcome = await asyncio.wait_for(answer_row_level(
+                            query, frame, all_field_names(None, frame), select,
+                            daily_locale=locale if daily_request(query) else None,
+                        ), _UPLOAD_LLM_SOFT_TIMEOUT_S)
+                    bound = await bind_upload_answer(outcome, query, locale, select,
+                                                     timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            bound = unavailable_upload_answer(locale, "deadline_exceeded")
+        except Exception:
+            logger.warning("Unable to bind JSON upload answer", exc_info=True)
+    return GeneralAnalysisResponse(success=True, answer=bound.text, aiAnalysis=bound.text,
+                                   sessionId=request.session_id, processing_time_ms=int((time.monotonic() - started) * 1000))
+
+
 async def _restricted_general_analysis(
     request: GeneralAnalysisRequest, http_request: Request, factory_id: str, upload_id: Optional[int], locale: str,
 ) -> GeneralAnalysisResponse:
     start = time.monotonic()
-    rows = _restricted_operating_rows(await _general_analysis_rows(request, factory_id, upload_id))
+    source_rows, source_upload_id = await _general_analysis_source(request, factory_id, upload_id)
+    rows = _restricted_operating_rows(source_rows)
     internal = getattr(http_request.state, "auth_method", None) == "internal"
     query = request.effective_query
     if contains_amount_label(query):
@@ -1301,6 +1347,8 @@ async def _restricted_general_analysis(
     # callers only explicit query text and projected rows reach the model.
     if internal and request.message and not request.query:
         query = ""
+    if source_upload_id is not None or request.has_selected_upload(upload_id):
+        return await _bound_upload_json(request, factory_id, source_upload_id, locale, restricted=True, query=query)
     scope = None if _no_capture_requested(http_request) else restricted_chat_scope(http_request)
     key = result_key(scope, "chat-general-restricted", (upload_id, rows),
                      prompt_version="v2", model_version="insights-routing-v1", question=query)
@@ -1367,6 +1415,11 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
     locale = request_ai_locale(http_request)
     if not await can_view_insight_prices(http_request):
         return await _restricted_general_analysis(request, http_request, factory_id, upload_id, locale)
+    selected_upload = request.has_selected_upload(upload_id)
+    if selected_upload or (request.allow_tenant_data_fallback and not request.data):
+        _, source_upload_id = await _general_analysis_source(request, factory_id, upload_id)
+        if source_upload_id is not None or selected_upload or upload_id is not None:
+            return await _bound_upload_json(request, factory_id, source_upload_id, locale)
     result = await _general_analysis(request, http_request, locale, factory_id, upload_id, analysis_context)
     if locale == DEFAULT_AI_LOCALE:
         return result
@@ -1998,6 +2051,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 yield event
 
     async def analysis_events(leases: AsyncExitStack) -> AsyncGenerator[str, None]:
+        from smartbi.services.upload_answer_binding import bind_upload_answer, unavailable_upload_answer
+
         start_time = time.time()
         stages = dict.fromkeys(("selection", "planning", "execution", "generation", "verification"), 0.0)
 
@@ -2017,6 +2072,33 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 request_id, reason, *(stages[stage] * 1000 for stage in stages),
             )
             return {"incompleteReason": reason}
+
+        def publish_upload(bound, source_id=None, outcome=None, cache_fields=None):
+            # Only this terminal payload reaches the locale wrapper and the
+            # displayed-turn writer. No draft, cached narrative or translation
+            # can add body text after the binding step.
+            charts = outcome.charts if bound.computed and outcome and outcome.blocks else []
+            payload = {
+                "success": True, "answer": bound.text, "charts": charts,
+                "source": "upload_bound_facts",
+                "processingTimeMs": int((time.time() - start_time) * 1000),
+                **(cache_fields or {}), **reason_fields(bound.reason),
+            }
+            if bound.computed and outcome and outcome.blocks:
+                payload["blocks"] = outcome.blocks
+            if bound.computed and _session_can_persist:
+                if turn:
+                    stage_turn(request.effective_query or "", None, source_id)
+                else:
+                    _v2_writeback_bg(request.session_id, trusted_factory_id, trusted_session_user_id,
+                                     query=request.effective_query or "", answer=bound.text, upload_id=source_id)
+            if locale == DEFAULT_AI_LOCALE:
+                yield _sse_event("chunk", bound.text)
+                if charts:
+                    yield _sse_event("charts", charts)
+                yield _sse_event("done", payload)
+            else:
+                yield _sse_event("verified-upload-answer", payload)
 
         # Apr 26 2026 v2 conversation memory: Phase 0 session lookup. If FE sent
         # session_id, fetch parent_query + parent_answer_summary so this turn can
@@ -2855,6 +2937,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             stages["selection"] = time.perf_counter() - selection_started
             if not data:
+                if allow_upload_read and (upload_id or validated_upload_id) and not synthesis_requested:
+                    for event in publish_upload(unavailable_upload_answer(locale, "no_source")):
+                        yield event
+                    return
                 # No data — try direct LLM text analysis.
                 # 死胡同修复 (May 31 2026): relax old `len > 20` gate (which
                 # dead-ended every SHORT user question into "暂无数据") to a
@@ -3194,6 +3280,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             f"[stream] capability short-circuit: domain={_query_domain} "
                             f"missing required capability — skipping LLM"
                         )
+                        if upload_grounding:
+                            for event in publish_upload(unavailable_upload_answer(locale, "missing_metric")):
+                                yield event
+                            return
                         # Stream the message as if generated.
                         for i in range(0, len(_short_circuit_msg), 60):
                             yield _sse_event("chunk", _short_circuit_msg[i:i + 60])
@@ -3219,6 +3309,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _upload_aggregate_answer = False
             _rl_result = None  # 已执行的精确计算，供最终正文核对。
             no_usable_plan = False
+            _rl_out = None
             _rl_df = df
             _rl_fm = field_meta if 'field_meta' in locals() else None
             full_source = False
@@ -3285,7 +3376,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     ):
                         with measure("execution"):
                             _rl_out, direct_cache_fields = await cached_upload_aggregate(
-                                grouped_query, _rl_df, _rl_fm, locale, cache_scope, row_upload_id, row_data_version,
+                                grouped_query, _rl_df, _rl_fm, locale, None, row_upload_id, row_data_version,
                             )
                         _upload_aggregate_answer = _rl_out is not None
                         if _upload_aggregate_answer:
@@ -3307,6 +3398,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             _rl_out = daily_refusal(daily_question or request.effective_query, locale)
                         _upload_aggregate_answer = True
                     if _rl_out.kind == "refuse":
+                        if upload_grounding:
+                            for event in publish_upload(unavailable_upload_answer(locale, "missing_metric")):
+                                yield event
+                            return
                         refusal_blocks = upload_missing_field_blocks(
                             _rl_out.missing, request.effective_query, _rl_df, _rl_fm, locale,
                         ) if upload_grounding and full_source else None
@@ -3348,6 +3443,21 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         "哪一行/哪个产品, 不得对比率求平均, 并明说本次未能逐行计算。\n"
                     )
                     _rl_active = True
+
+            if upload_grounding:
+                from functools import partial
+
+                with measure("verification"):
+                    if full_source:
+                        bound = await bind_upload_answer(
+                            _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
+                            timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
+                        )
+                    else:
+                        bound = unavailable_upload_answer(locale, "no_source")
+                for event in publish_upload(bound, source_upload_id, _rl_out, row_cache_fields):
+                    yield event
+                return
 
             if selected_rollup and upload_grounding and not full_source and _rl_text_answer is None:
                 _rl_text_answer = upload_rollup_refusal(request.effective_query, locale).text
