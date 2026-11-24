@@ -2,6 +2,7 @@
 from collections import Counter
 
 from .normalization import canonical
+from .numeric_literal import parse_literal
 from .plan import Plan
 
 
@@ -24,8 +25,12 @@ def date_field(plan, card):
     return names[0]
 
 
-def filter_values(f, entities):
+def filter_values(f, entities, locale="en-US"):
     args = [entities[e] for e in f.ent if entities[e].kind != "column"]
+    if f.op in {"gt", "ge", "lt", "le"}:
+        _require(len(args) == 1 and args[0].kind == "number" and f.candidate is None,
+                 "numeric filter requires one number")
+        return [selected_number(args[0], f.quote, locale)]
     if f.candidate is not None:
         _require(len(args) == 1 and (f.col, f.candidate) in args[0].candidates, "unknown value candidate")
         return [f.candidate]
@@ -34,7 +39,14 @@ def filter_values(f, entities):
             for e in args]
 
 
-def validate(plan: Plan, card, entities, *, question=None):
+def selected_number(entity, quote, locale):
+    value = parse_literal(entity.quote, locale)
+    if value is None or (quote and quote != entity.quote):
+        raise PlanError("numeric span needs clarification", code="numeric_span")
+    return value
+
+
+def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
     fields = card.fields
     found = {e.id: e for e in entities}
     used = Counter()
@@ -101,7 +113,7 @@ def validate(plan: Plan, card, entities, *, question=None):
         c = field(f.col)
         parts = evidence(f, {"column", "value", "code", "literal", "partial", "number"}, [f.col])
         args = [e for e in parts if e.kind != "column"]
-        values = filter_values(f, found)
+        values = filter_values(f, found, locale)
         if f.op in {"eq", "ne", "in", "not_in"}:
             if c.role != "dimension" or not values or not all(v in c.values for v in values):
                 raise PlanError("value absent", code="value_absent")
@@ -130,6 +142,8 @@ def validate(plan: Plan, card, entities, *, question=None):
         _require(r.quote and question is not None and r.quote in question, "unverified rejected phrase")
         for eid in r.ent:
             _require(eid in found and found[eid].quote == r.quote, "rejected quote mismatch")
+            if found[eid].kind == "number":
+                raise PlanError("numeric span needs clarification", code="numeric_span")
             if r.why == "not_candidate":
                 _require(found[eid].kind in {"column", "partial", "literal", "code", "value"},
                          "not an optional name candidate")
@@ -138,9 +152,16 @@ def validate(plan: Plan, card, entities, *, question=None):
         _require(field(claim.col).role in {"measure", "rate"} and any(m.col == claim.col for m in plan.measures),
                  "claim is not about a planned measure")
         parts = evidence(claim, {"number"} if claim.kind == "threshold" else {"date"})
-        _require(parts and all(e.value is not None for e in parts), "claim lacks evidence")
+        _require(parts, "claim lacks evidence")
+        if claim.kind == "threshold":
+            for part in parts:
+                selected_number(part, "", locale)
+        else:
+            _require(all(e.value is not None for e in parts), "claim lacks evidence")
         _require(all(not e.unit or canonical(e.unit) == canonical(fields[claim.col].unit) for e in parts),
                  "claim unit mismatch")
     for e in entities:
+        if e.kind == "number" and used[e.id] != 1:
+            raise PlanError("numeric span needs clarification", code="numeric_span")
         _require(used[e.id] == 1, "entity must be bound exactly once")
     return plan

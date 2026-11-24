@@ -6,8 +6,7 @@ from datetime import date
 from difflib import SequenceMatcher
 
 from .normalization import canonical, latin_name_boundary, with_offsets
-from .resources import DATE_JOINERS, ELIDED_DATE_JOINERS, MONTHS, NUMBER_SEPARATORS
-from .schema_card import numeric
+from .resources import DATE_JOINERS, ELIDED_DATE_JOINERS, MONTHS
 
 MONTH_NUMBERS = {name: month for names in MONTHS.values() for month, name in enumerate(names, 1)}
 # Entity: ISO/Chinese/English/Italian calendar date or calendar month.
@@ -25,23 +24,10 @@ FIRST_DAY = re.compile(r"(?<!\d)(\d{1,2})\s*(?:" + "|".join(map(re.escape, ELIDE
 QUOTED = re.compile(r"""「([^」]+)」|『([^』]+)』|«([^»]+)»|“([^”]+)”|"([^"]+)"|'([^']+)'|\x60([^\x60]+)\x60""")
 # Entity: alphanumeric product or batch code with at least one letter and one digit.
 CODE = re.compile(r"(?<![A-Za-z0-9])#?(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*(?![A-Za-z0-9])")
-# Entity: numeric threshold with a comparison or a physical unit.
-THRESHOLD = re.compile(
-    r"(?P<cmp>>=|<=|≥|≤|>|<|超过|高于|低于|大于|小于|至少|至多|\b(?:over|above|below|under|at least|at most|oltre|sopra|sotto|almeno))"
-    r"\s*(?P<n>[+-]?\d+(?:[.,]\d+)?)\s*(?P<u>kg|°C|℃|%|分钟|minuti|minutes|件)?"
-    r"|(?<![A-Za-z0-9])(?P<bare>[+-]?\d+(?:[.,]\d+)?)\s*(?P<unit>kg|°C|℃|%|分钟|minuti|minutes|件)", re.I,
-)
-# Entity: two numerical threshold bounds stated with one trailing unit.
-THRESHOLD_RANGE = re.compile(
-    r"(?<![\d-])(?P<lo>[+-]?\d+(?:[.,]\d+)?)\s*(?:至|到|–|—|\bto\b|\ba\b)"
-    r"\s*(?P<hi>[+-]?\d+(?:[.,]\d+)?)\s*(?P<unit>°C|℃|度|kg|%|分钟|minuti|minutes|件)", re.I,
-)
 # Entity: complete numeric calendar date in day/month/year or month/day/year presentation.
 LOCAL_DATE = re.compile(r"(?<![\d/-])(?P<first>\d{1,2})[./-](?P<second>\d{1,2})[./-](?P<year>\d{4})(?![\d/-])")
-# Entity: a decimal literal with optional grouping and exponent.
-NUMBER = re.compile(r"(?<!\d)[+-]?(?:\d{1,3}(?: \d{3})+|\d+)(?:[.,]\d+)*(?:e[+-]?\d+)?(?!\d)", re.I)
-# Entity: recognized physical unit directly after a quantity.
-UNIT_SUFFIX = re.compile(r"\s*(kg/h|kg|g|minuti|minutes?|min|°c|%|分钟|件|箱|公斤)(?![a-z])")
+# Entity: a whole numeric-looking span. No value or operator is inferred here.
+NUMBER = re.compile(r"[+\-−]*(?:[.,](?=\d))?\d+(?:(?:[.,'’]\s*|\s(?=\d{3}(?!\d)))\d+)*(?:e[+-]?\d+)?", re.I)
 
 
 @dataclass(frozen=True)
@@ -75,62 +61,15 @@ def _period(match, years):
         return None
 
 
-def _decimal_values(raw, locale, aliases):
-    text = raw.replace(" ", "")
-    orders = (locale,) if not aliases else (locale, *NUMBER_SEPARATORS)
-    for lang in dict.fromkeys(orders):
-        group, point = NUMBER_SEPARATORS[lang]
-        integer, _, fraction = text.partition(point)
-        integer = integer.lstrip("+-")
-        if group in fraction:
-            continue
-        if group in integer and any(len(chunk) != 3 for chunk in integer.split(group)[1:]):
-            continue
-        if (value := numeric(text.replace(group, "").replace(point, "."))) is not None:
-            yield value
-
-
-def unit_spans(text, typed):
-    normalized = with_offsets(text)
-    ends = {b for _, b, (kind, _) in typed if kind == "number"}
-    ranges = set()
-    for start, span in enumerate(normalized.spans):
-        if span[0] not in ends:
-            continue
-        match = UNIT_SUFFIX.match(normalized.text, start)
-        if match:
-            ranges.add(normalized.original(*match.span(1)))
-    return ranges
-
-
-def typed_literals(text, locale, *, aliases=True):
-    normalized = with_offsets(text)
-    value_text = normalized.text
-    dates = []
-    for match in CALENDAR.finditer(value_text):
-        bounds = _period(match, set())
-        if bounds and bounds[0] == bounds[1]:
-            dates.append(match.span())
-            yield *normalized.original(*match.span()), ("date", bounds[0])
-    for match in LOCAL_DATE.finditer(value_text):
-        if any(match.start() < b and a < match.end() for a, b in dates):
-            continue
+def _local_dates(normalized, locale):
+    for match in LOCAL_DATE.finditer(normalized.text):
         a, b, year = map(int, match.groups())
-        orders = [(b, a), (a, b)] if locale != "en-US" else [(a, b), (b, a)]
-        for month, day in orders:
-            try:
-                current = date(year, month, day)
-            except ValueError:
-                continue
-            dates.append(match.span())
-            yield *normalized.original(*match.span()), ("date", current)
-            if not aliases:
-                break
-    for match in NUMBER.finditer(value_text):
-        if any(match.start() < b and a < match.end() for a, b in dates):
+        month, day = (a, b) if locale == "en-US" else (b, a)
+        try:
+            current = date(year, month, day)
+        except ValueError:
             continue
-        for value in _decimal_values(match[0], locale, aliases):
-            yield *normalized.original(*match.span()), ("number", value)
+        yield *normalized.original(*match.span()), current
 
 
 def scan(question, card, *, locale="en-US"):
@@ -161,9 +100,9 @@ def scan(question, card, *, locale="en-US"):
         add(*normalized.original(start, b.end()), 2, "date", (lo[0], hi[1]) if lo and hi and lo[0] <= hi[1] else None)
         i += 1
     calendar_spans = [(a, b) for a, b, _, kind, *_ in hits if kind == "date"]
-    for a, b, (kind, value) in typed_literals(question, locale, aliases=False):
-        if kind == "date" and not any(a < y and x < b for x, y in calendar_spans):
-            add(a, b, 2, kind, (value, value))
+    for a, b, value in _local_dates(normalized, locale):
+        if not any(a < y and x < b for x, y in calendar_spans):
+            add(a, b, 2, "date", (value, value))
             calendar_spans.append((a, b))
 
     fields = card.fields
@@ -200,7 +139,7 @@ def scan(question, card, *, locale="en-US"):
             return True
         # A code not in the table can start immediately after a Latin name.
         # Use the visible code shape as evidence, not as a selected filter.
-        if b < len(question) and (question[b].isupper() or question[b].isdigit()):
+        if b < len(question):
             tail = with_offsets(question[b:])
             suffix = CODE.match(tail.text)
             if suffix and latin_name_boundary(question, a, b, boundaries | {b}):
@@ -219,21 +158,18 @@ def scan(question, card, *, locale="en-US"):
             span = normalized.original(*m.span())
             if value_boundary(*span):
                 add(*span, 1, "value", v, options)
-    def threshold(raw):
-        return next(_decimal_values(raw, locale, aliases=True), None)
-
-    ranges = list(THRESHOLD_RANGE.finditer(question))
-    for m in ranges:
-        unit = "℃" if m["unit"] == "度" else m["unit"]
-        add(*m.span("lo"), 2, "number", threshold(m["lo"]), unit=unit)
-        add(m.start("hi"), m.end(), 2, "number", threshold(m["hi"]), unit=unit)
-    for m in THRESHOLD.finditer(question):
-        if not any(r.start() <= m.start() < r.end() for r in ranges):
-            add(*m.span(), 2, "number", threshold(m["n"] or m["bare"]), unit=m["u"] or m["unit"] or "")
     for m in CODE.finditer(key_question):
         a, b = normalized.original(*m.span())
-        if not any(a < y and x < b for x, y in calendar_spans):
+        if not m[0][0].isdigit() and not any(a < y and x < b for x, y in calendar_spans):
             add(a, b, 3, "code", question[a:b].removeprefix("#"))
+
+    # Numeric text already belonging to a date, code, column or known name is
+    # grounded through that entity. Every other span needs its own binding.
+    for match in NUMBER.finditer(key_question):
+        a, b = normalized.original(*match.span())
+        if not any(x <= a and b <= y and kind in {"date", "code", "column", "value"}
+                   for x, y, _, kind, *_ in hits):
+            add(a, b, 2, "number", None)
 
     # Retain partial value candidates without interpreting the surrounding sentence.
     partials = {}

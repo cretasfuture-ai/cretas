@@ -164,10 +164,10 @@ def test_share_scope_respects_filter_and_parent(scope, total):
     assert [r.share.value for r in result.rows] == [Decimal(10) / total, Decimal(20) / total]
 
 
-def test_threshold_comparison_uses_scanned_number():
+def test_threshold_comparison_uses_selected_spans():
     frame, card = source([{"温度℃": 3}, {"温度℃": 4}, {"温度℃": 5}, {"温度℃": 6}])
     entities = scan("3到5度", card)
-    assert [(e.value, e.unit) for e in entities] == [(3, "℃"), (5, "℃")]
+    assert [(e.quote, e.value) for e in entities] == [("3", None), ("5", None)]
     plan = Plan(measures=[metric("温度℃", "count")], filters=[
         Filter(col="温度℃", op="ge", ent=["E1"]), Filter(col="温度℃", op="le", ent=["E2"])])
     result = execute(frame, card, plan, entities)
@@ -191,11 +191,11 @@ def test_subtotal_uses_group_structure_and_equal_totals():
     frame, card = source([{"产品": n, "产量": v, "备注": note} for n, v, note in [
         ("A", 3, "小计"), ("B", 5, ""), ("小计", 8, ""), ("C", 1, ""), ("C", 2, ""), ("C", 3, ""),
         ("D", 4, ""), ("D", 4, ""),
-    ]])
+    ]], 产品={"subtotal_labels": ["小计"]})
     plan = Plan(measures=[metric("产量")], group_by=[Group(col="产品")])
     result = execute(frame, card, plan)
-    assert result.matched_rows == 6
-    assert {r.keys[0]: r.cells[0].value for r in result.rows} == {"A": 3, "B": 5, "C": 3, "D": 8}
+    assert result.matched_rows == 7 and result.excluded_subtotals == 1 and result.suspected_subtotals
+    assert {r.keys[0]: r.cells[0].value for r in result.rows} == {"A": 3, "B": 5, "C": 6, "D": 8}
 
 
 @pytest.mark.parametrize("locale", ["zh-CN", "en-US", "it-IT"])
@@ -230,7 +230,8 @@ def test_invalid_ratio_denominator_excluded_from_rank(missing):
 
 
 def test_duplicates_subtotals_missing_zero_and_absent():
-    frame, card = source([{"产品": n, "产量": v} for n, v in [("A", 3), ("A", 3), ("A", None), ("小计", 6), ("B", None)]])
+    frame, card = source([{"产品": n, "产量": v} for n, v in [("A", 3), ("A", 3), ("A", None), ("小计", 6), ("B", None)]],
+                         产品={"subtotal_labels": ["小计"]})
     result = execute(frame, card, Plan(measures=[metric("产量")], group_by=[Group(col="产品")]))
     assert result.matched_rows == 4 and [r.cells[0].value for r in result.rows] == [6, None]
     frame, card = source([{"日期": "2026-10-01", "产量": 4}])

@@ -8,7 +8,7 @@ import pandas as pd
 
 from .plan import Plan
 from .plan_validate import PlanError, date_field, filter_values, validate
-from .schema_card import dates, detail_rows, numeric, present
+from .schema_card import dates, has_suspected_subtotal, numeric, present
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,8 @@ class Result:
     scope: tuple[str, ...]
     overall_share: Cell | None
     overall: tuple[Cell, ...]
+    excluded_subtotals: int = 0
+    suspected_subtotals: bool = False
 
 
 def _bucket(day, grain):
@@ -97,7 +99,7 @@ def _aggregate(frame, m, days):
     return Cell(sum(values))
 
 
-def _select(frame, plan, fields, evidence, days):
+def _select(frame, plan, fields, evidence, days, locale):
     selected = pd.Series(True, index=frame.index)
     if plan.time:
         for eid in plan.time.ent:
@@ -106,7 +108,7 @@ def _select(frame, plan, fields, evidence, days):
                 selected &= days.map(lambda d: pd.notna(d) and start <= d <= end)
     for f in plan.filters:
         s = frame[f.col]
-        args = filter_values(f, evidence)
+        args = filter_values(f, evidence, locale)
         if f.op in {"is_null", "not_null"}:
             missing = ~present(s)
             mask = missing if f.op == "is_null" else ~missing
@@ -139,21 +141,21 @@ def _share_denominator(frame, measure, days):
     return _aggregate(frame, measure, days).value
 
 
-def execute(frame, card, plan, entities=(), *, question=None):
-    validate(plan, card, entities, question=question)
-    if tuple(frame.columns) != tuple(card.fields):
+def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
+    validate(plan, card, entities, question=question, locale=locale)
+    if tuple(frame.columns) != tuple(card.fields) or len(frame) != card.row_count:
         raise PlanError("schema and source columns differ")
     fields = card.fields
     evidence = {e.id: e for e in entities}
     needs_date = plan.time or any(m.per != "row" for m in plan.measures) or any(g.grain for g in plan.group_by)
-    explicit_keys = [g.col or date_field(plan, card) for g in plan.group_by]
-    keys = tuple(dict.fromkeys((*explicit_keys, *(c.name for c in card.columns if c.group_key))))
-    additive = tuple(c.name for c in card.columns if c.additive)
-    data = detail_rows(frame.reset_index(drop=True), keys, additive)
+    keys = tuple(dict.fromkeys(g.col or date_field(plan, card) for g in plan.group_by))
+    additive = tuple(dict.fromkeys(m.col for m in plan.measures if fields[m.col].additive))
+    data = frame.reset_index(drop=True).drop(index=list(card.subtotal_positions))
     days = dates(data[date_field(plan, card)]) if needs_date else None
-    matched = _select(data, plan, fields, evidence, days)
+    matched = _select(data, plan, fields, evidence, days, locale)
     if matched.empty:
         raise PlanError("no matching detail rows", code="no_rows")
+    suspected = has_suspected_subtotal(matched, keys, additive)
     key_columns = []
     overall_share = None
     for g in plan.group_by:
@@ -212,4 +214,5 @@ def execute(frame, card, plan, entities=(), *, question=None):
     scope = tuple(e.quote for e in entities if any(e.id in n.ent for n in (*plan.filters, *((plan.time,) if plan.time else ()))))
     scope += tuple(f.quote for f in plan.filters if not f.ent and f.quote)
     overall = tuple(_aggregate(matched, m, days) for m in plan.measures) if plan.group_by else ()
-    return Result(plan, units, tuple(rows), len(matched), scope, overall_share, overall)
+    return Result(plan, units, tuple(rows), len(matched), scope, overall_share, overall,
+                  len(card.subtotal_positions), suspected)

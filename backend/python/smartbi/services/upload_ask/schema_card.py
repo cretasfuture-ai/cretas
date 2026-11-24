@@ -7,7 +7,6 @@ from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 
-from smartbi.services.materialized_analytics.compute.polars_backend import _META_LABELS
 from smartbi.services.question_chart import is_rate_column
 from smartbi.services.row_level_qa import _date_column, _has_date_role, hash_escaped_column, is_code_column
 
@@ -21,7 +20,6 @@ INTENSIVE = re.compile(r"单价|均价|平均|单位成本|单耗|温度|湿度|
 UNIT = re.compile(r"(?:[(（]\s*(kg|g|t|pcs|min|minutes?|°C|℃|%|kg/h|USD|CNY|元|公斤|分钟|件|箱)\s*[)）]|(?<![a-z])(kg|°C|℃|%))$", re.I)
 # Entity: grouped numeric cell literal.
 GROUPED = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
-SUMMARY = {canonical(s) for s in _META_LABELS} | {"subtotal", "grand total", "totale", "subtotale", "小计"}
 GROUP_HEADERS = {"产品", "产品名称", "机台", "车间", "product", "product name", "machine", "workshop",
                  "prodotto", "nome prodotto", "macchina", "reparto"}
 
@@ -41,51 +39,44 @@ def present(series):
     return series.notna() & series.astype("string").str.strip().ne("").fillna(False)
 
 
-def physical_unit(value):
-    return not value or bool(UNIT.fullmatch(f"({value})") or UNIT.fullmatch(value))
+def _subtotal_positions(frame, columns, metadata):
+    marked = pd.Series(False, index=frame.index)
+    for column in columns:
+        configured = metadata.get(column.name, {})
+        labels = configured.get("subtotal_labels", ())
+        empty = configured.get("subtotal_if_empty") is True
+        if not (labels or empty):
+            continue
+        if not isinstance(labels, (tuple, list)):
+            raise ValueError("subtotal labels require a registered list")
+        if column.role not in {"dimension", "time"} or not column.group_key:
+            raise ValueError("subtotal marker requires a registered grouping key")
+        values = frame[column.name]
+        if labels:
+            registered = {canonical(str(label).strip()) for label in labels}
+            marked |= present(values) & values.astype("string").str.strip().map(canonical).isin(registered)
+        if empty:
+            marked |= ~present(values)
+    return tuple(i for i, is_total in enumerate(marked) if is_total)
 
 
-def detail_rows(frame, keys, additive=()):
-    if not keys:
-        return frame
-    labels = frame[list(keys)].apply(lambda s: s.astype("string").str.strip().map(
-        lambda v: canonical(v) if pd.notna(v) else ""))
-    detail = frame.loc[~labels.isin(SUMMARY).any(axis=1)]
-    if not additive:
-        return detail
-    # A computed subtotal has a populated group prefix and a blank lower
-    # grouping level. Fully keyed equal rows remain independent detail rows.
-    keys_present = labels.loc[detail.index].ne("")
-    complete = detail.loc[keys_present.all(axis=1)]
-    candidates = detail.loc[~keys_present.all(axis=1)]
-    excluded = []
-    for index, row in candidates.iterrows():
-        prefix = [key for key in keys if keys_present.at[index, key]]
-        if not prefix or prefix != list(keys[:len(prefix)]):
-            continue
-        peers = complete.loc[labels.loc[complete.index, prefix].eq(labels.loc[index, prefix]).all(axis=1)]
-        if len(peers) < 2:
-            continue
-        expected = [numeric(row[col]) for col in additive]
-        operands = [peers[col].map(numeric).tolist() for col in additive]
-        if all(total is not None and None not in vals and total == sum(vals)
-               for total, vals in zip(expected, operands)):
-            excluded.append(index)
-    # A fully keyed subtotal must uniquely equal the vector sum of at least
-    # two other rows in its group. Repeated detail vectors are left intact.
-    for _, group in complete.groupby([labels.loc[complete.index, key] for key in keys], sort=False):
+def has_suspected_subtotal(frame, keys, measures):
+    """Expose arithmetic coincidences for confirmation without dropping rows."""
+    if not measures or len(frame) < 3:
+        return False
+    groups = frame.groupby(list(keys), sort=False, dropna=False) if keys else [(None, frame)]
+    for _, group in groups:
         if len(group) < 3:
             continue
         vectors = [tuple(numeric(value) for value in row)
-                   for row in group[list(additive)].itertuples(index=False, name=None)]
+                   for row in group[list(measures)].itertuples(index=False, name=None)]
         if any(None in vector for vector in vectors):
             continue
-        totals = tuple(map(sum, zip(*vectors)))
-        candidates = [index for index, vector in zip(group.index, vectors)
-                      if any(vector) and all(value * 2 == total for value, total in zip(vector, totals))]
-        if len(candidates) == 1:
-            excluded.extend(candidates)
-    return detail.drop(index=excluded)
+        total = tuple(map(sum, zip(*vectors)))
+        if any(any(vector) and all(value * 2 == full for value, full in zip(vector, total))
+               for vector in vectors):
+            return True
+    return False
 
 
 def dates(series):
@@ -124,6 +115,8 @@ class SchemaCard:
     columns: tuple[Column, ...]
     grain: str
     fingerprint: str
+    row_count: int
+    subtotal_positions: tuple[int, ...]
 
     @property
     def fields(self):
@@ -199,8 +192,11 @@ def build_card(frame, field_meta=(), *, version, grain="row"):
             if len(units) == 1 and not unit:
                 unit = next(iter(units))
         columns.append(Column(name, "rate" if rate else "measure", unit, additive, num=num, den=den, mixed_units=mixed))
-    data = json.dumps([grain, [asdict(c) for c in columns]], ensure_ascii=False, sort_keys=True)
-    return SchemaCard(str(version), tuple(columns), grain, hashlib.sha256(data.encode()).hexdigest())
+    subtotal_positions = _subtotal_positions(frame, columns, meta)
+    data = json.dumps([grain, [asdict(c) for c in columns], len(frame), subtotal_positions],
+                      ensure_ascii=False, sort_keys=True)
+    return SchemaCard(str(version), tuple(columns), grain, hashlib.sha256(data.encode()).hexdigest(),
+                      len(frame), subtotal_positions)
 
 
 class SchemaCache:

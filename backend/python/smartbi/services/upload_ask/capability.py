@@ -1,7 +1,7 @@
 """Single capability boundary for the shared assistant (no HTTP or DB entry)."""
 from dataclasses import dataclass, field, replace
 
-from .assemble import decide_plan
+from .candidates import ProposalConfig, ProposalTransport, pick_plan
 from .decide import (
     Ambiguous, Decisions, DecisionTransport, Gates, JsonTransport, KINDS, TableOption,
     _configured_decision,
@@ -12,17 +12,19 @@ from .plan import Plan
 from .plan_validate import PlanError
 from .render import render
 from .resources import WORDS, outcome_message
-from .schema_card import SchemaCache, build_card, dates
+from .schema_card import SchemaCache, build_card
 
 
 @dataclass(frozen=True)
 class Factory:
     id: str
-    confidential: bool
-    gates: Gates
+    confidential: bool | None = None
+    gates: Gates = Gates(0, .20, .8, .8)
     json_slots: frozenset[str] = frozenset()
     json_transport: JsonTransport | None = field(default=None, repr=False)
     decision_transport: DecisionTransport = field(default=_configured_decision, repr=False)
+    proposal_config: ProposalConfig | None = None
+    proposal_transport: ProposalTransport | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -53,27 +55,20 @@ class Outcome:
     message: str = ""
 
 
-def _table_option(source, confidential):
-    card = source.schema()
-    protected = set()
-    if confidential:
-        for column in card.columns:
-            series = source.frame[column.name]
-            if column.role != "dimension":
-                protected.update(str(value).strip() for value in series.dropna())
-            if column.role == "time":
-                protected.update(day.isoformat() for day in dates(series).dropna())
-    return TableOption(source.id, source.name, card, tuple(sorted(protected)))
-
-
 async def answer_upload(factory, sources, question, history, locale, *, selected_table=None, question_type=None):
     """Use preselected slots when supplied. The caller owns global intent routing."""
-    sources = tuple(sources)
-    uploads = {s.id: s for s in sources}
-
     def stop(status, code):
         return Outcome(status, code, message=outcome_message(locale, status, code))
 
+    try:
+        policy = factory.confidential
+    except Exception:
+        policy = None
+    if policy is not False:
+        return stop("unsupported", "confidential_unsupported")
+
+    sources = tuple(sources)
+    uploads = {s.id: s for s in sources}
     if (not uploads or len(uploads) != len(sources) or not factory.id or
             any(s.factory_id != factory.id for s in sources)):
         return stop("refuse", "invalid_uploads")
@@ -84,29 +79,24 @@ async def answer_upload(factory, sources, question, history, locale, *, selected
         return stop("refuse", "invalid_uploads")
     try:
         try:
-            tables = tuple(_table_option(s, factory.confidential) for s in sources)
+            tables = tuple(TableOption(s.id, s.name, s.schema()) for s in sources
+                           if selected_table is None or s.id == selected_table)
         except ValueError:
             return stop("refuse", "invalid_schema")
-        table = next((t for t in tables if t.id == selected_table), tables[0])
-        scans = {t.id: scan(question, t.card, locale=locale) for t in tables}
-        evidence = scans[table.id] if selected_table is not None else tuple(
-            replace(entity, id=f"E{i}") for i, entity in enumerate(
-                dict.fromkeys(e for found in scans.values() for e in found), 1))
         prior = (history,) if isinstance(history, Plan) else tuple(history or ())
-        d = Decisions(table.card, question, evidence, factory.gates, factory.confidential, tables,
-                      factory.json_slots, factory.json_transport, prior, factory.decision_transport, locale,
-                      tuple(e for found in scans.values() for e in found))
-        if selected_table is None:
-            selected, = (await d.select("table")).value
-            if selected == "ask":
-                raise Ambiguous("table", tuple(uploads))
-            if selected == "none":
-                raise PlanError("no matching upload", code="no_upload")
-            table = next(t for t in tables if t.id == selected)
-        d = replace(d, card=table.card, entities=scans[table.id])
-        plan = await decide_plan(d, kind=question_type)
-        result = execute(uploads[table.id].frame, table.card, plan, d.entities, question=question)
-        return Outcome("result", upload_id=table.id, result=result, response=render(result, locale))
+        cards = {
+            t.id: (Decisions(t.card, question, scan(question, t.card, locale=locale), factory.gates,
+                             tables, factory.json_slots, factory.json_transport, prior,
+                             factory.decision_transport, locale), t.name)
+            for t in tables
+        }
+        initial, _ = next(iter(cards.values()))
+        upload_id, plan = await pick_plan(initial, cards, factory.proposal_transport, factory.proposal_config, question_type)
+        d, _ = cards[upload_id]
+        result = execute(uploads[upload_id].frame, d.card, plan, d.entities, question=question, locale=locale)
+        if result.suspected_subtotals:
+            return replace(stop("clarify", "suspected_subtotals"), upload_id=upload_id, result=result)
+        return Outcome("result", upload_id=upload_id, result=result, response=render(result, locale))
     except Ambiguous as exc:
         return stop("clarify", exc.slot)
     except PlanError as exc:

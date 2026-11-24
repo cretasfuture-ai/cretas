@@ -1,15 +1,12 @@
 """Offline decision boundary contracts. Transport doubles count no model readings."""
 import ast
-import json
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from smartbi.services.upload_ask import answer_upload
-from smartbi.services.upload_ask.capability import Factory, Upload
-from smartbi.services.upload_ask.decide import Ambiguous, Decisions, Gates, Unavailable, options
-from smartbi.services.upload_ask.egress import Mask, WireText
+from smartbi.services.upload_ask.capability import Upload
+from smartbi.services.upload_ask.decide import Ambiguous, Decisions, Gates, options
 from smartbi.services.upload_ask.entity_scan import scan
 from smartbi.services.upload_ask.schema_card import SchemaCache, build_card
 
@@ -25,98 +22,6 @@ def sample():
     frame = pd.DataFrame([{COLUMN: NAME, METRIC: 24, "日期": "2026-10-01"},
                           {COLUMN: "焙茶的日期", METRIC: 12, "日期": "2026-10-02"}])
     return Upload("sheet", "factory", TITLE, "v1", frame, cache=SchemaCache())
-
-
-@pytest.mark.parametrize("confidential", [True, False])
-@pytest.mark.parametrize("backend", ["native", "json", "fallback"])
-async def test_egress_and_roundtrip(confidential, backend):
-    source = sample()
-    seen = []
-
-    def answer(req):
-        seen.append(req)
-        if req.predicate:
-            return req.slot == "complete"
-        payload = json.loads(req.prompt.split("\n", 1)[1])
-        labels = dict(req.choices)
-        col, metric = [c[0] for c in payload["columns"][:2]]
-        names = {e[0]: e for e in payload["entities"]}
-        if req.slot == "measure":
-            wanted = metric
-        elif req.slot == "entity":
-            entity = names[payload["context"]]
-            if entity[1] == "column":
-                return next(k for k, label in labels.items() if label.startswith("指代计划中的列"))
-            elif entity[1] == "value":
-                wanted = col + " 筛选等于"
-            else:
-                return next(k for k, label in labels.items() if label.startswith("都不是"))
-        elif req.slot == "fuzzy":
-            return next(k for k, label in labels.items() if label.endswith("(档案完全一致)"))
-        else:
-            wanted = {"agg": "合计", "per": "每行", "group": "不分组", "share": "不求占比"}[req.slot]
-        return next(k for k, label in labels.items() if label == wanted)
-
-    async def native(req):
-        if backend == "fallback":
-            raise Unavailable("offline transport failure")
-        selected = answer(req)
-        return float(selected) if req.predicate else {key: float(key == selected) for key, _ in req.choices}
-
-    async def json_decision(req):
-        return answer(req)
-
-    factory = Factory("factory", confidential, GATES, frozenset(
-        {"ask", "revised", "complete", "measure", "entity", "fuzzy", "agg", "per", "group", "share"}
-        if backend == "json" else ()), json_decision, native)
-    result = await answer_upload(factory, [source], f"统计{NAME}的「{METRIC}」", [f"上轮选过{TITLE}"], "zh-CN",
-                                 selected_table="sheet", question_type="scalar")
-    assert result.status == "result", result.reason
-    assert result.result.rows[0].cells[0].value == int(source.frame.loc[0, METRIC])
-    assert result.result.plan.measures[0].col == METRIC
-    assert result.result.plan.filters[0].col == COLUMN
-    assert result.result.plan.filters[0].candidate == NAME
-    assert {"table", "kind"}.isdisjoint({req.slot for req in seen})
-    request = next(req for req in seen if req.slot == "fuzzy")
-    wire = "\n".join(req.prompt + str(req.choices) for req in seen)
-    for secret in (*source.frame.columns, *source.frame[COLUMN], TITLE):
-        assert (secret in wire) == (not confidential and secret != "焙茶的日期")
-    payload = json.loads(request.prompt.split("\n", 1)[1])
-    candidate = next(e[5][0][1] for e in payload["entities"] if e[1] == "value")
-    assert candidate in payload["question"]
-    assert any(candidate in label for _, label in request.choices)
-
-
-async def test_invalid_mask_sends_neither_transport(monkeypatch):
-    source = sample()
-    monkeypatch.setattr(Mask, "apply", lambda self, text, **_: WireText(text))
-    sent = []
-
-    async def transport(req):
-        sent.append(req)
-        raise AssertionError("unexpected send")
-
-    factory = Factory("factory", True, GATES, json_transport=transport, decision_transport=transport)
-    out = await answer_upload(factory, [source], "数据", (), "zh-CN")
-    assert out.status == "refuse" and not sent
-
-
-async def test_configured_transport_and_upper_level_scope(monkeypatch):
-    sent = []
-
-    async def choice(messages, choices, *, name):
-        sent.append((messages, choices, name))
-        return {key: float(label.startswith("都不是")) for key, label in choices}
-
-    monkeypatch.setattr("common.llm_router.call_decision_choice", choice)
-    source = sample()
-    factory = Factory("factory", True, GATES)
-    out = await answer_upload(factory, [source], f"问{TITLE}", (), "zh-CN")
-    assert out.status == "refuse" and out.reason == "no_upload"
-    [request] = sent
-    assert TITLE not in str(request) and METRIC not in str(request)
-    out = await answer_upload(Factory("other", True, GATES), [source], "问数据", (), "zh-CN")
-    assert out.reason == "invalid_uploads" and len(sent) == 1
 
 
 @pytest.mark.parametrize("question", [
@@ -162,7 +67,7 @@ async def test_close_name_options_ask():
         assert [key for key, _ in req.choices] == ["o0", "o1", "o2"]
         return {"o0": .62, "o1": .57, "o2": .01}
 
-    d = Decisions(card, query, entities, GATES, False, decision_transport=probabilities)
+    d = Decisions(card, query, entities, GATES, decision_transport=probabilities)
     with pytest.raises(Ambiguous, match="fuzzy") as exc:
         await d.select("fuzzy", named)
     assert exc.value.options == (named[0].value, named[1].value)

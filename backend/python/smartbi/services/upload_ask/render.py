@@ -60,6 +60,10 @@ def render(result, locale):
     scope = ", ".join(result.scope) or w["whole"]
     details = {"type": "details", "kind": "calculation", "title": w["how"], "fields": labels,
                "formula": formula, "filter": scope, "scope": w["scope"].format(n=result.matched_rows)}
+    if result.excluded_subtotals:
+        details["scope"] += " · " + w["excluded_subtotals"].format(n=result.excluded_subtotals)
+    if result.suspected_subtotals:
+        details["scope"] += " · " + w["suspected_subtotals"]
     overview = []
     if not plan.order:
         for m, unit, cell in zip(plan.measures, result.units, result.overall):
