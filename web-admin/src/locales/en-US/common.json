@@ -654,7 +654,7 @@
   "common.row_actions.edit_051836569928": "Edit",
   "common.row_actions.submit_034829aca81d": "Submit for review",
   "common.row_actions.submit_for_review_de050a2d9f81": "Submit / check approval",
-  "common.row_actions.approve_1e9f2561b7cf": "Passed",
+  "common.row_actions.approve_1e9f2561b7cf": "Approve",
   "common.row_actions.reject_089e6ed3f55f": "Reject",
   "common.row_actions.undo_approval_e975f9f0b213": "Revoke approval",
   "common.row_actions.cancel_0428aab4b444": "Cancel order",

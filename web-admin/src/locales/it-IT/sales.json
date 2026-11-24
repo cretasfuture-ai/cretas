@@ -677,7 +677,7 @@
   "sales.customer_enum.customer_source.phone_label_bf8b5d378f01": "Telefono",
   "sales.customer_enum.customer_source.cold_visit_label_1fb68098b248": "Visita commerciale a freddo",
   "sales.customer_enum.customer_source.platform_label_910887705c7a": "Piattaforma",
-  "sales.customer_enum.customer_source.partner_label_b1a62b91bf0f": "Partner",
+  "sales.customer_enum.customer_source.partner_label_b1a62b91bf0f": "Partner commerciale",
   "sales.customer_enum.customer_source.repeat_purchase_label_61eed4fefcd9": "Acquisto ripetuto",
   "sales.customer_enum.customer_source.other_label_d2909f1647e7": "Altro",
   "sales.customer_enum.invoice_type.normal_label_55b8f1271a9e": "Fattura ordinaria",
