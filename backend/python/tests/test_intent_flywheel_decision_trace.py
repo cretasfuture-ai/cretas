@@ -95,11 +95,14 @@ def test_real_match_entry_returns_decision_trace_with_option_set_hash(monkeypatc
 def test_real_match_entry_trace_records_where_the_decision_fell_back(monkeypatch):
     data = _post(_app(monkeypatch, outage=True), '请查当前原料的可用库存')
     trace = data['decisionTrace']
-    # 模型不可用: 说话意图判不了, 决策层停下来追问 (不猜)。这条路不经 Luna / 退路 / 旧出口, 痕迹只有候选摘要;
-    # Java 侧据 timingMs.requestPurposeUnavailable 记来源 PY_UNAVAILABLE (FlywheelDecisionAnalysis)。
+    # 两个模型都没有结果时，保留原来的保守追问，同时记录实际拿到的证据。
     assert data['bestMatch'] is None
     assert data['timingMs']['requestPurposeUnavailable'] == 1
-    assert trace == {'optionSetHash': api.option_set_hash([ROW])}
+    assert trace['optionSetHash'] == api.option_set_hash([ROW])
+    attempt, = trace['decisionAttempts']
+    assert attempt['candidateCodes'] == ['MATERIAL_BATCH_QUERY']
+    assert attempt['probabilities'] == {} and attempt['choice'] is None
+    assert attempt['purpose'] == 'UNAVAILABLE'
 
 
 def test_option_set_hash_changes_with_the_candidate_set_and_ignores_order():

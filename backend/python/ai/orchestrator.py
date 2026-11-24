@@ -128,7 +128,8 @@ class Orchestrator:
                 result = await self._match_decision(query, factoryId, businessType, role, visible_intents,
                                                     history, task_state=task_state, ask_policy=ask_policy,
                                                     catalog_version=catalog_version, scope_state=scope_state)
-                if scope_state.get("used") and self._wants_wide_retry(result):
+                if (scope_state.get("used") and not scope_state.get("purposeRestricted")
+                        and self._wants_wide_retry(result)):
                     # 业务域收窄后判成「以上都不是 / 先问清楚 / 没答出来」: 可能是域判错把对的意图挤掉了。
                     # 不许静默答「没有这个功能」(不降级原则) ⇒ 用全部可见意图再判一次 (宁可放宽)。
                     result = await self._match_decision(query, factoryId, businessType, role, visible_intents,
@@ -272,18 +273,14 @@ class Orchestrator:
         # Determine the speech act separately from choosing a related function.
         # This generates a semantic disposition, not confidence or execution permission.
         # organizer 2026-10-09: 与候选召回、决策选择并行跑 (串行时 p50 684→1124ms); 只在用到结论时才 await。
-        purpose_task = None
-        if bool(getattr(self.config, "decision_special_options", False)):
-            purpose_started = time.time()
-            purpose_task = asyncio.ensure_future(self.decision_matcher.request_purpose(query, role, history))
+        async def measure_purpose() -> Optional[RequestPurpose]:
+            started = time.perf_counter()
+            purpose = await self.decision_matcher.request_purpose(query, role, history)
+            timing["requestPurposeMs"] = int((time.perf_counter() - started) * 1000)
+            return purpose
 
-        async def purpose_block() -> Optional[IntentMatchResultDto]:
-            """purpose != CURRENT ⇒ 返回「先问清楚」的结论; CURRENT 或未启用 ⇒ None (继续原决策)。"""
-            if purpose_task is None:
-                return None
-            purpose = await purpose_task
-            timing["requestPurposeMs"] = int((time.time() - purpose_started) * 1000)
-            return self._purpose_result(purpose, query, timing, t0)
+        special = bool(getattr(self.config, "decision_special_options", False))
+        purpose_task = asyncio.create_task(measure_purpose()) if special else None
 
         # ===== ② 候选 (重排路): 向量 Top-N → 微调重排 → 前 K, 0 token =====
         # 带对话历史的轮次不走这条: 重排只看这一句, LLM 粗选能看到前文。
@@ -319,14 +316,13 @@ class Orchestrator:
                     break
         if not codes:
             exit_metrics.set_decision_none_reason("decision_no_candidates")
-            return await purpose_block()
 
         # ===== ② 决策: 读概率 =====
         t = time.time()
-        special = bool(getattr(self.config, "decision_special_options", False))
+        probs = None
         fallback = None
         ask_tier = None  # 本厂先问档位; 只有 Luna 主路径 (combo) 用得上
-        if getattr(self.config, "decision_fallback", "legacy") == "combo":
+        if codes and getattr(self.config, "decision_fallback", "legacy") == "combo":
             # Luna → 组合退路 (阿里云意图 ‖ qwen 动作/先问 → qwen 单用 → 保守先问 → 按钮), 见 fallback_combo
             options = [by_code[c] for c in codes]
             if len(options) == 1 and not special:
@@ -351,41 +347,69 @@ class Orchestrator:
                 exit_metrics.record_fallback(fallback.hop, fallback.outcome, fallback.failures)
                 if luna_reason is not None:
                     exit_metrics.record_luna_outcome(luna_reason, "fallback_" + fallback.hop)
-        elif special:
+        elif codes and special:
             probs = await self.decision_matcher.choose(query, role, [by_code[c] for c in codes], history,
                                                        special_options=True)
-        else:
+        elif codes:
             probs = await self.decision_matcher.choose(query, role, [by_code[c] for c in codes], history)
         timing["decisionMs"] = int((time.time() - t) * 1000)
-        timing_before_purpose = dict(timing)
-        # 说话意图不是「现在办」⇒ 不采用刚选出的业务意图 (结论在这里才用到, 前面一直在并行跑)
-        purpose_result = await purpose_block()
-        if purpose_result is not None:
-            # 说话意图只回「说不清」(UNRESOLVED), 而决策层本身已判定要先问并给出 >= 2 个候选 ⇒ 出按钮, 不出纯文字追问。
-            # (2026-11-18: 目的分类换成 qwen3.8-flash 后, 「这个客户的量给我弄一下」这类含糊办事请求被判 UNRESOLVED,
-            #  把 Luna 已算好的按钮澄清盖成了文字, 用户没法点选。)
-            if purpose_result.timingMs.get("requestPurposeUnresolved"):
-                buttons = None
-                if fallback is not None:
-                    buttons = self._result_from_fallback(fallback, query, by_code, visible_intents,
-                                                         dict(timing_before_purpose), t0)
-                elif probs:
-                    buttons = self._result_from_probs(probs, special, query, by_code, visible_intents,
-                                                      dict(timing_before_purpose), t0, ask_tier=ask_tier)
-                if (buttons is not None and buttons.requiresConfirmation and len(buttons.topCandidates) >= 2
-                        and (buttons.timingMs or {}).get("decisionClarify")):
-                    buttons.timingMs["requestPurposeUnresolved"] = 1
-                    buttons.timingMs["purposeUnresolvedButtons"] = 1
-                    return buttons
-            return purpose_result
+        purpose = await purpose_task if purpose_task is not None else None
+        result = None
         if fallback is not None:
-            return self._result_from_fallback(fallback, query, by_code, visible_intents, timing, t0)
-        if not probs:
+            result = self._result_from_fallback(fallback, query, by_code, visible_intents, timing, t0)
+        elif probs:
+            result = self._result_from_probs(probs, special, query, by_code, visible_intents, timing, t0,
+                                             ask_tier=ask_tier)
+        elif codes:
             exit_metrics.set_decision_none_reason(
                 "decision_no_probs_" + (exit_metrics.get_luna_failure_reason() and "after_luna" or "qwen_only"))
-            return None
-        return self._result_from_probs(probs, special, query, by_code, visible_intents, timing, t0,
-                                       ask_tier=ask_tier)
+
+        selected = result.bestMatch.intentCode if result is not None and result.bestMatch is not None else None
+        trace = exit_metrics.get_decision_trace()
+        if trace is not None:
+            distribution = fallback.intent_probs if fallback is not None else (probs or {})
+            choices = [code for code in distribution if code not in {ASK_KEY, ASK_UNAVAILABLE_KEY}]
+            trace.setdefault("decisionAttempts", []).append({
+                "choice": max(choices, key=distribution.__getitem__) if choices else None,
+                "selectedIntent": selected,
+                "candidateCodes": codes,
+                "probabilities": distribution,
+                "decisionMs": timing["decisionMs"],
+                "purpose": (purpose.value if purpose is not None
+                            else "UNAVAILABLE" if purpose_task is not None else "DISABLED"),
+                "purposeMs": timing.get("requestPurposeMs"),
+            })
+
+        if purpose_task is None or purpose == RequestPurpose.CURRENT:
+            return result
+        # A wide retry could replace a read with an automatic write after the
+        # second purpose call. Keep the old stop on retries after this verdict.
+        state["purposeRestricted"] = True
+        if result is not None:
+            if timing.get("decisionNone"):
+                return result
+            if selected is not None:
+                buttons = (purpose == RequestPurpose.UNRESOLVED and result.requiresConfirmation
+                           and timing.get("decisionClarify") and len(result.topCandidates) >= 2)
+                # Zero confidence means "no match" in Java. Keep the suggested
+                # candidate on a terminal clarification so it cannot fall through.
+                if _is_write_row(by_code[selected]) or not result.confidence:
+                    held = self._purpose_result(purpose, query, timing, t0)
+                    held.topCandidates = result.topCandidates if buttons else result.topCandidates[:1]
+                    held.timingMs["purposeConfirmationOnly"] = 1
+                    return held
+                if buttons:
+                    result.timingMs["requestPurposeUnresolved"] = 1
+                    result.timingMs["purposeUnresolvedButtons"] = 1
+                else:
+                    # Do not offer write alternatives when only the read was accepted.
+                    result.topCandidates = [c for c in result.topCandidates if not _is_write_row(by_code[c.intentCode])]
+                # Java has the live tool registry, which may mark additional
+                # intents as write even when the Python catalog row does not.
+                result.timingMs["purposeReadOnly"] = 1
+                return result
+        # No usable decision: preserve the previous fail-closed result.
+        return self._purpose_result(purpose, query, timing, t0)
 
     @staticmethod
     def _wants_wide_retry(result: Optional[IntentMatchResultDto]) -> bool:

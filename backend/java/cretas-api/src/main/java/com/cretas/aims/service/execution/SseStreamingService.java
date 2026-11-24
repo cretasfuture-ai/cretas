@@ -710,6 +710,15 @@ public class SseStreamingService {
                             : "intent-not-allowed";
                     streamTerminalResponse(
                             emitter, buildFactoryPackNoMatch(factoryPackRoute, reason), startTime);
+                } else if (matchResult.getTimingMs() != null
+                        && Long.valueOf(1L).equals(matchResult.getTimingMs().get("purposeConfirmationOnly"))) {
+                    IntentExecuteResponse clarification = buildClarificationResponseForStream(
+                            matchResult, factoryId, userId, userRole, request.getMode());
+                    if (trustedFactoryActor) {
+                        clarification = ClarificationCandidateService.attachChoiceSession(
+                                conversationService, clarification, factoryId, userId, userInput);
+                    }
+                    streamTerminalResponse(emitter, clarification, startTime);
                 } else if (IntentTurnSharedSteps.answersGeneralQuestionDirectly(matchResult, userInput)) {
                     // 识别不出 + 通用咨询/闲聊 + 非业务问法 → 直答, 与普通入口 2b 同一个判定 (「怎么降低成本？」)
                     log.info("Stream: 识别后判为{}且无匹配，使用流式 LLM 回复", matchResult.getQuestionType());
@@ -2598,10 +2607,10 @@ public class SseStreamingService {
         List<IntentExecuteResponse.SuggestedAction> candidateActions = clarification.actions();
         String clarificationMessage = clarification.message();
         return IntentExecuteResponse.builder()
-                .intentRecognized(true)
-                .intentCode(matchedIntent.getIntentCode())
-                .intentName(matchedIntent.getIntentName())
-                .intentCategory(matchedIntent.getIntentCategory())
+                .intentRecognized(matchedIntent != null)
+                .intentCode(matchedIntent == null ? null : matchedIntent.getIntentCode())
+                .intentName(matchedIntent == null ? null : matchedIntent.getIntentName())
+                .intentCategory(matchedIntent == null ? null : matchedIntent.getIntentCategory())
                 .status(clarification.status())
                 .message(clarificationMessage)
                 .formattedText(clarificationMessage)

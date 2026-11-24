@@ -1,7 +1,13 @@
 package com.cretas.aims.integration;
 
+import com.cretas.aims.dto.ai.IntentExecuteRequest;
+import com.cretas.aims.dto.intent.PythonIntentMatchResponse;
 import com.cretas.aims.entity.intent.IntentFlywheelTurn;
 import com.cretas.aims.repository.intent.IntentFlywheelTurnRepository;
+import com.cretas.aims.service.intent.flywheel.FlywheelTextProtector;
+import com.cretas.aims.service.intent.flywheel.IntentFlywheelRecorder;
+import com.cretas.aims.service.intent.flywheel.IntentFlywheelTurnContext;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,6 +22,7 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +40,8 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * 意图飞轮表 (Flyway V20261114_87) 在真 PostgreSQL 上:
@@ -109,6 +118,47 @@ class IntentFlywheelTurnPostgresContractTest {
         });
         assertThat(migrated[0]).isNotEmpty();
         assertThat(migrated[0]).isEqualTo(hibernate);
+    }
+
+    @Test
+    void recorderPersistsTheOriginalChoiceForAPurposeHeldTurn() throws Exception {
+        String factory = "QA-FW-" + UUID.randomUUID().toString().substring(0, 8);
+        String query = "合成测试问句";
+        String session = "purpose-held";
+        String payload = """
+                {"success":true,"data":{"confidence":0.0,"matchMethod":"LLM","requiresConfirmation":true,
+                  "timingMs":{"decisionNone":1,"requestPurposeInformation":1},
+                  "decisionTrace":{"decisionAttempts":[{"choice":"PURCHASE_ORDER_APPROVE",
+                    "selectedIntent":"PURCHASE_ORDER_APPROVE","candidateCodes":["PURCHASE_ORDER_APPROVE"],
+                    "probabilities":{"PURCHASE_ORDER_APPROVE":0.94,"__NONE__":0.06},
+                    "decisionMs":120,"purpose":"INFORMATION_ONLY","purposeMs":18}]}}}
+                """;
+        ObjectMapper mapper = new ObjectMapper();
+        var response = mapper.readValue(payload, PythonIntentMatchResponse.class);
+        FlywheelTextProtector protector = mock(FlywheelTextProtector.class);
+        when(protector.protect(factory, factory + "|7|" + session, query))
+                .thenReturn(new FlywheelTextProtector.Protected(
+                        IntentFlywheelTurn.SecrecyMode.TEXT_DROPPED, null, null, null, Map.of(), null));
+        IntentFlywheelRecorder recorder = new IntentFlywheelRecorder(turns, protector, mapper);
+        ReflectionTestUtils.invokeMethod(recorder, "setSynchronous", true);
+        try (var scope = IntentFlywheelTurnContext.open()) {
+            IntentFlywheelTurnContext.noteStage("PYTHON_DECISION_NONE");
+            IntentFlywheelTurnContext.noteRecognition(response.getData());
+            recorder.recordTurn(IntentFlywheelTurn.Entry.NORMAL, factory, 7L,
+                    IntentExecuteRequest.builder().userInput(query).sessionId(session).build(),
+                    null, scope.turn(), 150);
+        }
+        var stored = turns.findTop3ByFactoryIdAndUserIdAndSessionIdAndCreatedAtAfterOrderByIdDesc(
+                factory, 7L, session, LocalDateTime.now().minusMinutes(1));
+        assertThat(stored).hasSize(1);
+        var row = stored.getFirst();
+        assertThat(row.getDecisionAction()).isEqualTo(IntentFlywheelTurn.Action.NONE);
+        assertThat(row.getDecidedIntentCode()).isNull();
+        assertThat(row.getUserInput()).isNull();
+        assertThat(row.getUserInputExport()).isNull();
+        assertThat(row.getDecisionPath()).doesNotContain(query);
+        var original = mapper.readTree(payload).at("/data/decisionTrace/decisionAttempts/0");
+        assertThat(mapper.readTree(row.getDecisionPath()).at("/python/decisionAttempts/0")).isEqualTo(original);
     }
 
     @Test
