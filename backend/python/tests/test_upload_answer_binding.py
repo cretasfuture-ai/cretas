@@ -183,8 +183,11 @@ async def test_missing_metric_emits_fixed_reason_without_echoing_model_label(mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("prices", "poison_plan"), [(True, False), (False, False), (False, True)])
-async def test_json_upload_and_restricted_stream_bypass_narrative(monkeypatch, prices, poison_plan):
+@pytest.mark.parametrize(("prices", "poison_plan", "poison_render"), [
+    (True, None, False), (False, None, False), (False, "售价773311元", False), (False, 773311, False),
+    (False, None, True),
+], ids=["priced", "restricted", "price-string", "unrequested-number", "final-money"])
+async def test_json_upload_and_restricted_stream_bypass_narrative(monkeypatch, prices, poison_plan, poison_render):
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
     from auth_middleware import JWTAuthMiddleware
@@ -215,7 +218,7 @@ async def test_json_upload_and_restricted_stream_bypass_narrative(monkeypatch, p
             assert "收入" not in prompt
         if poison_plan:
             return json.dumps({"intent": "compute", "metrics": [{"func": "sum", "col": "销量"}],
-                               "filters": [{"col": "产品", "op": "==", "value": "售价773311元"}]})
+                               "filters": [{"col": "销量", "op": ">=", "value": poison_plan}]})
         return '{"intent":"compute","metrics":[{"func":"sum","col":"销量"}]}'
 
     async def forbidden(*args, **kwargs):
@@ -226,6 +229,8 @@ async def test_json_upload_and_restricted_stream_bypass_narrative(monkeypatch, p
     monkeypatch.setattr(chat, "_select_upload_facts", select)
     monkeypatch.setattr(chat, "text_with_finish_reason", text_with_stop)
     monkeypatch.setattr(chat.InsightGenerator, "_call_llm_stream_text", forbidden)
+    if poison_render:
+        monkeypatch.setattr("smartbi.services.upload_answer_binding._render_selected", lambda *_: "$773311.00")
     app = FastAPI()
     app.add_middleware(JWTAuthMiddleware, jwt_secret=SECRET)
     app.include_router(chat.router, prefix="/api/chat")
@@ -236,7 +241,7 @@ async def test_json_upload_and_restricted_stream_bypass_narrative(monkeypatch, p
                                   headers={**headers(wire.FACTORY, stream=True), "Accept-Language": "en-US"})
         assert reply.status_code == 200
         body = reply.json()["answer"]
-        assert ("1,405.00" in body) is prices
+        assert ("1,405.00" in body) is (poison_plan is None and not poison_render)
         assert all(value not in body for value in ("998877", "887766", "665544", "773311"))
         if not prices:
             reply = await client.post("/api/chat/general-analysis-stream", json=request,

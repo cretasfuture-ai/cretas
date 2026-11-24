@@ -1305,6 +1305,17 @@ def _has_restricted_price_text(value):
     )
 
 
+def _has_unrequested_threshold(plan, allowed_numbers):
+    if isinstance(plan, dict):
+        value = plan.get("value")
+        if type(value) in (int, float) and str(value) not in allowed_numbers:
+            return True
+        return any(_has_unrequested_threshold(item, allowed_numbers) for item in plan.values())
+    if isinstance(plan, list):
+        return any(_has_unrequested_threshold(item, allowed_numbers) for item in plan)
+    return False
+
+
 async def _bound_upload_json(request, factory_id, upload_id, locale, *, restricted=False, query=None):
     from smartbi.config import get_pg_pool
     from smartbi.services.row_level_qa import all_field_names, answer_row_level, load_upload_frame, parse_plan
@@ -1328,11 +1339,14 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                     frame = pd.DataFrame(_restricted_operating_rows(frame.to_dict("records"), sample_only=False))
                 if not frame.empty:
                     select = partial(_select_upload_facts, InsightGenerator())
+                    requested_numbers = set(re.findall(r"[-+]?\d+(?:\.\d+)?", query)) if restricted else set()
 
                     async def plan(prompt, system):
                         raw = await select(prompt, system)
-                        if restricted and _has_restricted_price_text(parse_plan(raw)):
-                            return ""
+                        if restricted:
+                            parsed = parse_plan(raw)
+                            if _has_restricted_price_text(parsed) or _has_unrequested_threshold(parsed, requested_numbers):
+                                return ""
                         return raw
 
                     outcome = None if restricted else answer_upload_aggregate(query, frame, None, locale)
@@ -1343,7 +1357,10 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                         ), _UPLOAD_LLM_SOFT_TIMEOUT_S)
                     bound = await bind_upload_answer(outcome, query, locale, select,
                                                      timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S)
-                    if restricted and _has_restricted_price_text(bound.text):
+                    # Typed results use only approved columns and checked
+                    # scopes. Legacy direct renderers still need the full text mask.
+                    if restricted and (contains_amount_label(bound.text)
+                                       or (bound.direct and _has_restricted_price_text(bound.text))):
                         bound = unavailable_upload_answer(locale, "restricted")
         except asyncio.TimeoutError:
             bound = unavailable_upload_answer(locale, "deadline_exceeded")
