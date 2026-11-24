@@ -345,7 +345,8 @@ public class YieldReportServiceImpl implements YieldReportService {
                     .flatMap(plan -> productionPlanRepository.findByIdForUpdate(planId))
                     .filter(plan -> factoryId.equals(plan.getFactoryId()))
                     .orElseThrow(() -> new BusinessException(409, "生产计划状态已变化，请刷新后重试")
-                            .withCode("PRODUCTION_PLAN_CONFLICT"));
+                            .withCode("PRODUCTION_PLAN_CONFLICT")
+                            .withHint("请刷新后重新打开该计划，确认状态再报工"));
         }
         // 三阶段报工 (单元1): 阶段标记 INPUT/SEGMENT/OUTPUT; null = 旧式整合报工 (向后兼容)。
         String reportKind = normalizeReportKind(req.getReportKind());

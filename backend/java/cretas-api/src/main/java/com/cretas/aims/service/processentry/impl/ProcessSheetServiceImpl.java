@@ -4452,7 +4452,8 @@ public class ProcessSheetServiceImpl implements ProcessSheetService {
         for (var feed : feeds.entrySet()) {
             SemiFinishedInventory source = wipRepo.findForUpdateByFactoryIdAndIntermediateBatchNoAndDeletedAtIsNull(
                     factoryId, feed.getKey()).orElseThrow(() -> new BusinessException(409,
-                            "半成品库存不存在: " + feed.getKey()).withCode("SFI_NOT_FOUND"));
+                            "半成品库存不存在: " + feed.getKey()).withCode("SFI_NOT_FOUND")
+                            .withHint("请重新选择仍有库存的半成品批次"));
             if (entityManager != null) {
                 entityManager.refresh(source);
             }
@@ -4463,7 +4464,9 @@ public class ProcessSheetServiceImpl implements ProcessSheetService {
             BigDecimal requested = wipInventoryService.resolveSemiFeedQtyInSourceUnit(factoryId, feed.getKey(), feed.getValue());
             if (requested != null && requested.compareTo(source.drawableBalance()) > 0) {
                 throw new BusinessException(409, "半成品池 " + feed.getKey() + " 可领余量不足，请刷新并重新选择投料批次")
-                        .withCode("SFI_INSUFFICIENT").withHintTarget(feed.getKey());
+                        .withCode("SFI_INSUFFICIENT")
+                        .withHint("请刷新报工页面，减少这批的投料量或改选还有余量的半成品批次")
+                        .withHintTarget(feed.getKey());
             }
         }
     }

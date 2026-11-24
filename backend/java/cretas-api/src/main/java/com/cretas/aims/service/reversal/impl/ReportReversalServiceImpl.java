@@ -406,7 +406,8 @@ public class ReportReversalServiceImpl implements ReportReversalService {
                     residualRows = historicalClerkRows(ex);
                     if (!reportRepo.findYieldReportsByBatch(factoryId, batchId).isEmpty()) {
                         throw new BusinessException(409, "批次已有新的报工，请联系管理员处理后再撤回")
-                                .withCode("REVERSAL_SUPERSEDED");
+                                .withCode("REVERSAL_SUPERSEDED")
+                                .withHint("请把批次号发给系统管理员核对后再处理，不要重复提交撤回");
                     }
                 }
                 if (isNoOpDoneThatNeverExecuted(ex) && !residualRows.isEmpty()) {
@@ -1854,7 +1855,9 @@ public class ReportReversalServiceImpl implements ReportReversalService {
         String planId = locked.getPlanId();
         if (residual.stream().anyMatch(row -> row.getInterimSettledAt() != null)) {
             throw new BusinessException(409, "历史残留报工已小结，请先撤销小结后再处理")
-                    .withCode(INTERIM_SETTLED_REVERSAL_CODE).withHintTarget(planId);
+                    .withCode(INTERIM_SETTLED_REVERSAL_CODE)
+                    .withHint("请先在「生产计划」列表该计划的「更多 → 申请撤销小结」撤销小结 (审批通过后生效)，再撤回这道报工")
+                    .withHintTarget(planId);
         }
         List<Long> txns = new ArrayList<>(locked.getRevertedTxnIds() == null ? List.of() : locked.getRevertedTxnIds());
         LocalDateTime now = LocalDateTime.now();
