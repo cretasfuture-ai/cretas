@@ -1478,7 +1478,7 @@ async function repairInvalidSeasoning(issue: WorkflowBomSyncIssue): Promise<void
     const prepared = await bomRecipeApi.ensureDraft(identity.factoryId, targetProduct, revisionId, undefined, revisionHash);
     const draft = prepared.data;
     if (!prepared.success || !draft) {
-      throw new Error(prepared.message || '无法准备当前工艺的配方草稿，请重新执行发布检查。');
+      throw new Error(prepared.message || i18n.global.t('production.workflow_seasoning_repair.draft_failed'));
     }
     const response = await bomSeasoningApi.getWorkspace(identity.factoryId, draft.id);
     if (!stillCurrent()) return;
@@ -1490,16 +1490,18 @@ async function repairInvalidSeasoning(issue: WorkflowBomSyncIssue): Promise<void
     const bindingId = invalid?.[0]?.bindingId;
     if (!response.success || !workspace?.editable || workspace.workflowRevisionId !== revisionId
         || invalid?.length !== 1 || bindingId == null) {
-      throw new Error('当前草稿中无法定位唯一的失效调料，请重新执行发布检查。');
+      throw new Error(i18n.global.t('production.workflow_seasoning_repair.binding_not_found'));
     }
     const deleted = await bomSeasoningApi.deleteBinding(
       identity.factoryId, draft.id, bindingId, workspace.seasoningRevision, revisionId, revisionHash,
     );
-    if (!deleted.success) throw new Error(deleted.message || '未能移除失效调料，请重新执行发布检查。');
+    if (!deleted.success) {
+      throw new Error(deleted.message || i18n.global.t('production.workflow_seasoning_repair.delete_failed'));
+    }
     const preflight = await getWorkflowBomSyncPreflight(identity.factoryId, identity.productTypeId);
     if (!stillCurrent()) return;
     if (!preflight.success || !preflight.data) {
-      throw new Error(preflight.message || '调料已移除，请重新执行发布检查。');
+      throw new Error(preflight.message || i18n.global.t('production.workflow_seasoning_repair.refresh_failed'));
     }
     workflowBomSyncPreflight.value = preflight.data;
     await loadBomOverlayData({ preferredDraft: draft });
@@ -1507,7 +1509,7 @@ async function repairInvalidSeasoning(issue: WorkflowBomSyncIssue): Promise<void
     if (error === 'cancel' || error === 'close' || !stillCurrent()) return;
     ElMessage({
       type: 'error',
-      message: error instanceof Error ? error.message : '未能移除失效调料，请重新执行发布检查。',
+      message: error instanceof Error ? error.message : i18n.global.t('production.workflow_seasoning_repair.delete_failed'),
       duration: 0,
       showClose: true,
     });

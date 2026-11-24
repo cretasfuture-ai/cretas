@@ -493,9 +493,15 @@ public class BomRecipeServiceImpl implements BomRecipeService {
         reconcileUpgradedInputSkeletons(factoryId, family);
         validateFamilyContracts(factoryId, family);
         if (publishingWorkflowId != null) {
-            findRetainedCostIssues(factoryId, recipe, recipe.getWorkflowRevisionId()).stream().findFirst()
+            var binding = bomWorkflowRevisionService.resolveExactBinding(
+                    factoryId, recipe, recipe.getWorkflowRevisionId());
+            RetainedCosts retained = planRetainedCosts(factoryId, recipe, family, binding);
+            retainedCostIssues(factoryId, family, retained).stream().findFirst()
                     .ifPresent(issue -> { throw bomError(409, issue.getMessage(), issue.getCode(),
                             issue.getAction(), issue.getField()); });
+            retained.items().stream()
+                    .filter(row -> isNonPackagingSharedItem(row.item()))
+                    .forEach(row -> row.item().setCostScopeKey(row.key()));
         }
         validateByProductCreditRules(family);
         recomputeFamilyCosts(recipe);
@@ -719,18 +725,7 @@ public class BomRecipeServiceImpl implements BomRecipeService {
                 bomWorkflowRevisionService.resolveExactBinding(
                         factoryId, requested, targetRevisionId);
         Map<String, BomWorkflowRevisionService.TerminalOutput> targetOutputs =
-                requestedBinding.terminalOutputs().stream().collect(
-                        java.util.stream.Collectors.toMap(
-                                BomWorkflowRevisionService.TerminalOutput::productTypeId,
-                                output -> output,
-                                (left, right) -> {
-                                    throw bomError(409,
-                                            "目标 Workflow 存在重复终端 SKU",
-                                            "BOM_WORKFLOW_TARGET_OUTPUT_DUPLICATE",
-                                            "请回到 Workflow 修复终端产出",
-                                            "workflow");
-                                },
-                                LinkedHashMap::new));
+                terminalOutputsByProduct(requestedBinding);
         List<BomRecipe> originalFamily = familyForStatus(requested);
         Map<String, BomRecipe> membersByProduct = originalFamily.stream().collect(
                 java.util.stream.Collectors.toMap(
@@ -845,22 +840,7 @@ public class BomRecipeServiceImpl implements BomRecipeService {
                 .toList();
         if (!removed.isEmpty()) return removed;
         try {
-            RetainedCosts retained = planRetainedCosts(factoryId, recipe, family, target);
-            List<SyncIssue> issues = new ArrayList<>(retained.issues());
-            if (!retained.seasoning().isEmpty()) {
-                Map<String, String> productByRecipe = family.stream().collect(java.util.stream.Collectors.toMap(
-                        BomRecipe::getId, BomRecipe::getProductTypeId));
-                Map<Long, String> newOwners = retained.seasoning().stream()
-                        .filter(binding -> binding.ownerProduct() != null)
-                        .collect(java.util.stream.Collectors.toMap(
-                                binding -> binding.item().getId(), SeasoningRebinding::ownerProduct));
-                for (String productId : substituteService.findSubstituteCycleProducts(factoryId, productByRecipe, newOwners)) {
-                    issues.add(SyncIssue.builder().code("BOM_SUBSTITUTE_CYCLE").field("seasoning")
-                            .message(ErrorMessages.text("bom.seasoningSubstituteCycle", "sku", productId))
-                            .action(ErrorMessages.text("bom.seasoningSubstituteCycleHint")).build());
-                }
-            }
-            return issues;
+            return retainedCostIssues(factoryId, family, planRetainedCosts(factoryId, recipe, family, target));
         } catch (BusinessException error) {
             if (!"BOM_COST_SCOPE_TARGET_INVALID".equals(error.getErrorCode())) throw error;
             return List.of(SyncIssue.builder().code(error.getErrorCode()).field(error.getHintTarget())
@@ -868,12 +848,44 @@ public class BomRecipeServiceImpl implements BomRecipeService {
         }
     }
 
+    private List<SyncIssue> retainedCostIssues(String factoryId, List<BomRecipe> family, RetainedCosts retained) {
+        List<SyncIssue> issues = new ArrayList<>(retained.issues());
+        if (!retained.seasoning().isEmpty()) {
+            Map<String, String> productByRecipe = family.stream().collect(java.util.stream.Collectors.toMap(
+                    BomRecipe::getId, BomRecipe::getProductTypeId));
+            Map<Long, String> newOwners = retained.seasoning().stream()
+                    .filter(binding -> binding.ownerProduct() != null)
+                    .collect(java.util.stream.Collectors.toMap(
+                            binding -> binding.item().getId(), SeasoningRebinding::ownerProduct));
+            for (String productId : substituteService.findSubstituteCycleProducts(factoryId, productByRecipe, newOwners)) {
+                issues.add(SyncIssue.builder().code("BOM_SUBSTITUTE_CYCLE").field("seasoning")
+                        .message(ErrorMessages.text("bom.seasoningSubstituteCycle", "sku", productId))
+                        .action(ErrorMessages.text("bom.seasoningSubstituteCycleHint")).build());
+            }
+        }
+        return issues;
+    }
+
+    private Map<String, BomWorkflowRevisionService.TerminalOutput> terminalOutputsByProduct(
+            BomWorkflowRevisionService.WorkflowBinding target) {
+        return target.terminalOutputs().stream()
+                .collect(java.util.stream.Collectors.toMap(
+                        BomWorkflowRevisionService.TerminalOutput::productTypeId,
+                        output -> output,
+                        (left, right) -> {
+                            throw bomError(409,
+                                    "目标 Workflow 存在重复终端 SKU",
+                                    "BOM_WORKFLOW_TARGET_OUTPUT_DUPLICATE",
+                                    "请回到 Workflow 修复终端产出",
+                                    "workflow");
+                        },
+                        LinkedHashMap::new));
+    }
+
     private RetainedCosts planRetainedCosts(
             String factoryId, BomRecipe recipe, List<BomRecipe> family,
             BomWorkflowRevisionService.WorkflowBinding target) {
-        Map<String, BomWorkflowRevisionService.TerminalOutput> targetOutputs = target.terminalOutputs().stream()
-                .collect(java.util.stream.Collectors.toMap(
-                        BomWorkflowRevisionService.TerminalOutput::productTypeId, output -> output));
+        Map<String, BomWorkflowRevisionService.TerminalOutput> targetOutputs = terminalOutputsByProduct(target);
         Map<String, String> terminals = terminalRebindings(family, targetOutputs);
         String oldFamilyKey = BomWorkflowRevisionService.canonicalCostScopeKey(List.copyOf(terminals.keySet()));
         String newFamilyKey = BomWorkflowRevisionService.canonicalCostScopeKey(
@@ -884,11 +896,13 @@ public class BomRecipeServiceImpl implements BomRecipeService {
                 // Complete slot bindings, including packaging slots, are owned by the input reconciler.
                 if (hasCompleteInputSlot(item) || !hasText(item.getCostScopeKey())) continue;
                 boolean packaging = "PACKAGING".equalsIgnoreCase(item.getMaterialCategory());
-                String key = retainedCostKey(item.getCostScope(), item.getCostScopeKey(),
-                        terminals, oldFamilyKey, newFamilyKey, packaging);
-                String expected = packaging ? targetOutputs.get(member.getProductTypeId()).terminalNodeId() : newFamilyKey;
-                if ((packaging || "SHARED".equals(item.getCostScope())) && !expected.equals(key)) {
+                String key = rebindCostScopeKey(item.getCostScopeKey(), terminals);
+                if (packaging && !targetOutputs.get(member.getProductTypeId()).terminalNodeId().equals(key)) {
                     throw invalidCostTarget();
+                }
+                if (isNonPackagingSharedItem(item)) {
+                    // Older families can retain a subset key after a co-product was added.
+                    key = newFamilyKey;
                 }
                 itemRebindings.add(new ItemCostRebinding(item, key));
             }
@@ -928,8 +942,8 @@ public class BomRecipeServiceImpl implements BomRecipeService {
                 if (hasText(originalId)) {
                     issues.add(invalidSeasoningProcess(item, previous, productByRecipe.get(item.getRecipeId())));
                 }
-                String key = retainedCostKey(item.getCostScope(), item.getCostScopeKey(),
-                        terminals, oldFamilyKey, newFamilyKey, false);
+                String key = retainedSeasoningCostKey(item.getCostScope(), item.getCostScopeKey(),
+                        terminals, oldFamilyKey, newFamilyKey);
                 rebindings.add(new SeasoningRebinding(item, originalId, catalogId, item.getCostScope(), key, null));
             }
         }
@@ -958,10 +972,10 @@ public class BomRecipeServiceImpl implements BomRecipeService {
         }
     }
 
-    private String retainedCostKey(String scope, String key, Map<String, String> terminals,
-                                   String oldFamilyKey, String newFamilyKey, boolean packaging) {
+    private String retainedSeasoningCostKey(String scope, String key, Map<String, String> terminals,
+                                            String oldFamilyKey, String newFamilyKey) {
         String rebound = rebindCostScopeKey(key, terminals);
-        if (!packaging && "SHARED".equals(scope) && hasText(key)
+        if ("SHARED".equals(scope) && hasText(key)
                 && oldFamilyKey.equals(BomWorkflowRevisionService.canonicalCostScopeKey(List.of(key.split(",", -1))))) {
             return newFamilyKey;
         }
@@ -971,6 +985,10 @@ public class BomRecipeServiceImpl implements BomRecipeService {
     private boolean hasCompleteInputSlot(BomRecipeItem item) {
         return hasText(item.getWorkflowMaterialNodeId())
                 && hasText(item.getWorkflowInputPortId()) && hasText(item.getWorkflowEdgeId());
+    }
+
+    private boolean isNonPackagingSharedItem(BomRecipeItem item) {
+        return "SHARED".equals(item.getCostScope()) && !"PACKAGING".equalsIgnoreCase(item.getMaterialCategory());
     }
 
     private Map<String, ProductProcessWorkflowDTO.Node> processNodes(ProductProcessWorkflowDTO definition) {

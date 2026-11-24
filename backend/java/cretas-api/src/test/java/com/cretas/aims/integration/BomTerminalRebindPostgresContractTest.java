@@ -581,22 +581,7 @@ class BomTerminalRebindPostgresContractTest {
     @Test
     void extendsUnslottedSharedAuxiliaryWhenAddingCoProduct() {
         BomRecipe original = publishFirstBom();
-        String auxiliary = "AUX-" + factory;
-        saveMaterial(auxiliary, "AUXILIARY", "kg");
-        BomRecipeItem row = new BomRecipeItem();
-        row.setRecipeId(original.getId());
-        row.setFactoryId(factory);
-        row.setMaterialTypeId(auxiliary);
-        row.setMaterialName(auxiliary);
-        row.setMaterialCategory("AUXILIARY");
-        row.setUnit("kg");
-        row.setStandardQuantity(BigDecimal.ONE);
-        row.setNaturalQuantity(BigDecimal.ONE);
-        row.setUnitPrice(BigDecimal.ONE);
-        row.setYieldRate(new BigDecimal("100.00"));
-        row.setCostScope("SHARED");
-        row.setCostScopeKey("m:fg");
-        itemRepository.saveAndFlush(row);
+        String auxiliary = addUnslottedSharedAuxiliary(original);
         String coProduct = product + "-CO";
         saveProduct(coProduct);
         var target = saveGraph(Map.of("m:fg", product, "m:fg2", coProduct));
@@ -616,6 +601,134 @@ class BomTerminalRebindPostgresContractTest {
         assertThat(rowForMaterial(thirdDraft, auxiliary).getCostScopeKey()).isEqualTo("m:fg,m:fg2,m:fg3");
         publish(third, "add-third-output-auxiliary");
         assertThat(rowForMaterial(currentBom(), auxiliary).getCostScopeKey()).isEqualTo("m:fg,m:fg2,m:fg3");
+    }
+
+    @Test
+    void expandsHistoricalSharedSubsetWhenRepublishingCoProducts() {
+        String coProduct = product + "-CO";
+        String auxiliary = publishCoProductsWithHistoricalSharedKey(coProduct, "m:fg");
+        BomRecipe original = currentBom();
+        var target = saveGraph(Map.of("new:fg", product, "new:fg2", coProduct));
+
+        var preflight = workflows.bomSyncPreflight(factory, product);
+        assertThat(preflight.getTargetWorkflowRevisionId()).isEqualTo(target.getRevisionId());
+        assertThat(preflight.isCanCompleteAutomatically()).isTrue();
+        BomRecipe draft = recipes.ensureDraft(factory, product, target.getRevisionId());
+        assertThat(rowForMaterial(draft, auxiliary).getCostScopeKey()).isEqualTo("new:fg,new:fg2");
+
+        publish(target, "republish-historical-shared-subset");
+        BomRecipe active = currentBom();
+        assertThat(active.getId()).isNotEqualTo(original.getId());
+        assertThat(active.getWorkflowRevisionId()).isEqualTo(target.getRevisionId());
+        BomRecipeItem publishedRow = rowForMaterial(active, auxiliary);
+        assertThat(publishedRow.getCostScope()).isEqualTo("SHARED");
+        assertThat(publishedRow.getCostScopeKey()).isEqualTo("new:fg,new:fg2");
+        assertThat(rowForMaterial(original, auxiliary).getCostScopeKey()).isEqualTo("m:fg");
+    }
+
+    @Test
+    void expandsHistoricalSharedSubsetWhenActivatingAdoptedDraft() {
+        BomRecipe original = publishFirstBom();
+        String auxiliary = addUnslottedSharedAuxiliary(original);
+        String coProduct = product + "-CO";
+        saveProduct(coProduct);
+        var target = saveGraph(Map.of("m:fg", product, "m:fg2", coProduct));
+        BomRecipe draft = recipes.ensureDraft(factory, product, target.getRevisionId());
+        BomRecipeItem draftRow = rowForMaterial(draft, auxiliary);
+        draftRow.setCostScopeKey("m:fg");
+        itemRepository.saveAndFlush(draftRow);
+
+        var preflight = workflows.bomSyncPreflight(factory, product);
+        assertThat(preflight.getAdoptableDraftRecipeId()).isEqualTo(draft.getId());
+        assertThat(rowForMaterial(draft, auxiliary).getCostScopeKey()).isEqualTo("m:fg");
+        publish(target, "activate-historical-shared-subset");
+
+        BomRecipe active = currentBom();
+        assertThat(active.getId()).isEqualTo(draft.getId());
+        assertThat(active.getStatus()).isEqualTo(BomRecipe.Status.ACTIVE);
+        assertThat(rowForMaterial(active, auxiliary).getCostScopeKey()).isEqualTo("m:fg,m:fg2");
+        assertThat(rowForMaterial(original, auxiliary).getCostScopeKey()).isEqualTo("m:fg");
+    }
+
+    @Test
+    void rejectsHistoricalSharedKeyContainingAnUnknownTerminal() {
+        String coProduct = product + "-CO";
+        String staleKey = "m:fg,m:missing";
+        String auxiliary = publishCoProductsWithHistoricalSharedKey(coProduct, staleKey);
+        BomRecipe original = currentBom();
+        var target = saveGraph(Map.of("new:fg", product, "new:fg2", coProduct));
+
+        var preflight = workflows.bomSyncPreflight(factory, product);
+        assertThat(preflight.isCanCompleteAutomatically()).isFalse();
+        assertThat(preflight.getConflicts()).first().satisfies(issue -> {
+            assertThat(issue.getCode()).isEqualTo("BOM_COST_SCOPE_TARGET_INVALID");
+            assertThat(issue.getAction()).isNotBlank();
+        });
+        var draftError = assertThrows(BusinessException.class,
+                () -> recipes.ensureDraft(factory, product, target.getRevisionId()));
+        assertThat(draftError.getCode()).isEqualTo(409);
+        assertThat(draftError.getErrorCode()).isEqualTo("BOM_COST_SCOPE_TARGET_INVALID");
+        assertThat(draftError.getActionHint()).isNotBlank();
+
+        var publishError = assertThrows(BusinessException.class,
+                () -> publish(target, "reject-unknown-terminal"));
+        assertThat(publishError.getCode()).isEqualTo(409);
+        assertThat(publishError.getErrorCode()).isEqualTo("WORKFLOW_BOM_SYNC_CONFLICT");
+        assertThat(publishError.getMessage()).isEqualTo(preflight.getConflicts().getFirst().getMessage());
+        assertThat(publishError.getActionHint()).isEqualTo(preflight.getConflicts().getFirst().getAction());
+        assertThat(currentBom().getId()).isEqualTo(original.getId());
+        assertThat(rowForMaterial(original, auxiliary).getCostScopeKey()).isEqualTo(staleKey);
+    }
+
+    @Test
+    void rejectsDuplicateCoProductTerminalsInPreflightAndDraft() {
+        publishFirstBom();
+        String coProduct = product + "-CO";
+        saveProduct(coProduct);
+        var target = saveGraph(Map.of("m:fg", product, "m:fg2", coProduct, "m:fg3", coProduct));
+
+        var preflightError = assertThrows(BusinessException.class, () -> workflows.bomSyncPreflight(factory, product));
+        var draftError = assertThrows(BusinessException.class,
+                () -> recipes.ensureDraft(factory, product, target.getRevisionId()));
+        for (var error : List.of(preflightError, draftError)) {
+            assertThat(error.getCode()).isEqualTo(409);
+            assertThat(error.getErrorCode()).isEqualTo("BOM_WORKFLOW_TARGET_OUTPUT_DUPLICATE");
+            assertThat(error.getActionHint()).isNotBlank();
+        }
+    }
+
+    private String publishCoProductsWithHistoricalSharedKey(String coProduct, String key) {
+        BomRecipe original = publishFirstBom();
+        String auxiliary = addUnslottedSharedAuxiliary(original);
+        saveProduct(coProduct);
+        var initialCoProducts = saveGraph(Map.of("m:fg", product, "m:fg2", coProduct));
+        recipes.ensureDraft(factory, product, initialCoProducts.getRevisionId());
+        publish(initialCoProducts, "initial-co-products");
+        BomRecipeItem activeRow = rowForMaterial(currentBom(), auxiliary);
+        assertThat(activeRow.getCostScopeKey()).isEqualTo("m:fg,m:fg2");
+        activeRow.setCostScopeKey(key);
+        itemRepository.saveAndFlush(activeRow);
+        return auxiliary;
+    }
+
+    private String addUnslottedSharedAuxiliary(BomRecipe recipe) {
+        String auxiliary = "AUX-" + factory;
+        saveMaterial(auxiliary, "AUXILIARY", "kg");
+        BomRecipeItem row = new BomRecipeItem();
+        row.setRecipeId(recipe.getId());
+        row.setFactoryId(factory);
+        row.setMaterialTypeId(auxiliary);
+        row.setMaterialName(auxiliary);
+        row.setMaterialCategory("AUXILIARY");
+        row.setUnit("kg");
+        row.setStandardQuantity(BigDecimal.ONE);
+        row.setNaturalQuantity(BigDecimal.ONE);
+        row.setUnitPrice(BigDecimal.ONE);
+        row.setYieldRate(new BigDecimal("100.00"));
+        row.setCostScope("SHARED");
+        row.setCostScopeKey("m:fg");
+        itemRepository.saveAndFlush(row);
+        return auxiliary;
     }
 
     @Test
