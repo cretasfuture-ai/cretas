@@ -12,6 +12,7 @@ import com.cretas.aims.ai.tool.impl.report.ReportPaymentStatusTool;
 import com.cretas.aims.ai.tool.impl.sales.PaymentStatusTool;
 import com.cretas.aims.ai.tool.impl.workdesk.AccountsReceivableAgingTool;
 import com.cretas.aims.config.PermissionInterceptor;
+import com.cretas.aims.controller.AIIntentConfigController;
 import com.cretas.aims.controller.ReportController;
 import com.cretas.aims.controller.finance.ArApController;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
@@ -40,6 +41,7 @@ import com.cretas.aims.security.PriceVisibility;
 import com.cretas.aims.service.ReportService;
 import com.cretas.aims.service.AIIntentService;
 import com.cretas.aims.service.execution.BusinessTypeGate;
+import com.cretas.aims.service.execution.IntentExecutionOrchestrator;
 import com.cretas.aims.service.calibration.CorrectionAgentService;
 import com.cretas.aims.service.calibration.ExternalVerifierService;
 import com.cretas.aims.service.calibration.SelfCorrectionService;
@@ -47,17 +49,22 @@ import com.cretas.aims.service.calibration.ToolResultValidatorService;
 import com.cretas.aims.service.calibration.impl.ToolCallRedundancyServiceImpl;
 import com.cretas.aims.service.execution.IntentTurnSharedSteps;
 import com.cretas.aims.service.execution.SseStreamingService;
+import com.cretas.aims.service.execution.StreamTurnCollector;
 import com.cretas.aims.service.execution.ToolDispatchService;
+import com.cretas.aims.service.execution.WorkdeskOutputSummarizer;
 import com.cretas.aims.service.finance.FinanceRowScopeQuery;
 import com.cretas.aims.service.finance.FinancePaymentReferenceLock;
 import com.cretas.aims.service.finance.impl.ArApServiceImpl;
 import com.cretas.aims.service.finance.ArApService;
 import com.cretas.aims.service.impl.PermissionServiceImpl;
+import com.cretas.aims.service.impl.IntentExecutorServiceImpl;
 import com.cretas.aims.service.impl.ReportServiceImpl;
 import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
+import com.cretas.aims.service.intent.IntentConfigManagementService;
 import com.cretas.aims.service.report.ArApReportProjection;
 import com.cretas.aims.service.report.impl.ProductionReportServiceImpl;
 import com.cretas.aims.service.report.impl.ReportExportServiceImpl;
+import com.cretas.aims.utils.JwtUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.cretas.aims.controller.SmartBIDashboardController;
 import com.cretas.aims.config.AsyncConfig;
@@ -110,10 +117,16 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -514,17 +527,64 @@ class ArApAmountScopePostgresContractTest {
 
     @Test
     void denialNoticeDoesNotReplaceAnAllowedOperatingRevenueReply() throws Exception {
-        grants.setRoleModuleOverride(Map.of("viewer", Map.of("finance", "rw", "analytics", "r")));
+        grants.setRoleModuleOverride(Map.of("viewer", Map.of("finance", "rw", "analytics", "r"),
+                "finance_manager", Map.of("finance", "rw", "analytics", "r")));
         configs.save(grants);
+        permissions.invalidateCache();
         var tool = new ReportFinanceTool();
         ReflectionTestUtils.setField(tool, "objectMapper", mapper);
         ReflectionTestUtils.setField(tool, "reportService", reports);
         var intent = AIIntentConfig.builder().intentCode("REPORT_FINANCE").intentName("Report")
                 .intentCategory("REPORT").toolName(tool.getToolName()).build();
-        var response = stream(tool, intent, UUID.randomUUID().toString(), priceHidden);
-        assertBalances(financeData(response), false);
-        assertThat(response.getFormattedText()).contains(DENIED, "710.15");
+        String revenue = "本周经营报告正文，实际经营收入为 710.15 元，统计以本期已发货记录为准。";
+        String withNotice = revenue + "\n" + DENIED;
+        var cases = List.of(
+                new ReplyCase("short-label", "汇总完成", revenue, revenue, revenue, withNotice, withNotice, false),
+                new ReplyCase("empty-message", withNotice, "", withNotice, withNotice, withNotice, withNotice, false),
+                new ReplyCase("placeholders", "查询完成", "操作已完成。", "查询完成", "操作已完成。", DENIED, DENIED, false),
+                new ReplyCase("no-notice", revenue + "\n", revenue + "\n本周报告已生成。",
+                        revenue + "\n", revenue + "\n本周报告已生成。", revenue + "\n", revenue + "\n本周报告已生成。", true));
+        var realFormatter = formatter;
+        for (String entry : List.of("ordinary", "sse")) {
+            for (ReplyCase shape : cases) {
+                var actor = shape.visible() ? finance : priceHidden;
+                formatter = spy(realFormatter);
+                var input = new AtomicReference<ReplyInput>();
+                var summarizer = mock(WorkdeskOutputSummarizer.class);
+                doAnswer(call -> {
+                    call.callRealMethod();
+                    IntentExecuteResponse reply = call.getArgument(0);
+                    assertThat(reply.getFormattedText()).contains("710.15");
+                    reply.setFormattedText(shape.formatted());
+                    reply.setMessage(shape.message());
+                    return null;
+                }).when(formatter).formatAndSet(any(), eq(actor.id()));
+                doAnswer(call -> {
+                    IntentExecuteResponse reply = call.getArgument(0);
+                    input.set(new ReplyInput(financeData(reply), reply.getFormattedText(), reply.getMessage()));
+                    return null;
+                }).when(summarizer).apply(any(), eq(FACTORY));
+
+                String session = UUID.randomUUID().toString();
+                var response = entry.equals("sse") ? stream(tool, intent, session, actor, null, summarizer)
+                        : ordinary(tool, intent, actor, summarizer);
+                assertBalances(financeData(response), shape.visible());
+                String sample = entry + " / " + shape.name();
+                assertThat(response.getFormattedText()).as(sample).isEqualTo(shape.expectedFormatted());
+                assertThat(response.getMessage()).as(sample).isEqualTo(shape.expectedMessage());
+                verify(summarizer).apply(any(), eq(FACTORY));
+                ReplyInput summary = input.get();
+                assertBalances(summary.finance(), shape.visible());
+                assertThat(summary.formatted()).as(sample + " summary input").isEqualTo(shape.summaryFormatted());
+                assertThat(summary.message()).as(sample + " summary input").isEqualTo(shape.summaryMessage());
+            }
+        }
     }
+
+    private record ReplyCase(String name, String formatted, String message, String summaryFormatted,
+                             String summaryMessage, String expectedFormatted, String expectedMessage, boolean visible) {}
+
+    private record ReplyInput(JsonNode finance, String formatted, String message) {}
 
     @Test
     void operatingReportHistoryAndDownloadsUseTheCurrentReadersLedgerDecision() throws Exception {
@@ -721,21 +781,64 @@ class ArApAmountScopePostgresContractTest {
 
     private IntentExecuteResponse stream(AbstractBusinessTool tool, AIIntentConfig intent, String session,
                                          AuthenticatedActor actor, String view) throws Exception {
+        return stream(tool, intent, session, actor, view, null);
+    }
+
+    private IntentExecuteResponse ordinary(AbstractBusinessTool tool, AIIntentConfig intent,
+                                           AuthenticatedActor actor, WorkdeskOutputSummarizer summarizer) throws Exception {
+        AIIntentService recognition = toolRecognition(tool, intent, actor);
+        var orchestrator = new IntentExecutionOrchestrator(recognition, null, null, null, null, null,
+                mapper, null, null, null, null, registry, null, null, null, null, null, dispatch, null, null);
+        var config = mock(IntentConfigManagementService.class);
+        when(config.resolveBusinessDomain(FACTORY)).thenReturn("FACTORY");
+        ReflectionTestUtils.setField(orchestrator, "configService", config);
+        ReflectionTestUtils.setField(orchestrator, "businessTypeGate", factoryBusinessType(intent));
+        ReflectionTestUtils.setField(orchestrator, "priceView", advice);
+        ReflectionTestUtils.setField(orchestrator, "resultFormatterService", formatter);
+        ReflectionTestUtils.setField(orchestrator, "writeGuardService", new WriteGuardService());
+        ReflectionTestUtils.setField(orchestrator, "workdeskOutputSummarizer", summarizer);
+        var executor = new IntentExecutorServiceImpl(orchestrator, null, null, null);
+        ReflectionTestUtils.setField(executor, "streamTurnCollector", new StreamTurnCollector(null, orchestrator));
+        var jwt = mock(JwtUtil.class);
+        when(jwt.getUserIdFromToken("fixture")).thenReturn(actor.id());
+        when(jwt.getRoleFromToken("fixture")).thenReturn(actor.role());
+        MockMvc mvc = standaloneSetup(new AIIntentConfigController(recognition, executor, null, null, null, jwt, config))
+                .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
+        String body = mvc.perform(post("/api/mobile/{factoryId}/ai-intents/execute", FACTORY)
+                        .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor).header("Authorization", "Bearer fixture")
+                        .contentType("application/json").content(mapper.writeValueAsString(intentRequest(intent, null))))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        return mapper.treeToValue(mapper.readTree(body).path("data"), IntentExecuteResponse.class);
+    }
+
+    private AIIntentService toolRecognition(AbstractBusinessTool tool, AIIntentConfig intent, AuthenticatedActor actor) {
         AIIntentService recognition = mock(AIIntentService.class);
         when(recognition.getIntentByCode(FACTORY, intent.getIntentCode())).thenReturn(Optional.of(intent));
         when(recognition.getIntentByCode(intent.getIntentCode())).thenReturn(Optional.of(intent));
         when(recognition.hasPermission(intent.getIntentCode(), actor.role())).thenReturn(true);
         when(registry.getExecutor(tool.getToolName())).thenReturn(Optional.of(tool));
-        var sse = new SseStreamingService(recognition, null, null, null, mapper, registry, dispatch,
-                null, null, null);
+        return recognition;
+    }
+
+    private BusinessTypeGate factoryBusinessType(AIIntentConfig intent) {
         BusinessTypeGate typeGate = mock(BusinessTypeGate.class);
         when(typeGate.resolveDomain(FACTORY)).thenReturn("FACTORY");
         when(typeGate.check(FACTORY, intent)).thenReturn(Optional.empty());
-        ReflectionTestUtils.setField(sse, "businessTypeGate", typeGate);
+        return typeGate;
+    }
+
+    private IntentExecuteResponse stream(AbstractBusinessTool tool, AIIntentConfig intent, String session,
+                                         AuthenticatedActor actor, String view,
+                                         WorkdeskOutputSummarizer summarizer) throws Exception {
+        AIIntentService recognition = toolRecognition(tool, intent, actor);
+        var sse = new SseStreamingService(recognition, null, null, null, mapper, registry, dispatch,
+                null, null, null);
+        ReflectionTestUtils.setField(sse, "businessTypeGate", factoryBusinessType(intent));
         ReflectionTestUtils.setField(sse, "priceView", advice);
         ReflectionTestUtils.setField(sse, "resultFormatterService", formatter);
         ReflectionTestUtils.setField(sse, "writeGuardService", new WriteGuardService());
         ReflectionTestUtils.setField(sse, "arApAmountAccess", amountAccess);
+        ReflectionTestUtils.setField(sse, "workdeskOutputSummarizer", summarizer);
         try {
             MockMvc streaming = standaloneSetup(new StreamEntry(sse))
                     .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
