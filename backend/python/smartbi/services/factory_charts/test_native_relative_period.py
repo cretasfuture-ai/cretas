@@ -264,6 +264,90 @@ async def test_today_and_current_stock_have_identical_balances(monkeypatch, ques
     assert "1,000" not in today["answer"] and "99,888" not in today["answer"]
 
 
+@pytest.mark.parametrize(("locale", "question", "with_balance", "empty", "unavailable", "wip"), [
+    ("zh-CN", "今天库存多少", "物料库存: 17,000kg", "截至读取时间，物料库存、成品库存没有在库数量记录。",
+     "当前库存数量暂不可用。", "半成品库存"),
+    ("en-US", "How much stock is available today?", "material stock: 17,000 kg",
+     "As of the read time, there are no on-hand quantity records for material stock, finished goods stock.",
+     "Current stock quantities are unavailable.", "work-in-progress stock"),
+    ("it-IT", "Quante giacenze ci sono oggi?", "giacenza materiali: 17.000 kg",
+     "Al momento della lettura non risultano quantità in giacenza per giacenza materiali, giacenza prodotti finiti.",
+     "Le quantità attuali di magazzino non sono disponibili.", "giacenza semilavorati"),
+])
+@pytest.mark.parametrize("read", ["empty", "balance", "partial_failure", "wip_failure", "all_failed"])
+async def test_stock_snapshot_source_outcomes(locale, question, with_balance, empty, unavailable, wip, read, monkeypatch):
+    original_load = sources.load
+    stock_sources = ("inventory", "finished-goods-inventory", "wip-inventory")
+
+    async def load(*args, **kwargs):
+        datasets, _, _ = await original_load(*args, **kwargs)
+        by_source = {dataset.source.split(" · ", 1)[0]: dataset for dataset in datasets}
+        failed = {"partial_failure": stock_sources[1:2], "wip_failure": stock_sources[2:],
+                  "all_failed": stock_sources}.get(read, ())
+        stock = [Dataset(by_source[source].frame.iloc[:0], by_source[source].source)
+                 for source in stock_sources[:2] if source not in failed]
+        if read == "balance":
+            stock = [by_source[source] for source in stock_sources[:2]]
+        return [by_source["production"], *stock], [{"source": source, "message": "fixture read failure"} for source in failed], []
+
+    monkeypatch.setattr(sources, "load", load)
+    monkeypatch.setattr(native_period, "read_at", lambda: "2026-11-23 17:06")
+    result = await ask(question, locale=locale)
+    assert "2026-11-23 17:06" in result["answer"]
+    assert wip in " ".join(result["limitations"])
+    assert (empty in result["answer"]) is (read == "empty")
+    assert (unavailable in result["answer"]) is read.endswith(("failure", "failed"))
+    assert (with_balance in result["answer"]) is (read == "balance")
+    assert result["status"] == ("answered" if read in {"empty", "balance"} else "unavailable")
+    assert bool(result["facts"]) is (read == "balance")
+    assert all(fact["source"] in {native_period.stock_label(source, locale) for source in stock_sources}
+               for fact in result["facts"])
+    assert not result["cacheHit"]
+
+
+@pytest.mark.parametrize("question", [
+    "Quanto è il magazzino di oggi?", "Quanto c'è in magazzino?", "Cosa abbiamo in magazzino oggi?",
+])
+async def test_magazzino_balance_uses_current_stock(question, monkeypatch):
+    monkeypatch.setattr(native_period, "read_at", lambda: "2026-11-23 17:06")
+    result = await ask(question, locale="it-IT")
+    assert result["answer"].startswith("Giacenza attuale (rilevata alle 2026-11-23 17:06, ora di Shanghai)")
+    assert {fact["source"] for fact in result["facts"]} == {
+        "giacenza materiali", "giacenza prodotti finiti", "giacenza semilavorati",
+    }
+
+
+@pytest.mark.parametrize(("locale", "question", "opening", "balances"), [
+    ("zh-CN", "今天库存多少", "当前库存（读取于 2026-11-23 17:06，上海时间）",
+     ["物料库存: 17,000kg", "成品库存: 456盒", "成品库存: 123袋", "半成品库存: 52kg"]),
+    ("en-US", "How much stock is available today?", "Current stock (read at 2026-11-23 17:06, Shanghai time)",
+     ["material stock: 17,000 kg", "finished goods stock: 456 boxes", "finished goods stock: 123 bags",
+      "work-in-progress stock: 52 kg"]),
+])
+async def test_supported_chinese_and_english_stock_wording_is_unchanged(locale, question, opening, balances, monkeypatch):
+    monkeypatch.setattr(native_period, "read_at", lambda: "2026-11-23 17:06")
+    result = await ask(question, locale=locale)
+    assert result["answer"].splitlines() == [opening, *balances]
+
+
+@pytest.mark.parametrize(("question", "prompt"), [
+    ("今天搬运了多少库存", "现在库存多少"),
+    ("How much stock is available to palletize today?", "How much stock is available now?"),
+    ("Cosa possiamo preparare a magazzino?", "Quanto c'è in magazzino?"),
+    ("Come è organizzato il magazzino?", "Quanto c'è in magazzino?"),
+])
+async def test_unrecognized_stock_asks_for_rephrasing_before_planner(question, prompt, harness):
+    first = await ask("今天各产品产量", locale="en-US")
+    assert first["recommendations"] and harness["plan_versions"]
+    planned = len(harness["plan_versions"])
+    for extra in ({}, {"contextId": first["contextId"]}):
+        result = await ask(question, locale="en-US", **extra)
+        assert result["status"] == "clarification"
+        assert result["followUpQuestions"] == [prompt] and prompt in result["answer"]
+        assert not result["recommendations"] and not result["facts"]
+    assert len(harness["plan_versions"]) == planned
+
+
 @pytest.mark.parametrize("question", ["今天库存", "今天成品库存"])
 async def test_unavailable_stock_is_not_cached_and_next_read_recovers(question, harness, monkeypatch, analysis_cache):
     monkeypatch.setattr("common.smartbi_analysis_cache.request_scope", lambda _: AnalysisScope("F006", "admin"))
@@ -611,6 +695,7 @@ async def test_mixed_stock_facts_link_only_to_same_unit_details():
     ("en-US", "How much stock was dispatched today?"),
     ("it-IT", "Quante giacenze sono state spedite oggi?"),
     ("it-IT", "Quanto inventario è stato scaricato oggi?"),
+    ("it-IT", "Entrate in magazzino oggi"), ("it-IT", "Uscite in magazzino oggi"),
 ])
 async def test_stock_flow_questions_keep_the_daily_path(locale, question):
     data = await ask(question, locale=locale)
@@ -626,6 +711,7 @@ async def test_stock_flow_questions_keep_the_daily_path(locale, question):
     ("it-IT", "Giacenze di oggi rispetto a ieri", "non salva le giacenze giornaliere"),
     ("en-US", "Stock balance today against yesterday", "does not save daily stock balances"),
     ("it-IT", "Differenza tra giacenze di oggi e ieri", "non salva le giacenze giornaliere"),
+    ("it-IT", "Variazione del magazzino rispetto a ieri", "non salva le giacenze giornaliere"),
 ])
 async def test_stock_change_questions_return_history_guidance(locale, question, history):
     data = await ask(question, locale=locale)
@@ -640,6 +726,7 @@ async def test_stock_change_questions_return_history_guidance(locale, question, 
     ("it-IT", "Giacenze in transito di oggi", "Giacenze attuali in transito", "Non è disponibile una fonte"),
     ("en-US", "How much stock is on the way today?", "How much stock is on the way now?", "No source is available"),
     ("it-IT", "Quante giacenze sono in viaggio oggi?", "Quante giacenze sono in viaggio ora?", "Non è disponibile una fonte"),
+    ("it-IT", "Magazzino in transito oggi", "Magazzino in transito adesso", "Non è disponibile una fonte"),
 ])
 async def test_in_transit_requests_never_substitute_other_stock(locale, today, now, notice):
     today_result = await ask(today, locale=locale)
@@ -679,8 +766,8 @@ async def test_stock_followup_clears_inherited_snapshot_before_loading(locale, b
 async def test_unlisted_verbs_cannot_turn_a_balance_phrase_into_a_snapshot(locale, question, harness):
     harness["rows"] = [("2026-11-22", 30)]
     result = await ask(question, locale=locale)
-    notice, prompt = native_period.history_notice(locale)
-    assert result["status"] == "unavailable" and result["answer"] == notice
+    notice, prompt = native_period.stock_rephrase(question, locale)
+    assert result["status"] == "clarification" and result["answer"] == notice
     assert result["followUpQuestions"] == [prompt]
     assert result["period"]["startDate"] == "2026-11-23" and not result["facts"]
 
@@ -744,19 +831,10 @@ def test_stock_fingerprint_keeps_balance_identity_dimensions():
     assert native_period.stock_fingerprint([Dataset(pd.DataFrame([row]), "wip-inventory · 半成品")]) != baseline
 
 
-async def test_daily_planner_cannot_select_current_stock_for_another_topic(monkeypatch):
-    calls = []
-    original_plan = conversation.plan
-
-    async def plan(question, catalog, *args, **kwargs):
-        calls.extend(item["sourceKey"] for item in catalog)
-        return await original_plan(question, catalog, *args, **kwargs)
-
-    monkeypatch.setattr(conversation, "plan", plan)
+async def test_mixed_unrecognized_stock_question_cannot_fall_into_daily_planner(harness):
     data = await ask("今天产量、质量和库存")
-    assert data["status"] == "answered" and calls
-    assert not {"inventory", "finished-goods-inventory", "wip-inventory"}.intersection(calls)
-    assert "123袋" not in data["answer"] and "456盒" not in data["answer"]
+    assert data["status"] == "clarification" and not harness["plan_versions"]
+    assert not data["recommendations"] and not data["facts"]
 
 
 @pytest.mark.asyncio

@@ -44,6 +44,7 @@ _UNSUPPORTED = re.compile(
 MULTIPLE = "问题包含多个不明确期间，请明确一个期间"
 # Current/period-end snapshots are not daily records, so a day window cannot count them.
 CURRENT_STOCK_SOURCES = {"inventory", "finished-goods-inventory", "wip-inventory"}
+CORE_STOCK_SOURCES = CURRENT_STOCK_SOURCES - {"wip-inventory"}
 SNAPSHOT_SOURCES = CURRENT_STOCK_SOURCES | {"historical-inventory"}
 QUANTITY_CHART_PREFIXES = {
     "inventory": ("inventory.stock.materials@",),
@@ -52,7 +53,9 @@ QUANTITY_CHART_PREFIXES = {
     "production": ("production.production.products@", "production.production.output@"),
 }
 
-_STOCK_TOPIC = re.compile(r"库存|在库|\b(?:stocks?|inventory|inventario|giacenz[ae]|scorte)\b", re.I)
+_STOCK_TOPIC = re.compile(
+    r"(?P<zh>库存|在库)|\b(?:(?P<en>stocks?|inventory)|(?P<it>inventario|giacenz[ae]|scorte|magazzino))\b", re.I
+)
 _STOCK_ELLIPSIS = re.compile(r"(?:今天|现在|目前|当前|昨天|上周|本月)?\s*还有多少")
 _ZH_STOCK = r"(?:半成品|成品|物料|原料|在制品)?(?:库存|在库)"
 _ZH_BALANCE = re.compile(
@@ -72,9 +75,13 @@ _IT_BALANCE = re.compile(
     rf"(?:oggi )?(?:(?:quant[aeoi] )?{_IT_STOCK} (?:attual[ei]|(?:sono )?disponibil[ei]|ci sono|in magazzino)"
     rf"|produzione e {_IT_STOCK}|{_IT_STOCK} e produzione)(?: (?:di )?oggi| ora| adesso)?"
 )
+_IT_WAREHOUSE_BALANCE = re.compile(
+    r"(?:oggi )?(?:quant[oa] (?:è (?:il )?magazzino|c'è (?:a|in) magazzino)"
+    r"|(?:cos(?:a|e)|quant[oa]) abbiamo (?:a|in) magazzino)(?: (?:di )?oggi| ora| adesso)?"
+)
 _OTHER_STOCK_METRIC = re.compile(
-    r"账龄|效期|周转|金额|估值|流水|流转|\b(?:aging|expiry|turnover|valuation|movements?|value)\b"
-    r"|scadenz|rotazion|valore|moviment", re.I)
+    r"账龄|库龄|效期|周转|金额|估值|流水|流转|\b(?:aging|ageing|expiry|turnover|valuation|movements?|value)\b"
+    r"|scadenz|rotazion|valore|moviment|anzianit[àa]", re.I)
 _STOCK_FLOW = re.compile(
     r"入库|出库|收货|发货|领料|退料|盘点|\b(?:inbound|outbound|incoming|outgoing|receipts?|receiving|shipments?|shipping|"
     r"goods issue|returns?|stocktak(?:e|ing)|stock count|received|dispatched|shipped|unloaded)\b"
@@ -103,7 +110,8 @@ def stock_question(question: str) -> bool:
     # Full sentences are allowed. A matching noun or phrase cannot authorize
     # the snapshot if anything else in the sentence changes its meaning.
     sentence = _stock_sentence(question)
-    return bool(any(pattern.fullmatch(sentence) for pattern in (_ZH_BALANCE, _EN_BALANCE, _IT_BALANCE))
+    return bool(any(pattern.fullmatch(sentence)
+                    for pattern in (_ZH_BALANCE, _EN_BALANCE, _IT_BALANCE, _IT_WAREHOUSE_BALANCE))
                 and not (_OTHER_STOCK_METRIC.search(sentence) or _STOCK_FLOW.search(sentence)
                          or _STOCK_CHANGE.search(sentence) or _STOCK_IN_TRANSIT.search(sentence)))
 
@@ -121,6 +129,26 @@ def historical_stock_question(question: str) -> bool:
         return False
     tokens, recent = _ours(question, "business")
     return bool(_HISTORY_STOCK.search(question) or recent or any(token != "今天" for token in tokens))
+
+
+def unrecognized_stock_question(question: str) -> bool:
+    return bool(stock_topic(question) and not (
+        stock_question(question) or _STOCK_FLOW.search(question) or _OTHER_STOCK_METRIC.search(question)
+        or stock_change_question(question) or stock_in_transit_question(question) or historical_stock_question(question)
+    ))
+
+
+def stock_rephrase(question: str, locale: str) -> tuple[str, str]:
+    topic = _STOCK_TOPIC.search(question)
+    language = {"zh": "zh-CN", "en": "en-US", "it": "it-IT"}.get(topic.lastgroup if topic else None, locale)
+    if language == "it-IT":
+        prompt = "Quanto c'è in magazzino?"
+        return f"Puoi riformulare la domanda sulle giacenze? Per esempio, «{prompt}»", prompt
+    if language == "en-US":
+        prompt = "How much stock is available now?"
+        return f"Please rephrase your stock question. For example, “{prompt}”", prompt
+    prompt = "现在库存多少"
+    return f"请换一种说法询问库存，例如「{prompt}」。", prompt
 
 
 def production_question(question: str) -> bool:
@@ -197,7 +225,7 @@ def resolve(question: str, scope: Mapping[str, Any], today: Optional[date] = Non
     tokens, recent = _ours(question, source)
     if not tokens and not recent:
         if source == "business" and stock_question(question) and not historical_stock_question(question):
-            if _CURRENT_WORD.search(question):
+            if _CURRENT_WORD.search(question) or _IT_WAREHOUSE_BALANCE.fullmatch(_stock_sentence(question)):
                 return {**clear(scope), "period_type": "all", "start_month": 1, "end_month": 12, STOCK_KEY: True}, None
             if scope.get("period_type") == "all" and not window_of(scope):
                 return {**scope, STOCK_KEY: True}, None
@@ -266,6 +294,10 @@ def is_today(start: date | None, end: date | None) -> bool:
 
 def current_stock_datasets(datasets: Iterable[Any]) -> list[Any]:
     return [dataset for dataset in datasets if _source_head(dataset) in CURRENT_STOCK_SOURCES]
+
+
+def stock_source_keys(datasets: Iterable[Any]) -> set[str]:
+    return {_source_head(dataset) for dataset in datasets}
 
 
 def stock_fingerprint(datasets: Iterable[Any]) -> str:
@@ -441,6 +473,17 @@ def stock_partial_notice(sources: set[str], locale: str) -> str:
     if locale == "it-IT":
         return f"Alcune quantità non sono disponibili o non sono verificabili: {names}."
     return f"部分库存数量暂不可用或无法核验：{names}。"
+
+
+def stock_empty_notice(sources: set[str], locale: str) -> str:
+    names = ("、" if locale == "zh-CN" else ", ").join(
+        stock_label(source, locale) for source in sorted(sources, key=lambda source: (source != "inventory", source))
+    )
+    if locale == "en-US":
+        return f"As of the read time, there are no on-hand quantity records for {names}."
+    if locale == "it-IT":
+        return f"Al momento della lettura non risultano quantità in giacenza per {names}."
+    return f"截至读取时间，{names}没有在库数量记录。"
 
 
 def opening(start: date, end: date, locale: str) -> str:

@@ -271,12 +271,15 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     candidates, gaps = await run_in_threadpool(engine.build, scoped_datasets, request, can_price)
     stock_readings = None
     if request.include_current_stock:
-        balances, unavailable_stock = native_period.stock_totals(stock_datasets)
-        unavailable_stock.update(error['source'] for error in errors
-                                 if error.get('source') in native_period.CURRENT_STOCK_SOURCES)
+        balances, failed_stock = native_period.stock_totals(stock_datasets)
+        failed_stock.update(error['source'] for error in errors
+                            if error.get('source') in native_period.CURRENT_STOCK_SOURCES)
         if any(gap.get('id') == 'finished_goods.current_snapshot' for gap in extra_gaps):
-            unavailable_stock.add('finished-goods-inventory')
+            failed_stock.add('finished-goods-inventory')
+        read_sources = native_period.stock_source_keys(stock_datasets) - failed_stock
+        unavailable_stock = native_period.CURRENT_STOCK_SOURCES - read_sources
         stock_readings = {'readAt': stock_read_at, 'balances': balances,
+                          'readSources': sorted(read_sources), 'failedSources': sorted(failed_stock),
                           'unavailableSources': sorted(unavailable_stock)}
         if request.start_date and request.end_date:
             stock_readings['production'] = native_period.production_totals(scoped_datasets)
@@ -776,7 +779,13 @@ def _stock_analysis_text(data, question, window, locale):
 
     lines = [native_period.stock_opening(stock['readAt'], locale)]
     lines.extend(map(render, facts))
-    if not facts:
+    read_sources = sources.intersection(stock['readSources'])
+    required_sources = native_period.CORE_STOCK_SOURCES if sources == native_period.CURRENT_STOCK_SOURCES else sources
+    confirmed_empty = (not facts and required_sources <= read_sources
+                       and not sources.intersection(stock['failedSources']))
+    if confirmed_empty:
+        lines.append(native_period.stock_empty_notice(read_sources, locale))
+    elif not facts:
         lines.append({
             'en-US': 'Current stock quantities are unavailable.',
             'it-IT': 'Le quantità attuali di magazzino non sono disponibili.',
@@ -795,7 +804,7 @@ def _stock_analysis_text(data, question, window, locale):
                 'en-US': 'No production quantities are available for this period.',
                 'it-IT': 'Nessuna quantità prodotta disponibile per questo periodo.',
             }.get(locale, '该期间没有可核验的产量。'))
-    return '\n'.join(lines), facts, limitations
+    return '\n'.join(lines), facts, limitations, 'answered' if facts or confirmed_empty else 'unavailable'
 
 
 async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_request: Request,
@@ -808,6 +817,15 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     effective_scope = scope or context.scope
     locale = request_ai_locale(http_request)
     stock_topic = context.source == 'business' and native_period.stock_topic(request.question)
+    if stock_topic and native_period.unrecognized_stock_question(request.question) and not conversation.is_joint_intent(request.question):
+        answer, prompt = native_period.stock_rephrase(request.question, locale)
+        conversation.touch_context(context, request.question, [], scope=effective_scope,
+                                   unresolved_period=False, period_error=None)
+        return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
+                                  question=request.question, status='clarification', answer=answer,
+                                  selected_ids=[], recommendations=[], catalog=[], facts=[],
+                                  limitations=[answer], context_id=context.context_id, subjects=subjects,
+                                  follow_up_questions=[prompt])
     if stock_topic and (period_error or native_period.stock_change_question(request.question)
                         or native_period.stock_in_transit_question(request.question)):
         if native_period.stock_in_transit_question(request.question):
@@ -953,10 +971,10 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         if recommendation_data.get('cacheToken'):
             stock_mode['cacheToken'] = recommendation_data['cacheToken']
         if not stock_chart_ids:
-            answer, facts, limitations = _stock_analysis_text(recommendation_data, request.question, window, locale)
+            answer, facts, limitations, status = _stock_analysis_text(recommendation_data, request.question, window, locale)
             conversation.touch_context(context, request.question, [], scope=scope)
             return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
-                                      question=request.question, status='answered' if facts else 'unavailable',
+                                      question=request.question, status=status,
                                       answer=answer, selected_ids=[], recommendations=[], catalog=catalog, facts=facts,
                                       limitations=limitations, context_id=context.context_id, subjects=subjects,
                                       follow_up_questions=[], planner_mode=stock_mode)
@@ -1124,8 +1142,9 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     answer = conversation.render_answer(
         request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
     )
+    status = 'answered'
     if stock_analysis:
-        answer, facts, limitations = _stock_analysis_text(recommendation_data, request.question, window, locale)
+        answer, facts, limitations, status = _stock_analysis_text(recommendation_data, request.question, window, locale)
     elif window:
         answer = f'{native_period.opening(*window, request_ai_locale(http_request))}{answer}'
     if notice and not stock_analysis:
@@ -1143,7 +1162,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     elif stock_analysis:
         follow_up_questions = []
     return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
-                              question=request.question, status='unavailable' if stock_analysis and not facts else 'answered',
+                              question=request.question, status=status,
                               answer=answer,
                               selected_ids=selected_ids, recommendations=selected, catalog=catalog,
                               facts=facts, limitations=limitations, context_id=context.context_id,
