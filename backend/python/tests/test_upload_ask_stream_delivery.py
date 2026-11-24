@@ -237,6 +237,18 @@ async def test_chinese_incomplete_numeric_sentence_stays_buffered_during_provide
     assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
 
 
+async def test_chinese_provider_interruption_never_sends_english_sentence(monkeypatch):
+    english = "The table lists shipment records。"
+    retry = "本次未能生成完整答复。请缩小日期范围或明确要核对的指标后重试。"
+
+    events, done, prompts, _ = await post(
+        monkeypatch, "请概述源表记录。", english, "zh-CN", complete=False,
+    )
+    assert len(prompts) == 1 and done["success"] and done["incomplete"]
+    assert [text for kind, text in events if kind == "chunk"] == [retry]
+    assert done["answer"] == retry
+
+
 @pytest.mark.parametrize("case", Q1_RECORDINGS, ids=lambda case: f"{case['locale']}-Q1-run{case['run']}")
 async def test_f006_q1_recorded_regressions(monkeypatch, source_rows, case):
     events, done, prompts, plans = await post_f006(

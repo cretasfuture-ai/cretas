@@ -55,7 +55,7 @@ from smartbi.services.insights.answer_language import (
     AnswerLanguageError, MESSAGES, business_names, collect_plain_answer, localize_answer, require_language,
     plain_model_answer, verified_source_summary,
 )
-from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, request_ai_locale
+from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, request_ai_locale, valid_output
 from common.locale import CONTENT_LANGUAGE
 from common.smartbi_analysis_cache import analysis_result, cached_response, fingerprint, request_scope, result_key
 from common.llm_router import is_complete_finish_reason, text_with_finish_reason
@@ -3701,6 +3701,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                     continue
                                 if foreign_upload:
                                     require_language(sentence, locale, names=answer_names)
+                                elif not valid_output(plain_model_answer(sentence), locale):
+                                    break
                                 streamed += sentence
                                 yield _sse_event(verified_chunk_event, sentence)
                     except AnswerLanguageError:

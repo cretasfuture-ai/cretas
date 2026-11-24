@@ -364,7 +364,7 @@ async def test_daily_mean_counts_only_dated_measurements_including_zero(monkeypa
     ("What is the daily average production in kg for product A?", {}),
     ("Qual è la produzione media giornaliera in kg prima di lunedì?", {}),
     ("日均产量是多少 kg，只算产品 A？", {}),
-    ("What is the daily average «产量» in November 2026?", {}),
+    ("What is the daily average «产量» in November 2026 only for product A?", {}),
     ("What is the daily average production in kg?", {"生产量": 80}),
     ("What is the daily average production in kg?", {"入库日期": "2026-11-09"}),
 ])
@@ -376,6 +376,43 @@ def test_daily_mean_abstains_on_filters_and_ambiguity(question, extra):
             for n, code in ((8, "A"), (80, "B"))]
     metadata = [{"original_name": name, "is_time": name in {"日期", "入库日期"}} for name in rows[0]]
     assert answer_upload_aggregate(question, pd.DataFrame(rows), metadata, "en-US") is None
+
+
+@pytest.mark.parametrize("month,english,italian,mean,start,end,days", [
+    ("08", "August", "agosto", "394.77", "08", "31", 24),
+    ("09", "September", "settembre", "396.98", "01", "30", 30),
+    ("10", "October", "ottobre", "395.20", "01", "31", 31),
+    ("11", "November", "novembre", "400.94", "01", "05", 5),
+])
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+async def test_monthly_daily_average_uses_only_recorded_days(
+    monkeypatch, source_rows, locale, month, english, italian, mean, start, end, days,
+):
+    first, last = f"2026-{month}-{start}", f"2026-{month}-{end}"
+    if locale == "en-US":
+        question = f"What is the daily average for «产量» in {english} 2026?"
+        date_range = f"Recorded dates: {first} to {last} ({days} days)."
+    else:
+        question = f"Qual è la media giornaliera di «产量» a {italian} 2026?"
+        date_range = f"Date registrate: dal {first} al {last} ({days} giorni)."
+    events, done, prompts, planner = await post(monkeypatch, question, source_rows, locale=locale)
+    assert_complete(events, done)
+    assert done["source"] == "upload_daily_rollup" and not prompts and not planner
+    assert f"{number(mean, locale)} kg" in done["answer"] and date_range in done["answer"]
+    expected_dates = [(date.fromisoformat(first) + timedelta(days=offset)).isoformat() for offset in range(days)]
+    [chart] = done["charts"]
+    assert chart["type"] == "line"
+    assert chart["option"]["xAxis"]["data"] == expected_dates
+    assert chart["option"]["series"][0]["data"] == [float(FIXTURE["byDay"][day]) for day in expected_dates]
+
+
+async def test_monthly_daily_average_without_for_answers_directly(monkeypatch, source_rows):
+    events, done, prompts, planner = await post(
+        monkeypatch, "What is the daily average «产量» in November 2026?", source_rows, locale="en-US",
+    )
+    assert_complete(events, done)
+    assert done["source"] == "upload_daily_rollup" and not prompts and not planner
+    assert "400.94 kg" in done["answer"] and "Recorded dates: 2026-11-01 to 2026-11-05 (5 days)." in done["answer"]
 
 
 @pytest.mark.parametrize("locale,question,expected", [

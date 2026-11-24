@@ -324,8 +324,8 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
     total = "total" in signals
     if not (daily or total or (anomaly and day)) or (anomaly and (not day or not year)):
         return None
-    if daily and month is not None and not extrema:
-        return None  # A date-filtered mean belongs to the existing planner.
+    if daily and day is not None and not extrema:
+        return None  # Mean-only questions support a month, not a specific date.
 
     roles = {field.get("original_name"): field for field in field_meta or []}
     date_fields = {name for name in names if _has_date_role(frame[name], roles.get(name))}
