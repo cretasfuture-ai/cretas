@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "backend/java/cretas-api/src/main/resources/ai/factory-intent-catalog.json"
 TARGET = ROOT / "backend/java/cretas-api/src/main/resources/db/flyway/V20261104_51__factory_intent_catalog_retirement.sql"
+V51_WORDING = Path(__file__).with_name("factory_catalog_v51_wording.json")
 
 
 # Intents added to the catalog AFTER V20261104_51 was published. Each ships in its own
@@ -25,6 +26,14 @@ POST_V51_INTENTS = frozenset({
 
 def render() -> str:
     catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    # Later migrations can change live wording without rewriting the applied V51.
+    # Keep only the historical wording overrides here; the remaining catalog
+    # fields still participate in the byte-for-byte V51 check.
+    historical_wording = json.loads(V51_WORDING.read_text(encoding="utf-8"))
+    assert all(set(fields) == {"intent_name", "description"} for fields in historical_wording.values())
+    assert historical_wording.keys() <= {row["intent_code"] for row in catalog["canonical_intents"]}
+    for row in catalog["canonical_intents"]:
+        row.update(historical_wording.get(row["intent_code"], {}))
     catalog["canonical_intents"] = [
         c for c in catalog["canonical_intents"] if c["intent_code"] not in POST_V51_INTENTS]
     payload = json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))

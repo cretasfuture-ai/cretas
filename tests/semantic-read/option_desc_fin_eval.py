@@ -47,13 +47,16 @@ async def evaluate(payload):
 
     if not all((decision_choice_enabled(), aliyun_decision_enabled(), cfg.rerank_url, cfg.rerank_key)):
         raise RuntimeError("a required model or reranker is unavailable")
-    emit({"kind": "preflight", "components": {
+    components = {
         path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (
             "ai/matcher/decision.py", "ai/matcher/fallback_combo.py", "ai/matcher/candidates.py",
-            "ai/matcher/rerank.py", "common/llm_router.py")},
+            "ai/matcher/rerank.py", "common/llm_router.py")}
+    if "expected_components" in payload and components != payload["expected_components"]:
+        raise RuntimeError("matcher components changed since A/B")
+    emit({"kind": "preflight", "components": components,
           "decision_k": cfg.decision_k, "rerank_pool_k": cfg.rerank_pool_k,
           "rerank_top_k": cfg.rerank_top_k, "decision_special_options": cfg.decision_special_options})
-    if not payload.get("cases"):
+    if not payload.get("cases") and not payload.get("catalog_status"):
         return
 
     from smartbi.config import get_settings
@@ -66,6 +69,19 @@ async def evaluate(payload):
         async with pool.acquire() as conn:
             if await conn.fetchval("SHOW transaction_read_only") != "on":
                 raise RuntimeError("recall session is not read-only")
+            if payload.get("catalog_status"):
+                for code, old_name, old_desc, new_name, new_desc in payload["catalog_status"]:
+                    rows = await conn.fetch("""SELECT CASE
+                          WHEN intent_name IS NOT DISTINCT FROM $2 AND description IS NOT DISTINCT FROM $3 THEN 'baseline'
+                          WHEN intent_name IS NOT DISTINCT FROM $4 AND description IS NOT DISTINCT FROM $5 THEN 'candidate'
+                          ELSE 'different' END AS status, intent_name, description
+                        FROM ai_intent_configs WHERE intent_code = $1 AND factory_id IS NULL
+                          AND is_active IS TRUE AND deleted_at IS NULL""", code, old_name, old_desc, new_name, new_desc)
+                    emit({"kind": "catalog_status", "code": code, "states": [row["status"] for row in rows],
+                          "current_hashes": [hashlib.sha256(json.dumps(
+                              [row["intent_name"], row["description"]], ensure_ascii=False).encode()).hexdigest()
+                                             for row in rows]})
+                return
             visible = filter_intents_for_request(await conn.fetch(SELECT_SQL), "F006", "FACTORY")
         catalogs = []
         for key in ("baseline", "candidate"):
@@ -81,12 +97,28 @@ async def evaluate(payload):
         retriever = BlendRetriever(pool, top_k=cfg.decision_k, blend=cfg.decision_candidate_blend)
         reranker = RerankClient(cfg.rerank_url, cfg.rerank_key, timeout_s=cfg.rerank_timeout_s)
         matcher = decision.DecisionMatcher(timeout_s=cfg.decision_timeout_s, k=cfg.decision_k)
+        diagnostic_timeout = payload.get("diagnostic_luna_timeout")
+        if diagnostic_timeout:
+            from common import llm_router
+            original_choice = llm_router.call_decision_choice
+
+            async def diagnostic_choice(*args, **kwargs):
+                kwargs["timeout"] = diagnostic_timeout
+                return await original_choice(*args, **kwargs)
+
+            llm_router.call_decision_choice = diagnostic_choice
         thresholds = fallback_combo.FallbackThresholds.from_env()
         # Separate time budget from selection policy. Provider retries do not
         # substitute another model for the intended A/B arm.
         thresholds = replace(thresholds, aliyun_timeout_s=max(5.0, thresholds.aliyun_timeout_s))
         emit({"kind": "settings", "aliyun_timeout_s": thresholds.aliyun_timeout_s,
-              "luna_timeout_s": min(3.0, cfg.decision_timeout_s / 2), "rerank_timeout_s": cfg.rerank_timeout_s})
+              "luna_timeout_s": diagnostic_timeout or min(3.0, cfg.decision_timeout_s / 2),
+              "rerank_timeout_s": cfg.rerank_timeout_s})
+
+        # Short requests. $0.30/M covers the $0.25 longest cache-write rate
+        # plus the documented regional premium. Aliyun Choice is free preview.
+        budget = {"luna_tokens_reserved": payload.get("aa_prior_luna_reservation", 0),
+                  "limit_usd": 1.0, "luna_usd_per_million": 0.30}
 
         async def pair(case):
             from ai.embedding import _request_embedding_cache
@@ -94,20 +126,102 @@ async def evaluate(payload):
             cache = _request_embedding_cache.set({})
             start_decision_trace()
             try:
+                if "aa_reference" in case:
+                    return await replay_baseline(case, catalogs, matcher, thresholds, budget)
                 return await compare(case, catalogs, cfg, retriever, reranker, matcher, thresholds)
             finally:
                 _request_embedding_cache.reset(cache)
 
-        for offset in range(0, len(payload["cases"]), 2):
-            cases = payload["cases"][offset:offset + 2]
+        batch_size = 1 if diagnostic_timeout else 2
+        for offset in range(0, len(payload["cases"]), batch_size):
+            cases = payload["cases"][offset:offset + batch_size]
             outcomes = await asyncio.gather(*(pair(case) for case in cases), return_exceptions=True)
             for case, result in zip(cases, outcomes):
                 if isinstance(result, BaseException):
                     emit({"kind": "error", "id": case["id"], "stage": type(result).__name__})
                 else:
                     emit(result)
+            if payload.get("aa_prior_luna_reservation") and any(
+                isinstance(result, dict) and result.get("choice", {}).get("luna", {}).get("error") == "cb_open"
+                for result in outcomes
+            ):
+                from common.llm_decision_guard import DECISIONS_COOLDOWN_SECONDS
+                await asyncio.sleep(DECISIONS_COOLDOWN_SECONDS)
+        if "expected_components" in payload:
+            emit({"kind": "budget", **budget,
+                  "reserved_usd": budget["luna_tokens_reserved"] * budget["luna_usd_per_million"] / 1_000_000,
+                  "aliyun_price": "limited-time free"})
     finally:
         await pool.close()
+
+
+def choice_inputs(query, role, options, matcher):
+    from ai.matcher.decision import CLARIFY_KEY, LETTERS, NONE_KEY, SPECIAL_OPTIONS, build_choice_messages, intent_text
+    from ai.matcher.fallback_combo import _state_text
+
+    opts, special_count = matcher._choice_setup(query, options, True)
+    real = opts[:-special_count]
+    luna = [build_choice_messages(query, role, opts),
+            [(letter, f"{row['intent_code']}：{intent_text(row)}") for letter, row in zip(LETTERS, opts)]]
+    ali = [_state_text(query, role, None, options[:len(real)]),
+           [(row["intent_code"], intent_text(row)[:80]) for row in real]
+           + [(code, row["intent_name"] + "：" + row["description"])
+              for code, row in zip((NONE_KEY, CLARIFY_KEY), SPECIAL_OPTIONS)]]
+    return {model: json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+            for model, body in (("luna", luna), ("aliyun", ali))}
+
+
+async def replay_baseline(case, catalogs, matcher, thresholds, budget):
+    from ai.legacy_exit_metrics import get_luna_failure_reason
+    from ai.matcher.decision import CLARIFY_KEY, NONE_KEY, intent_text
+    from ai.matcher.fallback_combo import aliyun_intent
+
+    query, role = case["question"], case.get("role", "factory_super_admin")
+    reference = case["aa_reference"]
+    options, fingerprints = {}, {}
+    for arm, rows in zip(("baseline", "candidate"), catalogs):
+        observed = reference["arms"][arm]
+        options[arm] = [rows[code] for code in observed["candidate_sources"] if code not in (NONE_KEY, CLARIFY_KEY)]
+        inputs = choice_inputs(query, role, options[arm], matcher)
+        fingerprints[arm] = {model: hashlib.sha256(body).hexdigest() for model, body in inputs.items()}
+        fingerprints[arm]["rerank_documents"] = hashlib.sha256(json.dumps(
+            [intent_text(rows[code])[:120] for code in reference["vector_pool"]], ensure_ascii=False).encode()).hexdigest()
+    baseline = options["baseline"]
+    previous = case.get("aa_previous", {}).get("choice", {})
+    isolation = case.get("isolate_models")
+    chosen_options = [catalogs[1][row["intent_code"]] for row in baseline] if isolation else baseline
+    replay_inputs = choice_inputs(query, role, chosen_options, matcher)
+
+    def same_input(model):
+        return hashlib.sha256(replay_inputs[model]).hexdigest() == fingerprints["baseline"][model]
+
+    async def luna_call():
+        if isolation and ("luna" not in isolation or same_input("luna")):
+            return {"error": "identical_prompt" if "luna" in isolation else "not_selected"}
+        if previous.get("luna", {}).get("first"):
+            return previous["luna"]
+        # UTF-8 bytes plus framing conservatively reserve short input tokens.
+        reservation = len(replay_inputs["luna"]) + 256
+        total = budget["luna_tokens_reserved"] + reservation
+        if total * budget["luna_usd_per_million"] / 1_000_000 > budget["limit_usd"]:
+            return {"error": "spend_cap"}
+        budget["luna_tokens_reserved"] = total
+        result = await matcher.choose_luna(query, role, chosen_options, special_options=True)
+        return distribution(result, get_luna_failure_reason())
+
+    async def ali_call():
+        if isolation and ("aliyun" not in isolation or same_input("aliyun")):
+            return {"error": "identical_prompt" if "aliyun" in isolation else "not_selected"}
+        if previous.get("aliyun", {}).get("first"):
+            return previous["aliyun"]
+        return distribution(await aliyun_intent(matcher, query, role, chosen_options, None,
+                                                timeout=thresholds.aliyun_timeout_s))
+
+    luna, ali = await asyncio.gather(luna_call(), ali_call(), return_exceptions=True)
+    return {"kind": "case", "id": case["id"], "fingerprints": fingerprints,
+            "replay_prompt_identical_to_a": {model: same_input(model) for model in replay_inputs},
+            "choice": {model: result if isinstance(result, dict) else distribution(result)
+                       for model, result in (("luna", luna), ("aliyun", ali))}}
 
 
 async def compare(case, catalogs, cfg, retriever, reranker, matcher, thresholds):

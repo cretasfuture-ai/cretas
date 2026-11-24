@@ -18,7 +18,7 @@
 | 采购待收 | 2 → 2 / 2 | 2 → 2 / 2 | 2 → 2 / 2 |
 | 到货待质检 | 1 → 1 / 1 | 1 → 1 / 1 | 1 → 1 / 1 |
 
-候选版中文三表均为 10/10，Luna 有一题基线未返回分布。中文经营收入成本在组合退路从 2/2 降至 1/2，失配见下表。中文验收未全过线，计分后未再调文案。
+Organizer 接受中文首选结果。Luna 中文合计 17 → 20/20，阿里云 Choice 各类别均持平或提升。Luna 有一题基线未返回分布。组合退路的中文经营收入成本从 2/2 降至 1/2，保留此已知退步。文案冻结。
 
 ### 首轮 60 题原始合计
 
@@ -61,8 +61,8 @@
 - 单轮使用 F006 可见的 275 项快照。两个版本共享同一次只读向量召回，各自使用目录文本重排并选择。重排不可用时记录 LLM 粗选及向量补足的来源。两版细选提示词完全相同时共享该次模型读数。
 - `blind-trace.jsonl` 及 `blind-retry.jsonl` 保存实际传给阿里云的 `aliyun_order`，`candidate_sources` 按码记录来源，概率在 `aliyun.probabilities`。传输顺序以 `aliyun_order` 为准，粗选来源表也保留被模型输入上限截掉的条目。Qwen 动作与既有 `decide_v3` 同时记录，评测退路的阿里云超时预算为 5 秒。
 - `run_option_desc_fin_eval.py` 的 `run` 子命令只接收题面或回归输入。`score` 子命令在模型调用完毕后离线接收金标。`freeze-regression` 从存在的案例选取每个目录意图一例，缺口用已存在的仓内例句或旧评测读数补齐。评测只做决策和只读召回，无业务工具调用。
-- 线上匹配器的选项名和说明来自 `ai_intent_configs` 快照。本卡限定目录、测试和读数，因此评测进程注入目录文案做反事实对照。部署目录资源本身不会替换匹配器的 DB 文案。`#2166` 在盲测时仍开放，`orchestrator.py` 及生产飞轮 trace 未改，逐候选来源记录在评测 trace。已应用的 V51 迁移字节保持原样。
-- V51 合约测试固定旧迁移哈希，按封存措辞复算，并继续逐字比较生成结果。直接运行 `generate_factory_intent_migration.py --check` 读取的是现行目录，因这 10 项措辞与历史 V51 不同而退出 1。
+- 评测进程注入目录文案做反事实对照。线上匹配器从 `ai_intent_configs` 快照读选项，所以本 PR 追加独立前向迁移。`orchestrator.py` 及生产飞轮 trace 未改，逐候选来源记录在评测 trace。
+- V51 历史措辞通过 `scripts/ai/factory_catalog_v51_wording.json` 单独冻结，生成器仍逐字比较历史 SQL。`generate_factory_intent_migration.py --check` 退出 0，已应用 V51 字节保持原样。
 
 盲题 SHA-256 `d7d85a7de042d55934f6af85dac6a756858b44bc591ffd6dc49615d88e848a7c`，答案 SHA-256 `901da21ebd583532745512606b99efe5f587b6297f399116b84e23a033966b17`。意大利语题面 SHA-256 `06158856b41271231324ad10a444a75c79d10a0c340b2bad1b5c7eec454737cf`，答案 SHA-256 `17a7fb9ae68240061e851c98c65d75b96919e0fd1c58bfc5697455c251b7fd3e`。候选目录 SHA-256 `b188a349e634665126f5dbe4dcdaa9c26a95ea4f383a396d11324e68adbcaf19`。
 
@@ -94,4 +94,40 @@ Luna 首选 233 → 233/275，阿里云 Choice 209 → 214/275。逐题仍有 22
 | `SUPPLIER_DELIVERY_ETA` | `MATERIAL_TODAY_RECEIVING_QUERY` | — |
 | `TRACE_CODE_FORMAT` | `__NONE__` | `__CLARIFY__` |
 
-`regression-final-score.json` 保存这些失配对应的原用例 ID。候选 Python 目录、决策层、退路及 trace 合约测试 105/105，通过语义评测工具测试 42/42。直接的 V51 检查差异和模型验收未通过项分别保留在本地回执。
+`regression-final-score.json` 保存这些失配对应的原用例 ID。初轮候选 Python 目录、决策层、退路及 trace 合约测试 105/105，语义评测工具测试 42/42。
+
+## A/A 与 A/B 归因复核
+
+用原来的 275 条题、A 文案和 A 的有序候选重新请求两个 Choice 模型。固定候选的 A/A 测量 Choice 自身翻转，召回、重排和粗选的波动保留为归因限制。A/B 对照用匹配组件哈希一致的代码、同一数据库快照重建两个请求的选项和提示词 UTF-8 字节，并比较摘要。历史 trace 保存了候选而未保存请求原始字节，比较限于重建的输入。A 始终是原评测的目录版本，两项待收在生产库另有 V95 旧文案。
+
+| 模型 | A/A 完整对 | A/A 首选变化 / 命中转失配 | A/B 完整对 | A/B 首选变化 / 命中转失配 |
+| --- | ---: | ---: | ---: | ---: |
+| Luna | 269/275 | 0 / 0 | 274/275 | 36 / 15 |
+| 阿里云 Choice | 275/275 | 0 / 0 | 275/275 | 25 / 7 |
+
+上表的 22 次原始失配均有 A/A 读数，旧首选均仍命中。原 A/B 重建的 Choice 提示词在这 22 次均有字节差异。其中 3 次候选与顺序相同，仅切换文案即可复现。
+
+| 可归因用例 | 模型 | 原 B 首选与固定候选的 B 首选 |
+| --- | --- | --- |
+| `FACTORY_MR_GENERATE` | Luna | `__NONE__` |
+| `FACTORY_MR_QUERY_PENDING` | Luna | `__NONE__` |
+| `INVENTORY_GAIN_INBOUND` | Luna | `PERIOD_STATUS_QUERY` |
+
+其余 19 次的原 A/B 候选或顺序也有变化。其中 8 次把 B 文案放进 A 候选后，Choice 请求字节等同 A。另 11 次更换文案后仍命中 A 的正确首选。原 A/B 改换候选的原因未隔离，因此这 19 次均未计入可归因退步。逐项 A、A2、B、固定候选 B、提示词和候选比较在 `regression-attribution.json`。固定候选 B 有 4 次在 3 秒时限下超时或熔断，另用 8 秒诊断读到概率。A/A 翻转统计沿用原时限。
+
+Luna 按输入 UTF-8 字节加封装余量、每百万 $0.30 预留，并累计失败尝试，全部复核累计上限 **$0.758**。阿里云 Choice 使用限时免费预览。此轮只调用两家 Choice，无新增生成模型调用。[OpenAI Decisions 定价](https://developers.openai.com/api/docs/guides/decisions) · [阿里云决策模型定价](https://help.aliyun.com/zh/model-studio/decision-model-preview/)
+
+## 前向与回滚迁移
+
+`V20261124_01__option_desc_fin_intent_wording.sql` 仅在全局、启用、未删除记录的名称和说明都等于已知旧值时更新，两项待收用已部署 V95 文案，利润表也兼容历史短版。只读预检中 8 项匹配 V51，另两项的哈希匹配 V95。迁移对同一批加锁的符合条件行断言影响数相等、最多 10 行，并在 Flyway WARN 输出 `OPTION_DESC_FIN_UPDATED`。既有 PostgreSQL 触发器会同步更新命中行的审计时间。
+
+回滚文件位于 `db/manual-rollback`。发布时保留由迁移输出的 JSON 回执，将其原样传给同一 PostgreSQL 会话的 `option_desc_fin.updated_rows`，再执行回滚 SQL。回滚匹配原行 ID、原文哈希、全局启用范围及当前新文案，保留部署后的编辑。缺回执会报错。示例会话脚本如下。
+
+```sql
+BEGIN;
+SELECT set_config('option_desc_fin.updated_rows', :'forward_receipt', true);
+\ir V20261124_01__option_desc_fin_intent_wording_rollback.sql
+COMMIT;
+```
+
+临时 PostgreSQL 17 验证全部 10 行更新与重复运行、手改和租户等范围保护、行数失败回滚、精确逆向恢复、缺回执拒绝，连同目录合约共 47 项通过。放开旧值比较、放开租户范围、关闭行数断言分别触发期望的三次红测。独立终审通过。

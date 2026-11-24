@@ -1,0 +1,42 @@
+{
+  "BALANCE_SHEET_QUERY": {
+    "intent_name": "资产负债表",
+    "description": "生成 factory 指定 (year, month) 期末资产负债表 (中国 GAAP). read-only."
+  },
+  "BUSINESS_LINK_QUERY": {
+    "intent_name": "业务链路查询",
+    "description": "查询业务单跨域关联 (sales/purchase/production/return/sample 等)，返回 outbound (我关联了谁) + inbound (谁关联了我). 输入 ownerType + ownerId."
+  },
+  "CASHFLOW_STATEMENT_QUERY": {
+    "intent_name": "现金流量表",
+    "description": "生成 factory 期间内现金流量表 (直接法, 三类活动). read-only."
+  },
+  "INCOME_STATEMENT_QUERY": {
+    "intent_name": "利润表",
+    "description": "生成 factory 期间内利润表 (4 层: 收入 → 成本 → 毛利 → 净利润). read-only.（餐饮租户的菜品毛利、门店毛利分析有专用餐饮意图，不属于本意图）"
+  },
+  "MATERIAL_BATCH_QUERY": {
+    "intent_name": "原料批次查询",
+    "description": "查询原材料批次信息和库存"
+  },
+  "MATERIAL_TODAY_RECEIVING_QUERY": {
+    "intent_name": "今日待收货清单",
+    "description": "仓管查今天、明天要到哪些货，某个原料到了没有、还差多少没到（按采购单的待收清单）。只查不改。"
+  },
+  "RECEIVE_QUALITY_CHECK_TODAY": {
+    "intent_name": "今日待质检批次",
+    "description": "查 INSPECTING 状态批次 + 今日新入库批次清单, 提醒仓管员通知质量主管. read-only."
+  },
+  "REPORT_DASHBOARD_OVERVIEW": {
+    "intent_name": "仪表盘总览",
+    "description": "获取工厂仪表盘总览数据"
+  },
+  "REPORT_FINANCE": {
+    "intent_name": "财务报表",
+    "description": "生成财务成本分析报表"
+  },
+  "WAREHOUSE_TODAY_RECEIVING_PENDING": {
+    "intent_name": "今日 PO 待收清单",
+    "description": "Sprint 10 Loop 2 Path A/B 触发 — 列出今日 PO 待收 (status=CONFIRMED + expectedArrivalDate<=today + 未完全入库). 复用 Sprint 8 P4a material_today_receiving_query Tool, 但 keywords 偏 Loop 2 文案. 客户原话 (F006 张权): 仓管员要\"零认知负荷收货\"."
+  }
+}

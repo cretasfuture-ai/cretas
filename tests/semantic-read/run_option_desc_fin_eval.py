@@ -60,6 +60,11 @@ def freeze_regression(args):
 
 def run(args):
     payload = {"cases": []}
+    if args.catalog_status:
+        old, new, changed, _ = catalog_pair()
+        payload["catalog_status"] = [[row["intent_code"], row["intent_name"], row["description"],
+                                      after["intent_name"], after["description"]]
+                                     for row, after in zip(old, new) if row["intent_code"] in changed]
     if args.questions or args.regression:
         old, new, changed, hashes = catalog_pair()
         if args.questions:
@@ -85,7 +90,40 @@ def run(args):
             previous = {row["id"]: row for row in prior if row["kind"] in ("case", "error")}
             assert set(previous) == {case["id"] for case in cases}
             cases = [dict(case, previous=previous[case["id"]]) for case in cases if incomplete(previous[case["id"]])]
+        if args.aa_from:
+            assert args.regression and not args.retry_from
+            prior = read_trace(args.aa_from)
+            [setup] = [row for row in prior if row["kind"] == "setup"]
+            assert setup["input_hashes"] == hashes
+            previous = {row["id"]: row for row in prior if row["kind"] == "case"}
+            assert set(previous) == {case["id"] for case in cases}
+            cases = [dict(case, aa_reference=previous[case["id"]]) for case in cases]
+            if args.aa_retry_from:
+                first_aa = read_trace(args.aa_retry_from)
+                [aa_setup] = [row for row in first_aa if row["kind"] == "setup"]
+                assert aa_setup["input_hashes"] == hashes
+                [spent] = [row["luna_tokens_reserved"] for row in first_aa if row["kind"] == "budget"]
+                aa_rows = {row["id"]: row for row in first_aa if row["kind"] in ("case", "error")}
+                assert set(aa_rows) == set(previous)
+                cases = [dict(case, aa_previous=aa_rows[case["id"]]) for case in cases
+                         if any(not aa_rows[case["id"]].get("choice", {}).get(model, {}).get("first")
+                                for model in ("luna", "aliyun"))]
+            if args.isolate_losses:
+                assert not args.aa_retry_from
+                diagnostic = read(args.isolate_losses)
+                spent = diagnostic["budget"]["luna_tokens_reserved"]
+                models_by_id = {}
+                for loss in diagnostic["losses"]:
+                    models_by_id.setdefault(loss["id"], []).append(loss["model"])
+                cases = [dict(case, isolate_models=models_by_id[case["id"]]) for case in cases
+                         if case["id"] in models_by_id]
         payload = dict(baseline=old, candidate=new, changed_codes=changed, input_hashes=hashes, cases=cases)
+        if args.aa_from:
+            payload["expected_components"] = next(row["components"] for row in prior if row["kind"] == "preflight")
+            payload["aa_prior_luna_reservation"] = spent if args.aa_retry_from or args.isolate_losses else 0
+            if args.diagnostic_luna_timeout:
+                assert args.isolate_losses
+                payload["diagnostic_luna_timeout"] = args.diagnostic_luna_timeout
     bootstrap = (
         "import io,json,sys; packet=json.load(sys.stdin); "
         "sys.stdin=io.StringIO(json.dumps(packet['payload'])); "
@@ -206,9 +244,15 @@ def main():
     inputs = runner.add_mutually_exclusive_group()
     inputs.add_argument("--questions", type=Path)
     inputs.add_argument("--regression", type=Path)
+    inputs.add_argument("--catalog-status", action="store_true")
     runner.add_argument("--host", required=True)
     runner.add_argument("--output", type=Path, required=True)
     runner.add_argument("--retry-from", type=Path)
+    runner.add_argument("--aa-from", type=Path, help="replay baseline Choice with frozen options from the original A/B trace")
+    runner.add_argument("--aa-retry-from", type=Path, help="resume missing Choices while carrying the first A/A budget")
+    runner.add_argument("--isolate-losses", type=Path, help="replay B wording on A's fixed options for prior losses")
+    runner.add_argument("--diagnostic-luna-timeout", type=float, choices=(8.0,),
+                        help="allow a longer deadline only for timed-out B isolation diagnostics")
     scorer = sub.add_parser("score")
     keys = scorer.add_mutually_exclusive_group(required=True)
     keys.add_argument("--key", type=Path)
