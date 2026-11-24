@@ -76,6 +76,8 @@ describe('schema 1 answers', () => {
     expect(parseAnswerBlocks(payload([]))).toBeUndefined();
     expect(parseAnswerBlocks(payload([{ ...table(), rows: table().rows.slice(0, 10) }]))).toBeUndefined();
     expect(parseAnswerBlocks(payload([{ ...table(2), rows: [['one'], ['two']] }]))).toBeUndefined();
+    expect(parseAnswerBlocks({ schema: 1, conclusion: { text: 'Result', emphasis: [] },
+      items: [{ ...table(2), timeSeries: 'true' }] })).toBeUndefined();
     expect(parseAnswerBlocks(payload([table()]))?.items[0]).toEqual(table());
   });
 

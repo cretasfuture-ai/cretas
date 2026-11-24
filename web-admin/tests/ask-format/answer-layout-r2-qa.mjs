@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from '@playwright/test';
 
-const [output, phase, port = '5189', scenario, onlyWidth, onlyLocale = 'zh-CN'] = process.argv.slice(2);
+const [output, phase, port = '5189', scenario, onlyWidth, onlyLocale] = process.argv.slice(2);
 const origin = `http://127.0.0.1:${port}`;
 const routePath = '/smart-bi/analysis?tab=query';
 const reports = [];
@@ -12,36 +12,31 @@ const locales = {
   'en-US': ['Send', 'Table', 'Chart', 'Helpful', 'Inaccurate', 'The data source does not contain steam pressure, so the question cannot be answered.', 'Available fields', 'See the total', 'See the daily average', 'What is the total for «产量»?', 'What is the daily average for «产量»?', 'Daily output'],
   'it-IT': ['Invia', 'Tabella', 'Grafico', 'Utile', 'Imprecisa', 'La fonte non contiene i campi necessari per rispondere.', 'Campi disponibili', 'Vedi il totale', 'Vedi la media giornaliera', 'Qual è il totale di «产量»?', 'Qual è la media giornaliera di «产量»?', 'Produzione giornaliera'],
 };
-const months = ['2026-08', '2026-09', '2026-10', '2026-11'];
-const dates = Array.from({ length: 90 }, (_, i) => new Date(Date.UTC(2026, 7, 8 + i)).toISOString().slice(0, 10));
+const uploadTimeSeries = JSON.parse(await readFile(new URL('./fixtures/upload-time-series.json', import.meta.url), 'utf8'));
 const products = ['C01', 'A01', 'B01'];
 const fields = ['日期', '产品ID', '产品名称', '单位', '产量', '良品数', '来源主键'];
 const clearChat = { 'zh-CN': '清空对话', 'en-US': 'Clear chat', 'it-IT': 'Svuota chat' };
-const monthlyTitles = { 'zh-CN': '月度日均产量', 'en-US': 'Daily average by month', 'it-IT': 'Media giornaliera per mese' };
 const event = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 const number = value => ({ value, display: value.toFixed(2) });
 
 function fixture(id, words, locale) {
+  const wire = uploadTimeSeries[locale][id === 'no-share' ? 'product' : id];
+  if (wire) return { ...wire, cacheToken: 'fixture-only' };
   const [, , , , , refusal, available, total, average, totalQuestion, averageQuestion, dailyTitle] = words;
-  const monthly = id === 'monthly';
-  const daily = id === 'daily';
   const shares = id === 'shares';
-  const temporal = monthly || daily;
-  const labels = monthly ? months : daily ? dates : products;
-  const title = monthly ? monthlyTitles[locale] : dailyTitle;
-  const values = monthly ? [394.77, 396.98, 395.20, 400.94] : daily
-    ? dates.map((_, i) => 376.32 + (i % 9) * 4.97) : [13543.20, 11880, 10216.80];
+  const labels = products;
+  const title = dailyTitle;
+  const values = [13543.20, 11880, 10216.80];
   const conclusion = id === 'missing' ? refusal : `${labels[0]} · ${values[0]}`;
-  const table = { type: 'table', columns: [{ label: temporal ? fields[0] : fields[1], kind: temporal ? 'date' : 'text' },
+  const table = { type: 'table', columns: [{ label: fields[1], kind: 'text' },
     { label: fields[4], kind: 'number', unit: 'kg' }, ...(shares ? [{ label: '%', kind: 'percent' }] : [])],
   rows: labels.map((label, i) => [label, number(values[i]), ...(shares ? [number([38, 33.33, 28.67][i])] : [])]),
-  rowCount: labels.length, previewRows: daily ? 10 : labels.length,
-  initialView: temporal ? 'chart' : 'table', tableCollapsed: daily };
+  rowCount: labels.length, previewRows: labels.length, initialView: 'table', tableCollapsed: false };
   const details = { type: 'details', kind: 'fields', title: available, fields,
     followUps: [{ label: total, question: totalQuestion }, { label: average, question: averageQuestion }] };
-  const charts = id === 'missing' ? [] : [{ type: temporal ? 'line' : 'bar', title, option: {
+  const charts = id === 'missing' ? [] : [{ type: 'bar', title, option: {
     animation: false, title: { text: title }, xAxis: { type: 'category', data: labels }, yAxis: { type: 'value' },
-    series: [{ type: temporal ? 'line' : 'bar', data: values }],
+    series: [{ type: 'bar', data: values }],
   } }];
   return { success: true, answer: conclusion, charts, cacheToken: 'fixture-only',
     blocks: { schema: 1, conclusion: { text: conclusion, emphasis: [] }, items: [id === 'missing' ? details : table] } };
@@ -50,8 +45,8 @@ function fixture(id, words, locale) {
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ headless: false, args: ['--lang=zh-CN'] });
 try {
-  for (const [locale, words] of Object.entries(locales)) for (const width of [375, 1440]) {
-    if (scenario && (locale !== onlyLocale || width !== Number(onlyWidth))) continue;
+  for (const [locale, words] of Object.entries(locales)) for (const width of [375, 768, 1440]) {
+    if ((onlyLocale && locale !== onlyLocale) || (onlyWidth && width !== Number(onlyWidth))) continue;
     const page = await browser.newPage({ locale, viewport: { width, height: width === 375 ? 812 : 960 } });
     const [send, tableButton, chartButton, helpful, inaccurate, refusal, available, total, average, totalQuestion] = words;
     page.setDefaultTimeout(60_000);
@@ -89,7 +84,7 @@ try {
     await page.goto(`${origin}${routePath}`, { waitUntil: 'domcontentloaded' });
     await page.locator('.app-layout .app-sidebar').waitFor({ state: 'attached' });
     await page.locator('.app-layout .workspace-tab-container.active').waitFor();
-    for (id of scenario ? [scenario] : ['monthly', 'daily', 'shares', 'no-share', 'missing']) {
+    for (id of scenario ? [scenario] : ['monthly', 'daily', 'batch', 'shares', 'no-share', 'missing']) {
       if (requests.length) await page.getByRole('button', { name: clearChat[locale], exact: true }).click();
       await page.locator('.input-area input').fill(`Fixture ${id}`);
       await page.getByTestId('aiq-input-area').getByRole('button', { name: send, exact: true }).click();
@@ -106,7 +101,8 @@ try {
       const result = await message.evaluate(async element => {
         const chartElement = element.querySelector('.chart-container');
         const echarts = chartElement && (await import('/src/utils/echarts.ts')).default.getInstanceByDom(chartElement);
-        const xAxis = echarts?.getOption().xAxis[0];
+        const option = echarts?.getOption();
+        const xAxis = option?.xAxis[0];
         const plotHeight = echarts?.getModel().getComponent('grid').coordinateSystem.getRect().height;
         const dateLabels = echarts?.getZr().storage.getDisplayList().filter(item => !item.invisible && !item.ignore
           && /^\d{4}-\d{2}(?:-\d{2})?$/.test(item.style?.text ?? ''));
@@ -123,6 +119,7 @@ try {
           documentWidth: document.documentElement.scrollWidth, bodyWidth: document.body.scrollWidth,
           assistantWidth: element.clientWidth, assistantScrollWidth: element.scrollWidth,
           chartHeight: chartElement?.getBoundingClientRect().height, plotHeight, rotation: xAxis?.axisLabel.rotate, axisLabels, labelsFit,
+          chartType: option?.series[0]?.type, chartPoints: option?.series[0]?.data?.length,
           chartAboveTable: !!chartElement && !!table && chartElement.getBoundingClientRect().bottom <= table.getBoundingClientRect().top,
           visibleRows: [...element.querySelectorAll('tbody tr')].filter(row => row.getClientRects().length).length,
           viewSwitch: !!element.querySelector('.view-switch'),
@@ -147,6 +144,7 @@ try {
       assert.ok(result.bodyWidth <= result.documentClientWidth);
       assert.ok(result.assistantScrollWidth <= result.assistantWidth);
       if (id === 'monthly') {
+        assert.equal(result.chartType, 'bar');
         assert.equal(result.chartAboveTable, true);
         assert.equal(result.viewSwitch, false);
         assert.equal(result.visibleRows, 4);
@@ -159,7 +157,13 @@ try {
         assert.equal(result.rotation, 0);
         assert.ok(result.axisLabels.length > 0 && result.axisLabels.length <= 8, JSON.stringify(result.axisLabels));
         assert.equal(result.labelsFit, true);
-        assert.equal(result.axisLabels.at(-1), dates.at(-1));
+        assert.equal(result.chartPoints, 90);
+        assert.equal(result.visibleRows, 0);
+        assert.equal(result.axisLabels.at(-1), uploadTimeSeries[locale].daily.charts[0].option.xAxis.data.at(-1));
+      }
+      if (id === 'batch') {
+        assert.equal(result.visibleRows, 13);
+        assert.equal(result.chartType, undefined);
       }
       if (id === 'shares') assert.deepEqual(result.bars, ['38%', '33.33%', '28.67%']);
       if (id === 'no-share') assert.deepEqual(result.bars, []);

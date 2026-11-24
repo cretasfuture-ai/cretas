@@ -5,13 +5,14 @@ export interface FollowUp { label: string; question: string }
 type Cell = string | { value: number; display: string } | null;
 export interface AnswerTable {
   type: 'table';
-  columns: Array<{ label: string; kind: 'text' | 'number' | 'percent' | 'date' | 'month' | 'time'; unit?: string }>;
+  columns: Array<{ label: string; kind: 'text' | 'number' | 'percent'; unit?: string }>;
   rows: Cell[][];
   rowCount: number;
   chartRowIndices?: number[];
   previewRows: number;
   initialView: 'table' | 'chart';
   tableCollapsed: boolean;
+  timeSeries?: boolean;
   truncated?: boolean;
 }
 type Block = AnswerTable
@@ -33,15 +34,11 @@ export function answerTable(blocks?: AnswerBlocks) {
 
 export const SHORT_TIME_SERIES_LIMIT = 12;
 
-export function isTextColumn(column: AnswerTable['columns'][number]): boolean {
-  return column.kind !== 'number' && column.kind !== 'percent';
-}
-
 export function isTimeSeries(chart: ChartConfig, table?: AnswerTable): boolean {
+  if (table?.timeSeries !== undefined) return table.timeSeries;
   const xAxis = chart.option?.xAxis;
   const axis = Array.isArray(xAxis) ? xAxis[0] : xAxis;
   const column = table?.columns[0];
-  if (column?.kind === 'date' || column?.kind === 'month' || column?.kind === 'time') return true;
   if (record(axis) && axis.type === 'time') return true;
   const heading = column?.label ?? (record(axis) ? axis.name : undefined);
   return chart.type === 'line' && typeof heading === 'string'
@@ -65,7 +62,7 @@ const isCell = (cell: unknown) => cell === null || text(cell)
   || (record(cell) && typeof cell.value === 'number' && Number.isFinite(cell.value) && text(cell.display));
 
 function isTable(block: Record<string, unknown>): boolean {
-  const { columns, rows, rowCount, chartRowIndices, previewRows, initialView, tableCollapsed, truncated } = block;
+  const { columns, rows, rowCount, chartRowIndices, previewRows, initialView, tableCollapsed, timeSeries, truncated } = block;
   if (!Array.isArray(columns) || !columns.length || !Array.isArray(rows)
     || typeof rowCount !== 'number' || !Number.isSafeInteger(rowCount) || rowCount < 1) return false;
   return rows.length === Math.min(rowCount, 500)
@@ -75,9 +72,9 @@ function isTable(block: Record<string, unknown>): boolean {
     && previewRows === (rowCount > 20 ? 10 : rowCount)
     && (rowCount > 500 ? truncated === true : truncated === undefined || truncated === false)
     && (initialView === 'chart' || initialView === 'table') && typeof tableCollapsed === 'boolean'
+    && (timeSeries === undefined || typeof timeSeries === 'boolean')
     && columns.every(column => record(column) && text(column.label) && optionalText(column.unit)
-      && (column.kind === 'text' || column.kind === 'number' || column.kind === 'percent'
-        || column.kind === 'date' || column.kind === 'month' || column.kind === 'time'))
+      && (column.kind === 'text' || column.kind === 'number' || column.kind === 'percent'))
     && rows.every(row => Array.isArray(row) && row.length === columns.length && row.every(isCell));
 }
 
@@ -194,7 +191,7 @@ export function localizeNumberDisplay(display: string, locale: string): string {
 export function cellDisplay(cell: Cell, column: AnswerTable['columns'][number], locale: string): string {
   if (cell === null) return '';
   const display = typeof cell === 'string' ? cell : cell.display;
-  if (isTextColumn(column)) return display;
+  if (column.kind === 'text') return display;
   const localized = localizeNumberDisplay(display, locale);
   return column.kind === 'percent' && /\d$/.test(display) ? `${localized}%` : localized;
 }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { i18n } from '@/i18n';
-import { cellDisplay, columnHeading, copyAnswerTable, emphasisParts, isTextColumn, localizeNumberDisplay, type AnswerBlocks, type AnswerTable, type FollowUp } from './answerBlocks';
+import { cellDisplay, columnHeading, copyAnswerTable, emphasisParts, localizeNumberDisplay, type AnswerBlocks, type AnswerTable, type FollowUp } from './answerBlocks';
 
 const props = defineProps<{
   blocks: AnswerBlocks;
@@ -89,12 +89,12 @@ async function copy(table: AnswerTable) {
             <table class="result-table">
               <thead>
                 <tr>
-                  <th v-for="(column, i) in block.columns" :key="i" scope="col" :class="{ numeric: !isTextColumn(column) }">{{ columnHeading(column) }}</th>
+                  <th v-for="(column, i) in block.columns" :key="i" scope="col" :class="{ numeric: column.kind !== 'text' }">{{ columnHeading(column) }}</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="(row, r) in visibleRows(block)" :key="r">
-                  <td v-for="(column, c) in block.columns" :key="c" :class="{ numeric: !isTextColumn(column) }">
+                  <td v-for="(column, c) in block.columns" :key="c" :class="{ numeric: column.kind !== 'text' }">
                     {{ cellDisplay(row[c] ?? null, column, locale) }}
                     <span v-if="column.kind === 'percent' && typeof row[c] === 'object' && row[c] !== null"
                       class="share-track" aria-hidden="true">
@@ -108,7 +108,7 @@ async function copy(table: AnswerTable) {
               <dl v-for="(row, r) in visibleRows(block)" :key="r" class="record">
                 <div v-for="(column, c) in block.columns" :key="c">
                   <dt>{{ columnHeading(column) }}</dt>
-                  <dd :class="{ numeric: !isTextColumn(column) }">{{ cellDisplay(row[c] ?? null, column, locale) }}</dd>
+                  <dd :class="{ numeric: column.kind !== 'text' }">{{ cellDisplay(row[c] ?? null, column, locale) }}</dd>
                 </div>
               </dl>
             </div>

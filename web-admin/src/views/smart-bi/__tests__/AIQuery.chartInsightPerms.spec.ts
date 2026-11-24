@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { setExplicitLocale } from '@/i18n/preferences';
+import uploadTimeSeries from '../../../../tests/ask-format/fixtures/upload-time-series.json';
 
 const h = vi.hoisted(() => ({
   routeMock: { query: {} as Record<string, string> },
@@ -308,8 +309,8 @@ it.each([2, 12, 13, 90])('renders a %i-point date chart and its table with the e
   const labels = Array.from({ length: count }, (_, i) => new Date(Date.UTC(2026, 7, 8 + i)).toISOString().slice(0, 10));
   replyCharts = [bar(labels, 'Date')];
   replyBlocks = { schema: 1, conclusion: { text: 'Daily output', emphasis: [] }, items: [{
-    type: 'table', initialView: 'table', tableCollapsed: count > 31, rowCount: count, previewRows: count > 20 ? 10 : count,
-    columns: [{ kind: 'date', label: 'Date' }, { kind: 'number', label: 'Output' }],
+    type: 'table', timeSeries: true, initialView: 'table', tableCollapsed: count > 31, rowCount: count, previewRows: count > 20 ? 10 : count,
+    columns: [{ kind: 'text', label: 'Date' }, { kind: 'number', label: 'Output' }],
     rows: labels.map((label, index) => [label, { value: 300 + index, display: String(300 + index) }]),
   }] };
   const wrapper = await askShareAs('factory_super_admin');
@@ -338,6 +339,40 @@ it.each([2, 12, 13, 90])('renders a %i-point date chart and its table with the e
     wrapper.unmount();
   }
 });
+
+it.each(Object.entries(uploadTimeSeries).flatMap(([locale, cases]) =>
+  Object.entries(cases).map(([name, wire]) => ({ locale, name, wire }))))(
+  'renders the backend upload payload for $locale $name', async ({ locale, name, wire }) => {
+    setExplicitLocale(locale);
+    replyCharts = wire.charts;
+    replyBlocks = wire.blocks;
+    replyAnswer = wire.answer;
+    const wrapper = await askShareAs('factory_super_admin');
+    try {
+      const answer = wrapper.get('[data-testid="ai-answer-blocks"]');
+      const rowCounts = { monthly: 4, daily: 0, product: 3, batch: 13 };
+      expect(answer.findAll('tbody tr')).toHaveLength(rowCounts[name as keyof typeof rowCounts]);
+      expect(answer.find('.chart-container').exists()).toBe(name === 'monthly' || name === 'daily');
+      if (name === 'monthly') {
+        expect(wire.charts[0]?.type).toBe('bar');
+        const chart = answer.get('.chart-container').element;
+        expect(chart.compareDocumentPosition(answer.get('table').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(answer.find('.view-switch').exists()).toBe(false);
+      }
+      if (name === 'daily') {
+        const option = h.setOption.mock.lastCall?.[0];
+        expect(option.series[0].data).toHaveLength(90);
+        const { interval, rotate } = option.xAxis.axisLabel;
+        expect(rotate).toBe(0);
+        const shown = option.xAxis.data.filter((label: string, index: number) => interval(index, label));
+        expect(shown.length).toBeGreaterThan(1);
+        expect(shown.length).toBeLessThanOrEqual(8);
+      }
+    } finally {
+      wrapper.unmount();
+    }
+  },
+);
 
 it.each(['cache-only', 'logged', 'missing-fields', 'failed', 'incomplete', 'legacy-timeout'] as const)('limits feedback to valid completed targets (%s)', async status => {
   replyCharts = [];
