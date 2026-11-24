@@ -72,6 +72,46 @@ async def test_actual_least_quantity_remains_ranked(choose, question, locale, am
     assert amount in answer["answer"].splitlines()[0]
 
 
+@pytest.mark.parametrize("question", [
+    "我们厂库存最多的原料",
+    "仓库里库存最多的原料",
+    "现在原料库存最多的是什么",
+    "什么原料库存最多",
+    "当前可用库存排行",
+    "总库存排行",
+    "工厂库存最多的物料",
+    "有哪些物料库存不足",
+    "哪几种原料库存不足",
+    "原辅料库存排行",
+    "给我库存排行",
+    "请列出各物料库存排行",
+    "所有原料的库存排行",
+    "牛肉库存不足吗",
+])
+async def test_unresolved_material_preserves_factory_listing(choose, question):
+    choose["source"] = "inventory"
+    result = await ask(question)
+    assert all(subject["label"] != "牛肉" for subject in result["subjects"])
+    assert result["status"] == "answered"
+    line = result["answer"].splitlines()[0]
+    assert line.startswith("范围：全厂物料。")
+    assert ("没有设置最低库存" if "不足" in question else "盐 9,000kg") in line
+
+
+@pytest.mark.parametrize(("question", "locale", "scope", "reading"), [
+    ("Inventory ranking", "en-US", "Scope: all factory materials.", "盐 9,000 kg"),
+    ("Classifica delle giacenze", "it-IT", "Ambito: tutti i materiali dello stabilimento.", "盐 9.000 kg"),
+    ("Which materials are low on stock?", "en-US", "Scope: all factory materials.", "No minimum stock levels"),
+    ("Quali materiali hanno scorte insufficienti?", "it-IT", "Ambito: tutti i materiali dello stabilimento.", "Non sono impostate"),
+])
+async def test_factory_scope_is_localized(choose, question, locale, scope, reading):
+    choose["source"] = "inventory"
+    result = await ask(question, locale=locale)
+    assert result["status"] == "answered"
+    line = result["answer"].splitlines()[0]
+    assert line.startswith(scope) and reading in line
+
+
 @pytest.fixture
 def material_receipts(choose, monkeypatch):
     choose["source"] = "inventory"
@@ -109,8 +149,11 @@ async def test_named_material_limits_and_ranking_are_scoped(material_receipts):
     assert "鸡胸 20kg" in chicken["answer"] and "牛肉" not in chicken["answer"]
     ranked = await ask("牛肉库存最多的是哪个")
     assert "牛肉 2kg" in ranked["answer"] and "鸡胸" not in ranked["answer"]
+    for answer in (beef, chicken, ranked):
+        assert "范围：全厂物料。" not in answer["answer"]
     unknown = await ask("未知原料库存不足吗")
-    assert unknown["status"] == "clarification" and not unknown["facts"]
+    assert unknown["status"] == "answered" and unknown["answer"].startswith("范围：全厂物料。")
+    assert "牛肉 2kg" in unknown["answer"] and "鸡胸 20kg" in unknown["answer"]
     factory = await ask("低于最低库存的物料")
     assert "牛肉 2kg" in factory["answer"] and "鸡胸 20kg" in factory["answer"]
     assert material_receipts[-1] == ("F006", None)

@@ -321,16 +321,6 @@ def material_stock_listing(question: str) -> bool:
     return bool(stock_listing_mode(question) and stock_listing_sources(question) == {"inventory"})
 
 
-def named_material_requested(question: str) -> bool:
-    """A named Chinese subject before the inventory predicate cannot fall back to all stock."""
-    prefix, _, _ = strip(question).partition("库存")
-    prefix = re.sub(r"^(?:(?:请问|请|帮我|看一下|看看|查看|查询|告诉我|的|现在|目前|当前)\s*)+", "", prefix.strip())
-    if re.fullmatch(r"(?:各(?:种)?|每种|全部|所有|哪些|哪个|哪种)?(?:物料|原材料?|材料)?(?:的)?", prefix):
-        return False
-    return bool(re.fullmatch(r"[\u3400-\u9fff][\u3400-\u9fffA-Za-z0-9·（）() -]*", prefix)
-                and not prefix.startswith(("低于", "哪些", "哪个", "哪种", "有没有", "是否", "还有", "按")))
-
-
 def requests_stock_snapshot(question: str) -> bool:
     return stock_question(question) or bool(stock_listing_mode(question))
 

@@ -601,10 +601,7 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
                                            cost_upload_id=request.cost_upload_id)
     recommendation_data = _recommendation_body(await factory_recommendations(rec_request, http_request))['data']
     subjects = list(recommendation_data.get('subjects') or [])
-    resolved_subject, subject_error = conversation.resolve_subject(
-        request.question, subjects, request.analysis_subject,
-        material_stock=source == 'business' and native_period.material_stock_listing(request.question),
-    )
+    resolved_subject, subject_error = conversation.resolve_subject(request.question, subjects, request.analysis_subject)
     # Natural-language scope applies on the first turn as well as follow-ups.
     # Resolve it against the fresh authorized catalogue before returning or
     # invoking the planner; otherwise "去年/上个月" silently stayed current/all.
@@ -739,10 +736,7 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
         scope.pop(native_period.STOCK_KEY, None)
     # Resolve against the current authorized product catalogue, never a stale
     # context copy.  An unresolved turn cannot fall back to factory scope.
-    _, subject_error = conversation.resolve_subject(
-        request.question, subjects, request.analysis_subject,
-        material_stock=context.source == 'business' and native_period.material_stock_listing(request.question),
-    )
+    _, subject_error = conversation.resolve_subject(request.question, subjects, request.analysis_subject)
     if period_error:
         conversation.touch_context(context, request.question, [], unresolved_product=False,
                                     unresolved_period=True, period_error=period_error)
@@ -1153,6 +1147,12 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         elif listing_mode != 'low':
             listing_answer = conversation.render_stock_order(
                 listing_mode, getattr(http_request.state, 'native_named_balances', {}), locale)
+        if listing_answer and listing_sources == {'inventory'} and not effective_scope.get('analysis_subject'):
+            scope_label = {
+                'en-US': 'Scope: all factory materials. ',
+                'it-IT': 'Ambito: tutti i materiali dello stabilimento. ',
+            }.get(locale, '范围：全厂物料。')
+            listing_answer = scope_label + listing_answer
         if not listing_answer or not verified_ids:
             answer = listing_answer or {
                 'en-US': 'The stock information needed to answer is unavailable.',
