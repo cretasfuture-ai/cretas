@@ -425,6 +425,14 @@ class ReviewedToolListShapeContractTest {
                 .isEqualTo(expectedSuccess);
         assertThat(restricted.path("success").booleanValue()).as("restricted fixture %s: %s", label, restricted)
                 .isEqualTo(expectedSuccess);
+        assertThat(allowed.has("_priceIndependentToolResult")).isFalse();
+        assertThat(restricted.has("_priceIndependentToolResult")).isFalse();
+        if ("same-name".equals(scenario.label())) {
+            JsonNode choices = restricted.at("/data/_sameName/listed");
+            assertThat(choices.isArray()).isTrue();
+            assertThat(choices).hasSize(2).allSatisfy(choice ->
+                    assertThat(choice.path("summary").isNull()).isTrue());
+        }
         normalizeGeneratedTime(allowed);
         normalizeGeneratedTime(restricted);
         String key = tool.getToolName() + (scenario.label().isEmpty() ? "" : "#" + scenario.label());

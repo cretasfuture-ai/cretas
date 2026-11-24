@@ -317,13 +317,16 @@ class ReadTurnParameterEntryContractTest {
 
     static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> priceCacheOrders() {
         return java.util.Arrays.stream(Entry.values()).flatMap(entry ->
-                java.util.stream.Stream.of(true, false).map(firstCanView ->
-                        org.junit.jupiter.params.provider.Arguments.of(entry, firstCanView)));
+                java.util.stream.Stream.of(true, false).flatMap(firstCanView ->
+                        java.util.stream.Stream.of(
+                                org.junit.jupiter.params.provider.Arguments.of(entry, firstCanView, false),
+                                org.junit.jupiter.params.provider.Arguments.of(entry, firstCanView, true))));
     }
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.MethodSource("priceCacheOrders")
-    void bomCostCacheUsesTheSameScopeForLookupAndWrite(Entry entry, boolean firstCanView) throws Exception {
+    void bomCostCacheUsesTheSameScopeForLookupAndWrite(Entry entry, boolean firstCanView, boolean keepRole)
+            throws Exception {
         var h = new Harness(entry);
         var tool = org.mockito.Mockito.spy(new com.cretas.aims.ai.tool.impl.report.ReportBomCostRankTool());
         String name = tool.getToolName();
@@ -362,7 +365,11 @@ class ReadTurnParameterEntryContractTest {
         }).when(h.redundancy).cacheResult(eq(SESSION), eq(name), anyMap(), anyString(), eq(1L));
 
         for (boolean canView : List.of(firstCanView, !firstCanView)) {
-            h.bindPriceActor(canView ? ROLE : "viewer");
+            if (keepRole) {
+                h.bindPriceActor("viewer", canView);
+            } else {
+                h.bindPriceActor(canView ? ROLE : "viewer");
+            }
             ReflectionTestUtils.setField(tool, "priceView", ReflectionTestUtils.getField(h.materialTool, "priceView"));
             for (int i = 0; i < 2; i++) {
                 var response = h.say(question);
@@ -904,8 +911,21 @@ class ReadTurnParameterEntryContractTest {
                 new com.cretas.aims.security.PriceFieldResponseAdvice();
 
         void bindPriceActor(String role) {
+            bindPriceActor(role, null);
+        }
+
+        void bindPriceActor(String role, Boolean priceGrants) {
             var users = mock(com.cretas.aims.repository.UserRepository.class);
             var permissions = new com.cretas.aims.service.impl.PermissionServiceImpl();
+            if (priceGrants != null) {
+                permissions = org.mockito.Mockito.spy(permissions);
+                org.mockito.Mockito.doReturn(priceGrants).when(permissions).hasPermission(
+                        any(com.cretas.aims.entity.User.class),
+                        eq(com.cretas.aims.security.PriceFieldResponseAdvice.PRICE_VIEW_PERMISSION));
+                org.mockito.Mockito.doReturn(priceGrants).when(permissions).hasPermission(
+                        any(com.cretas.aims.entity.User.class),
+                        eq(com.cretas.aims.security.PriceFieldResponseAdvice.FINANCE_READ_PERMISSION));
+            }
             var platform = mock(com.cretas.aims.repository.permission.PlatformRolePermissionRepository.class);
             ReflectionTestUtils.setField(permissions, "platformRepo", platform);
             ReflectionTestUtils.setField(permissions, "factoryConfigRepo",
