@@ -1484,13 +1484,14 @@ public class WipInventoryServiceImpl implements WipInventoryService {
     @Transactional
     public void reverseClerkOutput(String factoryId, String intermediateBatchNo, BigDecimal qty,
                                    BigDecimal totalCost, Long operatorId, String qcHoldRef) {
-        reverseClerkOutputForReport(factoryId, intermediateBatchNo, qty, totalCost, operatorId, qcHoldRef, null);
+        reverseClerkOutputForReport(factoryId, intermediateBatchNo, qty, null, totalCost, operatorId, qcHoldRef, null);
     }
 
     @Override
     @Transactional
     public Long reverseClerkOutputForReport(String factoryId, String intermediateBatchNo, BigDecimal qty,
-                                           BigDecimal totalCost, Long operatorId, String qcHoldRef, Long reversalLogId) {
+                                           BigDecimal remainingProducedQuantity, BigDecimal totalCost,
+                                           Long operatorId, String qcHoldRef, Long reversalLogId) {
         if (qty == null || qty.signum() <= 0) {
             return null;
         }
@@ -1504,9 +1505,10 @@ public class WipInventoryServiceImpl implements WipInventoryService {
         BigDecimal produced = nz(sfi.getProducedQuantity());
         BigDecimal consumed = nz(sfi.getConsumedQuantity());
         BigDecimal adj = nz(sfi.getAdjustmentQuantity());
-        // 流水冲回原始入账量；整单撤回已在上游核对余额列两位小数对应的实际入库增量。
+        // 库存按剩余流水舍入。待检分笔独立按原笔入账时使用的库存精度冲销。
         BigDecimal stockQty = reversalLogId == null ? qty : qty.setScale(2, RoundingMode.HALF_UP);
-        BigDecimal newProduced = produced.subtract(stockQty);
+        BigDecimal newProduced = remainingProducedQuantity == null ? produced.subtract(stockQty)
+                : remainingProducedQuantity.setScale(2, RoundingMode.HALF_UP);
         BigDecimal newAvailable = SemiFinishedInventory.balanceOf(newProduced, consumed, adj);
         if (newAvailable.signum() < 0) {
             // 🔴 冲销会致负库存 (禁止降级): loud-fail, 不产 phantom。
@@ -1564,6 +1566,12 @@ public class WipInventoryServiceImpl implements WipInventoryService {
         // 没有凭据 = 认不出是哪一笔 ⇒ 一律不解除 (保守; 待检数量封顶为余额)。
         if (qcHoldRef != null && semiQcHoldLots != null) {
             semiQcHoldLots.unwindForRef(sfi, qcHoldRef, stockQty);
+        }
+        BigDecimal roundingIncrease = newProduced.subtract(produced.subtract(stockQty));
+        if (roundingIncrease.signum() > 0 && SemiFinishedInventory.InspectionStatus.PENDING.equals(sfi.getInspectionStatus())
+                && nz(sfi.getInspectionPendingQuantity()).signum() > 0) {
+            // Rounding the remaining ledger must not release any portion still awaiting inspection.
+            sfi.setInspectionPendingQuantity(sfi.getInspectionPendingQuantity().add(roundingIncrease));
         }
         // 成本冲销 (诚实): totalCost null → accumulatedCost 未曾加此段, 不减; 否则减去确切金额。
         BigDecimal acc = sfi.getAccumulatedCost();

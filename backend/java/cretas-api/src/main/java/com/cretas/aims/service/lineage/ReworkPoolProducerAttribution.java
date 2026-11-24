@@ -12,6 +12,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -63,7 +64,7 @@ public class ReworkPoolProducerAttribution {
     public Optional<ClockSources> sourcesForClock(String factoryId, String intermediateBatchNo) {
         List<ProcessSheetRow> intakes = rowRepository.findByFactoryIdAndBatchNumberAndRowStatus(
                 factoryId, intermediateBatchNo, ProcessSheetRow.STATUS_SAVED_SFI);
-        Map<String, List<ProcessSheetRow>> rowsByPlan = new HashMap<>();
+        Map<ProcessSheetOutputGroup, List<ProcessSheetRow>> historyByGroup = new HashMap<>();
         Set<Producer> producers = new LinkedHashSet<>();
         BigDecimal quantity = BigDecimal.ZERO;
         for (ProcessSheetRow intake : intakes) {
@@ -74,14 +75,20 @@ public class ReworkPoolProducerAttribution {
             if (output == null || output.signum() <= 0) {
                 return Optional.empty();
             }
-            List<ProcessSheetRow> planRows = rowsByPlan.computeIfAbsent(intake.getPlanId(),
-                    planId -> rowRepository.findByFactoryIdAndPlanId(factoryId, planId));
-            List<ProcessSheetRow> siblings = materializedSiblings(intake, planRows);
-            if (siblings.isEmpty()) {
+            var group = ProcessSheetOutputGroup.of(intake);
+            if (group.isEmpty()) {
+                return Optional.empty();
+            }
+            List<ProcessSheetRow> siblings = historyByGroup.computeIfAbsent(group.get(), key ->
+                    materializedSiblings(intake, rowRepository.findPhysicalOutputGroupHistory(
+                            factoryId, key.planId(), key.processCode(), key.baseRowId())));
+            // An active carrier or sibling must still attest this pool entry. Archived siblings can
+            // preserve an earlier opening, but cannot on their own establish a live entry's origin.
+            if (siblings.stream().noneMatch(row -> row.getDeletedAt() == null)) {
                 return Optional.empty();
             }
             siblings.forEach(row -> producers.add(new Producer(row.getBatchId(), row.getPlanId())));
-            quantity = quantity.add(output);
+            quantity = quantity.add(output.setScale(6, RoundingMode.HALF_UP));
         }
         return producers.isEmpty() ? Optional.empty() : Optional.of(new ClockSources(producers, quantity));
     }

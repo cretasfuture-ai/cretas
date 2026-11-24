@@ -202,6 +202,48 @@ class ReworkClockPostgresContractTest {
     }
 
     @Test
+    void roundedPoolClockAcceptsCompleteLedgerButRejectsOneMissingSource() {
+        var semi = anchor(factory, true, 2);
+        semi.setProducedQuantity(new BigDecimal("0.68"));
+        semi.setAvailableQuantity(new BigDecimal("0.68"));
+        inventory.saveAndFlush(semi);
+        var credits = ledger.findBySemiFinishedIdOrderByCreatedAtAsc(semi.getId());
+        credits.forEach(credit -> credit.setQuantity(new BigDecimal("0.335")));
+        ledger.saveAllAndFlush(credits);
+        recordGroup(factory, semi, "rounded-first", batch(factory, posted.minusHours(2)).getId());
+        recordGroup(factory, semi, "rounded-second", batch(factory, posted.minusMinutes(2)).getId());
+        var inputs = rows.findByFactoryIdAndBatchNumberAndRowStatus(
+                factory, semi.getIntermediateBatchNo(), ProcessSheetRow.STATUS_SAVED_SFI);
+        inputs.forEach(row -> row.setRowPayload(
+                row.getRowPayload().replaceFirst("\"outputQuantity\"\\s*:\\s*1", "\"outputQuantity\":0.335")));
+        rows.saveAllAndFlush(inputs);
+        assertThat(status(semi).state()).isEqualTo("EXPIRED");
+        inputs.getFirst().setDeletedAt(LocalDateTime.now());
+        rows.saveAndFlush(inputs.getFirst());
+        assertThat(status(semi).state()).isEqualTo("START_MISSING");
+    }
+
+    @Test
+    void withdrawingNoncarrierDoesNotMoveTheRemainingPoolsOpeningTime() {
+        var semi = anchor(factory, true, 1);
+        recordGroup(factory, semi, "group", batch(factory, posted.minusMinutes(2)).getId());
+        LocalDateTime early = posted.minusHours(2);
+        var earlier = batch(factory, early);
+        var secondary = row(factory, "group#2", "SAVED");
+        secondary.setBatchId(earlier.getId());
+        secondary.setRowPayload("{\"outputQuantity\":1,\"unit\":\"kg\",\"multiOutputMember\":true,"
+                + "\"multiOutputBaseRowId\":\"group\"}");
+        rows.saveAndFlush(secondary);
+        assertThat(status(semi).startAt()).isEqualTo(early);
+        secondary.setDeletedAt(LocalDateTime.now());
+        rows.saveAndFlush(secondary);
+        earlier.setDeletedAt(LocalDateTime.now());
+        batches.saveAndFlush(earlier);
+        assertThat(status(semi).startAt()).isEqualTo(early);
+        assertThat(status(semi).state()).isEqualTo("EXPIRED");
+    }
+
+    @Test
     void independentSamePrefixRowCannotStandInForMissingGroupProducer() {
         var semi = anchor(factory, true, 1);
         var retired = recordGroup(factory, semi, "group", batch(factory, posted.minusHours(2)).getId());

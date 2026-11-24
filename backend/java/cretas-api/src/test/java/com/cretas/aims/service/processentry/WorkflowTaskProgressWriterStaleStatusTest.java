@@ -99,8 +99,10 @@ class WorkflowTaskProgressWriterStaleStatusTest {
                 wrapped, rowRepository,
                 JsonMapper.builder().findAndAddModules()
                         .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build(),
-                entityManager, mock(com.cretas.aims.service.workflow.WorkflowClerkSheetService.class),
-                mock(com.cretas.aims.repository.ProductionReportRepository.class));
+                entityManager, mock(com.cretas.aims.repository.ProductionReportRepository.class),
+                mock(com.cretas.aims.repository.ProductionBatchRepository.class),
+                mock(com.cretas.aims.repository.workflow.ProductionWorkflowInstanceRepository.class),
+                mock(com.cretas.aims.repository.workflow.WorkflowTaskPortRepository.class));
 
         TransactionTemplate requiresNew = tx();
         requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);

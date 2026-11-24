@@ -38,6 +38,7 @@ import com.cretas.aims.service.lineage.ReworkPoolProducerAttribution;
 import com.cretas.aims.service.quality.release.QcInspectionGuard;
 import com.cretas.aims.service.quality.release.QcReleaseService;
 import com.cretas.aims.service.unit.UnitDisplayNames;
+import com.cretas.aims.service.wip.WipLedgerEntries;
 import com.cretas.aims.repository.ProductProcessWorkflowRevisionRepository;
 import com.cretas.aims.service.yield.PendingInterimFeedService;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -1084,22 +1085,16 @@ public class ProcessTimeLimitService {
         if (sources == null || semi.getProducedQuantity() == null) {
             return null;
         }
-        BigDecimal ledgerOutput = txns.stream()
-                .filter(t -> SemiFinishedInventoryTransaction.TxnType.IN.equals(t.getTxnType())
-                        || (SemiFinishedInventoryTransaction.TxnType.REVERSE.equals(t.getTxnType())
-                            && t.getQuantity().signum() < 0))
-                .map(SemiFinishedInventoryTransaction::getQuantity).reduce(BigDecimal.ZERO, BigDecimal::add);
+        var ledgerOutput = WipLedgerEntries.poolProduction(txns);
         // 历史撤回可能删了来源行却没冲库存；不能把剩下的来源当成整池来源。
-        if (sources.quantity().compareTo(ledgerOutput) < 0
-                || sources.quantity().setScale(2, java.math.RoundingMode.HALF_UP)
-                .compareTo(semi.getProducedQuantity()) < 0) {
+        if (sources.quantity().compareTo(ledgerOutput.quantity()) != 0
+                || !ledgerOutput.agreesWith(semi.getProducedQuantity())) {
             return null;
         }
         LocalDateTime firstStart = null;
         for (ReworkPoolProducerAttribution.Producer producer : sources.producers()) {
-            LocalDateTime start = productionBatchRepository.findByIdAndFactoryId(producer.batchId(), factoryId)
-                    .filter(batch -> Objects.equals(batch.getProductionPlanId(), producer.planId()))
-                    .map(ProductionBatch::getStartTime)
+            LocalDateTime start = productionBatchRepository
+                    .findHistoricalStartTime(producer.batchId(), factoryId, producer.planId())
                     .orElse(null);
             if (start == null) {
                 return null;

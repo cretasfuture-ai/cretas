@@ -1,17 +1,22 @@
 package com.cretas.aims.service.processentry;
 
 import com.cretas.aims.dto.processentry.ProcessSheetRowRequest;
-import com.cretas.aims.dto.workflow.WorkflowClerkSheetConfigDTO;
+import com.cretas.aims.entity.ProductionBatch;
 import com.cretas.aims.entity.ProductionReport;
 import com.cretas.aims.entity.processentry.ProcessSheetRow;
+import com.cretas.aims.entity.workflow.ProductionWorkflowInstance;
+import com.cretas.aims.entity.workflow.WorkflowTaskPort;
 import com.cretas.aims.entity.workprocess.WorkProcessTask;
 import com.cretas.aims.event.WorkflowTaskProgressRequestedEvent;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.ProcessSheetRowRepository;
+import com.cretas.aims.repository.ProductionBatchRepository;
 import com.cretas.aims.repository.ProductionReportRepository;
+import com.cretas.aims.repository.workflow.ProductionWorkflowInstanceRepository;
+import com.cretas.aims.repository.workflow.WorkflowTaskPortRepository;
 import com.cretas.aims.repository.workprocess.WorkProcessTaskRepository;
+import com.cretas.aims.service.workflow.WorkflowByproductNodes;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.cretas.aims.service.workflow.WorkflowClerkSheetService;
 import jakarta.persistence.EntityManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -20,11 +25,15 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Predicate;
 
 /**
  * Workflow 工序任务进度回写 (web 逐道录入 → {@link WorkProcessTask#getActualQuantity()})。
@@ -58,8 +67,10 @@ public class WorkflowTaskProgressWriter {
     private final ProcessSheetRowRepository rowRepository;
     private final ObjectMapper objectMapper;
     private final EntityManager entityManager;
-    private final WorkflowClerkSheetService workflowSheetService;
     private final ProductionReportRepository reportRepository;
+    private final ProductionBatchRepository batchRepository;
+    private final ProductionWorkflowInstanceRepository instanceRepository;
+    private final WorkflowTaskPortRepository portRepository;
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void stamp(WorkflowTaskProgressRequestedEvent event) {
@@ -82,29 +93,41 @@ public class WorkflowTaskProgressWriter {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
-    public void recomputeAfterReversal(String factoryId, String planId, Set<Integer> processOrders) {
-        if (processOrders.isEmpty()) {
-            return;
+    public void recomputeAfterReversal(String factoryId, String planId, Long reversedBatchId,
+                                       Set<Integer> processOrders, List<WorkProcessTask> batchTasks) {
+        Set<Long> affected = new TreeSet<>();
+        batchTasks.forEach(task -> affected.add(task.getId()));
+        List<ProductionWorkflowInstance> runtimes = planRuntimes(factoryId, planId);
+        if (planId != null && !processOrders.isEmpty()) {
+            reversalRuntime(factoryId, planId, reversedBatchId, runtimes).ifPresent(instance ->
+                    taskRepository.findByFactoryIdAndWorkflowInstanceIdOrderByProcessOrderAsc(factoryId, instance.getId())
+                            .stream().filter(task -> processOrders.contains(task.getProcessOrder()))
+                            .forEach(task -> affected.add(task.getId())));
         }
-        WorkflowClerkSheetConfigDTO config = workflowSheetService.getWorkflowSheetConfig(factoryId, planId);
-        if (config == null) {
-            return;
-        }
-        for (var descriptor : config.getProcesses().stream()
-                .filter(d -> d.getWorkflowNodeId() != null && processOrders.contains(d.getProcessOrder()))
-                .sorted(java.util.Comparator.comparing(WorkflowClerkSheetConfigDTO.ProcessDescriptor::getProcessOrder))
-                .toList()) {
-            var event = eventOf(factoryId, planId, config, descriptor);
-            WorkProcessTask task = lockTask(event);
-            Progress progress = aggregatePrimaryOutput(event);
+        for (Long taskId : affected) {
+            WorkProcessTask task = lockTask(factoryId, taskId);
+            var event = taskEvent(factoryId, planId, task);
+            Progress progress = event == null ? new Progress(null, false)
+                    : aggregatePrimaryOutput(event, rowScope(task, runtimes));
+            if (event != null && event.primaryOutputPortId() == null
+                    && progress.hasEffectiveRows() && progress.quantity() == null) {
+                continue;
+            }
             BigDecimal quantity = progress.quantity();
-            if (!progress.hasEffectiveRows()) {
+            if (progress.hasEffectiveRows()) {
+                if (task.getStatus() == WorkProcessTask.Status.PENDING) {
+                    task.setStatus(WorkProcessTask.Status.COMPLETED);
+                }
+            } else {
                 AppProgress app = appProgress(factoryId, task.getId());
                 quantity = app.quantity();
                 if (quantity == null && task.getStatus() == WorkProcessTask.Status.COMPLETED) {
                     task.setStatus(app.hasReports() ? WorkProcessTask.Status.IN_PROGRESS : WorkProcessTask.Status.PENDING);
                     task.setCompletedBy(null);
                     task.setCompletedAt(null);
+                }
+                if (app.hasReports() && task.getStatus() == WorkProcessTask.Status.PENDING) {
+                    task.setStatus(WorkProcessTask.Status.IN_PROGRESS);
                 }
             }
             task.setActualQuantity(quantity);
@@ -114,27 +137,108 @@ public class WorkflowTaskProgressWriter {
 
     /** App 已持有计划与任务锁，沿用逐道投影，避免无产出的 App 阶段覆盖现有逐道合计。 */
     public BigDecimal quantityAfterAppReport(String factoryId, String planId, WorkProcessTask task) {
-        WorkflowClerkSheetConfigDTO config = workflowSheetService.getWorkflowSheetConfig(factoryId, planId);
-        if (config != null && Objects.equals(config.getWorkflowInstanceId(), task.getWorkflowInstanceId())) {
-            var descriptor = config.getProcesses().stream()
-                    .filter(d -> Objects.equals(d.getWorkflowNodeId(), task.getWorkflowNodeId()))
-                    .findFirst();
-            if (descriptor.isPresent()) {
-                Progress progress = aggregatePrimaryOutput(eventOf(factoryId, planId, config, descriptor.get()));
-                if (progress.hasEffectiveRows()) {
-                    return progress.quantity();
+        var event = taskEvent(factoryId, planId, task);
+        if (event != null) {
+            Progress progress = aggregatePrimaryOutput(event, rowScope(task, planRuntimes(factoryId, planId)));
+            if (progress.hasEffectiveRows()) {
+                if (event.primaryOutputPortId() == null && progress.quantity() == null) {
+                    return task.getActualQuantity();
                 }
+                return progress.quantity();
             }
         }
         return appProgress(factoryId, task.getId()).quantity();
     }
 
-    private static WorkflowTaskProgressRequestedEvent eventOf(
-            String factoryId, String planId, WorkflowClerkSheetConfigDTO config,
-            WorkflowClerkSheetConfigDTO.ProcessDescriptor descriptor) {
-        String primaryPort = descriptor.getOutput() == null ? null : descriptor.getOutput().getWorkflowPortId();
-        return new WorkflowTaskProgressRequestedEvent(factoryId, planId, config.getWorkflowInstanceId(),
-                descriptor.getWorkflowNodeId(), descriptor.getProcessOrder(), null, primaryPort, false);
+    private List<ProductionWorkflowInstance> planRuntimes(String factoryId, String planId) {
+        if (planId == null) {
+            return List.of();
+        }
+        return batchRepository.findByFactoryIdAndProductionPlanId(factoryId, planId).stream()
+                .filter(batch -> batch.getWorkflowSelectionMode() == ProductionBatch.WorkflowSelectionMode.WORKFLOW)
+                .flatMap(batch -> instanceRepository.findByFactoryIdAndProductionBatchId(factoryId, batch.getId()).stream())
+                .toList();
+    }
+
+    private Optional<ProductionWorkflowInstance> reversalRuntime(String factoryId, String planId, Long batchId,
+                                                                List<ProductionWorkflowInstance> instances) {
+        var direct = instanceRepository.findByFactoryIdAndProductionBatchId(factoryId, batchId);
+        if (direct.isPresent()) {
+            return direct;
+        }
+        if (instances.size() == 1) {
+            return Optional.of(instances.getFirst());
+        }
+        if (instances.size() > 1) {
+            var batch = batchRepository.findByIdAndFactoryId(batchId, factoryId).orElse(null);
+            if (batch != null) {
+                var candidates = instances.stream().filter(instance -> canOwnDerivedBatch(instance, batch)).toList();
+                if (candidates.size() == 1) {
+                    return Optional.of(candidates.getFirst());
+                }
+            }
+            log.warn("[workflow-progress] 无法确认逐道撤回所属运行批: factory={}, plan={}, batch={}", factoryId, planId, batchId);
+        }
+        return Optional.empty();
+    }
+
+    private static boolean canOwnDerivedBatch(ProductionWorkflowInstance instance, ProductionBatch batch) {
+        if (batch.getSelectedWorkflowId() != null && batch.getSelectedWorkflowVersion() != null) {
+            return Objects.equals(batch.getSelectedWorkflowId(), instance.getWorkflowId())
+                    && Objects.equals(batch.getSelectedWorkflowVersion(), instance.getDefinitionVersion());
+        }
+        return instance.getCompiledAt() != null && batch.getCreatedAt() != null
+                && !instance.getCompiledAt().isAfter(batch.getCreatedAt());
+    }
+
+    private Predicate<ProcessSheetRow> rowScope(WorkProcessTask task, List<ProductionWorkflowInstance> runtimes) {
+        if (runtimes.size() < 2) {
+            return row -> true;
+        }
+        return row -> {
+            if (row.getBatchId() != null) {
+                var direct = runtimes.stream().filter(instance -> row.getBatchId().equals(instance.getProductionBatchId()))
+                        .findFirst();
+                if (direct.isPresent()) {
+                    return Objects.equals(task.getWorkflowInstanceId(), direct.get().getId());
+                }
+            }
+            // Clerk rows have no runtime FK. A later runtime cannot own a row already saved.
+            var candidates = runtimes.stream().filter(instance -> row.getCreatedAt() != null
+                    && instance.getCompiledAt() != null && !instance.getCompiledAt().isAfter(row.getCreatedAt())).toList();
+            if (candidates.size() != 1) {
+                log.warn("[workflow-progress] 逐道录入行缺唯一运行时归属: plan={}, rowId={}", row.getPlanId(), row.getId());
+                return false;
+            }
+            return Objects.equals(task.getWorkflowInstanceId(), candidates.getFirst().getId());
+        };
+    }
+
+    private WorkflowTaskProgressRequestedEvent taskEvent(String factoryId, String planId, WorkProcessTask task) {
+        if (planId == null || task.getWorkflowInstanceId() == null || task.getWorkflowNodeId() == null
+                || task.getProcessOrder() == null) {
+            return null;
+        }
+        var snapshot = instanceRepository.findById(task.getWorkflowInstanceId())
+                .filter(instance -> factoryId.equals(instance.getFactoryId())
+                        && Objects.equals(task.getProductionBatchId(), instance.getProductionBatchId()));
+        String primaryPort = null;
+        if (snapshot.isPresent()) {
+            var byproducts = WorkflowByproductNodes.byproductMaterialNodeIds(snapshot.get().getNodesJson());
+            primaryPort = portRepository.findByFactoryIdAndWorkflowInstanceId(factoryId, task.getWorkflowInstanceId())
+                    .stream().filter(port -> Objects.equals(task.getId(), port.getTaskId())
+                            && port.getDirection() == WorkflowTaskPort.Direction.OUTPUT)
+                    .sorted(Comparator.comparing((WorkflowTaskPort port) -> byproducts.contains(port.getMaterialNodeId()))
+                            .thenComparing(WorkflowTaskPort::getOrdinal)
+                            .thenComparing(WorkflowTaskPort::getWorkflowPortId))
+                    .map(WorkflowTaskPort::getWorkflowPortId)
+                    .findFirst().orElse(null);
+        }
+        if (primaryPort == null) {
+            log.warn("[workflow-progress] 工序主产出快照缺失: factory={}, plan={}, task={}", factoryId, planId, task.getId());
+        }
+        return new WorkflowTaskProgressRequestedEvent(factoryId, planId, task.getWorkflowInstanceId(),
+                task.getWorkflowNodeId(), task.getProcessOrder(), null, primaryPort, false);
     }
 
     private record AppProgress(BigDecimal quantity, boolean hasReports) {}
@@ -160,8 +264,12 @@ public class WorkflowTaskProgressWriter {
                         .withCode("WORKFLOW_RUNTIME_TASK_NOT_FOUND")
                         .withHint("工序任务可能已被撤回或重建；刷新生产计划后重新提交这一行报工"));
         // 先锁任务行, 再读行: 并发的两次重算里后拿到锁的那次一定读得到双方已提交的行。
+        return lockTask(event.factoryId(), located.getId());
+    }
+
+    private WorkProcessTask lockTask(String factoryId, Long taskId) {
         WorkProcessTask task = taskRepository
-                .findByFactoryIdAndIdForUpdate(event.factoryId(), located.getId())
+                .findByFactoryIdAndIdForUpdate(factoryId, taskId)
                 .orElseThrow(() -> new BusinessException(409, "Workflow 工序任务不存在，无法回写报工进度")
                         .withCode("WORKFLOW_RUNTIME_TASK_NOT_FOUND")
                         .withHint("工序任务可能已被撤回或重建；刷新生产计划后重新提交这一行报工"));
@@ -177,6 +285,10 @@ public class WorkflowTaskProgressWriter {
 
     /** 该工序节点全部有效行的主产出合计; 没有有效行 / 读不全 / 单位不一 → null。 */
     private Progress aggregatePrimaryOutput(WorkflowTaskProgressRequestedEvent event) {
+        return aggregatePrimaryOutput(event, row -> true);
+    }
+
+    private Progress aggregatePrimaryOutput(WorkflowTaskProgressRequestedEvent event, Predicate<ProcessSheetRow> rowScope) {
         List<ProcessSheetRow> rows = rowRepository.findByFactoryIdAndPlanId(event.factoryId(), event.planId());
         BigDecimal total = BigDecimal.ZERO;
         int counted = 0;
@@ -184,7 +296,7 @@ public class WorkflowTaskProgressWriter {
         Set<String> units = new LinkedHashSet<>();
         for (ProcessSheetRow row : rows) {
             if ((row.getProcessOrder() != null && !row.getProcessOrder().equals(event.processOrder()))
-                    || !isEffective(row)) {
+                    || !isEffective(row) || !rowScope.test(row)) {
                 continue;
             }
             ProcessSheetRowRequest payload = parse(row);

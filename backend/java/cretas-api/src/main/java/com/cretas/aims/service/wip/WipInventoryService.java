@@ -362,6 +362,7 @@ public interface WipInventoryService {
 
     /** 整单撤回的即时入库冲销，返回负量流水 ID 供撤回日志记账。 */
     Long reverseClerkOutputForReport(String factoryId, String intermediateBatchNo, BigDecimal qty,
+                                    BigDecimal remainingProducedQuantity,
                                     BigDecimal totalCost, Long operatorId, String qcHoldRef, Long reversalLogId);
 
     /**
