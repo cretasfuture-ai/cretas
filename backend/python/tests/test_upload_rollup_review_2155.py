@@ -120,3 +120,66 @@ async def test_pallet_unit_uses_localized_output(monkeypatch, locale, question):
     assert_complete(events, done)
     assert not prose and not planner and " pallet" in done["answer"] and "托盘" not in done["answer"]
     assert table_of(done)["columns"][1]["unit"] == "pallet"
+
+
+@pytest.mark.parametrize("metric,question,operation", [
+    ("金额(元)", "「金额(元)」合计是多少？", "total"),
+    ("金额(元)", "按产品ID汇总「金额(元)」，并给出占比。", "share"),
+    ("良品数(件)", "「良品数(件)」合计是多少？", "good-count"),
+], ids=["amount-total", "amount-share", "good-count"])
+async def test_row_weight_unit_does_not_override_other_metrics(monkeypatch, metric, question, operation):
+    from smartbi.services import upload_daily_ask
+
+    versions = []
+    original = upload_daily_ask.cached_upload_answer
+
+    async def capture_version(*args, **kwargs):
+        versions.append(kwargs.get("version"))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(upload_daily_ask, "cached_upload_answer", capture_version)
+    rows = [{"产品ID": code, "数量": qty, "单位": "kg", metric: value}
+            for code, qty, value in (("A01", 5, 7), ("A01", 2, 2), ("B01", 9, 11))]
+    expected = {key: sum(row[metric] for row in rows if row["产品ID"] == key) for key in ("A01", "B01")}
+    events, done, prose, planner = await post(monkeypatch, question, rows)
+    assert_complete(events, done)
+    assert done.get("source") == "upload_daily_rollup" and not prose and not planner
+    if operation == "share":
+        assert {row[0]: (row[1]["value"], row[2]["value"]) for row in table_of(done)["rows"]} == {
+            key: (value, pytest.approx(value * 100 / sum(expected.values()))) for key, value in expected.items()
+        }
+    else:
+        unit = "元" if operation == "total" else "件"
+        assert f"{sum(expected.values()):.2f} {unit}" in done["answer"]
+        assert versions == [None]
+
+
+@pytest.mark.parametrize("locale,header,question,generic,answer", [
+    ("zh-CN", "抽样数量", "抽样数量合计是多少？请用一句话说明。", "请描述源表记录。", "抽样数量合计为 540。"),
+    ("en-US", "Sample size", "What does the inspection report for total sample size?",
+     "Describe the source records.", "The total sample size was 540."),
+    ("it-IT", "Numerosità del campione", "Quanto riporta la tabella come totale del campione?",
+     "Descrivi i dati della fonte.", "La numerosità totale del campione è 540."),
+], ids=["zh", "en", "it"])
+@pytest.mark.parametrize("scope", ["question-and-header", "header-only", "question-only"])
+async def test_quality_sampling_is_a_metric_in_cold_and_warm_answers(
+    monkeypatch, reordered_production, locale, header, question, generic, answer, scope,
+):
+    field = "检查数量" if scope == "question-only" else header
+    question = generic if scope == "header-only" else question
+    rows = [{"日期": row["日期"], "产品ID": row["产品ID"], field: 2} for row in reordered_production]
+    assert sum(row[field] for row in rows) == 540
+    cache = MemoryCache()
+    for expected_hit in (False, True):
+        events, done, prompts, _ = await post(monkeypatch, question, rows, locale=locale, cache=cache, answer=answer)
+        assert_complete(events, done)
+        assert done["answer"] == answer and done["cacheHit"] is expected_hit
+        assert bool(prompts) is not expected_hit
+
+
+async def test_sample_word_alone_does_not_filter_untruncated_answer(monkeypatch):
+    rows = [{"检查批": code, "数量": amount} for code, amount in (("A", 2), ("B", 3))]
+    answer = "样本数量共 5 件。"
+    events, done, prompts, _ = await post(monkeypatch, "请描述源表记录。", rows, answer=answer)
+    assert_complete(events, done)
+    assert prompts and done["answer"] == answer

@@ -267,6 +267,12 @@ def _declared_unit(metric: str) -> str:
     return match[-1][0] if match and re.fullmatch(r"\s*\)?\s*", metric[match[-1].end():]) else ""
 
 
+def _declared_row_unit(metric: str) -> str:
+    own_unit = re.search(r"金额|营收|收入|货款|良品(?:件?数)|"
+                         r"\b(?:revenue|sales amount|importo|ricavi|good (?:units|quantity|count))\b", metric, re.I)
+    return _declared_unit(metric) if _USES_ROW_UNIT.search(metric) and not own_unit and not is_rate_column(metric) else ""
+
+
 def _non_additive_metric(metric: str) -> bool:
     return bool(_INTENSIVE.search(normalize("NFKC", metric).replace("_", " "))) or is_rate_column(metric)
 
@@ -577,7 +583,7 @@ def _chart(kind, title, metric, unit, values):
 
 async def cached_upload_aggregate(question, frame, field_meta, locale, scope, upload_id, data_version):
     rollup = _prepare_upload_rollup(question, frame, field_meta, locale)
-    unit_check = any(_UNIT_HEADER.fullmatch(name) for name in frame) and any(_declared_unit(name) for name in frame)
+    unit_check = any(_UNIT_HEADER.fullmatch(name) for name in frame) and any(_declared_row_unit(name) for name in frame)
     record, cache_fields = await cached_upload_answer(
         scope, question, upload_id, data_version, field_meta,
         rollup if rollup else lambda: answer_upload_aggregate(question, frame, field_meta, locale),
@@ -1543,8 +1549,8 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
     unit = "%" if rate else header_units[-1][0] if header_units else ""
     unit_columns = [name for name in frame.columns if _UNIT_HEADER.fullmatch(name)]
     good_total = kind == "total" and _metric_base(metric) == "良品数"
-    declared_unit = _declared_unit(metric)
-    if not rate and declared_unit and unit_columns:
+    declared_unit = _declared_row_unit(metric)
+    if declared_unit and unit_columns:
         unit = declared_unit
         present = {_unit_key(str(value)) for value in source[unit_columns].to_numpy().flat
                    if pd.notna(value) and str(value).strip()}

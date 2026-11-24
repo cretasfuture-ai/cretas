@@ -3436,10 +3436,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         summary_frame, field_meta=_rl_fm, include_examples=not truncated_upload_chart)
                     financial_metrics = insight_gen._compute_financial_context(summary_frame)
 
+            sample_column = any(_UPLOAD_SAMPLE_WORD.search(str(column)) for column in _rl_df.columns)
+
             def clean_answer(text):
                 if not upload_grounding:
                     return text
-                cleaned = _without_upload_sample_summary(text, query, truncated=truncated_upload_chart)
+                cleaned = _without_upload_sample_summary(
+                    text, query, truncated=truncated_upload_chart, sample_column=sample_column)
                 if text.strip() and not cleaned.strip():
                     return _UPLOAD_NO_VERIFIED_SAMPLE[locale]
                 return cleaned
@@ -3768,7 +3771,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             include_notes=False, field_meta=_rl_fm,
                         )
                         if upload_grounding:
-                            checked = _without_upload_sample_summary(checked, query, truncated=truncated_upload_chart)
+                            checked = _without_upload_sample_summary(
+                                checked, query, truncated=truncated_upload_chart, sample_column=sample_column)
                         checked, _ = strip_unsupported_money_claims(checked, money_support)
                         if foreign_upload:
                             checked = plain_model_answer(checked)
@@ -4328,9 +4332,10 @@ _UPLOAD_NO_VERIFIED_SAMPLE = {
 }
 
 
-def _without_upload_sample_summary(answer: str, query: str, *, truncated: bool) -> str:
+def _without_upload_sample_summary(answer: str, query: str, *, truncated: bool, sample_column: bool = False) -> str:
     """Keep explicit requested row scopes and remove unsolicited sample-based figures."""
-    if not (_UPLOAD_PREFIX_ROWS.search(answer) or _UPLOAD_SAMPLE_WORD.search(answer)
+    filter_sample_words = truncated and not (sample_column or _UPLOAD_SAMPLE_WORD.search(query or ""))
+    if not (_UPLOAD_PREFIX_ROWS.search(answer) or (filter_sample_words and _UPLOAD_SAMPLE_WORD.search(answer))
             or (truncated and _UPLOAD_SAMPLE_SUMMARY.search(answer))):
         return answer
     requested = {match[match.lastgroup].lstrip("0") for match in _UPLOAD_PREFIX_ROWS.finditer(query or "")}
@@ -4344,7 +4349,7 @@ def _without_upload_sample_summary(answer: str, query: str, *, truncated: bool) 
             return False
         if scopes:
             return any(match[match.lastgroup].lstrip("0") not in requested for match in scopes)
-        return bool(_UPLOAD_SAMPLE_WORD.search(sentence))
+        return bool(filter_sample_words and _UPLOAD_SAMPLE_WORD.search(sentence))
 
     return "".join(sentence for sentence in _upload_answer_sentences(answer) if not sample_claim(sentence))
 
