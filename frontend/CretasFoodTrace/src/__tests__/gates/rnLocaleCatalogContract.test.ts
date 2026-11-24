@@ -6,6 +6,8 @@ import { NAMESPACES } from '../../i18n/types';
 
 const app = path.resolve(__dirname, '../../..');
 const repo = path.resolve(app, '../..');
+const localeManifestPath = 'web-admin/src/locales/locales.json';
+const glossaryPath = 'backend/python/common/ai_output_glossary.json';
 const platformKeys = new Set(['common.sessionExpired', 'errors.loadFailed']);
 const han = /\p{Script=Han}/u;
 const tokens = /\{\{[^{}]*\}\}|\{[^{}]*\}|<\/?[^<>\n]+>|\n/g;
@@ -13,7 +15,7 @@ const plural = /^(.*?)(_ordinal)?_(zero|one|two|few|many|other)$/;
 // English omits these suffixes because their callers concatenate them with a number.
 const emptySuffixes = new Set(['en-US/common:units.people', 'en-US/home:date.day']);
 const glossary: Record<string, { disallowed?: Record<string, string[]> }> = JSON.parse(
-  fs.readFileSync(path.join(repo, 'backend/python/common/ai_output_glossary.json'), 'utf8'),
+  fs.readFileSync(path.join(repo, glossaryPath), 'utf8'),
 );
 
 function flatten(node: unknown, prefix = ''): Map<string, unknown> {
@@ -36,8 +38,21 @@ function words(value: string): string {
   return ' ' + (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ') + ' ';
 }
 
+test('RN Gate registers both external catalog inputs for push and PR changes', () => {
+  const workflow = fs.readFileSync(path.join(repo, '.github/workflows/rn-gate.yml'), 'utf8');
+  const push = workflow.split(/^  push:\s*$/m)[1]?.split(/^ {0,2}\S/m)[0] ?? '';
+  const paths = push.split(/^    paths:\s*$/m)[1]?.split(/^ {0,4}\S/m)[0] ?? '';
+  const pushPaths = Array.from(paths.matchAll(/^      - ['"]?([^'"#\s]+)['"]?\s*(?:#.*)?$/gm), match => match[1]);
+  const triggerPaths = fs.readFileSync(path.join(repo, 'scripts/ci/trigger-paths/rn-gate.txt'), 'utf8')
+    .split(/\r?\n/)
+    .map(line => line.replace(/\s+#.*$/, '').trim());
+  const catalogInputs = expect.arrayContaining([localeManifestPath, glossaryPath]);
+
+  expect({ pushPaths, triggerPaths }).toEqual({ pushPaths: catalogInputs, triggerPaths: catalogInputs });
+});
+
 test('the RN build copies the canonical manifest byte for byte', () => {
-  const original = fs.readFileSync(path.join(repo, 'web-admin/src/locales/locales.json'));
+  const original = fs.readFileSync(path.join(repo, localeManifestPath));
   const generated = fs.readFileSync(path.join(app, 'src/i18n/generated/locales.json'));
   expect(generated.equals(original)).toBe(true);
   const enabled: { code: string; name: string; intl: string; status: string }[] =
