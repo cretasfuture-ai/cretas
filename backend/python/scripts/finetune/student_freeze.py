@@ -4,21 +4,23 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import random
 import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from student_cases import DecisionCases, R12, ROOT, bind_executor, digest, git_at, seed, upload_case
 from student_eval import same_outcome
 
-from distill_common import append_jsonl, read_jsonl, sha256_file, write_jsonl
+from distill_common import read_jsonl, sha256_file, write_jsonl
 from distill_leak_check import ProtectedIndex, SEALED_FINGERPRINTS, fingerprint, load_sealed_hashes
 
 LANGUAGES = {'zh': 'Mandarin Chinese', 'en': 'English', 'it': 'Italian'}
-SHARES = {'zh': 60, 'en': 25, 'it': 15}
-STYLES = ('direct', 'polite', 'workplace chat', 'brief', 'formal', 'spoken')
+SHARES = {'zh': 80, 'en': 10, 'it': 10}
+STYLES = ('spoken on shift', 'brief internal chat', 'shorthand', 'rushed with minor typos', 'ordinary polite request')
 HELD_STYLES = ('elliptic with omitted subject', 'colloquial with an afterthought', 'indirect with a correction')
 DIFFICULTIES = ('ordinary',) * 10 + ('continue',) * 4 + ('clarify',) * 2 + ('refuse',) * 2 + ('contrast',) * 2
 MODELS = {'qwen3.5:9b': ('d63f830f28d5',),
@@ -32,6 +34,10 @@ PROTECTED = {
     'bench_upload_ask': None,
     's0b_frozen60': None,
 }
+AUTHOR = 'qwen3.5:9b'
+JUDGES = ('qwen3.5:27b', 'qwen3.5:9b')
+HARD = {'clarify', 'refuse', 'contrast'}
+CONTROL_FILE = ROOT / 'backend/python/tests/fixtures/student_data_review_controls.json'
 
 
 def json_file(path, obj):
@@ -48,8 +54,8 @@ def atomic_jsonl(path, rows):
 
 
 def schedule(n):
-    if n % 20:
-        raise ValueError('Batch sizes must be multiples of 20')
+    if n % 10:
+        raise ValueError('Batch sizes must be multiples of 10')
     return [language for language, share in SHARES.items() for _ in range(n * share // 100)]
 
 
@@ -85,7 +91,7 @@ def quota(size, kind):
 
 def passes_quota(counts, size, kind):
     languages = Counter(row['language'] for row in counts)
-    difficult = sum(row['difficulty'] in {'clarify', 'refuse', 'contrast'} for row in counts)
+    difficult = sum(row['difficulty'] in HARD for row in counts)
     return languages == Counter(schedule(size)) and (kind == 'write' or difficult * 4 >= size)
 
 
@@ -129,9 +135,10 @@ class Ollama:
             raise ValueError(f'{model} was not verified')
         by_id = {str(index): item for index, item in enumerate(items)}
         compact_items = [dict(item, id=index) for index, item in by_id.items()]
-        output_format = verification_format(items[0]['task']) if model.endswith(':27b') else 'json'
-        payload = {'model': model, 'stream': False, 'think': False, 'format': output_format, 'keep_alive': '45s',
-                   'options': {'temperature': temperature, 'num_ctx': 24576 if model.endswith(':27b') else 8192,
+        blind = instructions == BACK_TRANSLATE
+        output_format = verification_format(items[0]['task']) if blind else 'json'
+        payload = {'model': model, 'stream': False, 'think': False, 'format': output_format, 'keep_alive': '60s',
+                   'options': {'temperature': temperature, 'num_ctx': 16384 if blind else 8192,
                                'num_predict': 3500},
                    'messages': [{'role': 'system', 'content': instructions},
                                 {'role': 'user', 'content': json.dumps(compact_items, ensure_ascii=False)}]}
@@ -143,7 +150,7 @@ class Ollama:
                 result = {str(entry['id']): entry for entry in rows}
                 if len(result) != len(rows) or set(result) - set(by_id):
                     raise ValueError('Model supplied duplicate or unexpected item IDs')
-                if model.endswith(':27b'):
+                if blind:
                     return {by_id[i]['id']: decode_phrase(by_id[i], value) for i, value in result.items()}
                 return {by_id[i]['id']: value for i, value in result.items()}
             except RuntimeError as exc:
@@ -152,38 +159,52 @@ class Ollama:
                 time.sleep(30)
 
 
-REWRITE = '''Generate only natural end-user requests from these independent synthetic scenarios.
+REWRITE = '''Write only natural things the worker would actually type, from these independent scenario cards.
 Return JSON {"items":[{"id":"input id","utterance":"the request"}]} in input order.
-Follow each requested language and register. Keep literal field names and filter values where necessary.
-Upload: execute means ask for exactly the indicated aggregation, grouping, grain and filter.
-Clarify means the user leaves the requested aggregation genuinely undetermined. Refuse means the
-user asks for the named unavailable measurement, without saying it is unavailable. For excluded_agg
-explicitly contrast the excluded calculation with what is wanted. Make the questions understandable.
-Decisions: describe the business intent naturally. For a continuation ask for the next page of the
-previous result without starting a new task. For clarification omit the missing slot. For refusal
-request the capability as usual. For proposal request the draft, leaving confirmation to a later turn.
-Do not mention classification, labels, answer values, option IDs or annotations. Do not answer the request.
-Use a separate style for each item; never output the seed as a code snippet or a JSON utterance.'''
+Use the requested language and register. Ask for the worker's business goal in a short message.
+Express physical amount as a quantity in its unit and count records as records, never units produced.
+Keep the literal filter code and any requested period/group. If period/group is absent, never invent it.
+If only looking at production figures, leave the calculation open without asking how to aggregate.
+If a detail is unspecified, simply leave it out. Never announce omitted details or system limits.
+If requesting the next page, write a relative follow-up referring to current results, with no new task.
+Do not mention alternate calculations, hidden choices, metadata, tool capabilities or documentation.
+Write like a person on shift, without quoting the scenario or returning any JSON inside the request.'''
 
-BACK_TRANSLATE = '''Read each request independently. Return JSON only: {"items":[{"id":"input id","l":"zh/en/it/other",
-"o":{...}}]}. Code language of the phrasing, ignoring quoted fields and codes. Do not think aloud.
+BACK_TRANSLATE = '''Interpret each user's message independently using only its visible table or options and state.
+Return {"items":[{"id":"input id","l":"zh/en/it/other","q":"clean","neg":"none","o":{...}}]}.
+Set l from the actual phrasing, ignoring literal business labels. Diagnose quality q independently of the plan:
+clean = ordinary factory user's request; disclosure = explicitly announces a missing input, asks the assistant
+which unstated calculation/scope to choose, or claims access is missing or the system cannot execute;
+artificial_contrast = adds a contrived negation of an alternative aggregate; manual = reads like documentation,
+mentions an internal release/project or repeats tool implementation or scope; invalid = not an intact user request.
+Ordinary first-person requests and use of business labels alone are clean. Always report q even if the plan is clear.
+In neg independently record the operation explicitly ruled out by the user (sum, mean, min, max, count).
+For example, if someone asks for a total but says to exclude minimum, neg is min, even when o.g is s.
+Use neg=none only when no aggregation is negated. A filter that excludes particular rows is not an aggregation negation.
 For task upload use o keys: a = e execute, c clarify if aggregation undetermined, r refuse absent field;
 m = column's i or exact missing field name; g = s sum, a mean, l min, h max, n count;
 b = ordered list of grouping column i values; t = d day, w week, m month; f = [column i, exact value];
-x = negated aggregation code, if explicitly negated. For r preserve any other requested slots.
-Omit g if undetermined. Omit b, t, f, x if unrequested. Never assume an aggregation or filter.
+z = actual missing slot (agg for c, column for r). For r preserve other requested slots.
+Physical amount, output quantities and totals are sums. Count only explicitly requested records, batches
+or days, never units produced; a count of records binds the record ID. An explicit total is not clarification.
+Omit g if undetermined. Omit b, t, f, z if unrequested. Never assume an aggregation or filter.
 Example of an execute plan with a lower value: {"a":"e","m":2,"g":"l","f":[0,"A-120"]}.
-Example of a plan needing clarification: {"a":"c","m":2,"f":[0,"A-120"]}.
+Example with aggregation missing: {"a":"c","m":2,"f":[0,"A-120"],"z":"agg"}.
 For decision/write use o keys: a = s select, n continue, c clarify, r refuse, p propose;
-i = exact visible option ID (omit for c/r); p = requested page for n; m = missing slot for c.
-Read the previous state. A request for the next page uses n with the previous option and current page + 1.
-If the user's reply leaves the required state slot missing, use c for that slot. No permitted option means r.
-Never select a write option for a direct answer. Output the fields required for that intent only.'''
+i = exact visible option ID (omit for c/r); p = requested page for n; m = actual missing slot for c;
+k = exact phrase from the utterance that refers to the current results or asks for a next page for n;
+use k="" for every other decision action. Always include k.
+Only a genuine follow-up uses n. For n, i MUST be state.previous and p MUST be the requested page (state.page + 1 for next page).
+Include i even when the user names no option. A self-contained new request
+does not continue a previous page even if for the same topic. Use c when the requested capability needs a
+required field and neither the utterance nor confirmed context supplies it. Use r only when none of the visible
+options meets the request. Never infer refusal from user commentary about the system.'''
 
 UPLOAD_ACTS = {'e': 'execute', 'c': 'clarify', 'r': 'refuse'}
 DECISION_ACTS = {'s': 'select', 'n': 'continue', 'c': 'clarify', 'r': 'refuse', 'p': 'propose'}
 AGGREGATIONS = {'s': 'sum', 'a': 'mean', 'l': 'min', 'h': 'max', 'n': 'count'}
 GRAINS = {'d': 'day', 'w': 'week', 'm': 'month'}
+QUALITY = ('clean', 'disclosure', 'artificial_contrast', 'manual', 'invalid')
 
 
 def verification_format(kind):
@@ -196,10 +217,11 @@ def verification_format(kind):
                      'g': {'enum': list(AGGREGATIONS)}, 'b': {'type': 'array', 'items': integer},
                      't': {'enum': list(GRAINS)},
                      'f': {'type': 'array', 'prefixItems': [integer, string], 'minItems': 2, 'maxItems': 2},
-                     'x': {'enum': list(AGGREGATIONS)}}, ['a', 'm'])
+                     'z': {'enum': ['agg', 'column']}}, ['a', 'm'])
     else:
-        slots = obj({'a': {'enum': list(DECISION_ACTS)}, 'i': string, 'p': integer, 'm': string}, ['a'])
-    match = obj({'id': string, 'l': {'enum': [*LANGUAGES, 'other']}, 'o': slots}, ['id', 'l', 'o'])
+        slots = obj({'a': {'enum': list(DECISION_ACTS)}, 'i': string, 'p': integer, 'm': string, 'k': string}, ['a', 'k'])
+    match = obj({'id': string, 'l': {'enum': [*LANGUAGES, 'other']}, 'q': {'enum': list(QUALITY)},
+                 'neg': {'enum': ['none', *AGGREGATIONS.values()]}, 'o': slots}, ['id', 'l', 'q', 'neg', 'o'])
     return obj({'items': {'type': 'array', 'items': match}}, ['items'])
 
 
@@ -231,11 +253,9 @@ def decode_phrase(item, entry):
             if slots.get('f') is not None:
                 index, value = slots['f']
                 outcome['filter'] = {'column': column(index), 'value': value}
-            if slots.get('x') is not None:
-                outcome['excluded_agg'] = AGGREGATIONS[slots['x']]
-            if action != 'execute':
-                outcome['missing'] = 'agg' if action == 'clarify' else 'column'
-            if set(slots) - {'a', 'm', 'g', 'b', 't', 'f', 'x'}:
+            if 'z' in slots:
+                outcome['missing'] = slots['z']
+            if set(slots) - {'a', 'm', 'g', 'b', 't', 'f', 'z'}:
                 return {}
         else:
             action = DECISION_ACTS[slots['a']]
@@ -244,17 +264,17 @@ def decode_phrase(item, entry):
                 outcome['page'] = slots['p']
             if 'm' in slots:
                 outcome['missing'] = slots['m']
-            if set(slots) - {'a', 'i', 'p', 'm'}:
+            if set(slots) - {'a', 'i', 'p', 'm', 'k'}:
                 return {}
-        return {'language': entry['l'], 'outcome': outcome}
+        return {'language': entry['l'], 'quality': entry['q'], 'negated_aggregation': entry['neg'], 'outcome': outcome,
+                'cue': slots.get('k') if item['task'] != 'upload' else None}
     except (KeyError, ValueError, TypeError):
         return {}
 
 
 def rewrite_input(row):
-    scenario = row.get('scenario', row['target'])
     return {'id': row['id'], 'language': LANGUAGES[row['language']], 'register': row['style'],
-            'task': row['kind'], 'scenario': scenario}
+            'task': row['kind'], 'scenario': row['scenario']}
 
 
 def rewriting_prompt(pack):
@@ -262,35 +282,131 @@ def rewriting_prompt(pack):
     directive = {'zh': '本批所有用户问句必须用中文。字段名称和编号可保留原文。',
                  'en': 'Write all requests in English. Preserve literal fields and codes.',
                  'it': 'Scrivi tutte le richieste in italiano. Conserva le etichette e i codici letterali.'}[locale]
-    return REWRITE + '\n' + directive + '\nNever say the schema lacks a field or ask which aggregation to use.'
+    return REWRITE + '\n' + directive
 
 
 def translate_input(row, utterance):
-    inputs = {key: value for key, value in row['input'].items() if key != 'serialized_options'}
     if row['kind'] == 'upload':
-        inputs['columns'] = [dict(column, i=i) for i, column in enumerate(inputs['columns'])]
+        inputs = {'columns': [dict(column, i=i) for i, column in enumerate(row['input']['columns'])]}
+    else:
+        inputs = {key: row['input'][key] for key in ('options', 'state', 'mode') if key in row['input']}
     return {'id': row['id'], 'utterance': utterance, 'task': row['kind'], 'input': inputs}
 
 
-def guarded_question(row, emitted, decoded, hashes, seen, near):
-    utterance = emitted.get('utterance')
-    if not isinstance(utterance, str) or not (4 <= len(utterance.strip()) <= 320) or not any(
-        char.isalnum() for char in utterance
-    ):
+def text_gate(row, text):
+    """Check structure without changing the user's wording."""
+    if not isinstance(text, str) or not (4 <= len(text.strip()) <= 280) or not any(c.isalpha() for c in text):
         return 'malformed_utterance'
-    if decoded.get('language') != row['language'] or not same_outcome(row['target'], decoded.get('outcome')):
-        return 'back_translation_mismatch'
-    literal = row['target'].get('filter', {}).get('value')
-    if literal and literal not in utterance:
-        return 'missing_filter_literal'
-    h = fingerprint(utterance)
-    if any(h in values for values in hashes.values()):
-        return 'sealed_fingerprint'
-    if h in seen:
-        return 'exact_duplicate'
-    if near and near.check(utterance):
-        return 'near_another_split'
+    if any(c in text for c in '{}\r\n`') or text.strip().endswith((',', '\\', '"', '”')):
+        return 'serialization_residue'
+    target = row['target']
+    if row['kind'] == 'upload':
+        if target.get('agg') == 'count':
+            field = next((c for c in row['input']['columns'] if c['name'] == target['measure']), {})
+            if field.get('entity') not in {'record', 'batch', 'day'} or field.get('unit'):
+                return 'count_non_entity'
+        if 'excluded_agg' in target:
+            return 'contrived_gold'
+        literal = target.get('filter', {}).get('value')
+        if literal and literal not in text:
+            return 'missing_filter_literal'
+    if not plausible_script(row, text):
+        return 'wrong_script'
+    description = row.get('evidence', {}).get('source_description', '')
+    if description:
+        message = copy_key(text)
+        overlap = SequenceMatcher(None, message, copy_key(description), autojunk=False).find_longest_match().size
+        if overlap >= 24 and overlap * 2 >= len(message):
+            return 'catalog_copy'
     return None
+
+
+def copy_key(text):
+    return ''.join(c.casefold() for c in text if c.isalnum())
+
+
+def evaluate_candidate(row, text, answers, hashes, seen, near):
+    """One semantically matching blind result is a human-review candidate, never an acceptance."""
+    if len(answers) != len(JUDGES):
+        raise ValueError('Expected two independent blind responses')
+    if reason := text_gate(row, text):
+        return 'reject', reason
+    if any(a.get('negated_aggregation') in AGGREGATIONS.values() for a in answers):
+        return 'reject', 'negated_aggregation'
+    bad = {a.get('quality') for a in answers} & (set(QUALITY) - {'clean'})
+    if bad:
+        return 'reject', 'quality_' + min(bad)
+    if any(a.get('language') in {*LANGUAGES, 'other'} and a['language'] != row['language'] for a in answers):
+        return 'reject', 'language_mismatch'
+    matches = 0
+    for answer in answers:
+        if (answer.get('quality') != 'clean' or answer.get('language') != row['language'] or
+                answer.get('negated_aggregation') != 'none'):
+            continue
+        if not same_outcome(row['target'], answer.get('outcome')):
+            continue
+        if row['target']['action'] == 'continue':
+            cue = answer.get('cue')
+            if not isinstance(cue, str) or len(cue.strip()) < 2 or cue.strip() not in text:
+                continue
+        matches += 1
+    if not matches:
+        return 'reject', 'both_blind_mismatch'
+    h = fingerprint(text)
+    if any(h in values for values in hashes.values()):
+        return 'reject', 'sealed_fingerprint'
+    if h in seen:
+        return 'reject', 'exact_duplicate'
+    if near and near.check(text):
+        return 'reject', 'near_another_split'
+    return ('accept', 'both_blind_match') if matches == 2 else ('human', 'one_blind_match')
+
+
+def judge_pack(model, pack, texts):
+    """Each judge gets a fresh chat with the same visible inputs and no writer context or gold."""
+    answers = {name: {} for name in JUDGES}
+    items = [translate_input(row, texts[row['id']]) for row in pack if row['id'] in texts]
+    for name in JUDGES:
+        if not items:
+            break
+        try:
+            answers[name] = model.chat(name, BACK_TRANSLATE, items, temperature=0)
+        except (ValueError, KeyError, TypeError):
+            # Malformed output cannot supply an agreeing vote.
+            continue
+    return answers
+
+
+def validate_live_controls(model, out):
+    fixtures = json.loads(CONTROL_FILE.read_text(encoding='utf-8'))
+    results = {}
+    for kind in ('upload', 'decision'):
+        pack = [row for row in fixtures if row['kind'] == kind]
+        texts = {row['id']: row['utterance'] for row in pack if not text_gate(row, row['utterance'])}
+        predictions = judge_pack(model, pack, texts)
+        for row in pack:
+            votes = [predictions[name].get(row['id'], {}) for name in JUDGES]
+            verdict, reason = evaluate_candidate(row, row['utterance'], votes, {}, set(), None)
+            results[row['id']] = {'verdict': verdict, 'reason': reason, 'votes': votes,
+                                  'expected': row['control'],
+                                  'witnessed': control_witness(row['id'], reason, votes)}
+    proof = {'fixture_sha256': sha256_file(CONTROL_FILE), 'models': model.provenance,
+             'controls': results, 'pass': all(r['verdict'] == r['expected'] and r['witnessed']
+                                              for r in results.values())}
+    json_file(out / 'audit-a-h.json', proof)
+    print('A–H live controls:', {k: (v['verdict'], v['reason']) for k, v in results.items()}, flush=True)
+    return proof['pass']
+
+
+def control_witness(case_id, reason, votes):
+    structural = {'A': 'count_non_entity', 'F': 'wrong_script', 'G': 'serialization_residue', 'H': 'catalog_copy'}
+    prefix = case_id.split('-', 1)[0]
+    if prefix in structural:
+        return reason == structural[prefix]
+    accepted_reasons = {'B': {'both_blind_mismatch'}, 'C': {'quality_disclosure'},
+                        'D': {'both_blind_mismatch'},
+                        'E': {'negated_aggregation', 'quality_artificial_contrast'}, 'good': {'both_blind_match'}}
+    return reason in accepted_reasons[prefix] and all('outcome' in vote for vote in votes)
 
 
 def utterance(row, reply):
@@ -299,66 +415,33 @@ def utterance(row, reply):
 
 
 def plausible_script(row, text):
-    if row['language'] != 'zh':
-        return True
     names = [c['name'] for c in row['input'].get('columns', [])]
     names += [option['name'] for option in row['input'].get('options', [])]
-    for name in names:
+    for name in sorted(set(names), key=len, reverse=True):
         text = text.replace(name, '')
-    return len(re.findall(r'[\u3400-\u9fff]', text)) >= 2
+    ideographs = len(re.findall(r'[\u3400-\u9fff]', text))
+    latin = sum(c.isalpha() and c.isascii() for c in text)
+    return ideographs >= 2 if row['language'] == 'zh' else ideographs == 0 and latin >= 2
 
 
 def make_case(source, kind, split, language, hard):
     rng = seed(source.counts[kind], f'{split}/{kind}/difficulty')
     difficulty = rng.choice(('clarify', 'refuse', 'contrast') if hard else
-                            ('ordinary', 'continue') if kind == 'decision' else ('ordinary',))
+                            ('ordinary', 'ordinary', 'continue') if kind == 'decision' else ('ordinary',))
     return source.row(kind, split, language, difficulty)
-
-
-def rewrite_ahead(source, model, out, batch_size, budget):
-    """Save unverified candidates so rewriting can run while the verifier is being staged."""
-    queue = out / 'unverified-rewrites.jsonl'
-    json_file(out / 'unverified-rewrites-source.json', {
-        'authorization': AUTH, 'model': model.provenance['qwen3.5:9b'],
-        'prompt_digest': digest(REWRITE), 'status': 'rewrite_only_pending_backtranslation',
-    })
-    source.counts.update({'upload': 2000, 'decision': 2000})
-    existing = read_jsonl(queue)
-    for record in existing:
-        row = record['row']
-        source.counts[row['kind']] = max(source.counts[row['kind']], int(row['id'].rsplit('-', 1)[1]))
-    start = time.monotonic()
-    step = 0
-    while time.monotonic() - start < budget:
-        kind = ('upload', 'decision')[step % 2]
-        slots = list(quota(500, kind).items())
-        choices = [slot for slot, weight in slots for _ in range(weight)]
-        rng = seed(source.counts[kind], 'ahead')
-        pack = [make_case(source, kind, 'train', *rng.choice(choices)) for _ in range(batch_size)]
-        step += 1
-        try:
-            answers = model.chat('qwen3.5:9b', REWRITE, [rewrite_input(r) for r in pack], temperature=.65)
-        except (ValueError, KeyError, TypeError) as exc:
-            print('Unverified rewrite batch rejected', kind, type(exc).__name__, flush=True)
-            continue
-        for row in pack:
-            if text := utterance(row, answers):
-                append_jsonl(queue, {'row': row, 'utterance': text, 'model': model.provenance['qwen3.5:9b'],
-                                     'prompt_digest': digest(REWRITE)})
-        print('Unverified rewrite attempts', kind, source.counts[kind] - 2000, flush=True)
 
 
 def write_controls(source, out):
     for kind in ('upload', 'decision'):
         source.counts[kind] = 0
         rows = []
-        for target_size, segment in ((500, schedule(500)), (2000, schedule(1500))):
-            seed(target_size, kind).shuffle(segment)
-            for language in segment:
-                row = source.row(kind, 'train', language, DIFFICULTIES[len(rows) % len(DIFFICULTIES)])
-                row['split'] = 'structured_control'
-                rows.append(row)
-            write_jsonl(out / f'control-{kind}-{target_size}.jsonl', rows)
+        segment = schedule(500)
+        seed(500, kind).shuffle(segment)
+        for language in segment:
+            row = source.row(kind, 'train', language, DIFFICULTIES[len(rows) % len(DIFFICULTIES)])
+            row['split'] = 'structured_control'
+            rows.append(row)
+        write_jsonl(out / f'control-{kind}-500.jsonl', rows)
 
 
 def publish_stage(out, split, kind, size, rows):
@@ -377,7 +460,8 @@ def publish_stage(out, split, kind, size, rows):
         write_jsonl(out / names[1], [{k: r[k] for k in private} for r in rows])
     else:
         names = [f'{split}-{kind}-{size}.jsonl']
-        frozen = [dict(row, provenance=dict(row['provenance'], training_use=True,
+        frozen = [dict(row, provenance=dict(row['provenance'], training_use=False,
+                                           release_status='pending_organizer',
                                            training_scope='proposal_only' if kind == 'write' else kind))
                   for row in rows]
         write_jsonl(out / names[0], frozen)
@@ -391,191 +475,143 @@ def protected_hashes(name, path):
     return load_sealed_hashes(path)
 
 
-def review_pack(accepted):
-    """Round robin by split, task, locale and difficulty to expose errors in small slices."""
-    buckets = defaultdict(list)
-    for (_, kind), rows in accepted.items():
-        for row in rows:
-            buckets[row['split'], kind, row['language'], row['difficulty']].append(row)
-    pack = []
-    while buckets and len(pack) < 60:
-        for key in sorted(buckets):
-            pack.append(buckets[key].pop(0))
-            if not buckets[key]:
-                del buckets[key]
-            if len(pack) == 60:
-                break
-    return pack
+def review_pack(rows, kind):
+    rng = random.Random(f'TS-DATA-GEN-v2/organizer/{kind}')
+    return rng.sample(rows, min(len(rows), 60))
 
 
 def run_batch(source, model, out, batches, batch_size, budget):
-    hashes = {key: protected_hashes(key, path) for key, path in PROTECTED.items() if path and path.is_file()}
+    paths = {name: path for name, path in PROTECTED.items() if path and path.is_file()}
+    hashes = {name: protected_hashes(name, path) for name, path in paths.items()}
     if any(not values or any(not re.fullmatch('[0-9a-f]{64}', h) for h in values) for values in hashes.values()):
         raise ValueError('Malformed or empty protected fingerprint input')
-    report = {key: {'result': 'available_exact_only', 'fingerprints': len(hashes[key]), 'sha256': sha256_file(path)}
-              if key in hashes else {'result': 'not_compared_no_fingerprint_tool'} for key, path in PROTECTED.items()}
+    protected = {name: {'result': 'available_exact_only', 'fingerprints': len(hashes[name]), 'sha256': sha256_file(path)}
+                 if name in paths else {'result': 'not_compared_no_fingerprint_tool'}
+                 for name, path in PROTECTED.items()}
+    # Only previously generated synthetic samples are inspected here. Never open sealed inputs.
+    quarantined = out.parent
+    if (quarantined / 'training-quarantine.json').is_file():
+        hashes['quarantined_synthetic_v1'] = {
+            row['fingerprints']['utterance']
+            for path in quarantined.glob('checkpoint-*.jsonl')
+            for row in read_jsonl(path)
+        }
+        protected['quarantined_synthetic_v1'] = {'result': 'available_exact_only',
+                                                 'fingerprints': len(hashes['quarantined_synthetic_v1'])}
     code_hashes = {p.name: sha256_file(p) for p in Path(__file__).parent.glob('student_*.py')}
-    manifest = {'generator_source': {'head': git_at(ROOT, 'rev-parse', 'HEAD'), 'sha256': code_hashes}, 'executor': R12,
-                'capability_catalog': source.decisions.revision, 'models': model.provenance,
-                'authorization': AUTH, 'protected': report, 'near_neighbor': 'existing character and bigram index; cross-split',
-                'real_corrections': 0, 'stages': {}, 'duration_budget_seconds': budget}
+    run_key = digest([code_hashes, R12, source.decisions.revision, model.provenance, batches, protected])
     state_path = out / 'run-state.json'
-    run_key = digest([code_hashes, R12, source.decisions.revision, model.provenance, batches, report])
-    previous = json.loads(state_path.read_text(encoding='utf-8')) if state_path.is_file() else {}
-    if previous and previous['run_key'] != run_key:
+    state = (json.loads(state_path.read_text(encoding='utf-8')) if state_path.is_file() else
+             {'run_key': run_key, 'accepted': {}, 'human': {}, 'stats': {}, 'files': {}, 'source_counts': {}})
+    if state.get('run_key') != run_key:
         raise ValueError('Checkpoint belongs to a different run configuration')
-    seen = set()
-    accepted = defaultdict(list)
-    source.counts.update({'upload': 2000, 'decision': 2000})
-    spool = defaultdict(list)
-    spool_discarded = 0
-    for record in read_jsonl(out / 'unverified-rewrites.jsonl'):
-        row = record['row']
-        if record['model'] != model.provenance['qwen3.5:9b'] or record['prompt_digest'] != digest(REWRITE):
-            spool_discarded += 1
-            continue
-        kind = row['kind']
-        number = int(row['id'].rsplit('-', 1)[1])
-        prior = source.counts[kind]
-        source.counts[kind] = number - 1
-        rebuilt = source.row(kind, 'train', row['language'], row['difficulty'])
-        source.counts[kind] = max(prior, number)
-        if digest(rewrite_input(rebuilt)) != digest(rewrite_input(row)):
-            spool_discarded += 1
-            continue
-        # IDs, permissions and numeric evidence come from the current verified generator.
-        hard = rebuilt['difficulty'] in {'clarify', 'refuse', 'contrast'}
-        spool[kind, rebuilt['language'], hard].append(dict(record, row=rebuilt))
-    manifest['obsolete_rewrites_discarded'] = spool_discarded
-    consumed = set(previous.get('consumed', []))
-    for key, records in spool.items():
-        spool[key] = [record for record in records if record['row']['id'] not in consumed]
-    for kind, count in previous.get('source_counts', {}).items():
-        source.counts[kind] = max(count, source.counts[kind])
-    audit = previous.get('audit', [])
-    stats_by_stage = previous.get('stats', {})
-    for split, kind, _ in batches:
-        key = (split, kind)
-        if previous and key not in accepted:
-            accepted[key] = read_jsonl(out / f'checkpoint-{split}-{kind}.jsonl')
-            seen.update(row['fingerprints']['utterance'] for row in accepted[key])
-    manifest['stages'] = previous.get('stages', {})
-    for stage in manifest['stages'].values():
-        for name, expected in stage.get('files', {}).items():
+    if not state_path.exists() and (out / 'manifest.json').exists():
+        raise ValueError('Use a fresh repair directory; previous files are quarantined')
+    for doc in state['files'].values():
+        for name, expected in doc.items():
             if sha256_file(out / name) != expected:
                 raise ValueError(f'Frozen artifact checksum mismatch: {name}')
-    json_file(out / 'manifest.json', manifest)
+    source.counts.update(state['source_counts'])
+    seen = {r['fingerprints']['utterance'] for bucket in ('accepted', 'human')
+            for group in state[bucket].values() for r in group}
+    manifest = {'generator_source': {'head': git_at(ROOT, 'rev-parse', 'HEAD'), 'sha256': code_hashes},
+                'executor': R12, 'capability_catalog': source.decisions.revision, 'models': model.provenance,
+                'training_release': 'blocked_pending_organizer', 'authorization': AUTH, 'protected': protected,
+                'real_corrections': 0, 'stages': {}, 'organizer_review': {}, 'target_language_mix': SHARES}
 
-    def save_state():
-        json_file(state_path, {'run_key': run_key, 'source_counts': dict(source.counts),
-                               'consumed': sorted(consumed), 'stats': stats_by_stage,
-                               'stages': manifest['stages'], 'audit': audit})
+    def snapshot():
+        state['source_counts'] = dict(source.counts)
+        json_file(state_path, state)
+        for split, kind, size in batches:
+            key = f'{split}/{kind}/{size}'
+            accepted = state['accepted'].get(key, [])
+            human = state['human'].get(key, [])
+            stage = state['stats'].get(key, {'attempted': 0, 'reasons': {}, 'by_capability': {}})
+            stratified = {cap: dict(counts, yield_rate=counts.get('accept', 0) / counts['attempted'])
+                          for cap, counts in sorted(stage['by_capability'].items())}
+            manifest['stages'][key] = dict(
+                stage, by_capability=stratified, total_accepted=len(accepted), human_review=len(human),
+                target=size, complete=key in state['files'], files=state['files'].get(key, {}),
+                languages=dict(Counter(r['language'] for r in accepted)),
+                difficulties=dict(Counter(r['difficulty'] for r in accepted)),
+                yield_rate=len(accepted) / stage['attempted'] if stage['attempted'] else None,
+            )
+            selection = review_pack(accepted, kind)
+            name = f'organizer-review-{kind}.jsonl'
+            atomic_jsonl(out / name, selection)
+            manifest['organizer_review'][kind] = {'rows': len(selection), 'target': 60, 'file': name,
+                                                  'sha256': sha256_file(out / name)}
+        compared = sum(stage['reasons'].get(reason, 0) for stage in state['stats'].values()
+                       for reason in ('both_blind_match', 'one_blind_match', 'sealed_fingerprint',
+                                      'exact_duplicate', 'near_another_split'))
+        for name in hashes:
+            protected[name]['compared'] = compared
         json_file(out / 'manifest.json', manifest)
 
-    started = time.monotonic()
-    # Balance time across initial milestones and holdouts when GPU time is limited.
-    weights = [2 if size < 500 else 8 for _, _, size in batches]
-    elapsed_weight = 0
-    for (split, kind, size), weight in zip(batches, weights):
-        elapsed_weight += weight
-        deadline = started + budget * elapsed_weight / sum(weights)
-        if split == 'train' and size == 2000 and not manifest['stages'].get(f'train/{kind}/500', {}).get('complete'):
-            # Give the unfinished milestone the remainder of this task's allocated time.
-            manifest['stages'][f'train/{kind}/2000'] = {'total_accepted': len(accepted[split, kind]),
-                                                        'target': size, 'complete': False,
-                                                        'reason': 'waiting_for_500'}
-            size = 500
-        target = accepted[split, kind]
-        remaining = quota(size, kind)
-        key = f'{split}/{kind}/{size}'
-        if manifest['stages'].get(key, {}).get('complete'):
-            continue
-        stats = Counter(stats_by_stage.get(key, {}))
-        near_rows = [r['utterance'] for (s, _), rows in accepted.items() if s != split for r in rows]
-        near = ProtectedIndex(near_rows) if near_rows else None
-        while len(target) < size and stats['attempted'] < size * 6 and time.monotonic() < deadline:
-            needs = Counter(remaining)
-            for row in target:
-                needs[(row['language'], row['difficulty'] in {'clarify', 'refuse', 'contrast'})] -= 1
-            slots = list(needs.elements())
-            seed(stats['attempted'], key).shuffle(slots)
-            if slots:
-                locale = slots[0][0]
-                slots = [slot for slot in slots if slot[0] == locale]
-            pack = []
-            rewrite = {}
-            for language, hard in slots[:batch_size]:
-                queue = spool[kind, language, hard]
-                if split == 'train' and queue:
-                    record = queue.pop()
-                    row = record['row']
-                    rewrite[row['id']] = {'utterance': record['utterance']}
-                else:
-                    row = make_case(source, kind, split, language, hard)
-                pack.append(row)
-            if not pack:
+    deadline = time.monotonic() + budget
+    snapshot()
+    # Alternate work on the two tasks so neither can consume the entire available inference window.
+    while time.monotonic() < deadline:
+        attempted_this_round = False
+        for split, kind, size in batches:
+            if time.monotonic() >= deadline:
                 break
-            stats['attempted'] += len(pack)
+            key = f'{split}/{kind}/{size}'
+            accepted = state['accepted'].setdefault(key, [])
+            human = state['human'].setdefault(key, [])
+            stage = state['stats'].setdefault(key, {'attempted': 0, 'reasons': {}, 'by_capability': {}})
+            if key in state['files'] or stage['attempted'] >= size * 6:
+                continue
+            remaining = Counter(quota(size, kind))
+            for row in accepted:
+                remaining[(row['language'], row['difficulty'] in HARD)] -= 1
+            slots = list(remaining.elements())
+            seed(stage['attempted'], key).shuffle(slots)
+            if not slots:
+                continue
+            locale = slots[0][0]
+            pack = [make_case(source, kind, split, language, hard)
+                    for language, hard in [slot for slot in slots if slot[0] == locale][:batch_size]]
+            attempted_this_round = True
             try:
-                new = [rewrite_input(r) for r in pack if r['id'] not in rewrite]
-                if new:
-                    rewrite.update(model.chat('qwen3.5:9b', rewriting_prompt(pack), new, temperature=.65))
-                to_verify = []
-                for row in pack:
-                    text = utterance(row, rewrite)
-                    if text and plausible_script(row, text):
-                        to_verify.append(translate_input(row, text))
-                verify = (model.chat('qwen3.5:27b', BACK_TRANSLATE, to_verify, temperature=0)
-                          if to_verify else {})
-            except (ValueError, KeyError, TypeError) as exc:
-                stats['invalid_model_batches'] += 1
-                audit.append({'stage': key, 'rejected': len(pack), 'reason': str(type(exc).__name__)})
-                rewrite, verify = {}, {}
+                reply = model.chat(AUTHOR, rewriting_prompt(pack), [rewrite_input(r) for r in pack],
+                                   temperature=.65)
+            except (ValueError, TypeError, KeyError):
+                reply = {}
+            texts = {r['id']: text for r in pack if (text := utterance(r, reply)) and not text_gate(r, text)}
+            verdicts = judge_pack(model, pack, texts)
+            near_rows = [r['utterance'] for other, group in state['accepted'].items()
+                         if not other.startswith(split + '/') for r in group]
+            near = ProtectedIndex(near_rows) if near_rows else None
             for row in pack:
-                first = rewrite.get(row['id'], {})
-                second = verify.get(row['id'], {})
-                if row['id'] in rewrite:
-                    consumed.add(row['id'])
-                reason = guarded_question(row, first, second, hashes, seen, near)
-                if reason not in {'back_translation_mismatch', 'malformed_utterance', 'missing_filter_literal'}:
-                    stats['fingerprint_checks'] += 1
-                if reason:
-                    stats[reason] += 1
+                cap = row['evidence'].get('capability', row['family'])
+                counts = stage['by_capability'].setdefault(cap, {})
+                stage['attempted'] += 1
+                counts['attempted'] = counts.get('attempted', 0) + 1
+                phrase = utterance(row, reply)
+                votes = {name: verdicts[name].get(row['id'], {}) for name in JUDGES}
+                disposition, reason = evaluate_candidate(row, phrase, list(votes.values()), hashes, seen, near)
+                counts[disposition] = counts.get(disposition, 0) + 1
+                stage['reasons'][reason] = stage['reasons'].get(reason, 0) + 1
+                if disposition == 'reject':
                     continue
-                row['utterance'] = first['utterance'].strip()
-                h = fingerprint(row['utterance'])
+                h = fingerprint(phrase)
                 seen.add(h)
-                row['fingerprints'] = {'utterance': h, 'context_target': digest([row['input'], row['target']]),
-                                       'semantic_family': digest([kind, row.get('schema_family'), row['family']])}
-                row['provenance'].update(rewrite_model='qwen3.5:9b', backtranslation_model='qwen3.5:27b')
+                row.update(utterance=phrase, judgments=votes, review_status=reason)
+                row['fingerprints'] = {'utterance': h, 'context_target': digest([row['input'], row['target']])}
+                row['provenance'].update(rewrite_model=AUTHOR, blind_models=list(JUDGES))
                 row.pop('scenario', None)
-                target.append(row)
-                stats['accepted_new'] += 1
-            counts = dict(stats, total_accepted=len(target), target=size)
-            stats_by_stage[key] = dict(stats)
-            manifest['stages'][key] = counts
-            atomic_jsonl(out / f'checkpoint-{split}-{kind}.jsonl', target)
-            save_state()
-            print(key, counts, flush=True)
-        complete = len(target) == size and passes_quota(target, size, kind)
-        manifest['stages'][key] = dict(
-            stats, total_accepted=len(target), target=size, complete=complete,
-            languages=dict(Counter(row['language'] for row in target)),
-            difficulties=dict(Counter(row['difficulty'] for row in target)),
-            yield_rate=stats['accepted_new'] / stats['attempted'] if stats['attempted'] else None,
-        )
-        if complete:
-            manifest['stages'][key]['files'] = publish_stage(out, split, kind, size, target)
-        save_state()
+                (accepted if disposition == 'accept' else human).append(row)
+            atomic_jsonl(out / f'checkpoint-{split}-{kind}.jsonl', accepted)
+            atomic_jsonl(out / f'human-review-{kind}.jsonl', human)
+            if len(accepted) == size and passes_quota(accepted, size, kind):
+                state['files'][key] = publish_stage(out, split, kind, size, accepted)
+            snapshot()
+            print(key, 'attempted', stage['attempted'], 'accepted', len(accepted), 'human', len(human), flush=True)
+        if not attempted_this_round:
+            break
     write_jsonl(out / 'real-corrections.jsonl', [])
-    write_jsonl(out / 'batch-audit.jsonl', audit)
-    review = review_pack(accepted)
-    write_jsonl(out / 'organizer-review.jsonl', review)
-    manifest['organizer_review'] = {'rows': len(review), 'sha256': sha256_file(out / 'organizer-review.jsonl')}
-    for name in hashes:
-        manifest['protected'][name]['compared'] = sum(s.get('fingerprint_checks', 0) for s in stats_by_stage.values())
-    json_file(out / 'manifest.json', manifest)
-    return all(r['complete'] for r in manifest['stages'].values())
+    return all(f'{s}/{k}/{n}' in state['files'] for s, k, n in batches)
 
 
 def main():
@@ -584,7 +620,7 @@ def main():
     parser.add_argument('--r12-checkout', required=True, type=Path)
     parser.add_argument('--ssh-host', choices=('canada-mini', 'canada-mini-pomelox'), default='canada-mini')
     parser.add_argument('--controls-only', action='store_true')
-    parser.add_argument('--rewrite-ahead', action='store_true')
+    parser.add_argument('--controls-gate-only', action='store_true')
     parser.add_argument('--batch-size', type=int, default=12, choices=range(1, 25))
     parser.add_argument('--budget-seconds', type=int, default=10800)
     args = parser.parse_args()
@@ -605,17 +641,13 @@ def main():
         })
         return 0
     model = Ollama(args.ssh_host)
-    if args.rewrite_ahead:
-        model.verify('qwen3.5:9b')
-        rewrite_ahead(source, model, out, args.batch_size, args.budget_seconds)
-        return 0
     for name in MODELS:
         model.verify(name)
+    if not validate_live_controls(model, out):
+        return 2
+    if args.controls_gate_only:
+        return 0
     batches = [('train', k, 500) for k in ('upload', 'decision')]
-    batches += [(split, kind, 20) for split in ('expression', 'structure', 'capability')
-                for kind in ('upload', 'decision') if split != 'structure' or kind == 'upload']
-    batches.append(('proposals', 'write', 20))
-    batches += [('train', k, 2000) for k in ('upload', 'decision')]
     return 0 if run_batch(source, model, out, batches, args.batch_size, args.budget_seconds) else 1
 
 

@@ -76,20 +76,20 @@ def bind_executor(checkout):
 
 
 HEADERS = (
-    ('日期', '车间', '产品', '产量', '单位'),
-    ('Date', 'Workshop', 'Product', 'Output', 'Unit'),
-    ('Data', 'Reparto', 'Prodotto', 'Produzione', 'Unità'),
+    ('日期', '车间', '产品', '产量', '单位', '生产记录 ID'),
+    ('Date', 'Workshop', 'Product', 'Output', 'Unit', 'Production record ID'),
+    ('Data', 'Reparto', 'Prodotto', 'Produzione', 'Unità', 'ID registro produzione'),
 )
 SCHEMAS = ('scalar', 'dated', 'nested', 'shift', 'period_pivot')
 
 
-def upload_source(rng, number, schema):
-    day, area, item, measure, unit_col = HEADERS[rng.randrange(len(HEADERS))]
+def upload_source(rng, number, schema, language):
+    day, area, item, measure, unit_col, record = HEADERS[('zh', 'en', 'it').index(language)]
     unit = rng.choice(('kg', 'g', 't', 'pcs', '箱'))
     measure = f'{measure} ({unit})'
     if schema in {'shift', 'period_pivot'}:
         area, item = {'shift': ('班组', '配方'), 'period_pivot': ('Linea', 'Famiglia')}[schema]
-    columns = [area, item, measure, unit_col]
+    columns = [area, item, measure, unit_col, record]
     extra = {'shift': '库区', 'period_pivot': 'Turno'}.get(schema)
     if extra:
         columns += [extra, '用量 (min)']
@@ -102,14 +102,14 @@ def upload_source(rng, number, schema):
     items = [f'{prefix}-{rng.randrange(101, 999)}' for prefix in ('P', 'Q', 'R')]
     details = []
     for idx in range(rng.randrange(7, 12)):
-        row = {area: areas[idx % 2], item: items[idx % 3],
+        row = {area: areas[idx % 2], item: items[idx % 3], record: f'REC-{idx + 1:03d}',
                measure: None if idx == 3 else rng.randrange(5, 95), unit_col: unit}
         if day in columns:
             row[day] = (start + timedelta(days=idx * rng.choice((1, 3, 7)))).isoformat()
         if extra:
             row.update({extra: f'S-{idx % 3 + 1}', '用量 (min)': rng.randrange(10, 90)})
         details.append(row)
-    summary = {**details[0], area: rng.choice(('小计', 'Subtotal', 'Subtotale')),
+    summary = {**details[0], area: rng.choice(('小计', 'Subtotal', 'Subtotale')), record: None,
                measure: sum(r[measure] or 0 for r in details)}
     rng.shuffle(columns)
     metadata = [{"original_name": name, "is_group_key": True, "is_dimension": True}
@@ -118,7 +118,7 @@ def upload_source(rng, number, schema):
         metadata.append({'original_name': extra, 'is_group_key': True, 'is_dimension': True})
     if day in columns:
         metadata.append({'original_name': day, 'is_time': True})
-    return columns, metadata, details, summary, (day, area, item, measure, unit)
+    return columns, metadata, details, summary, (day, area, item, measure, unit, record)
 
 
 def independent_total(details, semantic, day, unit):
@@ -138,10 +138,11 @@ def independent_total(details, semantic, day, unit):
     cells = []
     agg = semantic['agg']
     for key, values in sorted(grouped.items()):
-        present = [Decimal(value) for value in values if value is not None]
+        present = [value for value in values if value is not None]
         if agg == 'count':
             value = len(present)
         else:
+            present = list(map(Decimal, present))
             value = {'sum': sum, 'min': min, 'max': max,
                      'mean': lambda nums: sum(nums) / len(nums)}[agg](present) if present else None
         cells.append([list(key), decimal_text(value)])
@@ -177,22 +178,27 @@ def decimal_text(value):
 
 
 def upload_case(executor, rng, number, split, difficulty, language):
-    schema = rng.choice(SCHEMAS[-2:] if split == 'structure' else SCHEMAS[:3])
-    cols, meta, details, subtotal, fields = upload_source(rng, number, schema)
-    day, area, item, measure, unit = fields
+    shapes = SCHEMAS[-2:] if split == 'structure' else SCHEMAS[:3]
+    schema = rng.choice(shapes[1:] if difficulty == 'contrast' and split != 'structure' else shapes)
+    cols, meta, details, subtotal, fields = upload_source(rng, number, schema, language)
+    day, area, item, measure, unit, record = fields
     data = details + [subtotal]
     rng.shuffle(data)
     frame = executor.pd.DataFrame(data, columns=cols)
     from smartbi.services.upload_ask.schema_card import build_card
 
     card = build_card(frame, meta, version='synthetic-v1', grain=schema)
-    semantic = {'action': 'execute', 'measure': measure,
-                'agg': rng.choice(('count',) if split == 'capability' else ('sum', 'mean', 'max', 'min'))}
+    op = ('count' if split == 'capability' and difficulty not in {'clarify', 'refuse'} else
+          rng.choice(('sum', 'mean', 'max', 'min', 'count') if difficulty not in {'clarify', 'refuse'} and split == 'train'
+                     else ('sum', 'mean', 'max', 'min')))
+    semantic = {'action': 'execute', 'measure': record if op == 'count' else measure, 'agg': op}
     if schema in {'nested', 'shift'}:
         semantic['groups'] = rng.choice(([area], [item], [area, item]))
     elif schema == 'period_pivot':
         semantic.update(groups=[area], grain=rng.choice(('week', 'month')))
     elif schema == 'dated' and rng.random() < .6:
+        semantic['grain'] = rng.choice(('day', 'week', 'month'))
+    if difficulty == 'contrast':
         semantic['grain'] = rng.choice(('day', 'week', 'month'))
     # Equality parameters create independently testable, closely related alternatives.
     filter_column = rng.choice((area, item))
@@ -222,18 +228,53 @@ def upload_case(executor, rng, number, split, difficulty, language):
         else:
             raise ValueError('Missing column unexpectedly executed')
     elif difficulty == 'contrast':
-        alternative = 'min' if semantic['agg'] != 'min' else 'max'
-        semantic['excluded_agg'] = alternative
-        wrong, entities = to_plan(executor, dict(semantic, agg=alternative))
+        alternative = {'day': 'week', 'week': 'month', 'month': 'week'}[semantic['grain']]
+        wrong, entities = to_plan(executor, dict(semantic, grain=alternative))
         truth['rejected_plan'] = wrong.model_dump(mode='json', exclude_defaults=True)
         truth['rejected_result'] = actual_total(executor, frame, card, wrong, entities)
+    # A writer gets the user's intent and observable details, never the gold disposition.
+    scene = {'role': rng.choice(('shift lead', 'workshop clerk', 'production planner')),
+             'view': 'production spreadsheet', 'object': semantic['measure'],
+             'goal': {'sum': 'physical amount produced in total', 'mean': 'average output per record',
+                      'min': 'lowest recorded output', 'max': 'highest recorded output',
+                      'count': 'number of production records, one per populated record ID',
+                      None: 'take a look at the production figures'}[semantic.get('agg')],
+             'filter': semantic['filter'], 'groups': semantic.get('groups', []), 'period': semantic.get('grain')}
+    capability = ('clarify_aggregation' if difficulty == 'clarify' else
+                  'refuse_missing_column' if difficulty == 'refuse' else f'aggregate_{op}')
     return {'id': f'upload-{number:06d}', 'kind': 'upload', 'split': split,
             'language': language, 'difficulty': difficulty,
-            'family': 'count' if split == 'capability' else semantic.get('agg', 'ambiguous'),
+            'family': semantic.get('agg', 'ambiguous'), 'scenario': scene,
             'schema_family': schema, 'target': semantic,
-            'input': {'columns': [{'name': c.name, 'role': c.role, 'unit': c.unit, 'values': c.values}
+            'input': {'columns': [{'name': c.name, 'role': c.role, 'unit': c.unit,
+                                   **({'entity': 'record'} if c.name == record else {'values': c.values})}
                                   for c in card.columns], 'grain': schema},
-            'evidence': {'columns': cols, 'metadata': meta, 'rows': data, 'truth': truth}}
+            'evidence': {'capability': capability, 'columns': cols, 'metadata': meta, 'rows': data, 'truth': truth}}
+
+
+# Short business concepts, assembled into scenario cards. No catalog prose is sent to the writer.
+DECISION_SCENES = {
+    'MATERIAL_BATCH_QUERY': ('warehouse clerk', 'batch list', 'raw material lots and quantities'),
+    'MATERIAL_BATCH_WIP_QUERY': ('warehouse clerk', 'batch list', 'work-in-progress lots'),
+    'MATERIAL_EXPIRED_QUERY': ('warehouse clerk', 'shelf life', 'lots past their expiry date'),
+    'MATERIAL_EXPIRING_ALERT': ('warehouse clerk', 'shelf life', 'lots nearing their expiry date'),
+    'MATERIAL_TODAY_RECEIVING_QUERY': ('receiving clerk', 'receiving', 'deliveries still waiting to be received today'),
+    'QUALITY_DEFECT_QUERY': ('quality inspector', 'inspection', 'defects observed during inspections'),
+    'QUALITY_RETURN_QUERY': ('quality inspector', 'inspection', 'inspection return slips'),
+    'QUALITY_CHECK_SUMMARY': ('quality lead', 'inspection', 'overview of inspection results'),
+    'QUALITY_CHECK_QUERY': ('quality inspector', 'inspection', 'items to inspect'),
+    'CUSTOMER_LIST': ('sales clerk', 'customers', 'customer directory'),
+    'CUSTOMER_BY_TYPE': ('sales clerk', 'customers', 'customers in one customer category'),
+    'CUSTOMER_PURCHASE_HISTORY': ('sales clerk', 'customers', 'a customer’s past purchases'),
+    'SHIPMENT_QUERY': ('dispatch clerk', 'dispatch', 'individual shipments'),
+    'SHIPMENT_STATS': ('dispatch lead', 'dispatch', 'shipment totals and aggregate statistics'),
+    'PRODUCTION_PROGRESS_DASHBOARD': ('shift lead', 'production', 'how far production has progressed'),
+    'PRODUCTION_DEMAND_QUERY': ('production planner', 'production', 'orders with a production shortage'),
+}
+REQUIRED_SLOT = {'CUSTOMER_BY_TYPE': 'customer_type', 'CUSTOMER_PURCHASE_HISTORY': 'customer',
+                 'MATERIAL_BATCH_QUERY': 'site', 'SHIPMENT_STATS': 'date_range'}
+PAGINATED = {'MATERIAL_BATCH_QUERY', 'MATERIAL_BATCH_WIP_QUERY', 'MATERIAL_EXPIRED_QUERY',
+             'QUALITY_DEFECT_QUERY', 'QUALITY_RETURN_QUERY', 'CUSTOMER_LIST', 'SHIPMENT_QUERY'}
 
 
 class DecisionCases:
@@ -247,15 +288,23 @@ class DecisionCases:
             list(catalog['canonical'].values()), 'SYNTHETIC', 'FACTORY') if r['intent_code'] in self.table}
         self.read = sorted(c for c in self.rows if self.table[c]['read_only'])
         self.write = sorted(set(self.rows) - set(self.read))
-        families = {self.table[c]['family'] for c in self.read}
-        self.held = set(sorted(families, key=digest)[::7])
+        families = {self.table[c]['family'] for c in self.read if c in DECISION_SCENES}
+        self.held = {'CUSTOMER'} & families
         self.revision = digest(catalog['canonical'])
 
     def make(self, rng, number, split, difficulty, language, *, write=False):
         from ai.db import filter_rows_by_rw_mode
 
-        available = [c for c in self.read if (self.table[c]['family'] in self.held) == (split == 'capability')]
-        target_code = rng.choice(self.write if write else available)
+        available = [c for c in self.read if c in DECISION_SCENES and
+                     (self.table[c]['family'] in self.held) == (split == 'capability')]
+        eligible = available
+        if difficulty == 'continue':
+            eligible = [c for c in available if c in PAGINATED]
+        elif difficulty == 'clarify':
+            eligible = [c for c in available if c in REQUIRED_SLOT]
+        elif difficulty == 'contrast':
+            eligible = [c for c in available if sum(self.table[a]['family'] == self.table[c]['family'] for a in available) > 1]
+        target_code = rng.choice(self.write if write else eligible)
         perm = {f"{self.table[c]['family'].lower()}:{'read' if c in self.read else 'write'}"
                 for c in available if rng.random() < .6}
         perm_key = self.table[target_code]['family'].lower() + (':write' if write else ':read')
@@ -266,7 +315,8 @@ class DecisionCases:
         alternatives = [c for c in available if c != target_code]
         comparable = [c for c in alternatives if self.table[c]['family'] == self.table[target_code]['family']]
         close = rng.choice(comparable) if comparable else rng.choice(alternatives)
-        candidates = [target_code, close] + rng.sample([c for c in alternatives if c != close], 8)
+        distractors = [c for c in alternatives if c != close]
+        candidates = [target_code, close] + rng.sample(distractors, min(8, len(distractors)))
         rows = [dict(self.rows[c], required_permission=self.table[c]['family'].lower() +
                      (':read' if c in self.read else ':write')) for c in candidates]
         visible = [r['intent_code'] for r in filter_rows_by_rw_mode(rows, 'OPERATE' if write else 'READ', perm)
@@ -282,8 +332,8 @@ class DecisionCases:
         if action == 'continue':
             state = {'previous': ids[target_code], 'page': rng.randrange(1, 12), 'pending': 'page'}
         elif action == 'clarify':
-            missing = rng.choice(('date_range', 'site', 'item'))
-            state = {'previous': ids[target_code], 'missing': missing}
+            missing = REQUIRED_SLOT[target_code]
+            state = {'previous': ids[target_code], 'required_fields': [missing], 'confirmed': {}}
         if difficulty == 'refuse':
             action = 'refuse'
         options = [{'id': ids[c], 'name': self.table[c]['name'], 'description': self.table[c]['description'],
@@ -294,20 +344,24 @@ class DecisionCases:
         if missing:
             expected['missing'] = missing
         target = self.table[target_code]
-        scenario = {'capability': target['name'], 'description': target['description'], 'action': action}
-        if missing:
-            scenario['missing'] = missing
-        if difficulty == 'contrast' and close in visible:
-            scenario['exclude'] = self.table[close]['name']
-            scenario['excluded_description'] = self.table[close]['description']
+        role, view, goal = DECISION_SCENES.get(target_code, ('shift lead', 'work queue', target['name']))
+        scenario = {'role': role, 'view': view, 'goal': goal}
+        if action == 'continue':
+            scenario = {'role': role, 'view': 'open results page', 'goal': 'next page of the current results'}
+        elif action == 'propose':
+            scenario['goal'] = {'draft_for_confirmation': goal}
+        else:
+            scenario['occasion'] = rng.choice(('shift handover', 'mid-shift check', 'preparing a team update',
+                                               'quick check while on the floor', 'checking after a call'))
         return {'id': f'{"write" if write else "decision"}-{number:06d}', 'kind': 'write' if write else 'decision',
                 'split': split, 'language': language, 'difficulty': difficulty, 'family': target['family'],
                 'input': {'options': options, 'state': state, 'mode': 'proposal_only' if write else 'read_only',
                           'serialized_options': serialize_candidates({'candidates': visible}, self.table, 180)},
                 'target': expected, 'scenario': scenario,
                 'evidence': {'capability': target_code, 'catalog': self.revision, 'permission_fixture': 'synthetic_scope',
-                             'permissions': sorted(perm), 'option_capabilities': ids}}
+                             'permissions': sorted(perm), 'option_capabilities': ids, 'source_description': target['description'],
+                             **({'near_capability': close} if difficulty == 'contrast' and close in visible else {})}}
 
 
 def seed(number, namespace):
-    return random.Random(f'TS-DATA-GEN-v1/{namespace}/{number}')
+    return random.Random(f'TS-DATA-GEN-v2/{namespace}/{number}')

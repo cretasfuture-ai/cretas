@@ -1,6 +1,7 @@
 """Contract tests for the offline generator and its rejection paths."""
 import os
 import sys
+import json
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts/finetune')
 import student_freeze
 from student_cases import DecisionCases, bind_executor, digest, seed, upload_case
 from student_eval import evaluate
-from student_freeze import decode_phrase, guarded_question, passes_quota, publish_stage, quota, translate_input
+from student_freeze import decode_phrase, evaluate_candidate, passes_quota, publish_stage, quota, translate_input
 
 from distill_common import read_jsonl
 from distill_leak_check import ProtectedIndex, fingerprint
@@ -46,25 +47,75 @@ def test_coverage_includes_wrong_automatic_answers_and_excludes_proposals():
 
 def test_fingerprint_near_neighbor_and_backtranslation_controls():
     text = 'synthetic holdout wording delta'
-    emitted = {'utterance': text}
-    row = {'language': 'en', 'target': {'action': 'execute', 'agg': 'sum'}}
-    decoded = {'language': 'en', 'outcome': row['target']}
-    assert guarded_question(row, emitted, decoded, {}, set(), None) is None
-    assert guarded_question(row, emitted, decoded, {'test': {fingerprint(text)}}, set(), None) == 'sealed_fingerprint'
-    assert guarded_question(row, emitted, decoded, {}, {fingerprint(text)}, None) == 'exact_duplicate'
-    assert guarded_question(row, {'utterance': text + 's'}, decoded, {}, set(),
-                            ProtectedIndex([text])) == 'near_another_split'
-    wrong = {'language': 'en', 'outcome': {'action': 'execute', 'agg': 'mean'}}
-    assert guarded_question(row, emitted, wrong, {}, set(), None) == 'back_translation_mismatch'
+    row = {'kind': 'upload', 'input': {}, 'language': 'en', 'target': {'action': 'execute', 'agg': 'sum'}}
+    decoded = vote(row)
+    assert evaluate_candidate(row, text, [decoded] * 2, {}, set(), None) == ('accept', 'both_blind_match')
+    assert evaluate_candidate(row, text, [decoded] * 2, {'test': {fingerprint(text)}}, set(), None)[1] == 'sealed_fingerprint'
+    assert evaluate_candidate(row, text, [decoded] * 2, {}, {fingerprint(text)}, None)[1] == 'exact_duplicate'
+    assert evaluate_candidate(row, text + 's', [decoded] * 2, {}, set(), ProtectedIndex([text]))[1] == 'near_another_split'
+    wrong = dict(decoded, outcome={'action': 'execute', 'agg': 'mean'})
+    assert evaluate_candidate(row, text, [wrong, wrong], {}, set(), None)[1] == 'both_blind_mismatch'
+    assert evaluate_candidate(row, text, [decoded, wrong], {}, set(), None) == ('human', 'one_blind_match')
+    assert evaluate_candidate(row, text, [wrong, decoded], {}, set(), None) == ('human', 'one_blind_match')
+
+
+def vote(row, **kwargs):
+    return dict({'language': row['language'], 'quality': 'clean', 'negated_aggregation': 'none',
+                 'outcome': row['target']}, **kwargs)
+
+
+CONTROLS = json.loads(student_freeze.CONTROL_FILE.read_text(encoding='utf-8'))
+
+
+@pytest.mark.parametrize('row', [r for r in CONTROLS if r['control'] == 'reject'], ids=lambda r: r['id'])
+def test_organizer_a_h_bad_samples_fail_closed(row):
+    first = vote(row)
+    second = vote(row)
+    case = row['id'][0]
+    if case == 'B':
+        actual = dict(row['target'], action='execute', agg='sum')
+        del actual['missing']
+        first['outcome'] = second['outcome'] = actual
+    if case == 'C':
+        first['quality'] = 'disclosure'
+    if case == 'E':
+        second['negated_aggregation'] = 'min'
+    result, reason = evaluate_candidate(row, row['utterance'], [first, second], {}, set(), None)
+    assert result == 'reject'
+    assert student_freeze.control_witness(row['id'], reason, [first, second])
+
+
+@pytest.mark.parametrize('row', [r for r in CONTROLS if r['control'] == 'accept'], ids=lambda r: r['id'])
+def test_organizer_positive_controls_can_pass(row):
+    matching = vote(row, cue='下一页' if row['target']['action'] == 'continue' else None)
+    assert evaluate_candidate(row, row['utterance'], [matching] * 2, {}, set(), None)[0] == 'accept'
+
+
+def test_live_control_witness_does_not_count_broken_judge_as_a_pass():
+    for control in ('B-2593', 'D-2487'):
+        assert not student_freeze.control_witness(control, 'both_blind_mismatch', [{}, {}])
+
+
+def test_rewrite_and_blind_payloads_keep_gold_and_catalog_prose_out_of_writer():
+    source = DecisionCases()
+    row = source.make(seed(7, 'writer-test'), 7, 'train', 'clarify', 'zh')
+    row['style'] = 'fixture'
+    author = student_freeze.rewrite_input(row)
+    assert set(author['scenario']) <= {'role', 'view', 'goal', 'occasion'}
+    assert row['evidence']['source_description'] not in json.dumps(author, ensure_ascii=False)
+    blind = translate_input(row, '原料批次能查下吗')
+    assert set(blind) == {'id', 'utterance', 'task', 'input'}
+    assert set(blind['input']['state']) == {'previous', 'required_fields', 'confirmed'}
+    assert 'missing' not in blind['input']['state']
 
 
 def test_compact_backtranslation_preserves_all_requested_slots():
     row = {'id': 'u', 'kind': 'upload', 'input': {'columns': [{'name': 'Area'}, {'name': 'Output'}]}}
     item = translate_input(row, 'fixture only')
-    coded = {'l': 'en', 'o': {'a': 'e', 'm': 1, 'g': 's', 'b': [0], 't': 'm', 'f': [0, 'A'], 'x': 'h'}}
-    assert decode_phrase(item, coded) == {'language': 'en', 'outcome': {'action': 'execute', 'measure': 'Output',
-        'agg': 'sum', 'groups': ['Area'], 'grain': 'month', 'filter': {'column': 'Area', 'value': 'A'},
-        'excluded_agg': 'max'}}
+    coded = {'l': 'en', 'q': 'clean', 'neg': 'none', 'o': {'a': 'e', 'm': 1, 'g': 's', 'b': [0], 't': 'm', 'f': [0, 'A']}}
+    assert decode_phrase(item, coded) == {'language': 'en', 'quality': 'clean', 'negated_aggregation': 'none', 'cue': None,
+        'outcome': {'action': 'execute', 'measure': 'Output', 'agg': 'sum', 'groups': ['Area'], 'grain': 'month',
+                    'filter': {'column': 'Area', 'value': 'A'}}}
     coded['o']['m'] = 1.5
     assert decode_phrase(item, coded) == {}
 
@@ -95,7 +146,7 @@ def test_freeze_pipeline_refuses_partial_training_and_checks_resumed_artifacts(t
         target = {'action': 'select', 'option': f'o{number:04x}'}
         goals[case_id] = (language, target)
         return dict(id=case_id, kind=kind, split=split, language=language, difficulty=difficulty,
-                    style='fixture', target=target, input={}, evidence={}, family='fixture',
+                    style='fixture', target=target, input={}, evidence={}, family='fixture', scenario={},
                     provenance={'training_use': False})
 
     def chat(_model, instructions, items, **_options):
@@ -103,8 +154,12 @@ def test_freeze_pipeline_refuses_partial_training_and_checks_resumed_artifacts(t
         for item in items:
             case_id = item['id']
             language, target = goals[case_id]
-            result[case_id] = ({'utterance': f'测试夹具 {digest(case_id)}'} if instructions.startswith(student_freeze.REWRITE)
-                               else {'language': language, 'outcome': target})
+            if instructions.startswith(student_freeze.REWRITE):
+                prefix = '测试夹具' if language == 'zh' else 'fixture'
+                result[case_id] = {'utterance': f'{prefix} {digest(case_id)}'}
+            else:
+                assert set(item) == {'id', 'input', 'task', 'utterance'}
+                result[case_id] = vote({'language': language, 'target': target})
         return result
 
     source = SimpleNamespace(decisions=SimpleNamespace(revision='fixture'), counts=Counter(), row=row)
@@ -114,6 +169,7 @@ def test_freeze_pipeline_refuses_partial_training_and_checks_resumed_artifacts(t
     assert not (tmp_path / 'train-decision-20.jsonl').exists()
     assert student_freeze.run_batch(source, model, tmp_path, stages, 10, 30)
     assert len(read_jsonl(tmp_path / 'train-decision-20.jsonl')) == 20
+    assert all(not r['provenance']['training_use'] for r in read_jsonl(tmp_path / 'train-decision-20.jsonl'))
     assert all(not r['provenance']['training_use'] for r in read_jsonl(tmp_path / 'checkpoint-train-decision.jsonl'))
     (tmp_path / 'train-decision-20.jsonl').write_text('edited', encoding='utf-8')
     with pytest.raises(ValueError, match='checksum mismatch'):
@@ -126,7 +182,7 @@ def test_quota_including_rounding(size):
     rows = [{'language': lang, 'difficulty': 'refuse' if hard else 'ordinary'}
             for (lang, hard), n in counts.items() for _ in range(n)]
     assert passes_quota(rows, size, 'upload')
-    assert Counter(row['language'] for row in rows) == {'zh': size * .6, 'en': size * .25, 'it': size * .15}
+    assert Counter(row['language'] for row in rows) == {'zh': size * .8, 'en': size * .1, 'it': size * .1}
     assert sum(count for (_, hard), count in quota(size, 'write').items() if hard) == 0
 
 
@@ -164,6 +220,9 @@ def test_pinned_upload_executor_replays_subtotals_and_missing_measures():
             assert row['evidence']['truth'] == {'error': 'unknown_column'}
         if difficulty == 'contrast':
             assert row['evidence']['truth']['rejected_plan'] != row['evidence']['truth']['plan']
-    assert {len(r['input']['columns']) for r in cases if r['split'] == 'structure'} == {7}
-    assert not any(len(r['input']['columns']) == 7 for r in cases if r['split'] == 'train')
-    assert all(r['family'] == 'count' for r in cases if r['split'] == 'capability')
+    assert {len(r['input']['columns']) for r in cases if r['split'] == 'structure'} == {8}
+    assert not any(len(r['input']['columns']) == 8 for r in cases if r['split'] == 'train')
+    counted = [r for r in cases if r['target'].get('agg') == 'count']
+    assert counted
+    assert all(next(c for c in r['input']['columns'] if c['name'] == r['target']['measure'])['entity'] == 'record'
+               and r['evidence']['truth']['result']['unit'] == '' for r in counted)
