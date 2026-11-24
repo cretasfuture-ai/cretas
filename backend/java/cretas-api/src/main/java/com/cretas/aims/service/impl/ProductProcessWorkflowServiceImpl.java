@@ -221,6 +221,7 @@ public class ProductProcessWorkflowServiceImpl implements ProductProcessWorkflow
             ProductProcessWorkflowDTO definition) {
         requireWorkflowOwner(factoryId, productTypeId);
         requireEditableGraph(factoryId, productTypeId, definition);
+        ProductProcessWorkflowValidator.requireCanvasNodes(definition);
         lockWorkflowOwner(factoryId, productTypeId);
         WorkflowActualIoSemantics.normalizeDraft(definition);
         validator.validateForDraft(definition);
