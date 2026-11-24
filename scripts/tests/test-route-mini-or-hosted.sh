@@ -4,7 +4,7 @@
 #   少于阈值 -> mini / 达到阈值 -> hosted / API 出错 -> hosted / 返回结构不对 -> hosted /
 #   fork、ci-hosted、来源未确认的合并组、过期心跳、零容量和完整重跑都走托管。
 #   阈值按时段 (day 2 / full 3) / 排队数把所有 mini 标签 (公共 + 旧 pg/fast)、所有上 mini 的 workflow 一起算。
-# 计数口径: 只数 $MINI_WORKFLOWS 的 run 里 status=queued 且带任一 mini 标签的作业, 排除本 run。
+# 托管统计排除本 run，按任一 mini 标签计积压；refill 要求完整标签匹配及可信 workflow 路径。
 # 2026-11-19 21:5x Steve「不跑5个了……重点是这4个槽不要只给pg用」+「其他检查也上 mini」: 槽 1-4 共用,
 # refill.sh 和路由跑同一份多页 fixture，另核对容量、空闲名次、清理计划和缓存隔离。
 # 末尾自带变异对照: 比较方向改反 / 只数公共标签 / 删掉槽数上限 / 删掉心跳年龄等, 都必须变红 (变异没生效就判红, 硬约束 C)。
@@ -395,6 +395,39 @@ if [ -z "${ROUTE_SCRIPT:-}" ]; then
     echo "FAIL: $name rc=$rc calls=$calls output=[$result]"
     return 1
   }
+  jq -n '{total_count:5,workflow_runs:[
+    {id:101,path:".github/workflows/java-gate-pr.yml"},
+    {id:102,path:"fixtures/java-gate-pr.yml"},
+    {id:103,path:".github/workflows/ops-script-tests.yml"},
+    {id:104}, {id:105,path:""}]}' > "$FIX/runs-queued.json" || exit 2
+  printf '%s\n' '{"total_count":0,"workflow_runs":[]}' > "$FIX/runs-in_progress.json"
+  jq -n '{jobs:[
+    {labels:["cretas-mini","cretas-mini-pg"]},
+    {labels:["CRETAS-MINI-FAST"]},
+    {labels:["cretas-mini","gpu"]},
+    {labels:["cretas-mini-fast-extra"]},
+    {labels:[]}, {}, {labels:"cretas-mini"}]}
+    | .jobs |= (to_entries | map(.value + {id:(.key+1),status:"queued"}))
+    | .total_count = (.jobs | length)' > "$FIX/jobs-101.json" || exit 2
+  check_slot_labels() {
+    refill_case "refill requires a nonempty subset of labels and an allowlisted workflow path" '2 0 0' 0 3 "$@"
+  }
+  check_slot_labels bash "$REFILL" --queue-snapshot || REAL_FAILS=$((REAL_FAILS + 1))
+  mutant_dir
+  sed 's/and all(\$labels\[\];/and any($labels[];/' "$GATE/queue-snapshot.sh" > "$WORK/mut/canada-mini-gate/queue-snapshot.sh"
+  if check_slot_labels bash "$WORK/mut/canada-mini-gate/refill.sh" --queue-snapshot > "$WORK/refill-label-mutation.log"; then
+    echo "FAIL: any-label refill mutation did not admit the unmatched GPU job"
+    REAL_FAILS=$((REAL_FAILS + 1))
+  elif grep -Fq 'rc=0 calls=3 output=[3 0 0]' "$WORK/refill-label-mutation.log"; then
+    echo "  ok - P2-2 any-label mutation rc=1: GPU job incorrectly counted (3 vs 2)"
+  else
+    cat "$WORK/refill-label-mutation.log"
+    REAL_FAILS=$((REAL_FAILS + 1))
+  fi
+  for invalid_cursor in 1234567890123456789 -1 01 ''; do
+    refill_case "refill scan rejects cursor [$invalid_cursor]" '' 1 0 \
+      bash "$REFILL" --queue-snapshot "$invalid_cursor" || REAL_FAILS=$((REAL_FAILS + 1))
+  done
   for count in 12 13 20; do
     write_budget_fixtures "$count" 0
     # Put a matching job last. For 20 runs only the next poll can reach it.
@@ -446,6 +479,51 @@ if [ -z "${ROUTE_SCRIPT:-}" ]; then
     echo "  ok - refill cache refuses a failed job page and resumes at the next run on refresh"
   else
     echo "FAIL: refill cache did not resume after a failed job page"
+    REAL_FAILS=$((REAL_FAILS + 1))
+  fi
+  write_budget_fixtures 2 0
+  printf '%s\n' '{"total_count":1,"jobs":[{"id":1,"status":"queued","labels":["cretas-mini"]}]}' > "$FIX/jobs-200.json"
+  check_slot_cache() (
+    source "$GATE/queue-snapshot.sh" || exit 2
+    source <(sed -n '/^fresh_queue_cache()/,/^# Publish dispatchable capacity/{ /^# Publish dispatchable capacity/!p; }' "$1") || exit 2
+    export GH="$WORK/gh" FAKE_FIX="$FIX" FAKE_GH_LOG="$WORK/refill-gh.log"
+    REPO=cretasfuture-ai/cretas MINI_WORKFLOWS=java-gate-pr.yml MINI_LABELS=cretas-mini
+    QCACHE="$WORK/refill-cursor.cache" LOG="$WORK/refill-cursor.log"
+    stat() { command stat -c %Y "$3"; }
+    log() { printf '%s\n' "$*" >> "$LOG"; }
+    local age cursor result calls rc failed=0
+    for age in fresh expired; do
+      for cursor in 1234567890123456789 -1 01 ''; do
+        printf '9 0 %s\n' "$cursor" > "$QCACHE"
+        if [ "$age" = expired ]; then touch -t 200001010000 "$QCACHE"; fi
+        : > "$FAKE_GH_LOG"
+        result=$(mini_queued)
+        rc=$?
+        calls=$(wc -l < "$FAKE_GH_LOG")
+        if [ "$rc" = 0 ] && [ "$result" = 1 ] && [ "$calls" -eq 3 ] && [ "$(cat "$QCACHE")" = "1 0 200" ]; then
+          echo "  ok - $age cache rejects cursor [$cursor] and rescans from zero"
+        else
+          echo "FAIL: $age cache cursor [$cursor] rc=$rc calls=$calls output=[$result]"
+          failed=1
+        fi
+      done
+    done
+    printf '%s\n' '9 0 123456789012345678' > "$QCACHE"
+    : > "$FAKE_GH_LOG"
+    if [ "$(mini_queued)" != 9 ] || [ -s "$FAKE_GH_LOG" ]; then
+      echo "FAIL: fresh cache did not accept an 18-digit cursor"
+      failed=1
+    fi
+    return "$failed"
+  )
+  check_slot_cache "$REFILL" || REAL_FAILS=$((REAL_FAILS + 1))
+  sed '/^  mini_queue_cursor_valid .* || return 1$/d' "$REFILL" > "$WORK/refill-cursor-mutant.sh"
+  check_slot_cache "$WORK/refill-cursor-mutant.sh" > "$WORK/refill-cursor-mutation.log"
+  mutation_rc=$?
+  if [ "$mutation_rc" = 1 ] && [ "$(grep -c '^FAIL: fresh cache cursor .* rc=0 calls=0 output=\[9\]$' "$WORK/refill-cursor-mutation.log")" -eq 4 ]; then
+    echo "  ok - P2-3 cache validation mutation rc=1: consumed all four invalid fresh records"
+  else
+    cat "$WORK/refill-cursor-mutation.log"
     REAL_FAILS=$((REAL_FAILS + 1))
   fi
   mutant_dir

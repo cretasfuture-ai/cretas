@@ -28,26 +28,40 @@ mini_queue_pages() {
   done
 }
 
+mini_queue_cursor_valid() {
+  [[ "$1" =~ ^(0|[1-9][0-9]{0,17})$ ]]
+}
+
 mini_queue_snapshot() {
   local repo="$1" exclude="$2" workflows="$3" labels="$4"
   # Hosted needs an exact total. Refill can act on a lower bound of proven
   # queued jobs and rotates through the remaining runs on later polls.
   local cursor="${5:-}" next_cursor=0 later_ids= earlier_ids= rc
-  [[ -z "$cursor" || "$cursor" =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
+  if [ "${5+x}" = x ]; then mini_queue_cursor_valid "$cursor" || return 1; fi
   local status pages ids all_ids= id counts queued=0 busy=0
   # Shared cache at one refresh per 20 s: 180 × 16 = 2,880 REST reads/hour.
   local active_limit=12 requests_left=16
-  local run_filter job_filter
-  run_filter='("total " + (.total_count | tostring)), (.workflow_runs[] | [.id, (.path | split("/") | last)] | join(" "))'
+  local run_filter job_filter workflow_prefix= run_source='.path | split("/") | last'
+  local label_match='any($labels[]; . as $tag | $mini | index($tag) != null)'
+  if [ -n "$cursor" ]; then
+    workflow_prefix=.github/workflows/
+    run_source='(.path | strings | select(test("^[^[:space:]]+$"))) // "-"'
+    label_match='($mini | map(ascii_downcase)) as $slot
+      | if ($labels | type) != "array" then false
+        else ($labels | length) > 0
+          and all($labels[]; if type == "string" then ascii_downcase as $tag | $slot | index($tag) != null else false end)
+        end'
+  fi
+  run_filter='("total " + (.total_count | tostring)), (.workflow_runs[] | [.id, ('"$run_source"')] | join(" "))'
   case "$labels" in ''|*[!a-zA-Z0-9_\ -]*) return 1 ;; esac
   job_filter='("total " + (.total_count | tostring)), (.jobs[] |'
   job_filter="$job_filter (\"$labels\" | split(\" \")) as \$mini | "'(.labels // []) as $labels
-    | [.id, .status, any($labels[]; . as $tag | $mini | index($tag) != null)] | map(tostring) | join(" "))'
+    | [.id, .status, ('"$label_match"')] | map(tostring) | join(" "))'
 
   for status in queued in_progress; do
     mini_queue_pages "repos/$repo/actions/runs?status=$status" "$run_filter" || return 1
-    ids=$(awk -v workflows="$workflows" '
-      BEGIN { n = split(workflows, names, " "); for (i = 1; i <= n; i++) allowed[names[i]] = 1 }
+    ids=$(awk -v workflows="$workflows" -v prefix="$workflow_prefix" '
+      BEGIN { n = split(workflows, names, " "); for (i = 1; i <= n; i++) allowed[prefix names[i]] = 1 }
       $1 == "total" && NF == 2 && $2 ~ /^[0-9]+$/ {
         if (headers++ && total != $2) bad = 1
         total = $2; next

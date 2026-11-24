@@ -130,7 +130,7 @@ if [ "${1:-}" = "--thermal-hot" ]; then if thermal_hot; then echo yes; else echo
 if [ "${1:-}" = "--capacity" ]; then pool_capacity; exit $?; fi
 source "$(dirname "${BASH_SOURCE[0]}")/queue-snapshot.sh" || exit 1
 if [ "${1:-}" = "--queue-snapshot" ]; then
-  mini_queue_snapshot "${GITHUB_REPOSITORY:?repository}" "" "$MINI_WORKFLOWS" "$MINI_LABELS" "${2:-0}"
+  mini_queue_snapshot "${GITHUB_REPOSITORY:?repository}" "" "$MINI_WORKFLOWS" "$MINI_LABELS" "${2-0}"
   exit $?
 fi
 SLOT="${1:?slot}"
@@ -144,23 +144,29 @@ LOG=/Users/rex/gh-gate/slot-$SLOT.log
 log() { echo "$(date '+%F %T') slot=$SLOT $*" >> "$LOG"; }
 
 # 按需起 runner (Steve 2026-11-18「没跑的时候不占内存, 用的时候才占」): 空闲时只有这个循环 (~10MB),
-# 不常驻 Runner.Listener (~120MB/槽)。GitHub 上排队等任一 mini 标签 ($MINI_LABELS) 的 job 数 >= 本槽在全部启用槽里的
+# 不常驻 Runner.Listener (~120MB/槽)。完整标签可由槽满足的待领 job 数 >= 本槽在全部启用槽里的
 # 空闲名次才起。排队数缓存在 $QCACHE, 20 秒内各槽共用一次查询 (省 API 额度)。
-QCACHE=/Users/rex/gh-gate/queue-refill-v2.cache
+QCACHE=/Users/rex/gh-gate/queue-refill-v3.cache
 IDLE_KILL_SEC=180
 fresh_queue_cache() {
   local touched
   touched=$(stat -f %m "$QCACHE" 2>/dev/null) || return 1
   [ "$(( $(date +%s) - touched ))" -lt 20 ]
 }
+read_queue_cache() {
+  local record
+  [ -r "$QCACHE" ] && IFS= read -r record < "$QCACHE" || return 1
+  [[ "$record" =~ ^([0-9]+|unavailable)\ [0-9]+\ [^[:space:]]*$ ]] || return 1
+  mini_queue_cursor_valid "${record##* }" || return 1
+  printf '%s\n' "$record"
+}
 mini_queued() {
   local snapshot cursor=0
-  if ! fresh_queue_cache && mkdir "$QCACHE.lock" 2>/dev/null; then
+  if { ! fresh_queue_cache || ! read_queue_cache >/dev/null; } && mkdir "$QCACHE.lock" 2>/dev/null; then
     # Another slot may have refreshed the cache just before releasing this lock.
-    if ! fresh_queue_cache; then
-      if [ -r "$QCACHE" ] && IFS= read -r snapshot < "$QCACHE" && [[ "$snapshot" =~ ^([0-9]+|unavailable)\ [0-9]+\ (0|[1-9][0-9]{0,17})$ ]]; then
-        cursor="${snapshot##* }"
-      fi
+    snapshot=$(read_queue_cache) || snapshot=
+    if [ -z "$snapshot" ] || ! fresh_queue_cache; then
+      [ -z "$snapshot" ] || cursor="${snapshot##* }"
       if ! snapshot=$(mini_queue_snapshot "$REPO" "" "$MINI_WORKFLOWS" "$MINI_LABELS" "$cursor" 2>>"$LOG"); then
         log "queue snapshot unavailable"
         [ -n "$snapshot" ] || snapshot="unavailable 0 $cursor"
@@ -169,8 +175,8 @@ mini_queued() {
     fi
     rmdir "$QCACHE.lock"
   fi
-  fresh_queue_cache && IFS= read -r snapshot < "$QCACHE" || return 1
-  [[ "$snapshot" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || return 1
+  fresh_queue_cache && snapshot=$(read_queue_cache) || return 1
+  [[ "$snapshot" != unavailable\ * ]] || return 1
   echo "${snapshot%% *}"
 }
 
