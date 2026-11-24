@@ -25,7 +25,7 @@ class LevelTurn:
     actual: str
     reason: str
     route: LevelRoute | None = None
-    protected: bool = False
+    baseline_namespace: bool = False
     no_capture: bool = False
     cache_hit: bool = False
     failed: bool = False
@@ -64,8 +64,10 @@ def configured_chain(slot: str) -> tuple[Pair, ...] | None:
 
 def cache_identity() -> tuple[str, str, str] | None:
     turn = current_level_turn.get()
-    if turn and (turn.protected or turn.route):
-        return (turn.factory, turn.actual, turn.route.version if turn.route else "legacy-protected")
+    if turn and turn.route:
+        return (turn.factory, turn.actual, turn.route.version)
+    if turn and turn.baseline_namespace:
+        return (turn.factory, "basic", "legacy")
     return None
 
 

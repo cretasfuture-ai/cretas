@@ -368,12 +368,6 @@ class EgressRefused(RuntimeError):
 _egress_detect_names: contextvars.ContextVar[bool] = contextvars.ContextVar("llm_egress_detect_names", default=True)
 
 
-def detect_egress_names() -> bool:
-    from common.ai_level_context import current_level_turn
-    turn = current_level_turn.get()
-    return _egress_detect_names.get() or bool(turn and (turn.protected or turn.route))
-
-
 class utterance_egress:
     """只有用户原话、要按原话识别意图 (意图匹配 / 分层选择): 只抹号码, 不认公司名人名 —— 与 Java
     ``LlmEgressGuard.utterance`` 一致 (人名误报会改坏原话)。"""
@@ -538,7 +532,7 @@ def redact_payload_for_egress(payload: Dict[str, Any],
     )
     # 再按 Java 同一套规则: 号码 / 公司名 / 人名 / 保密产品名 → [电话A] [单位A] [人员A] [保密产品A]; 残留就不发
     from common.llm_egress_text import redact_texts
-    egress = redact_texts(_message_texts(new_payload), None, protected_names, detect_egress_names())
+    egress = redact_texts(_message_texts(new_payload), None, protected_names, _egress_detect_names.get())
     if egress.refused:
         raise EgressRefused(egress.refusal)
     new_payload = _with_message_texts(new_payload, egress.texts)

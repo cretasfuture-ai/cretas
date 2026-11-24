@@ -423,6 +423,7 @@ public class AIIntentServiceImpl implements AIIntentService {
                 && intentResultCache != null && userInput != null && factoryId != null;
         // 旧出口计数: 下面走到 Java 旧管线时, 这是「为什么没用 Python 决策层的结果」
         String legacyReason = pythonCandidate ? "python_empty" : "python_disabled";
+        Map<?, ?> fallbackLevelEvidence = null;
         // 2026-10-07: Python /api/ai/intent/match 的 userId 是必填项。没有调用者身份时发出去的请求
         // 必然 422, 而且会被熔断器记成一次失败 (拖累其它租户的正常识别)。⛔ 不用 0 / 空串顶替身份 ——
         // 明确选择: 不调 Python, 走权威的旧路径, 并留一条可观测的告警 + 计数。
@@ -531,6 +532,25 @@ public class AIIntentServiceImpl implements AIIntentService {
                         .build();
 
                 IntentMatchResult pyResult = pythonClient.match(req);
+                Map<String, Object> pythonTrace = pyResult == null ? null : pyResult.getDecisionTrace();
+                fallbackLevelEvidence = pythonTrace != null && pythonTrace.get("aiLevel") instanceof Map<?, ?> level
+                        ? level : null;
+                // A worker can drop an assignment one refresh earlier than Java.
+                // A legacy response from that worker follows the legacy fallback.
+                legacyLevelAllowed = pythonTrace != null && !pythonTrace.containsKey("aiLevel");
+                if (levelResolutionRequired && !contextual && pythonTrace != null
+                        && (fallbackLevelEvidence == null
+                            || "config_unavailable".equals(fallbackLevelEvidence.get("reason")))) {
+                    IntentMatchResult cached = intentResultCache.get(userInput, factoryId, role, businessType);
+                    if (cached != null) {
+                        recordStageHit("PYTHON_CACHE_HIT");
+                        cached = enforcePythonPurposeReadOnly(cached);
+                        return applyAccessModeFilter(
+                                applyRoleRepick(withLevelEvidence(cached, fallbackLevelEvidence),
+                                        userInput, factoryId, userId, userRole),
+                                factoryId, mode, userPermissions);
+                    }
+                }
                 if (pyResult != null) {
                     // 原话用回真值; 澄清问题 / 对话回复 / 目标实体里的代号换回
                     pyResult.setUserInput(userInput);
@@ -572,7 +592,8 @@ public class AIIntentServiceImpl implements AIIntentService {
                         return applyAccessModeFilter(pyResult, factoryId, mode, userPermissions);
                     }
                     Object reason = level.get("reason");
-                    legacyLevelAllowed = "shadow".equals(reason) || "invalid_level".equals(reason);
+                    legacyLevelAllowed = "shadow".equals(reason) || "invalid_level".equals(reason)
+                            || "config_unavailable".equals(reason);
                 }
                 log.info("Python matcher returned empty for query='{}' — falling back to legacy pipeline",
                         userInput);
@@ -613,8 +634,19 @@ public class AIIntentServiceImpl implements AIIntentService {
         // legacy pipeline 也必须过滤: Python 分支默认关闭 (canary 白名单), 绝大多数流量走这里,
         // 只在 Python 侧过滤等于没接线。
         return applyAccessModeFilter(
-                applyRoleRepick(legacyResult, userInput, factoryId, userId, userRole),
+                applyRoleRepick(withLevelEvidence(legacyResult, fallbackLevelEvidence),
+                        userInput, factoryId, userId, userRole),
                 factoryId, mode, userPermissions);
+    }
+
+    private static IntentMatchResult withLevelEvidence(IntentMatchResult result, Map<?, ?> evidence) {
+        if (result == null || evidence == null) {
+            return result;
+        }
+        Map<String, Object> trace = result.getDecisionTrace() == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(result.getDecisionTrace());
+        trace.put("aiLevel", evidence);
+        return result.toBuilder().decisionTrace(trace).build();
     }
 
 

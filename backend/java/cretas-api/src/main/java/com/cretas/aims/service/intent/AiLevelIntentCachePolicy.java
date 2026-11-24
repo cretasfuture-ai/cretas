@@ -3,10 +3,13 @@ package com.cretas.aims.service.intent;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -16,57 +19,51 @@ import java.util.concurrent.TimeoutException;
 @Service
 @Slf4j
 public class AiLevelIntentCachePolicy {
+    private static final int MAX_ENROLLMENTS = 10_000;
     private final ObjectProvider<DataSource> smartbi;
+    private volatile Set<String> factories = Set.of();
 
     public AiLevelIntentCachePolicy(@Qualifier("smartbiPostgresDataSource") ObjectProvider<DataSource> smartbi) {
         this.smartbi = smartbi;
     }
 
     public boolean bypassLegacyCache(String factoryId) {
-        DataSource dataSource = smartbi.getIfAvailable();
-        if (dataSource == null) {
-            return false;
-        }
-        // Include pool acquisition in the lookup deadline. No waiting for the
-        // business datasource's fallback connection timeout on this path.
-        var lookup = new FutureTask<>(() -> hasEnrollment(dataSource, factoryId));
+        return factoryId != null && factories.contains(factoryId);
+    }
+
+    @Scheduled(fixedDelayString = "PT15S")
+    void refresh() {
+        var lookup = new FutureTask<>(this::readEnrollments);
         Thread.startVirtualThread(lookup);
         try {
-            return lookup.get(1, TimeUnit.SECONDS);
+            factories = lookup.get(2, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (TimeoutException | ExecutionException e) {
-            log.warn("AI level cache lookup unavailable for factory {} ({})", factoryId, e.getClass().getSimpleName());
+            log.debug("AI enrollment refresh failed ({})", e.getClass().getSimpleName());
         } finally {
             lookup.cancel(true);
         }
-        return true;
     }
 
-    private boolean hasEnrollment(DataSource dataSource, String factoryId) {
-        try (var connection = dataSource.getConnection()) {
-            connection.setAutoCommit(false);
-            try (var tenant = connection.prepareStatement("SELECT set_config('app.factory_id', ?, true)");
-                 var query = connection.prepareStatement(
-                         "SELECT 1 FROM smart_bi_ai_level_factory WHERE factory_id = ?")) {
-                tenant.setQueryTimeout(1);
-                tenant.setString(1, factoryId);
-                tenant.execute();
-                query.setQueryTimeout(1);
-                query.setString(1, factoryId);
-                try (var rows = query.executeQuery()) {
-                    return rows.next();
+    private Set<String> readEnrollments() throws SQLException {
+        var dataSource = smartbi.getIfAvailable();
+        if (dataSource == null) {
+            throw new SQLException("SmartBI datasource unavailable");
+        }
+        try (var connection = dataSource.getConnection();
+             var query = connection.prepareStatement("SELECT factory_id FROM smartbi_ai_level_enrollments()")) {
+            query.setQueryTimeout(1);
+            Set<String> result = new HashSet<>();
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.add(rows.getString(1));
+                    if (result.size() > MAX_ENROLLMENTS) {
+                        throw new SQLException("AI enrollment snapshot limit exceeded");
+                    }
                 }
-            } finally {
-                connection.rollback();
             }
-        } catch (SQLException e) {
-            // A rolling deployment can start Java before the Python-owned migration.
-            if ("42P01".equals(e.getSQLState())) {
-                return false;
-            }
-            log.warn("AI level cache lookup failed for factory {} (SQLSTATE {})", factoryId, e.getSQLState());
-            return true;
+            return Set.copyOf(result);
         }
     }
 }

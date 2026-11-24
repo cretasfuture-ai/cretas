@@ -5,7 +5,6 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
-import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
 
@@ -13,13 +12,13 @@ import java.util.regex.Pattern;
 public final class AiLevelRequest {
     private static final String LEVEL = "X-AI-Level";
     private static final String TURN = "X-AI-Turn-Id";
-    private static final String GENERATED_TURN = AiLevelRequest.class.getName() + ".turn";
     private static final Pattern LEVEL_ID = Pattern.compile("[a-z][a-z0-9_-]{0,31}");
-    private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
+    private static final Pattern TICKET = Pattern.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.[0-9a-f]{64}");
     private static final ThreadLocal<AiLevelRequest> STREAM_HINTS = new ThreadLocal<>();
 
     private final String level;
     private final String turn;
+    private String responseTicket;
 
     private AiLevelRequest(String level, String turn) {
         this.level = level;
@@ -31,14 +30,8 @@ public final class AiLevelRequest {
             var request = attributes.getRequest();
             String level = request.getHeader(LEVEL);
             String turn = request.getHeader(TURN);
-            if (turn == null || !UUID_TEXT.matcher(turn).matches()) {
-                turn = (String) request.getAttribute(GENERATED_TURN);
-                if (turn == null) {
-                    turn = UUID.randomUUID().toString();
-                    request.setAttribute(GENERATED_TURN, turn);
-                }
-            }
-            return new AiLevelRequest(level != null && !LEVEL_ID.matcher(level).matches() ? "!invalid" : level, turn);
+            return new AiLevelRequest(level != null && !LEVEL_ID.matcher(level).matches() ? "!invalid" : level,
+                    turn != null && TICKET.matcher(turn).matches() ? turn : null);
         }
         return STREAM_HINTS.get();
     }
@@ -61,7 +54,10 @@ public final class AiLevelRequest {
         }
     }
 
-    public static Runnable capture(Runnable task) {
+    public static Runnable capture(boolean assigned, Runnable task) {
+        if (!assigned) {
+            return task;
+        }
         AiLevelRequest captured = current();
         return () -> {
             AiLevelRequest previous = STREAM_HINTS.get();
@@ -72,6 +68,30 @@ public final class AiLevelRequest {
                 install(previous);
             }
         };
+    }
+
+    static void publishResponseTicket(String value) {
+        if (value == null || !TICKET.matcher(value).matches()) {
+            return;
+        }
+        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attributes
+                && attributes.getResponse() != null) {
+            var response = attributes.getResponse();
+            response.setHeader(TURN, value);
+            response.addHeader("Access-Control-Expose-Headers", TURN);
+        } else if (STREAM_HINTS.get() != null) {
+            STREAM_HINTS.get().responseTicket = value;
+        }
+    }
+
+    public static String takeResponseTicket() {
+        AiLevelRequest hints = STREAM_HINTS.get();
+        if (hints == null) {
+            return null;
+        }
+        var ticket = hints.responseTicket;
+        hints.responseTicket = null;
+        return ticket;
     }
 
     private static void install(AiLevelRequest hints) {

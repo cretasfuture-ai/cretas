@@ -17,7 +17,6 @@ import contextvars
 import json
 import logging
 import time
-from collections import defaultdict
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -177,10 +176,10 @@ def record_level_turn(turn: LevelTurn, status: int) -> None:
     if not _enabled:
         return
     _enqueue({
-        "provider": "__turn__", "model": "__turn__", "caller": turn.scene,
+        "provider": "__request__", "model": "__request__", "caller": turn.scene,
         "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
         "latency_ms": None, "status_code": status, "factory_id": turn.factory, "error_snippet": None,
-        **_level_fields(turn, turn.id, failed=turn.failed or status >= 400, cache_hit=turn.cache_hit),
+        **_level_fields(turn, uuid4(), failed=turn.failed or status >= 400, cache_hit=turn.cache_hit),
     })
 
 
@@ -441,17 +440,9 @@ async def write_usage_batch(connection, batch: list[dict]) -> None:
         "status_code", "factory_id", "error_snippet", "turn_id", "attempt_id", "ai_scene", "requested_level",
         "selected_level", "actual_level", "chain_version", "level_reason", "usage_failed", "cache_hit",
     )
-    turns = defaultdict(list)
-    attempts = []
-    for record in batch:
-        if record["provider"] == "__turn__":
-            turns[record["factory_id"]].append(record)
-        else:
-            attempts.append(record)
-
     # Keep the original insert shape while the levels migration is absent or
     # the batch belongs entirely to unconfigured factories.
-    has_level_rows = bool(turns) or any(record.get("attempt_id") is not None for record in attempts)
+    has_level_rows = any(record.get("attempt_id") is not None for record in batch)
     if not has_level_rows:
         columns = columns[:10]
     placeholders = ", ".join(f"${i}" for i in range(1, len(columns) + 1))
@@ -459,35 +450,25 @@ async def write_usage_batch(connection, batch: list[dict]) -> None:
     # background writer can INSERT tenant rows under __internal__, not read them.
     conflict = " ON CONFLICT DO NOTHING" if has_level_rows else ""
     insert = f"INSERT INTO smart_bi_llm_usage ({', '.join(columns)}) VALUES ({placeholders})"
-    if attempts:
-        await connection.executemany(
-            insert + conflict, [tuple(record.get(column) for column in columns) for record in attempts],
-        )
-    if not turns:
+    await connection.executemany(
+        insert + conflict, [tuple(record.get(column) for column in columns) for record in batch],
+        timeout=3,
+    )
+
+
+async def _persist_usage_batch(batch):
+    from smartbi.config import get_pg_pool
+
+    pool = await asyncio.wait_for(get_pg_pool(), timeout=2)
+    if pool is None:
+        logger.warning("No pg_pool available, dropping %d LLM usage records", len(batch))
         return
-    # A logical round counts once. Keep the first routing snapshot, but let a
-    # successful retry clear failure and retain any hit on that round.
-    merge = """ ON CONFLICT (attempt_id) WHERE attempt_id IS NOT NULL DO UPDATE SET
-        usage_failed = smart_bi_llm_usage.usage_failed AND EXCLUDED.usage_failed,
-        cache_hit = smart_bi_llm_usage.cache_hit OR EXCLUDED.cache_hit,
-        status_code = CASE WHEN smart_bi_llm_usage.usage_failed AND NOT EXCLUDED.usage_failed
-                           THEN EXCLUDED.status_code ELSE smart_bi_llm_usage.status_code END
-        WHERE smart_bi_llm_usage.factory_id = EXCLUDED.factory_id
-          AND smart_bi_llm_usage.provider = '__turn__'"""
-    async with connection.transaction():
-        for factory_id, records in sorted(turns.items()):
-            await connection.execute("SELECT set_config('app.factory_id', $1, true)", factory_id)
-            await connection.executemany(
-                insert + merge,
-                [tuple(record.get(column) for column in columns)
-                 for record in sorted(records, key=lambda record: record["attempt_id"])],
-            )
+    async with pool.acquire(timeout=2) as connection:
+        await asyncio.wait_for(write_usage_batch(connection, batch), timeout=4)
 
 
 async def _flush_loop() -> None:
     """Background task: batches up to 100 records every 5s, writes to DB."""
-    from smartbi.config import get_pg_pool
-
     while True:
         try:
             first = await _usage_queue.get()
@@ -500,13 +481,7 @@ async def _flush_loop() -> None:
                 except asyncio.TimeoutError:
                     break
 
-            pool = await get_pg_pool()
-            if pool is None:
-                logger.warning("No pg_pool available, dropping %d LLM usage records", len(batch))
-                continue
-
-            async with pool.acquire() as conn:
-                await write_usage_batch(conn, batch)
+            await _persist_usage_batch(batch)
         except asyncio.CancelledError:
             raise
         except Exception as e:

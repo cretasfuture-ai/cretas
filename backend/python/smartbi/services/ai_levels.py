@@ -2,19 +2,22 @@
 import asyncio
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import logging
+import os
 import re
+import secrets
 from typing import Annotated, Literal
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
-from asyncpg import UndefinedTableError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from starlette.datastructures import Headers
 
 from common import factory_secrecy
 from common.ai_level_context import LevelRoute, LevelTurn, current_level_turn
-from smartbi.config import get_pg_pool
+from smartbi.config import get_pg_pool, get_settings
+from smartbi.services.ai_level_routes import ROUTES
 
 logger = logging.getLogger(__name__)
 Scene = Literal["decision", "upload", "chart", "synthesis"]
@@ -23,16 +26,38 @@ LEVEL_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
 LevelId = Annotated[str, StringConstraints(pattern=LEVEL_PATTERN)]
 Pair = tuple[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,31}$")],
              Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,127}$")]]
-TURN_NAMESPACE = UUID("75c5937c-8636-4d28-a626-578bdf125949")
-ROUTES = {
-    "/api/ai/intent/match": "decision",
-    "/api/chat/general-analysis": "upload",
-    "/api/chat/general-analysis-stream": "upload",
-    "/api/smartbi/chart-insight": "chart",
-    "/api/smartbi/financial-dashboard/factory-analysis": "chart",
-    "/api/smartbi/synthesis/comprehensive": "synthesis",
-    "/api/smartbi/synthesis/comprehensive-stream": "synthesis",
-}
+REFRESH_SECONDS = 15
+MAX_ENROLLMENTS = 10_000
+
+
+class EnrollmentSnapshot:
+    def __init__(self):
+        self.factories: frozenset[str] = frozenset()
+
+    async def refresh(self):
+        async def read():
+            pool = await get_pg_pool()
+            if pool is None:
+                raise RuntimeError("AI enrollment database unavailable")
+            async with pool.acquire(timeout=1) as connection:
+                rows = await connection.fetch("SELECT factory_id FROM smartbi_ai_level_enrollments()", timeout=1)
+            if len(rows) > MAX_ENROLLMENTS:
+                raise ValueError("AI enrollment snapshot limit exceeded")
+            return frozenset(row["factory_id"] for row in rows)
+
+        try:
+            self.factories = await asyncio.wait_for(read(), timeout=2)
+        except Exception as error:
+            logger.debug("AI enrollment refresh failed: %s", type(error).__name__)
+
+    async def run(self):
+        while True:
+            await self.refresh()
+            await asyncio.sleep(REFRESH_SECONDS)
+
+
+enrollments = EnrollmentSnapshot()
+_PROCESS_SIGNING_KEY = secrets.token_bytes(32)
 
 
 class RouteConfig(BaseModel):
@@ -135,14 +160,7 @@ async def load_factory_catalog(factory: str) -> FactoryCatalog | None:
 
 
 async def secrecy_required(factory: str) -> bool:
-    # No cached policy result may authorize a new chain after a setting changes.
-    try:
-        stored = await asyncio.wait_for(factory_secrecy._read(factory), timeout=factory_secrecy.READ_TIMEOUT_S)
-        return any(factory_secrecy.resolve(stored, item) for item in (
-            factory_secrecy.PROCESS_SECRET, factory_secrecy.CUSTOMER_HELD, factory_secrecy.EGRESS_REDACTION,
-        ))
-    except Exception:
-        return True
+    return await factory_secrecy.egress_redaction_on(factory) or not await factory_secrecy.process_secret_inert(factory)
 
 
 def resolve_level(
@@ -164,86 +182,140 @@ def resolve_level(
     return selected.id, selected.id, reason, selected.scenes[scene].runtime()
 
 
-def turn_id(factory: str, user: str, scene: Scene, supplied: str | None) -> UUID:
-    try:
-        client_id = UUID(supplied) if supplied and len(supplied) <= 36 else None
-    except ValueError:
-        client_id = None
-    return uuid5(TURN_NAMESPACE, f"{factory}/{user}/{scene}/{client_id}") if client_id else uuid4()
+def turn_ticket(key: bytes, factory: str, user: str, scene: str, supplied: str | None) -> tuple[UUID, str]:
+    def issue(identifier: UUID) -> str:
+        claims = json.dumps([factory, user, scene, str(identifier)], separators=(",", ":"))
+        return f"{identifier}.{hmac.digest(key, claims.encode(), 'sha256').hex()}"
+
+    if supplied and supplied.isascii() and len(supplied) == 101:
+        try:
+            identifier = UUID(supplied[:36])
+            if hmac.compare_digest(supplied, issue(identifier)):
+                return identifier, supplied
+        except ValueError:
+            pass
+    identifier = uuid4()
+    return identifier, issue(identifier)
 
 
 def failed_event(body: bytes) -> bool:
     if body.startswith(b"event: error\n"):
         return True
-    if not body.startswith((b"event: done\n", b"event: final\n")):
-        return False
+    if body.startswith((b"event: done\n", b"event: final\n", b"event: verified-upload-answer\n")):
+        body = body.partition(b"\ndata:")[2]
+    elif body.startswith(b"data:"):
+        body = body[5:]
+    else:
+        if not body.lstrip().startswith(b"{"):
+            return False
     try:
-        payload = json.loads(body.partition(b"\ndata:")[2])
+        payload = json.loads(body)
     except (ValueError, UnicodeError):
         return False
-    return isinstance(payload, dict) and (payload.get("success") is False or payload.get("incomplete") is True)
+    if not isinstance(payload, dict):
+        return False
+    result = payload.get("data")
+    return (payload.get("success") is False or payload.get("incomplete") is True or payload.get("type") == "error"
+            or (payload.get("success") is True and isinstance(result, dict)
+                and "bestMatch" in result and result["bestMatch"] is None))
 
 
 class AILevelMiddleware:
     """Runs inside JWTAuthMiddleware, including while the ASGI stream is consumed."""
 
-    def __init__(self, app):
+    def __init__(self, app, snapshot=None, signing_key=None):
         self.app = app
+        self.snapshot = enrollments if snapshot is None else snapshot
+        secret = get_settings().jwt_secret or os.getenv("INTERNAL_API_SECRET", "")
+        self.signing_key = signing_key or secret.encode() or _PROCESS_SIGNING_KEY
 
     async def __call__(self, scope, receive, send):
-        scene = ROUTES.get(scope.get("path"))
+        path = scope.get("path")
         state = scope.get("state", {})
         factory, user = state.get("factory_id"), state.get("user_id")
-        if (scope["type"] != "http" or scope.get("method") != "POST" or not scene
-                or not factory or factory == "PLATFORM" or not user
+        if (scope["type"] != "http" or scope.get("method") not in {"GET", "POST"}
+                or path not in ROUTES or factory not in self.snapshot.factories
                 or state.get("auth_method") not in {"jwt", "internal"}):
             return await self.app(scope, receive, send)
 
-        unavailable = False
-        try:
-            assignment = await asyncio.wait_for(load_factory_catalog(factory), timeout=1.5)
-        except UndefinedTableError:
-            # Java/Python rolling startup before the migration: no enrollment exists.
-            return await self.app(scope, receive, send)
-        except Exception as error:
-            logger.warning("AI level config unavailable: %s", type(error).__name__)
-            assignment = None
-            unavailable = True
-        if assignment is None and not unavailable:
-            return await self.app(scope, receive, send)
-
+        scene = ROUTES[path] if user else None
         headers = Headers(scope=scope)
         raw = headers.get("x-ai-level")
         requested = raw if raw and re.fullmatch(LEVEL_PATTERN, raw) else "!invalid" if raw else None
-        protected = unavailable or await secrecy_required(factory)
-        if assignment is None:
-            selected, actual, reason, route = "legacy", "legacy", "config_unavailable", None
+        if scene is None:
+            selected, actual, reason, route = "basic", "basic", "baseline_entry", None
         else:
-            selected, actual, reason, route = resolve_level(
-                assignment.catalog, assignment.policy, scene, requested, protected=protected,
-            )
-        turn = LevelTurn(turn_id(factory, str(user), scene, headers.get("x-ai-turn-id")),
-                         factory, scene, requested, selected, actual, reason, route,
-                         protected=protected, no_capture=headers.get("x-no-training-capture") == "1")
+            try:
+                assignment = await asyncio.wait_for(load_factory_catalog(factory), timeout=1.5)
+            except Exception as error:
+                logger.warning("AI level config unavailable: %s", type(error).__name__)
+                assignment = None
+            if assignment is None:
+                selected, actual, reason, route = "legacy", "legacy", "config_unavailable", None
+            else:
+                selected, actual, reason, route = resolve_level(
+                    assignment.catalog, assignment.policy, scene, requested, protected=await secrecy_required(factory),
+                )
+        # Each registered baseline endpoint has its own retry scope.
+        identity_scene = scene or path
+        identifier, ticket = turn_ticket(self.signing_key, factory, str(user or "__internal__"),
+                                         identity_scene, headers.get("x-ai-turn-id"))
+        turn = LevelTurn(identifier, factory, scene or "baseline", requested, selected, actual, reason, route,
+                         baseline_namespace=scene is None, no_capture=headers.get("x-no-training-capture") == "1")
         if selected != requested and requested is not None:
             logger.info("AI level selection rejected factory=%s turn=%s", factory, turn.id)
         token = current_level_turn.set(turn)
         status = 500
+        stream = False
+        announced = False
+        pending_event = b""
+        completed = False
+        disconnected = False
+
+        async def observe_receive():
+            nonlocal disconnected
+            message = await receive()
+            disconnected |= message["type"] == "http.disconnect"
+            return message
 
         async def observe(message):
-            nonlocal status
+            nonlocal status, stream, announced, pending_event, completed
             if message["type"] == "http.response.start":
                 status = message["status"]
-            elif message["type"] == "http.response.body" and failed_event(message.get("body", b"")):
-                turn.failed = True
+                stream = Headers(raw=message["headers"]).get("content-type", "").startswith("text/event-stream")
+                message = {**message, "headers": [
+                    *message["headers"], (b"x-ai-turn-id", ticket.encode()),
+                    (b"x-ai-level-reason", reason.encode()),
+                    (b"access-control-expose-headers", b"x-ai-turn-id, x-ai-level-reason"),
+                ]}
+            elif message["type"] == "http.response.body":
+                if stream and not announced:
+                    announced = True
+                    data = json.dumps({"turnId": ticket, "actualLevel": actual, "reason": reason})
+                    await send({"type": "http.response.body", "body": f"event: ai_turn\ndata: {data}\n\n".encode(),
+                                "more_body": True})
+                chunk = message.get("body", b"")
+                if stream:
+                    frames = (pending_event + chunk).replace(b"\r\n", b"\n").split(b"\n\n")
+                    pending_event = frames.pop()
+                    if not message.get("more_body"):
+                        frames.append(pending_event)
+                    elif len(pending_event) > 1024 * 1024:
+                        pending_event = b""
+                    turn.failed |= any(failed_event(frame) for frame in frames)
+                else:
+                    turn.failed |= failed_event(chunk)
             await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                completed = True
 
         try:
-            return await self.app(scope, receive, observe)
+            return await self.app(scope, observe_receive, observe)
         except BaseException:
             turn.failed = True
             raise
         finally:
+            turn.failed |= stream and disconnected and not completed
             try:
                 from common.llm_metrics import record_level_turn
                 record_level_turn(turn, status)

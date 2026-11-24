@@ -47,9 +47,12 @@ def auth_headers(factory=FACTORY, role="operator", **headers):
     return {"Authorization": f"Bearer {jwt.encode(claims, SECRET, algorithm='HS256')}", **headers}
 
 
-def app_with_auth():
+def app_with_auth(snapshot=None):
     app = FastAPI()
-    app.add_middleware(ai_levels.AILevelMiddleware)
+    if snapshot is None:
+        snapshot = ai_levels.EnrollmentSnapshot()
+        snapshot.factories = frozenset({FACTORY})
+    app.add_middleware(ai_levels.AILevelMiddleware, snapshot=snapshot, signing_key=SECRET.encode())
     app.add_middleware(JWTAuthMiddleware, jwt_secret=SECRET, enabled=True)
     return app
 
@@ -66,7 +69,7 @@ def enrolled(level="basic", scene="upload", *, protected=False, version=None):
         route = route.model_copy(update={"version": version})
     turn = LevelTurn(uuid4(), FACTORY, scene, level, level, "legacy" if protected else level,
                      "secrecy" if protected else "requested", None if protected else route.runtime(),
-                     protected=protected)
+                     baseline_namespace=protected)
     token = current_level_turn.set(turn)
     try:
         yield turn
@@ -123,12 +126,23 @@ async def _stream_deltas(slot):
 
 
 @pytest.mark.asyncio
-async def test_unconfigured_wire_and_cache_snapshot(monkeypatch, upstream):
-    async def no_assignment(_):
-        return None
+@pytest.mark.parametrize("error", ["08006", "57014", "42P01", "42501"])
+async def test_unconfigured_wire_and_cache_snapshot(monkeypatch, upstream, error):
+    import asyncio
+    import asyncpg
+    from unittest.mock import AsyncMock
+    errors = {"08006": asyncpg.ConnectionFailureError, "57014": asyncio.TimeoutError,
+              "42P01": asyncpg.UndefinedTableError, "42501": asyncpg.InsufficientPrivilegeError}
+    pool = AsyncMock(side_effect=errors[error]())
+    monkeypatch.setattr(ai_levels, "get_pg_pool", pool)
+    snapshot = ai_levels.EnrollmentSnapshot()
+    await snapshot.refresh()
+    assert pool.await_count == 1 and not snapshot.factories
 
-    monkeypatch.setattr(ai_levels, "load_factory_catalog", no_assignment)
-    app = app_with_auth()
+    queue = asyncio.Queue()
+    monkeypatch.setattr(llm_metrics, "_enabled", True)
+    monkeypatch.setattr(llm_metrics, "_usage_queue", queue)
+    app = app_with_auth(snapshot)
 
     @app.post("/api/chat/general-analysis")
     async def answer():
@@ -138,6 +152,9 @@ async def test_unconfigured_wire_and_cache_snapshot(monkeypatch, upstream):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://app") as client:
         response = await client.post("/api/chat/general-analysis", headers=auth_headers(**{"X-AI-Level": "advanced"}))
     assert response.status_code == 200
+    assert "X-AI-Turn-Id" not in response.headers
+    assert pool.await_count == 1
+    assert queue.qsize() == 1 and "turn_id" not in queue.get_nowait()
     assert upstream == ['{"messages":[{"role":"user","content":"测试问题"}],"model":"legacy-model"}'.encode()]
     assert cache_key("fixture", "chat") == "a32f947df325aa94f226b02a74d739ab"
 
@@ -150,6 +167,25 @@ def test_invalid_request_defaults_and_ceiling_wins():
         assert route.generation == (("test", "generation-v1"),)
     assert ai_levels.resolve_level(cfg, policy("advanced"), "chart", "advanced", protected=False)[:3] == (
         "advanced", "legacy", "shadow")
+
+
+@pytest.mark.asyncio
+async def test_refresh_failure_retains_last_valid_snapshot(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    connection = MagicMock()
+    connection.fetch = AsyncMock(side_effect=[[{"factory_id": FACTORY}], PermissionError()])
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=connection)
+    context.__aexit__ = AsyncMock(return_value=False)
+    pool = MagicMock()
+    pool.acquire.return_value = context
+    monkeypatch.setattr(ai_levels, "get_pg_pool", AsyncMock(return_value=pool))
+    snapshot = ai_levels.EnrollmentSnapshot()
+    await snapshot.refresh()
+    assert snapshot.factories == {FACTORY}
+    await snapshot.refresh()
+    assert snapshot.factories == {FACTORY}
 
 
 @pytest.mark.asyncio
@@ -167,34 +203,34 @@ async def test_secrecy_unavailable_disables_selected_chain_and_forces_full_redac
 
 
 @pytest.mark.asyncio
-async def test_catalog_outage_protects_legacy_transport(monkeypatch):
+async def test_catalog_outage_uses_exact_legacy_key_and_marks_fallback(monkeypatch):
     async def broken_catalog(_):
         raise RuntimeError("catalog offline")
 
     monkeypatch.setattr(ai_levels, "load_factory_catalog", broken_catalog)
     app = app_with_auth()
+    old_key = cache_key("same", "chat")
 
     @app.post("/api/chat/general-analysis")
     async def answer():
         turn = current_level_turn.get()
-        assert turn is not None and turn.protected
-        assert await llm_client._egress_redaction_on(FACTORY)
+        assert turn is not None and turn.route is None
+        assert cache_key("same", "chat") == old_key
         return turn.evidence()
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://app") as client:
         response = await client.post("/api/chat/general-analysis", headers=auth_headers(**{"X-AI-Level": "advanced"}))
     assert response.json()["reason"] == "config_unavailable"
+    assert response.headers["X-AI-Level-Reason"] == "config_unavailable"
 
 
 def test_cache_namespaces_use_actual_level_and_chain_version():
     scope = AnalysisScope(FACTORY, "operator")
 
     def keys():
-        from smartbi.services.distillation_capture import compute_input_hash
         return (
             result_key(scope, "chart-insight", ["fixture"], prompt_version="p", model_version="m").field,
             cache_key("fixture", "chat"),
-            compute_input_hash("fixture"),
         )
 
     legacy = keys()
@@ -262,6 +298,7 @@ async def test_model_rejections_keep_cost_and_record_failed_attempts(monkeypatch
     (b'event: final\ndata: {"success": false}\n\n', True),
     (b'event: done\ndata: {"success":true,"incomplete":true}\n\n', True),
     (b'event: error\ndata: {}\n\n', True),
+    (b'event: verified-upload-answer\ndata: {"success":true,"incomplete":true}\n\n', True),
     (b'event: done\ndata: {"success":true}\n\n', False),
 ])
 def test_stream_protocol_failure(body, failed):
@@ -296,18 +333,21 @@ async def test_signed_identity_stream_and_post_share_turn_id(monkeypatch):
             from common.ai_level_context import note_cache_hit
             note_cache_hit()
             yield json.dumps(level_evidence())
-        return StreamingResponse(events())
+        return StreamingResponse(events(), media_type="text/event-stream")
 
-    supplied = str(uuid4())
-    headers = auth_headers(**{"X-AI-Level": "advanced", "X-AI-Turn-Id": supplied, "X-Factory-Id": OTHER})
+    headers = auth_headers(**{"X-AI-Level": "advanced", "X-Factory-Id": OTHER, "X-AI-Turn-Id": str(uuid4())})
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://app") as client:
         post_response = await client.post("/api/chat/general-analysis", headers=headers)
+        assert post_response.headers["X-AI-Turn-Id"] != headers["X-AI-Turn-Id"]
+        headers["X-AI-Turn-Id"] = post_response.headers["X-AI-Turn-Id"]
         stream_response = await client.post("/api/chat/general-analysis-stream", headers=headers)
-    assert post_response.json() == stream_response.json()
+    assert stream_response.text.startswith("event: ai_turn\n")
+    assert headers["X-AI-Turn-Id"] in stream_response.text
     assert post_response.json()["actualLevel"] == "basic"
     assert post_response.json()["reason"] == "invalid_level"
     normal, streamed = queue.get_nowait(), queue.get_nowait()
-    assert normal["attempt_id"] == streamed["attempt_id"] == UUID(post_response.json()["turnId"])
+    assert normal["turn_id"] == streamed["turn_id"] == UUID(post_response.json()["turnId"])
+    assert normal["attempt_id"] != streamed["attempt_id"]
     assert streamed["cache_hit"] is True
     assert current_level_turn.get() is None
 
@@ -355,6 +395,110 @@ async def test_real_chart_entry_never_reuses_other_level_or_version(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_financial_chart_registered_partitions_and_legacy_fallback(monkeypatch, analysis_cache):
+    from unittest.mock import AsyncMock
+    from smartbi.api import financial_dashboard
+
+    snapshot = ai_levels.EnrollmentSnapshot()
+    loader = AsyncMock(return_value=ai_levels.FactoryCatalog(catalog(), policy()))
+    monkeypatch.setattr(ai_levels, "load_factory_catalog", loader)
+    monkeypatch.setattr(factory_secrecy, "_read", AsyncMock(return_value={}))
+    monkeypatch.setattr(financial_dashboard, "can_view_insight_prices", AsyncMock(return_value=True))
+
+    async def analyze(_):
+        evidence = level_evidence()
+        return {"success": True, "analysis": evidence["actualLevel"] if evidence else "legacy"}
+
+    generator = AsyncMock(side_effect=analyze)
+    monkeypatch.setattr(financial_dashboard, "_analyze_chart", generator)
+    app = app_with_auth(snapshot)
+    app.include_router(financial_dashboard.router, prefix="/api/smartbi/financial-dashboard")
+    body = {"chart_type": "bar", "analysis_context": "同一张图", "chart_result": {"values": [1, 2]}}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://app") as client:
+        async def ask(level):
+            response = await client.post("/api/smartbi/financial-dashboard/analyze", json=body,
+                                         headers=auth_headers(**{"X-AI-Level": level}))
+            assert response.status_code == 200
+            return response.json()
+
+        assert (await ask("basic"))["analysis"] == "legacy"
+        assert loader.await_count == 0
+        snapshot.factories = frozenset({FACTORY})
+        assert (await ask("basic"))["analysis"] == "basic"
+        assert (await ask("standard"))["analysis"] == "standard"
+        assert (await ask("basic"))["cacheHit"] is True
+        loader.side_effect = ConnectionError()
+        recovered = await ask("standard")
+        assert recovered["analysis"] == "legacy" and recovered["cacheHit"] is True
+        assert generator.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_unrated_drilldown_uses_basic_cache_with_no_catalog_read(monkeypatch):
+    from unittest.mock import AsyncMock
+    from common.insight_cache import InsightResultCache
+
+    loader = AsyncMock(side_effect=AssertionError("unrated surface queried the catalog"))
+    monkeypatch.setattr(ai_levels, "load_factory_catalog", loader)
+    memory = InsightResultCache()
+    memory.set("fixture", "unpartitioned")
+    app = app_with_auth()
+
+    @app.post("/api/chat/drill-down")
+    async def baseline():
+        assert current_level_turn.get().route is None
+        existing = memory.get("fixture")
+        memory.set("fixture", "basic")
+        return {"stored": existing.insights if existing else None, "evidence": level_evidence()}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://app") as client:
+        hdr = auth_headers(**{"X-AI-Level": "standard"})
+        first = (await client.post("/api/chat/drill-down", headers=hdr)).json()
+        assert first["stored"] is None and first["evidence"]["actualLevel"] == "basic"
+        assert (await client.post("/api/chat/drill-down", headers=hdr)).json()["stored"] == "basic"
+    assert memory.get("fixture").insights == "unpartitioned"
+    loader.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disconnected_asgi_stream_records_failure(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    snapshot = ai_levels.EnrollmentSnapshot()
+    snapshot.factories = frozenset({FACTORY})
+    monkeypatch.setattr(ai_levels, "load_factory_catalog",
+                        AsyncMock(return_value=ai_levels.FactoryCatalog(catalog(), policy())))
+    monkeypatch.setattr(factory_secrecy, "_read", AsyncMock(return_value={}))
+    queue = asyncio.Queue()
+    monkeypatch.setattr(llm_metrics, "_enabled", True)
+    monkeypatch.setattr(llm_metrics, "_usage_queue", queue)
+    first_body = asyncio.Event()
+
+    async def app(scope, receive, send):
+        async def content():
+            yield 'data: {"type":"delta","text":"部分内容"}\n\n'
+            await asyncio.Future()
+        await StreamingResponse(content(), media_type="text/event-stream")(scope, receive, send)
+
+    async def receive():
+        await first_body.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            first_body.set()
+
+    middleware = ai_levels.AILevelMiddleware(app, snapshot=snapshot, signing_key=SECRET.encode())
+    await asyncio.wait_for(middleware({
+        "type": "http", "method": "POST", "path": "/api/chat/general-analysis-stream", "headers": [],
+        "state": {"auth_method": "jwt", "factory_id": FACTORY, "user_id": 3},
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+    }, receive, send), timeout=1)
+    assert queue.get_nowait()["usage_failed"] is True
+
+
+@pytest.mark.asyncio
 async def test_corpus_level_evidence_uses_existing_consent_and_keeps_separate_hashes(monkeypatch):
     from smartbi.services.distillation_capture import persist_distillation_sample
     from tests.test_distillation_capture import _RecordingPool
@@ -365,12 +509,17 @@ async def test_corpus_level_evidence_uses_existing_consent_and_keeps_separate_ha
                 factory_id=FACTORY)
     for level in ("basic", "standard", "basic"):
         with enrolled(level) as turn:
-            await persist_distillation_sample(_RecordingPool(sink), **args)
+            await persist_distillation_sample(_RecordingPool(sink, consent={FACTORY: "private"}), **args)
             if sink:
                 assert json.loads(sink[-1][1][-1])["aiLevel"] == turn.evidence()
     assert len(sink) == 3
     assert len({params[9] for _, params in sink}) == 3
-    assert all("27" not in params[6] and "27" not in params[8] for _, params in sink)
+    for consent in ({}, {FACTORY: "none"}):
+        anonymous = []
+        with enrolled():
+            await persist_distillation_sample(_RecordingPool(anonymous, consent=consent), **args)
+        assert "aiLevel" not in json.loads(anonymous[0][1][-1])
+        assert "27" not in anonymous[0][1][6] and "27" not in anonymous[0][1][8]
     with enrolled():
         await persist_distillation_sample(_RecordingPool(sink, consent={FACTORY: "withdrawn"}), **args)
     assert len(sink) == 3
@@ -396,7 +545,9 @@ async def test_decision_entry_flywheel_trace_and_usage_share_turn(monkeypatch):
     monkeypatch.setattr(ai_levels, "load_factory_catalog", assignment)
     monkeypatch.setattr(factory_secrecy, "_read", public_policy)
     app = _app(monkeypatch)
-    app.add_middleware(ai_levels.AILevelMiddleware)
+    snapshot = ai_levels.EnrollmentSnapshot()
+    snapshot.factories = frozenset({"F006"})
+    app.add_middleware(ai_levels.AILevelMiddleware, snapshot=snapshot, signing_key=SECRET.encode())
     app.add_middleware(JWTAuthMiddleware, jwt_secret=SECRET, enabled=True)
     headers = {"X-Internal-Secret": SECRET, "X-Factory-Id": "F006", "X-User-Id": "1686",
                "X-AI-Level": "standard", "X-AI-Turn-Id": str(uuid4())}

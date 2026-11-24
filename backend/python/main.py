@@ -749,7 +749,15 @@ async def lifespan(app: FastAPI):
     gc.freeze()
     logger.info(f"[startup] gc.freeze: {gc.get_freeze_count()} startup objects excluded from collection")
 
-    yield
+    import asyncio
+    from smartbi.services.ai_levels import enrollments
+
+    enrollment_refresh = asyncio.create_task(enrollments.run(), name="ai_level_enrollments")
+    try:
+        yield
+    finally:
+        enrollment_refresh.cancel()
+        await asyncio.gather(enrollment_refresh, return_exceptions=True)
 
     # Shutdown: cancel narrative_cache pruner task
     if _narrative_pruner_task is not None:
@@ -874,6 +882,10 @@ limiter = Limiter(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+from smartbi.services.ai_levels import AILevelMiddleware  # noqa: E402
+
+# Observe business outcomes before compression, after authenticated identity is set.
+app.add_middleware(AILevelMiddleware)
 # T4.2: Gzip compression — reduces chart JSON payloads by 60-75%
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
@@ -886,10 +898,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-from smartbi.services.ai_levels import AILevelMiddleware  # noqa: E402
-
-app.add_middleware(AILevelMiddleware)
 
 # JWT Authentication Middleware
 # Uses pure ASGI middleware (not BaseHTTPMiddleware) for reliable interception.

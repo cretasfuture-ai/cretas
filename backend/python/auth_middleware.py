@@ -493,7 +493,9 @@ class JWTAuthMiddleware:
                 raw = claims.get("factoryId")
                 if isinstance(raw, str) and raw.strip() and raw.strip().upper() != "PLATFORM":
                     factory_id = raw
-                    if path.startswith("/api/insight/") or path in {
+                    from smartbi.services.ai_levels import enrollments
+                    from smartbi.services.ai_level_routes import ROUTES
+                    if (factory_id in enrollments.factories and path in ROUTES) or path.startswith("/api/insight/") or path in {
                         "/api/excel/analyze-structure",
                         "/api/excel/smart-analyze",
                         "/api/excel/analyze-workbook",

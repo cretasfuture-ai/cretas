@@ -27,6 +27,11 @@ LEVELS = MIGRATIONS / "V20261124_01__ai_capability_levels.sql"
 PREFIX = "/api/smartbi/ai-levels"
 
 
+def rendered_migration(role, schema):
+    return (LEVELS.read_text(encoding="utf-8").replace("TO smartbi_user", f'TO "{role}"')
+            .replace("public.smart_bi_ai_level_factory", f'"{schema}".smart_bi_ai_level_factory'))
+
+
 @pytest_asyncio.fixture
 async def postgres(monkeypatch):
     if not DSN:
@@ -61,10 +66,11 @@ async def postgres(monkeypatch):
         await root.execute(f'GRANT SELECT, INSERT ON smart_bi_llm_usage TO "{role}"; '
                            f'GRANT USAGE ON smart_bi_llm_usage_id_seq TO "{role}"; '
                            f'GRANT SELECT ON factories TO "{role}"')
-        sql = LEVELS.read_text(encoding="utf-8").replace("TO smartbi_user", f'TO "{role}"')
+        sql = rendered_migration(role, schema)
         # Reapplying is harmless and historical usage is still readable.
-        await root.execute(sql)
-        await root.execute(sql)
+        for _ in range(2):
+            async with root.transaction():
+                await root.execute(sql)
         row = await root.fetchrow("SELECT turn_id, attempt_id FROM smart_bi_llm_usage WHERE provider='existing'")
         assert tuple(row) == (None, None)
         assert await root.fetchval("SELECT count(*) FROM smart_bi_ai_level_factory") == 0
@@ -120,6 +126,8 @@ async def test_policy_http_roles_and_real_pg_tenant_boundary(postgres):
         async with pool.acquire() as connection, connection.transaction():
             await connection.execute("SELECT set_config('app.factory_id', $1, true)", OTHER)
             assert await connection.fetchval("SELECT COUNT(*) FROM smart_bi_ai_level_factory") == 0
+            assert [row["factory_id"] for row in await connection.fetch(
+                "SELECT factory_id FROM smartbi_ai_level_enrollments()")] == [FACTORY]
             with pytest.raises(asyncpg.InsufficientPrivilegeError):
                 await connection.execute("INSERT INTO smart_bi_ai_level_factory VALUES ($1, 'advanced','advanced')", FACTORY)
         assert (await client.delete(f"{PREFIX}/factories/{FACTORY}", headers=platform)).status_code == 200
@@ -149,12 +157,14 @@ async def test_duplicate_turn_and_attempt_writes_are_idempotent_in_real_pg(postg
     await asyncio.gather(retry(), retry(), retry())
     async with pool.acquire() as connection, connection.transaction():
         await connection.execute("SELECT set_config('app.factory_id', $1, true)", FACTORY)
-        assert await connection.execute(
-            "UPDATE smart_bi_llm_usage SET status_code=201 WHERE attempt_id=$1", attempt["attempt_id"],
-        ) == "UPDATE 0"
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            await connection.execute(
+                "UPDATE smart_bi_llm_usage SET status_code=201 WHERE attempt_id=$1", attempt["attempt_id"],
+            )
     rows = await root.fetch("SELECT attempt_id, usage_failed, cache_hit, total_tokens FROM smart_bi_llm_usage "
                             "WHERE turn_id=$1 ORDER BY cache_hit DESC", turn.id)
-    assert [tuple(row) for row in rows] == [(turn.id, True, True, 0), (attempt["attempt_id"], True, False, 17)]
+    assert [tuple(row) for row in rows] == [(summary["attempt_id"], True, True, 0),
+                                          (attempt["attempt_id"], True, False, 17)]
     assert await root.fetchval("SELECT count(*) FROM smart_bi_llm_usage WHERE provider='legacy' AND factory_id IS NULL") == 1
 
 
@@ -171,33 +181,71 @@ async def test_authenticated_post_failure_and_stream_retry_merge_one_real_turn(p
         return {}
 
     monkeypatch.setattr(factory_secrecy, "_read", public_policy)
-    app = app_with_auth()
+    snapshot = ai_levels.EnrollmentSnapshot()
+    await snapshot.refresh()
+    assert snapshot.factories == {FACTORY}
+    app = app_with_auth(snapshot)
 
     @app.post("/api/chat/general-analysis")
     async def post():
-        from fastapi.responses import JSONResponse
-        return JSONResponse(status_code=503, content=level_evidence())
+        return {"success": False, "data": level_evidence()}
 
     @app.post("/api/chat/general-analysis-stream")
     async def stream():
         async def events():
-            assert level_evidence()["actualLevel"] == "basic"
+            assert level_evidence()["actualLevel"] in {"basic", "standard"}
             note_cache_hit()
             yield 'event: done\ndata: {"success":true}\n\n'
         return StreamingResponse(events(), media_type="text/event-stream")
 
-    headers = auth_headers(**{"X-AI-Level": "advanced", "X-AI-Turn-Id": str(uuid4())})
+    headers = auth_headers(**{"X-AI-Level": "advanced"})
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://policy") as client:
-        assert (await client.post("/api/chat/general-analysis", headers=headers)).status_code == 503
+        response = await client.post("/api/chat/general-analysis", headers=headers)
+        assert response.status_code == 200
+        headers["X-AI-Turn-Id"] = response.headers["X-AI-Turn-Id"]
+        assert (await client.post("/api/chat/general-analysis-stream", headers=headers)).status_code == 200
+        headers["X-AI-Level"] = "standard"
+        assert (await client.post("/api/chat/general-analysis-stream", headers=headers)).status_code == 200
+        headers.pop("X-AI-Turn-Id")
         assert (await client.post("/api/chat/general-analysis-stream", headers=headers)).status_code == 200
     first, retry = queue.get_nowait(), queue.get_nowait()
+    switched, new = queue.get_nowait(), queue.get_nowait()
     assert first["turn_id"] == retry["turn_id"]
+    assert switched["turn_id"] == first["turn_id"] != new["turn_id"]
     assert first["usage_failed"] is True and retry["usage_failed"] is False
     async with pool.acquire() as connection:
         await llm_metrics.write_usage_batch(connection, [first])
-        await llm_metrics.write_usage_batch(connection, [retry, first, retry])
+        await llm_metrics.write_usage_batch(connection, [retry, first, retry, switched, new])
     rows = await root.fetch(
-        """SELECT attempt_id, usage_failed, cache_hit, status_code, actual_level, level_reason
-           FROM smart_bi_llm_usage WHERE turn_id=$1""", first["turn_id"],
+        """SELECT actual_level, failed, cache_hit, request_attempts
+           FROM smart_bi_ai_level_turns WHERE turn_id=$1 ORDER BY actual_level""", first["turn_id"],
     )
-    assert [tuple(row) for row in rows] == [(first["turn_id"], False, True, 200, "basic", "invalid_level")]
+    assert [tuple(row) for row in rows] == [("basic", False, True, 2), ("standard", False, True, 1)]
+
+
+@pytest.mark.asyncio
+async def test_migration_lock_timeout_and_owner_restore_after_rollback(postgres):
+    root, pool = postgres
+    schema = await root.fetchval("SELECT current_schema()")
+    role = await pool.fetchval("SELECT current_user")
+    reader = await asyncpg.connect(DSN)
+    try:
+        async with reader.transaction():
+            await reader.execute(f'LOCK TABLE "{schema}".smart_bi_llm_usage IN ACCESS SHARE MODE')
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                async with root.transaction():
+                    await asyncio.wait_for(root.execute(rendered_migration(role, schema)), timeout=5)
+    finally:
+        await reader.close()
+
+    rollback = (MIGRATIONS.parent / "rollback/AI-LEVELS-S1.sql").read_text(encoding="utf-8")
+    await root.execute(rollback.replace("FROM smartbi_user", f'FROM "{role}"'))
+    assert await root.fetchval("SELECT to_regprocedure('smartbi_ai_level_enrollments()')") is None
+    async with pool.acquire() as conn:
+        await llm_metrics.write_usage_batch(conn, [{
+            "provider": "old-worker", "model": "fixture", "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+        }])
+    assert await root.fetchval("SELECT count(*) FROM smart_bi_llm_usage") == 2
+    async with root.transaction():
+        await root.execute(rendered_migration(role, schema))
+    assert await pool.fetch("SELECT factory_id FROM smartbi_ai_level_enrollments()") == []

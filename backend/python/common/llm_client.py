@@ -239,10 +239,6 @@ _PROTECTED_NAMES_TIMEOUT_S = 5.0
 
 async def _egress_redaction_on(factory_id: str) -> bool:
     """该厂「出外脱敏」(c) 是否开着 (缓存不超过 5 秒; 读不到 = 开)。只在工厂已知时问 —— 工厂不明照旧拒发。"""
-    from common.ai_level_context import current_level_turn
-    turn = current_level_turn.get()
-    if turn and (turn.protected or turn.route):
-        return True
     from common import factory_secrecy
     return await factory_secrecy.egress_redaction_on(factory_id)
 
@@ -260,8 +256,8 @@ async def _names_for_this_request() -> list:
     已知例外 (有意保留, Steve 2026-10-29 裁定): 意图识别把用户原话连同其中的工艺保密产品名不脱敏发给
     外部模型 (下面原话模式返回空名单); 除意图识别以外的所有外发一律把保密产品名换代号。
     Java 侧同一例外在 LlmEgressGuard.utterance; 说明见 docs/security/process-secret-ai-egress.md。"""
-    from common.llm_redactor import detect_egress_names
-    if not detect_egress_names():
+    from common.llm_redactor import _egress_detect_names
+    if not _egress_detect_names.get():
         # 已知例外 (Steve 2026-10-29): 意图识别原话模式保留保密产品原名, 故意返回空名单
         return []
     prefetched = _prefetched_names.get()
