@@ -17,7 +17,7 @@ describe('order list server-side search (keyword / date)', () => {
   it('sales orders list sends keyword to the server and does not filter the page locally', () => {
     const body = loadDataBody(read('src/views/sales/orders/list.vue'));
     expect(body).toMatch(/const keyword = searchKeyword\.value\.trim\(\)/);
-    expect(body).toMatch(/Object\.assign\(params, \{[^}]*keyword/);
+    expect(body).toMatch(/Object\.assign\(params, \{[^}]*\bkeyword\b/);
     expect(body).not.toMatch(/\.filter\(\(r: TableRow\) =>[\s\S]{0,120}includes\(lower\)/);
     expect(body).not.toContain('toLowerCase().includes');
   });
@@ -25,9 +25,9 @@ describe('order list server-side search (keyword / date)', () => {
   it('purchase orders list sends keyword and order-date range to the server and does not filter locally', () => {
     const body = loadDataBody(read('src/views/procurement/orders/list.vue'));
     expect(body).toMatch(/const keyword = searchKeyword\.value\.trim\(\)/);
-    expect(body).toMatch(/Object\.assign\(params, \{[^}]*keyword/);
+    expect(body).toMatch(/Object\.assign\(params, \{[^}]*\bkeyword\b/);
     expect(body).toMatch(/const \[dateFrom, dateTo\] = dateRange\.value/);
-    expect(body).toMatch(/Object\.assign\(params, \{[^}]*startDate: dateFrom[^}]*endDate: dateTo/);
+    expect(body).toMatch(/Object\.assign\(params, \{[^}]*\bstartDate: dateFrom\b[^}]*\bendDate: dateTo\b/);
     expect(body).not.toContain('toLowerCase().includes');
     expect(body).not.toContain('d >= from && d <= to');
   });
