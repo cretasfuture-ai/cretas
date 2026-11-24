@@ -98,6 +98,7 @@
   "common.navigation.breadcrumb": "Percorso di navigazione",
   "common.status.loading": "Caricamento",
   "common.user.passwordBlank": "La password non può contenere solo spazi",
+  "common.inventory.sampleConsumption": "Consumo campioni",
   "common.enum_display.common_enum_labels.pending_999a459c3f3f": "In attesa",
   "common.enum_display.common_enum_labels.finance_approved_0aba1d6ad324": "Verificato dall’amministrazione",
   "common.enum_display.common_enum_labels.draft_2a2fd29bd27a": "Bozza",

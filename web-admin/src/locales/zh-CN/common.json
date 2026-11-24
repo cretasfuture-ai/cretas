@@ -98,6 +98,7 @@
   "common.navigation.breadcrumb": "面包屑",
   "common.status.loading": "加载中",
   "common.user.passwordBlank": "密码不能全为空白字符",
+  "common.inventory.sampleConsumption": "抽样消耗",
   "common.enum_display.common_enum_labels.pending_999a459c3f3f": "待处理",
   "common.enum_display.common_enum_labels.finance_approved_0aba1d6ad324": "财务已审核",
   "common.enum_display.common_enum_labels.draft_2a2fd29bd27a": "草稿",

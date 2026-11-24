@@ -98,6 +98,7 @@
   "common.navigation.breadcrumb": "Breadcrumb",
   "common.status.loading": "Loading",
   "common.user.passwordBlank": "The password cannot be only blank characters",
+  "common.inventory.sampleConsumption": "Sample consumption",
   "common.enum_display.common_enum_labels.pending_999a459c3f3f": "Pending",
   "common.enum_display.common_enum_labels.finance_approved_0aba1d6ad324": "Reviewed by Finance",
   "common.enum_display.common_enum_labels.draft_2a2fd29bd27a": "Draft",
