@@ -59,7 +59,7 @@ export default function QIRecallCreateScreen() {
       setBatches(await qualityRecallAPI.listBatchOptions(factoryId));
       setError(null);
     } catch (e) {
-      setError(getErrorMsg(e, i18n.t('general.unknownError', { ns: 'errors' })));
+      setError(getErrorMsg(e, i18n.t('errors:general.unknownError')));
     } finally {
       setLoading(false);
     }
@@ -76,7 +76,7 @@ export default function QIRecallCreateScreen() {
     try {
       setPreview(await qualityRecallAPI.preview(factoryId, Number(batch.id)));
     } catch (e) {
-      setPreviewError(getErrorMsg(e, i18n.t('general.unknownError', { ns: 'errors' })));
+      setPreviewError(getErrorMsg(e, i18n.t('errors:general.unknownError')));
     } finally {
       setPreviewLoading(false);
     }
@@ -105,7 +105,7 @@ export default function QIRecallCreateScreen() {
       const created = await qualityRecallAPI.create(factoryId, { batchId: preview.batchId, reason: finalReason });
       navigation.replace('QIRecallDetail', { recallId: String(created.id) });
     } catch (e) {
-      appAlert(t('recallCreate.submitFailed'), t('recallCreate.submitFailedDetail', { error: getErrorMsg(e, i18n.t('general.unknownError', { ns: 'errors' })) }));
+      appAlert(t('recallCreate.submitFailed'), t('recallCreate.submitFailedDetail', { error: getErrorMsg(e, i18n.t('errors:general.unknownError')) }));
     } finally {
       setSubmitting(false);
     }
