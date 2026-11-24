@@ -60,13 +60,15 @@ PIE_MAX_SLICES = 12
 BAR_MAX_BARS = 10
 
 _UNIT_COLUMN = re.compile(
-    r"单位(?:\s*[（(].*[）)])?$|币种|(?:^|[\s_-])(?:uom|udm|units?|unità|currency|valuta)(?:$|[\s_-])|unitOfMeasure",
+    r"(?:(?:计量|数量|库存|产量|金额|货币|价格|重量|体积|长度|基本|辅助|包装|产品|物料|采购|销售|报工)?单位"
+    r"|币种|uom|udm|units?|unit[\s_-]*of[\s_-]*measure|unità(?: di misura)?|currency|valuta)"
+    r"(?:\s*(?:\([^()]*\)|（[^（）]*）))?",
     re.I,
 )
 
 
 def is_unit_category(column: str) -> bool:
-    return bool(_UNIT_COLUMN.search(column.strip()))
+    return bool(_UNIT_COLUMN.fullmatch(column.strip()))
 
 
 def meaningful_chart_category(column: str, values: Iterable[Any]) -> bool:
