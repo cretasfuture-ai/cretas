@@ -1,4 +1,30 @@
-# OPTION-DESC-FIN 能力目录首选评测
+# CLOSE
+
+**不值得合，建议关闭。** 本轮限定财务组，组合复验未达到主模型净值 ≥ +2、零新增写误判的门槛。两个目录已逐字节恢复到最新 main。全批原子 SQL 和逆向 SQL 仅作为本地 PostgreSQL 测试 fixture，Flyway 路径已移除候选迁移。
+
+## 最后一轮中文配对
+
+用已有 275 道中文回归的同一题面、有序候选和输入指纹逐条做单项开关。净值为正确数增量，单项筛选加总两家 Choice 的净值，要求正值且两家均无新增写误判或受影响缺测。Luna 最终门槛单独判断。新造 25 道中文财务及相邻写操作题，先冻结题面、金标与读写状态，随后只用于组合复验。已揭晓的中文 20 题、英意题和封存集未进入这轮调用。
+
+| 单独打开的文案 | Luna 净值 / 新增写误判 | 阿里云 Choice 净值 / 新增写误判 | 单项结果 |
+| --- | ---: | ---: | --- |
+| `BALANCE_SHEET_QUERY` | −1 / 0 | 0 / 0 | 淘汰 |
+| `CASHFLOW_STATEMENT_QUERY` | 0 / 0 | 0 / 0 | 淘汰 |
+| `INCOME_STATEMENT_QUERY` | 0 / 0 | +1 / 0 | 进组合 |
+| `REPORT_DASHBOARD_OVERVIEW` | +2 / 0 | −1 / 0 | 进组合 |
+| `REPORT_FINANCE` | −3 / 1 | 0 / 0 | 淘汰，阿里云另有 1 对缺测 |
+
+| 两条组合与原基线 | Luna 命中 | 阿里云 Choice 命中 | 阿里云 + Qwen 退路净值 |
+| --- | ---: | ---: | ---: |
+| 既有 275 | 234 → 236 | 209 → 209 | +1 |
+| 新造 25 | 22 → 21 | 14 → 18 | +4 |
+| 合计 300 | **256 → 257（+1）** | **223 → 227（+4）** | **+5** |
+
+Luna 新增两次写误判。`FZ06` 查正式利润表被选成 `PERIOD_CONFIRM_CLOSE`，`FZ23` 登记付款被选成 `__NONE__`。未执行任何工具。退路有 240 对阿里云输入概率及顺序相同，共用同一对话动作，净值必为 0。其余 60 对调用 Qwen 动作后为 40 → 45，新增写误判 0。此轮只测固定候选，采用 8 秒 Luna 诊断截止时间。相同指纹复用已有 Choice 结果，基线缺读数只补齐原候选。
+
+题面与金标 SHA-256 `73b475d2973525b81c093786996a863b8751acdbaaa8dd7dfa701048f1b5e4bf`。本地证据为 `narrow-fresh-finance.json`、`narrow-single.jsonl`、`narrow-final.jsonl`。Luna 154 次、阿里云 Choice 154 次、Qwen 60 次，累计保守预留 **$0.2093**，设调用前 $0.60 硬上限。账单未用于估计。阿里云 Choice 为限时免费预览。[OpenAI Decisions 定价](https://developers.openai.com/api/docs/guides/decisions) · [阿里云定价](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/model-pricing)
+
+## 历史评测留档
 
 基线 `40b05f137c3cadc5cda697edf8a6a0ca195d3446`。目录的两个资源副本同步更新，共 10 个意图。已入库以原料批次台账为准，待收以采购单缺口为准，待质检以到货后的检验队列为准。两个待收意图共用同一个工具。凭证三表、经营收入成本、工厂仪表盘和指定单据的关联分别描述。
 
@@ -61,8 +87,8 @@ Organizer 接受中文首选结果。Luna 中文合计 17 → 20/20，阿里云 
 - 单轮使用 F006 可见的 275 项快照。两个版本共享同一次只读向量召回，各自使用目录文本重排并选择。重排不可用时记录 LLM 粗选及向量补足的来源。两版细选提示词完全相同时共享该次模型读数。
 - `blind-trace.jsonl` 及 `blind-retry.jsonl` 保存实际传给阿里云的 `aliyun_order`，`candidate_sources` 按码记录来源，概率在 `aliyun.probabilities`。传输顺序以 `aliyun_order` 为准，粗选来源表也保留被模型输入上限截掉的条目。Qwen 动作与既有 `decide_v3` 同时记录，评测退路的阿里云超时预算为 5 秒。
 - `run_option_desc_fin_eval.py` 的 `run` 子命令只接收题面或回归输入。`score` 子命令在模型调用完毕后离线接收金标。`freeze-regression` 从存在的案例选取每个目录意图一例，缺口用已存在的仓内例句或旧评测读数补齐。评测只做决策和只读召回，无业务工具调用。
-- 评测进程注入目录文案做反事实对照。线上匹配器从 `ai_intent_configs` 快照读选项，所以本 PR 追加独立前向迁移。`orchestrator.py` 及生产飞轮 trace 未改，逐候选来源记录在评测 trace。
-- V51 历史措辞通过 `scripts/ai/factory_catalog_v51_wording.json` 单独冻结，生成器仍逐字比较历史 SQL。`generate_factory_intent_migration.py --check` 退出 0，已应用 V51 字节保持原样。
+- 评测进程注入目录文案做反事实对照。线上匹配器从 `ai_intent_configs` 快照读选项。逐候选来源记录在评测 trace。
+- V51 生成器以发布 SQL 的 SHA-256 做漂移校验，随后逐字核对重建结果。新增的历史实名副本文件已移除。`generate_factory_intent_migration.py --check` 退出 0，V51 字节保持原样。
 
 盲题 SHA-256 `d7d85a7de042d55934f6af85dac6a756858b44bc591ffd6dc49615d88e848a7c`，答案 SHA-256 `901da21ebd583532745512606b99efe5f587b6297f399116b84e23a033966b17`。意大利语题面 SHA-256 `06158856b41271231324ad10a444a75c79d10a0c340b2bad1b5c7eec454737cf`，答案 SHA-256 `17a7fb9ae68240061e851c98c65d75b96919e0fd1c58bfc5697455c251b7fd3e`。候选目录 SHA-256 `b188a349e634665126f5dbe4dcdaa9c26a95ea4f383a396d11324e68adbcaf19`。
 
@@ -117,17 +143,8 @@ Luna 首选 233 → 233/275，阿里云 Choice 209 → 214/275。逐题仍有 22
 
 Luna 按输入 UTF-8 字节加封装余量、每百万 $0.30 预留，并累计失败尝试，全部复核累计上限 **$0.758**。阿里云 Choice 使用限时免费预览。此轮只调用两家 Choice，无新增生成模型调用。[OpenAI Decisions 定价](https://developers.openai.com/api/docs/guides/decisions) · [阿里云决策模型定价](https://help.aliyun.com/zh/model-studio/decision-model-preview/)
 
-## 前向与回滚迁移
+## 原子迁移测试证据
 
-`V20261124_01__option_desc_fin_intent_wording.sql` 仅在全局、启用、未删除记录的名称和说明都等于已知旧值时更新，两项待收用已部署 V95 文案，利润表也兼容历史短版。只读预检中 8 项匹配 V51，另两项的哈希匹配 V95。迁移对同一批加锁的符合条件行断言影响数相等、最多 10 行，并在 Flyway WARN 输出 `OPTION_DESC_FIN_UPDATED`。既有 PostgreSQL 触发器会同步更新命中行的审计时间。
+两条入围文案的原子 SQL 放在 `backend/python/tests/fixtures/option_desc_fin`。前向在同一事务按码锁定整批并分类。全旧才更新，全新返回空回执，混合、漂移、缺行和范围失配均抛错并保持全批不动。更新数与实际 ID 回执受断言保护。逆向按原行 ID、原文哈希及当前新文本校验，保留后续编辑。测试覆盖已知两版利润表旧文案的准确恢复。
 
-回滚文件位于 `db/manual-rollback`。发布时保留由迁移输出的 JSON 回执，将其原样传给同一 PostgreSQL 会话的 `option_desc_fin.updated_rows`，再执行回滚 SQL。回滚匹配原行 ID、原文哈希、全局启用范围及当前新文案，保留部署后的编辑。缺回执会报错。示例会话脚本如下。
-
-```sql
-BEGIN;
-SELECT set_config('option_desc_fin.updated_rows', :'forward_receipt', true);
-\ir V20261124_01__option_desc_fin_intent_wording_rollback.sql
-COMMIT;
-```
-
-临时 PostgreSQL 17 验证全部 10 行更新与重复运行、手改和租户等范围保护、行数失败回滚、精确逆向恢复、缺回执拒绝，连同目录合约共 47 项通过。放开旧值比较、放开租户范围、关闭行数断言分别触发期望的三次红测。独立终审通过。
+变异分别放开部分更新、放开租户范围、关闭更新数断言、移除逆向 ID 比较、拒绝全新重跑，在临时 PostgreSQL 17 中逐项报红。候选 SQL 从可发布迁移目录移除，当前范围没有生产迁移。
