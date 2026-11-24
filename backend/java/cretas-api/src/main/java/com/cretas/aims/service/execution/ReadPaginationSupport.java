@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 
 /**
@@ -75,6 +76,10 @@ final class ReadPaginationSupport {
         Map<String, Object> metadata = latestPaginationMetadata(owner);
         if (metadata == null) {
             return Plan.refuse(refusal(previous, "当前会话没有可继续的成功列表查询。"));
+        }
+        if (request.getPageAction() != null && (request.getPaginationToken() == null
+                || !request.getPaginationToken().equals(metadata.get("token")))) {
+            return Plan.refuse(refusal(previous, "翻页按钮已失效，请重新查询后再翻页。"));
         }
         String intentCode = stringValue(metadata.get("intentCode"));
         if (intentCode == null) {
@@ -195,14 +200,22 @@ final class ReadPaginationSupport {
      * ({@code readQueryParams}); 没有时退回结果里的 queryConditions / 请求 context (旧行为)。
      */
     static Map<String, Object> buildMetadata(IntentExecuteRequest request, String intentCode, String toolName,
-                                             ToolExecutor executor, Object rawResultData,
+                                             ToolExecutor executor, IntentExecuteResponse response,
                                              Map<?, ?> readQuery) {
-        Map<String, Object> pageData = findPageMap(rawResultData);
+        Map<String, Object> pageData = findPageMap(response.getResultData());
         if (pageData == null) return null;
         Object pageValue = pageData.containsKey("currentPage") ? pageData.get("currentPage") : pageData.get("page");
         if (pageValue == null) return null;
         Integer pageNumber = strictPageValue(pageValue);
         if (pageNumber == null) return null;
+        Object rawSize = firstValue(pageData, "size", "pageSize", "limit");
+        if (rawSize == null && request.getContext() != null) {
+            rawSize = firstValue(request.getContext(), "size", "pageSize", "limit");
+        }
+        var page = new IntentExecuteResponse.ReadPage(pageNumber, strictPageValue(rawSize),
+                strictTotalPagesValue(pageData.get("totalPages")), strictBooleanValue(pageData.get("hasMore")));
+        response.setReadPage(page);
+        response.setResultData(withSafePage(response.getResultData(), page));
         Map<String, Object> readQueryParams = readQuery != null && readQuery.get("params") instanceof Map<?, ?> p
                 ? copyMap(p) : null;
         Map<String, Object> metadata = new LinkedHashMap<>();
@@ -211,18 +224,17 @@ final class ReadPaginationSupport {
         // 翻页重放的是原查询那句话 (不是「下一页」), 由 readQuery 记下的本次执行原话给出
         metadata.put("queryInput", readQuery != null && readQuery.get("queryInput") instanceof String q && !q.isBlank()
                 ? q : request.getUserInput());
-        metadata.put("page", pageNumber);
+        metadata.put("page", page.page());
+        metadata.put("token", UUID.randomUUID().toString());
         Integer pageBase = pageBase(executor);
         if (pageBase != null && (pageBase == 0 || pageBase == 1)) metadata.put("pageBase", pageBase);
-        Object size = firstValue(pageData, "size", "pageSize", "limit");
-        if (size == null && request.getContext() != null) {
-            size = firstValue(request.getContext(), "size", "pageSize", "limit");
+        if (page.size() != null) metadata.put("size", page.size());
+        if (pageData.get("hasMore") != null) {
+            metadata.put("hasMore", page.hasMore() == null ? "invalid" : page.hasMore());
         }
-        if (size != null) metadata.put("size", size);
-        Object hasMore = pageData.get("hasMore");
-        if (hasMore != null) metadata.put("hasMore", hasMore);
-        Object totalPages = pageData.get("totalPages");
-        if (totalPages != null) metadata.put("totalPages", totalPages);
+        if (pageData.get("totalPages") != null) {
+            metadata.put("totalPages", page.totalPages() == null ? "invalid" : page.totalPages());
+        }
 
         Map<String, Object> filters = new LinkedHashMap<>();
         if (readQueryParams != null && !readQueryParams.isEmpty()) {
@@ -244,6 +256,34 @@ final class ReadPaginationSupport {
             if (!filters.isEmpty()) metadata.put("filters", filters);
         }
         return metadata;
+    }
+
+    static void publishActions(IntentExecuteResponse response, Map<?, ?> metadata) {
+        var page = response.getReadPage();
+        Integer base = strictPageValue(metadata.get("pageBase"));
+        if (page == null || base == null || page.totalPages() == null || page.totalPages() == 0
+                || metadata.get("hasMore") instanceof String) return;
+        long last = page.totalPages() - 1 + base;
+        if (page.page() < base || page.page() > last
+                || (page.hasMore() != null && page.hasMore() != (page.page() < last))) return;
+        response.setPagination(new IntentExecuteResponse.Pagination(
+                page, (long) page.page() - base + 1, (String) metadata.get("token"),
+                page.page() < last && page.page() < Integer.MAX_VALUE,
+                page.page() > base));
+    }
+
+    /** Export the typed number under a non-financial key while leaving business fields to the price advice. */
+    private static Object withSafePage(Object raw, IntentExecuteResponse.ReadPage page) {
+        if (!(raw instanceof Map<?, ?> map)) return raw;
+        Map<String, Object> result = copyMap(map);
+        com.cretas.aims.security.PriceSensitiveContext.approveKeys(result,
+                com.cretas.aims.security.PriceSensitiveContext.approvedKeys(raw));
+        if (result.containsKey("currentPage") || result.containsKey("page")) {
+            result.put("page", page.page());
+        } else {
+            result.put("data", withSafePage(result.get("data"), page));
+        }
+        return result;
     }
 
     @SuppressWarnings("unchecked")

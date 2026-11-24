@@ -453,8 +453,7 @@ public class ToolDispatchService {
         long last = Math.min(total, (long) page * size);
         return com.cretas.aims.ai.tool.ReadReplyNotices.notice(
                 com.cretas.aims.ai.tool.ReadReplyNotices.PAGED_RESULT,
-                "共 " + total + " 条，这里是第 " + first + "–" + last + " 条（每页 " + size
-                        + " 条）；可以说「下一页」，或加上时间、状态缩小范围。",
+                com.cretas.aims.i18n.ChatReadMessages.text("page.rows", total, first, last, size),
                 Map.of("total", total, "page", page, "size", size));
     }
 
@@ -667,9 +666,21 @@ public class ToolDispatchService {
                     : matchResult != null && matchResult.getPreprocessedQuery() != null
                     ? matchResult.getPreprocessedQuery()
                     : shortcutPreprocess(request, factoryId, userId);
+            String normalizedPeriod = null;
             boolean expiryWindowBound = !boundConfirmation && tool instanceof MaterialExpiringAlertTool
                     && MaterialExpiringAlertTool.applyFutureExpiryWindow(params, request.getUserInput(), LocalDate.now());
             String originalInput = request.getUserInput();
+            Map<String, Object> parametersSchema = tool.getParametersSchema();
+            if (!boundConfirmation && !writeOperation) {
+                try {
+                    var explicitPeriod = TimeRangeFilter.explicitDeclaredPeriod(parametersSchema, originalInput, LocalDate.now());
+                    if (explicitPeriod != null) {
+                        normalizedPeriod = explicitPeriod.getStartDate() + "~" + explicitPeriod.getEndDate();
+                    }
+                } catch (java.time.format.DateTimeParseException invalidPeriod) {
+                    return readTurnRefusal(intent, "FAILED", com.cretas.aims.i18n.ChatReadMessages.text("period.invalid"));
+                }
+            }
             ReportBatchYieldRankTool lossAnomalyTool = !writeOperation && !boundConfirmation
                     && "REPORT_BATCH_YIELD_RANK".equals(intent.getIntentCode())
                     && tool instanceof ReportBatchYieldRankTool candidate ? candidate : null;
@@ -781,7 +792,7 @@ public class ToolDispatchService {
 
                 // 2.6. 从预处理结果中提取时间范围
                 // 用户原话里根本没说时间 (预处理按上下文补出的日期不算「你说的」): 不带时间参数, 也不出「不能按时间筛选」提示
-                if (traceDay == null && !expiryWindowBound && explicitLossWindow == null && orderWindow == null
+                if (normalizedPeriod == null && traceDay == null && !expiryWindowBound && explicitLossWindow == null && orderWindow == null
                         && !datedBatch && pq.hasTimeRange()
                         && com.cretas.aims.ai.tool.TimeRangeFilter.mentionsTime(request.getUserInput())) {
                     TimeNormalizationRules.TimeRange timeRange = pq.getPrimaryTimeRange();
@@ -789,8 +800,8 @@ public class ToolDispatchService {
                         params.put("startDate", timeRange.getStart().toLocalDate().toString());
                         params.put("endDate", timeRange.getEnd().toLocalDate().toString());
                         // 标记这是用户说的时间: 工具不支持按时间筛时, 回复要说出来 (见 TimeRangeFilter)
-                        params.put(com.cretas.aims.ai.tool.TimeRangeFilter.SAID,
-                                params.get("startDate") + "~" + params.get("endDate"));
+                        normalizedPeriod = params.get("startDate") + "~" + params.get("endDate");
+                        params.put(TimeRangeFilter.SAID, normalizedPeriod);
                         log.info("从预处理结果提取时间范围: {} ~ {}", timeRange.getStart(), timeRange.getEnd());
                     }
                 }
@@ -812,7 +823,6 @@ public class ToolDispatchService {
             }
 
             // 2.7. 优先使用已学习的规则提取参数
-            Map<String, Object> parametersSchema = tool.getParametersSchema();
             @SuppressWarnings("unchecked")
             List<String> requiredParams = parametersSchema != null ?
                     (List<String>) parametersSchema.get("required") : null;
@@ -865,6 +875,12 @@ public class ToolDispatchService {
             // 2.95. INTENT-DISTILL D1: 本轮来源都已就位, 再按同一目标补本轮没说的已确认条件; 默认值只记来源,
             // 由工具在缺参时补 (合并之后补缺, 不会盖掉本轮或沿用的值)
             if (readTurn) {
+                Map<String, Object> declaredPeriod = TimeRangeFilter.declaredPeriodParameters(parametersSchema, normalizedPeriod);
+                if (!declaredPeriod.isEmpty()) {
+                    params.putAll(declaredPeriod);
+                    params.put(TimeRangeFilter.SAID, normalizedPeriod);
+                    declaredPeriod.keySet().forEach(key -> readSources.put(key, ReadTurnParameters.Source.CURRENT_TURN));
+                }
                 completeReadTurn(tool, intent, factoryId, userId, request, params, readSources, readDoNotInherit);
             }
 

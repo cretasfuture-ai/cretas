@@ -416,6 +416,11 @@ public class SseStreamingService {
             boolean trustedFactoryActor = hasBoundFactoryActor(factoryId, userId);
             boolean requestNamesSession = request != null && request.getSessionId() != null
                     && !request.getSessionId().isBlank();
+            if (request != null && request.getPageAction() != null && !requestNamesSession) {
+                streamTerminalResponse(emitter, ReadPaginationSupport.refusal(isPreviousPaginationRequest(request),
+                        "当前会话没有可继续的成功列表查询。"), startTime);
+                return;
+            }
             if (requestNamesSession && !trustedFactoryActor) {
                 streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
                 return;
@@ -453,6 +458,11 @@ public class SseStreamingService {
 
             String userInput = request.getUserInput();
 
+            if (isPaginationRequest(request)) {
+                executePaginationRequest(emitter, factoryId, request, userId, userRole, startTime);
+                return;
+            }
+
             FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute =
                     evaluateFactoryPackRoute(factoryId, request, userRole);
             if (factoryPackRoute.shouldBlock()) {
@@ -463,12 +473,6 @@ public class SseStreamingService {
                 return;
             }
             boolean factoryPackConstrained = factoryPackRoute.isConstrained();
-
-            if (isPaginationRequest(request)) {
-                executePaginationRequest(emitter, factoryId, request, userId, userRole,
-                        startTime, factoryPackRoute);
-                return;
-            }
 
             // The stream historically ignored explicit intent codes. A constrained Factory Pack
             // must converge explicit and recognized intents before any Restaurant/general/skill
@@ -1157,6 +1161,7 @@ public class SseStreamingService {
 
     private boolean isPaginationRequest(IntentExecuteRequest request) {
         if (request == null) return false;
+        if (request.getPageAction() != null) return true;
         if ("PAGINATION_NEXT".equalsIgnoreCase(request.getIntentCode())
                 || "NAVIGATION_NEXT_PAGE".equalsIgnoreCase(request.getIntentCode())) return true;
         if ("PAGINATION_PREVIOUS".equalsIgnoreCase(request.getIntentCode())
@@ -1167,8 +1172,7 @@ public class SseStreamingService {
 
     private void executePaginationRequest(SseEmitter emitter, String factoryId,
                                           IntentExecuteRequest request, Long userId, String userRole,
-                                          long startTime,
-                                          FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute)
+                                          long startTime)
             throws IOException {
         boolean previous = isPreviousPaginationRequest(request);
         // 页码与条件的唯一一份规则, 普通入口用同一个 (INTENT-DISTILL D1)
@@ -1177,6 +1181,13 @@ public class SseStreamingService {
                 factoryId, userId, request);
         if (plan.refused()) {
             streamTerminalResponse(emitter, plan.refusal(), startTime);
+            return;
+        }
+        // Reauthorize the stored query using the current role and tenant. The button label is presentation text.
+        FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute =
+                evaluateFactoryPackRoute(factoryId, plan.replay(), userRole);
+        if (factoryPackRoute.shouldBlock()) {
+            streamTerminalResponse(emitter, buildFactoryPackNoMatch(factoryPackRoute, factoryPackRoute.reason()), startTime);
             return;
         }
         AIIntentConfig intent = plan.intent();
@@ -1206,6 +1217,9 @@ public class SseStreamingService {
 
     private boolean isPreviousPaginationRequest(IntentExecuteRequest request) {
         if (request == null) return false;
+        if (request.getPageAction() != null) {
+            return request.getPageAction() == IntentExecuteRequest.PageAction.PREVIOUS;
+        }
         if ("PAGINATION_PREVIOUS".equalsIgnoreCase(request.getIntentCode())
                 || "NAVIGATION_PREVIOUS_PAGE".equalsIgnoreCase(request.getIntentCode())) return true;
         String input = request.getUserInput() == null ? "" : request.getUserInput().trim();
@@ -1366,6 +1380,9 @@ public class SseStreamingService {
         response = enrichNeedMoreInfo(response, request, intent, factoryId, userId);
 
         // 遮价 → 格式化 → 文字兜底 (含内部推理消毒、workdesk 摘要) → aiMode
+        if (turnSteps != null) {
+            turnSteps.captureReadMemory(request, response, intent);
+        }
         applySharedResultSteps(response, intent, toolName, factoryId, userId);
 
         if (request.getSessionId() != null && !request.getSessionId().isBlank()) {

@@ -40,7 +40,7 @@ import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import { pickDefaultQuickQuestions } from './quickQuestions';
 import { chatAnalysis, chatAnalysisStream, getUploadHistory, deduplicateUploads, logFeedback, type AnalysisResult, type AIInsightData, type ChartConfig, type UploadHistoryItem } from '@/api/smartbi';
-import { executeIntent, fetchCachedXlsx, submitIntentFeedback, type IntentExecuteResponse } from '@/api/smartbi/intent-chat';
+import { executeIntent, fetchCachedXlsx, submitIntentFeedback, type IntentExecuteResponse, type PageAction } from '@/api/smartbi/intent-chat';
 import { usePermissionStore } from '@/store/modules/permission';
 import AiOperationCard from './components/chat/AiOperationCard.vue';
 import { resolveColumnLabel, columnMinWidth } from './components/chat/aiTableColumns';
@@ -135,6 +135,7 @@ const inputRef = ref<HTMLInputElement | null>(null);
 
 // 对话历史
 interface ChatMessage {
+  pagination?: NonNullable<IntentExecuteResponse['pagination']> & { sessionId: string };
   id: string;
   role: 'user' | 'assistant';
   content: string;
@@ -1251,6 +1252,7 @@ async function handleAttachmentDownload(message: ChatMessage) {
 async function tryJavaIntentChat(
   query: string,
   assistantId: string,
+  pageRequest?: { action: PageAction; token: string; sessionId: string },
 ): Promise<'handled' | 'fall-through'> {
   const idx = () => chatHistory.value.findIndex((m) => m.id === assistantId);
   const factoryId = authStore.factoryId;
@@ -1259,7 +1261,7 @@ async function tryJavaIntentChat(
   // 否则 Java 会把「各产品的销售额占比」当成 indicator_code/操作类/生产看板吃掉。
   // 操作页(有写权限)或没有数据源仍走 Java, 写操作预览/确认链不变。
   const hasAnalysisData = hasUploadScope.value || currentData.value.length > 0;
-  if (chooseAiQueryRoute({
+  if (!pageRequest && chooseAiQueryRoute({
     tab: activeAiTab.value,
     hasAnyWrite: hasAnyWrite.value,
     hasAnalysisData,
@@ -1273,15 +1275,15 @@ async function tryJavaIntentChat(
     const analysisContinuation = false;
     const inferredOwnerActionScenario = '';
     const pendingScenario = pendingOwnerActionScenario.value;
-    const ownerActionQuery = shouldSendOwnerActionContext(query, analysisContinuation);
+    const ownerActionQuery = !pageRequest && shouldSendOwnerActionContext(query, analysisContinuation);
     const followupScenario = '';
     const ownerActionScenario = pendingScenario || inferredOwnerActionScenario || followupScenario || undefined;
     const ownerActionSessionForRequest = (
       pendingScenario
     ) ? (ownerActionSessionId.value || undefined) : undefined;
-    const intentSessionForRequest = isOperateTab
+    const intentSessionForRequest = pageRequest?.sessionId ?? (isOperateTab
       ? (operateSessionId.value || (operateSessionId.value = createChatSessionId()))
-      : (javaIntentSessionId.value || getOrCreateChatSessionId());
+      : (javaIntentSessionId.value || getOrCreateChatSessionId()));
     const requestContext: Record<string, unknown> = {};
     if (analysisContinuation) {
     }
@@ -1296,7 +1298,9 @@ async function tryJavaIntentChat(
     }
     const res = await executeIntent(factoryId, query, {
       sessionId: intentSessionForRequest,
-      mode: isOperateTab ? 'OPERATE' : 'READ',
+      mode: !pageRequest && isOperateTab ? 'OPERATE' : 'READ',
+      pageAction: pageRequest?.action,
+      paginationToken: pageRequest?.token,
       context: Object.keys(requestContext).length ? requestContext : undefined,
     });
 
@@ -1304,6 +1308,12 @@ async function tryJavaIntentChat(
     if (i === -1) return 'handled';
     const msg = chatHistory.value[i];
     const responseStatus = String(res.status || '').toUpperCase();
+    if (pageRequest && responseStatus !== 'SUCCESS' && responseStatus !== 'COMPLETED') {
+      const detail = locale.value === 'zh-CN' ? res.formattedText || res.message : undefined;
+      msg.content = withNoWriteNote(customerSafeAnswer(detail || t('common.ask.pageFailed')));
+      msg.loading = false;
+      return 'handled';
+    }
 
     // ── AI 读写分离 (2026-07-23): 操作类状态优先处理 ────────────────────
     // 咨询 tab 撞写意图 → 拦截卡 (前往操作页 / 只读账号提示)。
@@ -1334,6 +1344,9 @@ async function tryJavaIntentChat(
     }
 
     if (responseStatus === 'SUCCESS' || responseStatus === 'COMPLETED') {
+      if (res.pagination?.token) {
+        msg.pagination = { ...res.pagination, sessionId: res.sessionId ?? intentSessionForRequest };
+      }
       // Two response shapes:
       //   FRESH (cache miss): res.message = clean text, res.resultData.data
       //     = {download_url, summary, ...} ← Tool's structured result
@@ -1649,6 +1662,14 @@ async function tryJavaIntentChat(
     }
     return 'fall-through';
   } catch (e) {
+    if (pageRequest) {
+      const msg = chatHistory.value[idx()];
+      if (msg) {
+        msg.content = withNoWriteNote(t('common.ask.pageFailed'));
+        msg.loading = false;
+      }
+      return 'handled';
+    }
     console.warn('[ai-chat] Java intent failed, fall through to Python:', e);
     return 'fall-through';
   }
@@ -1732,11 +1753,22 @@ function handleSendMessage() {
   return sendMessage();
 }
 
-async function sendMessage(displayLabel?: string) {
-  const query = inputQuery.value.trim();
+function canPageMessage(message: ChatMessage): boolean {
+  const session = activeAiTab.value === 'operate' ? operateSessionId.value : javaIntentSessionId.value;
+  return !!message.pagination && message.pagination.sessionId === session && message === lastAssistantAnswer();
+}
+
+function sendPage(message: ChatMessage, action: PageAction) {
+  if (isTyping.value || !authStore.factoryId || !message.pagination || !canPageMessage(message)) return;
+  const label = t(action === 'NEXT' ? 'common.ask.nextPage' : 'common.ask.previousPage');
+  void sendMessage(label, { action, token: message.pagination.token, sessionId: message.pagination.sessionId });
+}
+
+async function sendMessage(displayLabel?: string, pageRequest?: { action: PageAction; token: string; sessionId: string }) {
+  const query = pageRequest ? displayLabel : inputQuery.value.trim();
   if (!query) return;
   // P1: try local glossary/chartGuide answer first (0 LLM).
-  if (tryLocalMetaAnswer(query)) return;
+  if (!pageRequest && tryLocalMetaAnswer(query)) return;
 
   // Cancel any in-flight stream
   if (activeStreamController) {
@@ -1756,7 +1788,7 @@ async function sendMessage(displayLabel?: string) {
   chatHistory.value.push(userMessage);
 
   // 清空输入
-  inputQuery.value = '';
+  if (!pageRequest) inputQuery.value = '';
 
   // 添加助手加载消息
   const assistantId = `assistant-${Date.now()}`;
@@ -1778,7 +1810,7 @@ async function sendMessage(displayLabel?: string) {
   // ── AI Chat Unification primary route: try Java AIIntentService first.
   // Falls through to Python chatAnalysisStream only when Java didn't help
   // AND user has a data source loaded.
-  const intentResult = await tryJavaIntentChat(query, assistantId);
+  const intentResult = await tryJavaIntentChat(query, assistantId, pageRequest);
   if (intentResult === 'handled') {
     pendingOwnerActionScenario.value = '';
     isTyping.value = false;
@@ -2944,6 +2976,21 @@ function handleKeydown(event: KeyboardEvent) {
                     @click="triggerRelatedFollowup(f.question, f.ownerActionScenario)"
                   >
                     {{ f.label }}
+                  </el-button>
+                </div>
+
+                <div
+                  v-if="message.pagination && canPageMessage(message) && (message.pagination.canGoPrevious || message.pagination.canGoNext)"
+                  class="message-related-followups"
+                >
+                  <span class="related-label">
+                    {{ t('common.ask.pageOf', { page: message.pagination.displayPage, total: message.pagination.pageInfo.totalPages }) }}
+                  </span>
+                  <el-button v-if="message.pagination.canGoPrevious" :disabled="isTyping" plain @click="sendPage(message, 'PREVIOUS')">
+                    {{ t('common.ask.previousPage') }}
+                  </el-button>
+                  <el-button v-if="message.pagination.canGoNext" :disabled="isTyping" plain @click="sendPage(message, 'NEXT')">
+                    {{ t('common.ask.nextPage') }}
                   </el-button>
                 </div>
 
