@@ -39,11 +39,11 @@ import { useChartResize } from '@/composables/useChartResize';
 import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import { pickDefaultQuickQuestions } from './quickQuestions';
-import { chatAnalysis, chatAnalysisStream, getUploadHistory, deduplicateUploads, nl2sql, logFeedback, type AnalysisResult, type AIInsightData, type ChartConfig, type UploadHistoryItem, type NL2SQLResponse } from '@/api/smartbi';
+import { chatAnalysis, chatAnalysisStream, getUploadHistory, deduplicateUploads, logFeedback, type AnalysisResult, type AIInsightData, type ChartConfig, type UploadHistoryItem } from '@/api/smartbi';
 import { executeIntent, fetchCachedXlsx, submitIntentFeedback, type IntentExecuteResponse } from '@/api/smartbi/intent-chat';
 import { usePermissionStore } from '@/store/modules/permission';
 import AiOperationCard from './components/chat/AiOperationCard.vue';
-import { buildBackendColumnLabels, resolveColumnLabel, columnMinWidth } from './components/chat/aiTableColumns';
+import { resolveColumnLabel, columnMinWidth } from './components/chat/aiTableColumns';
 import { listFactoryTemplates, type FactoryTemplate } from '@/api/smartbi/materialized';
 import { getTemplateTitle } from './composables/useTemplateMap';
 import { ALL_DATA_SOURCE_ID, onlyCompletedUploads, pickInitialDataSourceId } from './composables/useDataSourceSelect';
@@ -72,7 +72,6 @@ import {
   SetUp,
   DataAnalysis,
   Flag,
-  Search,
   MagicStick,
   QuestionFilled
 } from '@element-plus/icons-vue';
@@ -98,7 +97,7 @@ import { askPromptLabel } from './components/chat/askPromptLabel';
 import FactoryAnalysisChat from './FactoryAnalysisChat.vue';
 import { markAnalysisUnhelpful } from '@/api/smartbi/analysis-feedback';
 import AnswerBlocksView from './components/chat/AnswerBlocksView.vue';
-import { answerTable, chartForAnswerTable, excelTableRows, parseAnswerBlocks, type AnswerBlocks, type AnswerTable, type FollowUp } from './components/chat/answerBlocks';
+import { answerTable, chartForAnswerTable, excelTableRows, isTimeSeries, parseAnswerBlocks, SHORT_TIME_SERIES_LIMIT, tableChartView, type AnswerBlocks, type AnswerTable, type FollowUp } from './components/chat/answerBlocks';
 
 const route = useRoute();
 const { t, locale } = i18n.global;
@@ -116,8 +115,7 @@ const factoryId = computed(() => authStore.factoryId);
 const chartInsightPerms = computed<UserPermissions>(() => ({ canViewFinance: permissionStore.canViewPrice === true }));
 
 /**
- * AI 对话标准 E2: 开发者遥测的显式开关。URL 带 `?aiDebug=1` 才显示意图码 / 置信度 / 耗时 / SQL / warnings /
- * 「秒回」/「已物化 N」这类给开发者看的东西; 默认业务用户一律看不到。
+ * AI 对话标准 E2: 开发者遥测的显式开关。URL 带 `?aiDebug=1` 才显示「秒回」/「已物化 N」这类给开发者看的东西; 默认业务用户一律看不到。
  * ⛔ 不用 import.meta.env.DEV 当开关: 本地 dev server 上它恒为 true, 验收时就会漏出来。
  */
 const aiDebug = computed(() => route.query?.aiDebug === '1');
@@ -160,7 +158,6 @@ interface ChatMessage {
     columns: string[];
     data: Record<string, unknown>[];
   };
-  sqlResult?: NL2SQLResponse;
   loading?: boolean;
   streaming?: boolean;
   // Fix 3 (Apr 23 2026): source tags so the UI can render a "深入分析"
@@ -181,6 +178,7 @@ interface ChatMessage {
   };
   feedbackValue?: 1 | -1 | 0;  // local optimistic state
   feedbackPending?: boolean;  // Phase 1.5 Task 1 nit: prevent double-click POSTs
+  incompleteAnswer?: boolean;
   // P2 guardrail (Apr 24 2026): backend flags numeric hallucination in
   // LLM output (e.g. "合计 3.4 亿" on a 36M dataset).
   warning?: string | null;
@@ -279,8 +277,14 @@ function normalizeSeriesData(
   }));
 }
 
+const insightCharts = new WeakMap<ChatMessage, WeakMap<ChartConfig, ChartWithMeta>>();
+
 function messageChartWithMeta(msg: ChatMessage, cfg = msg.chartConfig): ChartWithMeta | null {
-  if (!cfg || !cfg.option) return null;
+  if (!isCompleteAnswer(msg) || !cfg?.option) return null;
+  let charts = insightCharts.get(msg);
+  if (!charts) insightCharts.set(msg, charts = new WeakMap());
+  const existing = charts.get(cfg);
+  if (existing) return existing;
   const ct = (cfg.type ?? '').toLowerCase();
   if (EXOTIC_CHART_TYPES_AIQUERY.has(ct)) return null;
   if (ct !== 'bar' && ct !== 'line' && ct !== 'pie') return null;
@@ -289,18 +293,17 @@ function messageChartWithMeta(msg: ChatMessage, cfg = msg.chartConfig): ChartWit
   const title = chartOptionTitle(opt, cfg.title ?? '');
   const xData = extractChartLabels(opt, ct);
   const seriesData = normalizeSeriesData(opt, ct);
-  const meta = inferAiChartMeta({ chartType: ct, title, content: msg.content, ...chartSignalsFromOption(opt) });
+  const content = msg.charts?.includes(cfg) ? undefined : msg.content;
+  const meta = inferAiChartMeta({ chartType: ct, title, content, ...chartSignalsFromOption(opt) });
 
-  return {
+  const chart = {
     chartType: ct,
     title,
     meta,
     config: { xAxis: { data: xData }, series: seriesData },
   };
-}
-
-function shouldRenderAutoChartInsight(message: ChatMessage): boolean {
-  return Boolean(message.chartConfig?.option);
+  charts.set(cfg, chart);
+  return chart;
 }
 
 function firstUsableAnalysisChart(charts?: ChartConfig[] | null): ChartConfig | undefined {
@@ -318,30 +321,6 @@ function firstUsableAnalysisChart(charts?: ChartConfig[] | null): ChartConfig | 
       return !unitAxis.test(name.trim()) && hasDistinctLabels(axis.data);
     });
   });
-}
-
-/**
- * Build ChartWithMeta for a single chart in a multi-chart message (P2 charts[] array).
- * Same logic as messageChartWithMeta but operates on ChartConfig directly.
- */
-function multiChartWithMeta(cfg: ChartConfig): ChartWithMeta | null {
-  if (!cfg || !cfg.option) return null;
-  const ct = (cfg.type ?? '').toLowerCase();
-  if (EXOTIC_CHART_TYPES_AIQUERY.has(ct)) return null;
-  if (ct !== 'bar' && ct !== 'line' && ct !== 'pie') return null;
-
-  const opt = cfg.option;
-  const title = chartOptionTitle(opt, cfg.title ?? '');
-  const xData = extractChartLabels(opt, ct);
-  const seriesData = normalizeSeriesData(opt, ct);
-  const meta = inferAiChartMeta({ chartType: ct, title, ...chartSignalsFromOption(opt) });
-
-  return {
-    chartType: ct,
-    title,
-    meta,
-    config: { xAxis: { data: xData }, series: seriesData },
-  };
 }
 
 // 客户反馈 (Sheet 7/20): 复杂问题无法生成图表时, 数据要能导出 xlsx 供
@@ -752,7 +731,6 @@ const quickQuestions = computed<string[]>(() => {
   return pickDefaultQuickQuestions(domainQuestions, domain === 'default', authStore.factoryType);
 });
 const queryPlaceholder = computed(() => {
-  if (nl2sqlMode.value) return t('common.ask.sqlPlaceholder');
   return t('common.ask.placeholder');
 });
 
@@ -941,11 +919,21 @@ function triggerRelatedFollowup(query: string, ownerActionScenario?: string) {
   void sendMessage(askPromptLabel(query));
 }
 
+function isCompleteAnswer(msg: ChatMessage): boolean {
+  return msg.role === 'assistant' && !msg.loading && !msg.streaming && !msg.truncated
+    && !msg.operationResponse && !msg.clarifyActions?.length && !msg.incompleteAnswer;
+}
+
+function canRateAnswer(msg: ChatMessage): boolean {
+  return isCompleteAnswer(msg)
+    && !msg.blocks?.items.some(block => block.type === 'details' && block.kind === 'fields')
+    && Boolean(msg.logId || msg.feedbackTarget || msg.cacheToken);
+}
+
 async function sendFeedback(msg: ChatMessage, value: 1 | -1) {
+  if (!canRateAnswer(msg) || msg.feedbackPending || msg.feedbackValue === value) return;
   const invalidate = value === -1 && msg.cacheToken;
   if (!msg.logId && !msg.feedbackTarget && !invalidate) return;
-  if (msg.feedbackPending) return;  // in-flight, ignore rapid double-click
-  if (msg.feedbackValue === value) return;  // already this value, no-op
   const prevValue = msg.feedbackValue;
   msg.feedbackPending = true;
   msg.feedbackValue = value;  // optimistic
@@ -987,9 +975,6 @@ async function sendFeedback(msg: ChatMessage, value: 1 | -1) {
   }
   msg.feedbackPending = false;
 }
-
-// NL2SQL 模式
-const nl2sqlMode = ref(false);
 
 // 加载状态
 const isTyping = ref(false);
@@ -1753,11 +1738,6 @@ async function sendMessage(displayLabel?: string) {
   // P1: try local glossary/chartGuide answer first (0 LLM).
   if (tryLocalMetaAnswer(query)) return;
 
-  // Route to NL2SQL handler if in SQL mode
-  if (nl2sqlMode.value) {
-    return handleNL2SQLQuery(query, displayLabel);
-  }
-
   // Cancel any in-flight stream
   if (activeStreamController) {
     activeStreamController.abort();
@@ -1943,7 +1923,7 @@ async function sendMessage(displayLabel?: string) {
           msg.blockCharts = msg.blocks?.items.map(block => {
             if (block.type !== 'table') return undefined;
             const chart = result.charts?.[chartIndex++];
-            return chartForAnswerTable(chart && firstUsableAnalysisChart([chart]), block);
+            return block.rowCount > 1 ? chartForAnswerTable(chart && firstUsableAnalysisChart([chart]), block) : undefined;
           });
           chartInstances.get(msg.id)?.dispose();
           chartInstances.delete(msg.id);
@@ -1955,18 +1935,19 @@ async function sendMessage(displayLabel?: string) {
         msg.templateCode = result.template_code;
         msg.logId = result.log_id ?? null;
         msg.cacheToken = result.cacheToken;
+        msg.incompleteAnswer = !result.success;
         msg.warning = (result as { warning?: string | null }).warning ?? null;
         // D1 (Apr 26 2026): detect 25s soft-timeout truncation marker
         // (chat.py emits one of "*分析超过 25 秒已截断*" or
         // "*本次 AI 思考超时, 已显示 24 小时内对相同问题的历史回答*")
-        msg.truncated = /分析超过 25 秒已截断|本次 AI 思考超时.*历史回答|AI 思考超时\(>25 秒\)/.test(finalContent);
+        msg.truncated = result.incomplete === true || /分析超过 25 秒已截断|本次 AI 思考超时.*历史回答|AI 思考超时\(>25 秒\)/.test(finalContent);
         msg.origQuery = query;
         msg.loading = false;
         msg.streaming = false;
 
         // Render chart if not already rendered via onCharts
         if (structuredTable) {
-          await Promise.all(msg.blocks?.items.map((block, index) => block.type === 'table' && block.initialView === 'chart'
+          await Promise.all(msg.blocks?.items.map((block, index) => block.type === 'table' && tableChartView(block, msg.blockCharts?.[index]) !== 'table'
             ? setBlockChart(msg, index, true) : undefined) ?? []);
         } else if (pendingChart) {
           await nextTick();
@@ -2056,90 +2037,6 @@ async function sendMessage(displayLabel?: string) {
   });
 }
 
-// NL2SQL 查询处理
-async function handleNL2SQLQuery(query: string, displayLabel?: string) {
-  if (!selectedUploadId.value) {
-    ElMessage.warning('SQL 直查要先在右上角选一张具体的数据表');
-    return;
-  }
-
-  // Add user message
-  chatHistory.value.push({
-    id: `user-${Date.now()}`,
-    role: 'user',
-    content: displayLabel ?? query,
-    query: displayLabel ? query : undefined,
-    timestamp: new Date()
-  });
-  inputQuery.value = '';
-
-  const assistantId = `assistant-${Date.now()}`;
-  chatHistory.value.push({
-    id: assistantId,
-    role: 'assistant',
-    content: '',
-    timestamp: new Date(),
-    loading: true
-  });
-  scrollToBottom(true);
-  isTyping.value = true;
-
-  try {
-    const res = await nl2sql({
-      query,
-      uploadId: selectedUploadId.value,
-      factoryId: factoryId.value || '',
-      execute: true,
-      limit: 200,
-    });
-
-    const idx = chatHistory.value.findIndex(m => m.id === assistantId);
-    if (idx === -1) return;
-
-    if (res.success && res.sql) {
-      // Build table from results
-      let table: ChatMessage['table'] | undefined;
-      if (res.result && res.result.length > 0) {
-        const columns = Object.keys(res.result[0]);
-        table = { columns, data: res.result };
-      }
-
-      chatHistory.value[idx] = {
-        id: assistantId,
-        role: 'assistant',
-        content: res.explanation || 'SQL 查询已执行',
-        timestamp: new Date(),
-        sqlResult: res,
-        table,
-        loading: false,
-      };
-    } else {
-      chatHistory.value[idx] = {
-        id: assistantId,
-        role: 'assistant',
-        content: withNoWriteNote(res.message || '查询失败'),
-        timestamp: new Date(),
-        sqlResult: res.sql ? res : undefined,
-        loading: false,
-      };
-    }
-  } catch (error) {
-    const idx = chatHistory.value.findIndex(m => m.id === assistantId);
-    if (idx !== -1) {
-      chatHistory.value[idx] = {
-        id: assistantId,
-        role: 'assistant',
-        content: withNoWriteNote('查询失败，请稍后重试'),
-        timestamp: new Date(),
-        loading: false,
-      };
-    }
-  }
-
-  isTyping.value = false;
-  scrollToBottom(true);
-}
-
 /**
  * 设置分析上下文 (用于连续对话)
  * 可从 Excel 上传页面传入数据
@@ -2170,7 +2067,7 @@ defineExpose({ setAnalysisContext, inputQuery, handleSendMessage, chatHistory, a
 // other). Applied to EVERY rendered option so both Python templates and gold
 // tools render clean inside the fixed-height chart container — no re-
 // materialization needed. Mutates `opt` in place.
-function normalizeChartLayout(opt: Record<string, unknown>, width: number, conclusion?: string): void {
+function normalizeChartLayout(opt: Record<string, unknown>, width: number, timeSeries: boolean, conclusion?: string): void {
   if (!opt || typeof opt !== 'object') return;
   const titleObj = opt.title as {
     text?: string; subtext?: string; show?: boolean;
@@ -2247,7 +2144,14 @@ function normalizeChartLayout(opt: Record<string, unknown>, width: number, concl
     Object.assign(al, { interval: horizontal && structured ? 0 : 'auto', rotate: horizontal ? 0 : 40,
       hideOverlap: !structured || !horizontal, width: horizontal ? undefined : 90,
       overflow: horizontal ? undefined : 'truncate' });
-    if (compact) {
+    const denseDates = timeSeries && cats.length > SHORT_TIME_SERIES_LIMIT;
+    if (denseDates) {
+      const count = Math.min(8, Math.max(2, Math.floor(labelSpace / 76)));
+      const ticks = new Set(Array.from({ length: count }, (_, i) => Math.round(i * (cats.length - 1) / (count - 1))));
+      Object.assign(al, { interval: (index: number) => ticks.has(index), rotate: 0,
+        showMinLabel: true, showMaxLabel: true, hideOverlap: true, width: undefined, overflow: undefined });
+      compactLabelBottom = 32;
+    } else if (compact) {
       const categoryNames = cats.map(category => String(
         category && typeof category === 'object' && 'value' in category ? category.value : category ?? '',
       ));
@@ -2259,8 +2163,8 @@ function normalizeChartLayout(opt: Record<string, unknown>, width: number, concl
         ...(cats.length <= 6 && { showMinLabel: true, showMaxLabel: true }) });
     }
     if (yAxes.length <= 1 && structured) {
-      Object.assign(grid, { containLabel: false, outerBoundsMode: 'none', left: 62, right: 16,
-        top: hasTitle ? 48 : 35, bottom: horizontal ? 42 : 76 });
+      Object.assign(grid, { containLabel: false, outerBoundsMode: 'none', left: 62, right: denseDates ? 42 : 16,
+        top: hasTitle ? 48 : 35, bottom: horizontal || denseDates ? 42 : 76 });
     }
   }
   for (const axis of yAxes) {
@@ -2292,7 +2196,7 @@ function normalizeChartLayout(opt: Record<string, unknown>, width: number, concl
   opt.grid = grid;
 }
 
-function renderChartFromConfig(messageId: string, chartConfig: ChartConfig, conclusion?: string) {
+function renderChartFromConfig(messageId: string, chartConfig: ChartConfig, conclusion?: string, timeSeries = isTimeSeries(chartConfig)) {
   if (!chartConfig) return;
 
   // Try to get chart container — may need a small delay for Vue to render the v-if container
@@ -2305,6 +2209,11 @@ function renderChartFromConfig(messageId: string, chartConfig: ChartConfig, conc
       }
       return;
     }
+
+    const xAxis = chartConfig.option?.xAxis;
+    const categoryAxis = Array.isArray(xAxis) ? xAxis[0] : xAxis;
+    chartDom.classList.toggle('dense-date-chart', timeSeries && Array.isArray(categoryAxis?.data)
+      && categoryAxis.data.length > SHORT_TIME_SERIES_LIMIT);
 
     // 销毁旧图表
     const oldChart = chartInstances.get(messageId);
@@ -2329,7 +2238,7 @@ function renderChartFromConfig(messageId: string, chartConfig: ChartConfig, conc
         lastWidth = width;
         lastLocale = locale.value;
         const resolvedOption = processEChartsOptions(chartConfig.option as Record<string, unknown>);
-        normalizeChartLayout(resolvedOption, width, conclusion);
+        normalizeChartLayout(resolvedOption, width, timeSeries, conclusion);
         chart.setOption(resolvedOption as echarts.EChartsOption);
       };
       refitChart.set(chart, fit);
@@ -2356,7 +2265,9 @@ async function setBlockChart(message: ChatMessage, index: number, show: boolean)
   const chart = message.blockCharts?.[index];
   if (show && chart && document.getElementById(`chart-${id}`)) {
     const singleChart = message.blockCharts?.filter(Boolean).length === 1;
-    renderChartFromConfig(id, chart, singleChart ? message.blocks?.conclusion.text : '');
+    const block = message.blocks?.items[index];
+    renderChartFromConfig(id, chart, singleChart ? message.blocks?.conclusion.text : '',
+      isTimeSeries(chart, block?.type === 'table' ? block : undefined));
   }
 }
 
@@ -2614,15 +2525,6 @@ function handleNewTopic() {
   scrollToBottom(true);
 }
 
-/**
- * V3 表头: 后端给的中文 label > 中文列名原样 > web-admin 已有列名映射 > 英文列名照原样。
- * 一列都不隐藏。餐饮租户保持原样 (列名原样), 不在本次标准范围内。
- */
-function messageColumnLabel(message: ChatMessage, col: string): string {
-  if (false) return col;
-  return resolveColumnLabel(col, buildBackendColumnLabels(message.sqlResult?.fields));
-}
-
 /** G1: 非餐饮租户 ≤ 8 列不设固定 min-width (自适应, 1440 宽不横滚); 餐饮保持 100。 */
 function tableColumnMinWidth(columnCount: number): string | undefined {
   return false ? '100' : columnMinWidth(columnCount);
@@ -2702,16 +2604,6 @@ function handleKeydown(event: KeyboardEvent) {
             </el-tooltip>
           </el-option>
         </el-select>
-        <el-tooltip v-if="!false" :content="t('common.ask.sqlTooltip')" placement="bottom">
-          <el-switch
-            v-model="nl2sqlMode"
-            :aria-label="t('common.ask.sql')"
-            :active-text="t('common.ask.sql')"
-            :inactive-text="t('common.ask.analysis')"
-            :active-action-icon="Search"
-            :inactive-action-icon="Cpu"
-          />
-        </el-tooltip>
         <el-button :icon="Delete" @click="handleClearHistory">{{ t('common.ask.clear') }}</el-button>
         <el-tooltip :content="t('common.ask.topicHint')" placement="bottom">
           <el-button :icon="ChatRound" @click="handleNewTopic">{{ t('common.ask.topic') }}</el-button>
@@ -2823,20 +2715,26 @@ function handleKeydown(event: KeyboardEvent) {
                 <AnswerBlocksView
                   v-else-if="message.role === 'assistant' && message.blocks"
                   :blocks="message.blocks"
-                  :chart-blocks="message.blockCharts?.map(Boolean)"
+                  :chart-views="message.blocks.items.map((block, index) => block.type === 'table'
+                    && message.blockCharts?.[index] ? tableChartView(block, message.blockCharts[index]) : undefined)"
                   :busy="isTyping"
                   @view="(index, show) => setBlockChart(message, index, show)"
                   @export="(table, notice, sheet) => exportMessageData(message, { table, notice, sheet })"
                   @follow-up="sendBlockFollowUp($event, message)"
                 >
-                  <template #chart="{ index }">
-                    <div class="message-chart structured-chart">
+                  <template #chart="{ index, compact }">
+                    <div class="message-chart structured-chart" :class="{ 'compact-series': compact }">
                       <div :id="`chart-${blockChartId(message, index)}`" class="chart-container"></div>
+                    </div>
+                  </template>
+                  <template #chart-insight="{ index, visible }">
+                    <div v-if="isCompleteAnswer(message)" v-show="visible" class="message-chart structured-chart">
                       <ChartInsightProvider
                         :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}`"
                         :chart="messageChartWithMeta(message, message.blockCharts?.[index])"
                         :perms="chartInsightPerms"
                         :factory-id="factoryId ?? ''"
+                        hide-permission-denied
                         depth="detailed"
                       />
                     </div>
@@ -2906,11 +2804,12 @@ function handleKeydown(event: KeyboardEvent) {
                 </div>
                 <!-- Chart Insight for single-chart message (bar/line/pie wired; exotic→null→renders nothing) -->
                 <ChartInsightProvider
-                  v-if="!answerTable(message.blocks) && shouldRenderAutoChartInsight(message)"
+                  v-if="isCompleteAnswer(message) && !answerTable(message.blocks) && message.chartConfig?.option"
                   :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}`"
                   :chart="messageChartWithMeta(message)"
                   :perms="chartInsightPerms"
                   :factory-id="factoryId ?? ''"
+                  hide-permission-denied
                   depth="detailed"
                 />
                 <!-- P2 综合分析: multi-chart stack (评价/门店/VIP/时段 …) -->
@@ -2929,13 +2828,14 @@ function handleKeydown(event: KeyboardEvent) {
                 >
                   <strong>{{ t('common.ask.chartGuideMany') }}</strong>{{ message.chartGuide }}
                 </div>
-                <template v-if="message.charts && message.charts.length">
+                <template v-if="isCompleteAnswer(message) && message.charts && message.charts.length">
                   <ChartInsightProvider
                     v-for="(c, ci) in message.charts"
                     :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}__${ci}`"
-                    :chart="multiChartWithMeta(c)"
+                    :chart="messageChartWithMeta(message, c)"
                     :perms="chartInsightPerms"
                     :factory-id="factoryId ?? ''"
+                    hide-permission-denied
                     depth="detailed"
                   />
                 </template>
@@ -2967,45 +2867,13 @@ function handleKeydown(event: KeyboardEvent) {
                   </div>
                 </div>
 
-                <!-- NL2SQL 结果面板 -->
-                <!-- E1/E2: 意图码、置信度、耗时、SQL、warnings 是开发者遥测, 只有 ?aiDebug=1 才显示;
-                     业务用户只看到「共 N 行」。 -->
-                <div v-if="message.sqlResult && (aiDebug || message.sqlResult.rowCount != null)" class="sql-result-panel" data-testid="aiq-sql-panel">
-                  <div class="sql-meta">
-                    <template v-if="aiDebug">
-                      <el-tag size="small" :type="message.sqlResult.success ? 'success' : 'danger'" data-testid="aiq-sql-intent">
-                        {{ message.sqlResult.intent || 'QUERY' }}
-                      </el-tag>
-                      <span v-if="message.sqlResult.confidence" class="sql-confidence" data-testid="aiq-sql-confidence">
-                        {{ t('common.ask.confidence', { value: (message.sqlResult.confidence * 100).toFixed(0) }) }}
-                      </span>
-                      <span v-if="message.sqlResult.executionTimeMs" class="sql-time" data-testid="aiq-sql-time">
-                        {{ message.sqlResult.executionTimeMs }}ms
-                      </span>
-                    </template>
-                    <span v-if="message.sqlResult.rowCount != null" class="sql-rows" data-testid="aiq-sql-rows">
-                      {{ t('common.ask.count', { count: message.sqlResult.rowCount }) }}
-                    </span>
-                  </div>
-                  <template v-if="aiDebug">
-                    <div v-if="message.sqlResult.sql" class="sql-code" data-testid="aiq-sql-code">
-                      <pre><code>{{ message.sqlResult.sql }}</code></pre>
-                    </div>
-                    <div v-if="message.sqlResult.warnings?.length" class="sql-warnings" data-testid="aiq-sql-warnings">
-                      <el-tag v-for="(w, i) in message.sqlResult.warnings" :key="i" size="small" type="warning" style="margin: 2px">
-                        {{ w }}
-                      </el-tag>
-                    </div>
-                  </template>
-                </div>
-
                 <!-- 表格展示: 一列都不隐藏 (V3 只换表头文字); ≤ 8 列自适应列宽不横滚 (G1) -->
                 <div v-if="message.table" class="message-table" data-testid="aiq-table">
                   <el-table :data="message.table.data" stripe border size="small" max-height="400" :scrollbar-tabindex="0">
                     <el-table-column
                       v-for="col in message.table.columns"
                       :key="col"
-                      :label="messageColumnLabel(message, col)"
+                      :label="resolveColumnLabel(col)"
                       :prop="col"
                       :min-width="tableColumnMinWidth(message.table.columns.length)"
                     />
@@ -3099,20 +2967,25 @@ function handleKeydown(event: KeyboardEvent) {
                 <!-- Feedback for both LLM and template answers (Apr 24 2026 extended).
                      Template hits get a logId via _log_template_hit_safe in chat.py. -->
                 <div
-                  v-if="message.role === 'assistant' && !message.loading && !message.streaming && (message.logId || message.feedbackTarget || message.cacheToken)"
+                  v-if="canRateAnswer(message)"
                   class="message-feedback"
+                  data-testid="aiq-feedback"
                 >
                   <span class="feedback-label">{{ t('common.ask.feedback') }}</span>
                   <el-button
                     v-if="message.logId || message.feedbackTarget"
                     :size="uiBtnSize"
                     :type="message.feedbackValue === 1 ? 'success' : 'default'"
+                    :aria-pressed="message.feedbackValue === 1"
+                    :disabled="message.feedbackPending"
                     plain
                     @click="sendFeedback(message, 1)"
  > {{ t('common.ask.helpful') }}</el-button>
                   <el-button
                     :size="uiBtnSize"
                     :type="message.feedbackValue === -1 ? 'danger' : 'default'"
+                    :aria-pressed="message.feedbackValue === -1"
+                    :disabled="message.feedbackPending"
                     plain
                     @click="sendFeedback(message, -1)"
  > {{ t('common.ask.inaccurate') }}</el-button>
@@ -3579,6 +3452,10 @@ function handleKeydown(event: KeyboardEvent) {
       min-width: 0;
     }
 
+    .chart-container.dense-date-chart {
+      height: 330px;
+    }
+
     &.structured-chart {
       margin-top: 0;
 
@@ -3594,6 +3471,10 @@ function handleKeydown(event: KeyboardEvent) {
           height: 330px;
         }
       }
+    }
+
+    &.compact-series .chart-container {
+      height: 190px;
     }
   }
 
@@ -3689,6 +3570,12 @@ function handleKeydown(event: KeyboardEvent) {
     gap: 8px;
     margin-top: 12px;
     align-items: center;
+    flex-wrap: wrap;
+
+    .el-button {
+      min-height: 44px;
+      margin-inline-start: 0;
+    }
 
     .feedback-label {
       font-size: 12px;
@@ -4108,50 +3995,6 @@ function handleKeydown(event: KeyboardEvent) {
   line-height: 1.5;
 }
 
-// NL2SQL 结果面板
-.sql-result-panel {
-  margin-top: 8px;
-
-  .sql-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 6px;
-    flex-wrap: wrap;
-
-    .sql-confidence,
-    .sql-time,
-    .sql-rows {
-      font-size: 12px;
-      color: var(--el-text-color-secondary);
-    }
-  }
-
-  .sql-code {
-    background: #1e1e2e;
-    border-radius: 8px;
-    padding: 12px;
-    overflow-x: auto;
-    margin-bottom: 6px;
-
-    pre {
-      margin: 0;
-    }
-
-    code {
-      color: #cdd6f4;
-      font-family: 'Fira Code', 'Menlo', monospace;
-      font-size: 12px;
-      white-space: pre-wrap;
-      word-break: break-all;
-    }
-  }
-
-  .sql-warnings {
-    margin-top: 4px;
-  }
-}
-
 // 响应式
 @media (max-width: 768px) {
   .ai-query-page {
@@ -4230,7 +4073,6 @@ function handleKeydown(event: KeyboardEvent) {
     .data-source-select { width: 100%; }
     .header-right { gap: 4px 8px; }
     .header-right :deep(.el-button) { padding-inline: 8px; }
-    .header-right :deep(.el-switch__label:not(.is-active)) { display: none; }
   }
 
   .chat-history {

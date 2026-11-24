@@ -131,7 +131,7 @@ def test_identity_helpers_pin_factory_users_and_make_platform_name_a_factory():
     assert tenant_identity.require_same_factory(_req(OWN), OWN) == OWN
     assert _status(tenant_identity.require_same_factory, _req(OWN), OTHER) == 403
     assert _status(tenant_identity.scoped_factory, _req(OWN), OTHER) == 403
-    platform = _req(None, role="super_admin")
+    platform = _req("PLATFORM", role="platform_admin")
     assert tenant_identity.scoped_factory(platform, OTHER) == OTHER
     assert _status(tenant_identity.scoped_factory, platform, None) == 400
     # 内部调用不是平台角色: 只能是 X-Factory-Id 那家
@@ -146,10 +146,11 @@ def test_client_requirement_router_is_platform_only_except_own_factory_queries()
     check = tenant_identity.require_platform_or_own_factory
     assert _status(check, _req(OWN, role="factory_super_admin")) == 403             # /companies etc.
     assert _status(check, _req(None, auth=None)) == 401
-    check(_req(None, role="platform_admin"))                                           # platform ok
+    check(_req("PLATFORM", role="platform_admin"))                                    # platform ok
+    assert _status(check, _req(None, role="platform_admin")) == 403
     check(_req(OWN, role="factory_super_admin", path_params={"factory_id": OWN}))      # own gap-analysis
     assert _status(check, _req(OWN, role="factory_super_admin", path_params={"factory_id": OTHER})) == 403
-    check(_req(None, role="super_admin", path_params={"factory_id": OTHER}))           # platform any
+    check(_req("PLATFORM", role="platform_admin", path_params={"factory_id": OTHER}))  # platform any
 
 
 # ---------------------------------------------------------------- layouts (real SQL)
@@ -207,13 +208,11 @@ def test_layouts_are_scoped_to_the_callers_factory(layout_db):
 
 
 def test_tenant_choosing_handlers_refuse_a_foreign_factory():
-    from smartbi.api import cross_sheet, data_sync, db_analysis, nl_to_sql, yoy
+    from smartbi.api import cross_sheet, data_sync, db_analysis, yoy
     assert _status(yoy.yoy_comparison, yoy.YoYRequest(upload_id=1, factory_id=OTHER), _req(OWN)) == 403
     assert _status(cross_sheet.cross_sheet_analysis,
                    cross_sheet.CrossSheetRequest(upload_ids=[1], factory_id=OTHER), _req(OWN)) == 403
     assert _status(data_sync.sync_system_data, data_sync.SyncRequest(upload_id=1, factory_id=OTHER), _req(OWN)) == 403
-    assert _status(nl_to_sql.nl_to_sql, nl_to_sql.NL2SQLRequest(query="销售额", upload_id=1, factory_id=OTHER),
-                   _req(OWN)) == 403
     assert _status(db_analysis.aggregate_from_db,
                    db_analysis.AggregateRequest(factory_id=OTHER, upload_id=1, group_field="g", measure_field="m"),
                    _req(OWN)) == 403
