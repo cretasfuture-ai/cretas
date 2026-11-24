@@ -55,10 +55,9 @@ public class SopUploadedEvent extends ApplicationEvent {
     private final String productTypeId;
 
     /**
-     * 上传者用户ID
+     * 请求认证的上传者，供异步监听器使用。
      */
-    private final Long uploadedBy;
-    private final AuthenticatedActor authenticatedUploader;
+    private final AuthenticatedActor uploader;
 
     /**
      * 原始文件名
@@ -75,7 +74,7 @@ public class SopUploadedEvent extends ApplicationEvent {
      * @param fileType 文件类型
      * @param skuCode SKU编码
      * @param productTypeId 产品类型ID
-     * @param uploadedBy 上传者用户ID
+     * @param uploader 请求认证的上传者
      * @param originalFileName 原始文件名
      */
     public SopUploadedEvent(Object source,
@@ -85,7 +84,7 @@ public class SopUploadedEvent extends ApplicationEvent {
                             String fileType,
                             String skuCode,
                             String productTypeId,
-                            Long uploadedBy,
+                            AuthenticatedActor uploader,
                             String originalFileName) {
         super(source);
         this.factoryId = factoryId;
@@ -94,8 +93,7 @@ public class SopUploadedEvent extends ApplicationEvent {
         this.fileType = fileType;
         this.skuCode = skuCode;
         this.productTypeId = productTypeId;
-        this.uploadedBy = uploadedBy;
-        this.authenticatedUploader = AuthenticatedActor.fromCurrentExecution().orElse(null);
+        this.uploader = uploader;
         this.originalFileName = originalFileName;
     }
 
@@ -123,7 +121,7 @@ public class SopUploadedEvent extends ApplicationEvent {
         context.put("fileType", fileType);
         context.put("skuCode", skuCode);
         context.put("productTypeId", productTypeId);
-        context.put("uploadedBy", uploadedBy);
+        context.put("uploadedBy", uploader == null ? null : uploader.id());
         context.put("originalFileName", originalFileName);
         context.put("triggerType", "SOP_UPLOAD");
         return context;

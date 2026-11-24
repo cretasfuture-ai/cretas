@@ -135,7 +135,7 @@ public class SopParseDocumentTool extends AbstractBusinessTool {
         Object source = context.get(SopUploadedEvent.class.getName());
         AuthenticatedActor uploader = null;
         if (source instanceof SopUploadedEvent upload && factoryId.equals(upload.getFactoryId())) {
-            uploader = upload.getAuthenticatedUploader();
+            uploader = upload.getUploader();
             if (fileUrl.equals(upload.getFileUrl())) {
                 readUrl = ossService.signBusinessRead(factoryId, fileUrl, "files/sop", "images/sop");
                 if (fileType == null || fileType.isEmpty()) {

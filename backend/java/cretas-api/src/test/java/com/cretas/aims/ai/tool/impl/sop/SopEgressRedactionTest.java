@@ -118,7 +118,9 @@ class SopEgressRedactionTest {
         ArgumentCaptor<ChatCompletionRequest> sent = ArgumentCaptor.forClass(ChatCompletionRequest.class);
         when(llm.chatCompletionForVision(eq(FACTORY), sent.capture())).thenReturn(vision);
         SopUploadedEvent upload = new SopUploadedEvent(this, FACTORY, "S1", stored, "IMAGE",
-                "SKU1", null, 1L, "example.webp");
+                "SKU1", null, new com.cretas.aims.security.AuthenticatedActor(
+                        com.cretas.aims.security.AuthenticatedActorType.FACTORY_USER, 1L, FACTORY,
+                        "production_manager"), "example.webp");
 
         String out = tool.execute(call(tool.getToolName(), Map.of("fileUrl", stored)),
                 Map.of("factoryId", FACTORY, "userId", 1L, SopUploadedEvent.class.getName(), upload));
@@ -149,10 +151,7 @@ class SopEgressRedactionTest {
             ReflectionTestUtils.setField(client, "warehouseVisionInternalSecret", "sop-test-only");
             ReflectionTestUtils.setField(tool, "dashScopeClient", new DashScopeClient(client));
             var platform = new AuthenticatedActor(AuthenticatedActorType.PLATFORM_ADMIN, 1L, "PLATFORM", "super_admin");
-            SopUploadedEvent event;
-            try (var scope = AuthenticatedActor.trustedAsyncScope(platform)) {
-                event = new SopUploadedEvent(this, FACTORY, "S1", stored, "IMAGE", "SKU1", null, 1L, "sop.webp");
-            }
+            var event = new SopUploadedEvent(this, FACTORY, "S1", stored, "IMAGE", "SKU1", null, platform, "sop.webp");
             for (String fileUrl : Set.of(stored, "https://media.example/F006/images/sop/configured.png")) {
                 tool.execute(call(tool.getToolName(), Map.of("fileUrl", fileUrl, "fileType", "IMAGE")),
                         Map.of("factoryId", FACTORY, "userId", 1L, SopUploadedEvent.class.getName(), event));
