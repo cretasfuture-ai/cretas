@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from smartbi.config import get_pg_pool
-from smartbi.services.domain_standard_fields import ALL_CANONICAL_FIELDS, DOMAIN_FIELDS
+from smartbi.services.domain_standard_fields import ALL_CANONICAL_FIELDS, DOMAIN_FIELDS, REVIEW_DIMENSION_FIELDS
 from smartbi.services.insight_price_visibility import can_view_insight_prices
 from smartbi_compat._rbac_role import require_analytics_read
 from smartbi_compat.auth import AuthContext
@@ -56,7 +56,7 @@ async def list_canonical_fields(
                 "description": meta.get("description", ""),
                 "category": meta.get("category", ""),
             }
-            for standard_name, meta in fields.items()
+            for standard_name, meta in {**REVIEW_DIMENSION_FIELDS, **fields}.items()
         ]
     return {"success": True, "data": data, "message": "ok"}
 
