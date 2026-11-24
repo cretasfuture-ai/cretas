@@ -14,8 +14,8 @@ WORD_FORMS = str.maketrans({
     "貳": "贰", "參": "叁", "陸": "陆", "負": "负",
 })
 NUMERAL_CHARS = "".join(DIGITS) + "".join(SMALL) + "万亿半拾佰仟萬億兩貳參陸"
-UNIT_NAMES = ("摄氏度", "百分点", "公斤", "千克", "毫克", "毫升", "分钟", "小时", "公吨", "台套",
-              "个月", "个小时", "平方米", "立方米", "千米", "公里", "千瓦时",
+UNIT_NAMES = ("摄氏度", "百分点", "公斤", "千克", "毫克", "毫升", "分钟", "个小时", "小时", "公吨", "台套",
+              "个月", "平方米", "立方米", "千米", "公里", "千瓦时",
               "kg", "ml", "kwh", "cny", "usd", "°c", "℃",
               "件", "盒", "箱", "袋", "个", "份", "张", "台", "支", "瓶", "包", "盘", "批", "单", "条",
               "辆", "人", "位", "名", "项", "笔", "组", "类", "套", "桶", "罐", "杯", "棵", "枝", "羽", "头", "亩",
@@ -29,10 +29,11 @@ def unit_key(unit):
 
 
 def split_unit(raw):
+    before_half = raw[:-1].rstrip() if raw.endswith("半") else raw
     for unit in UNIT_NAMES:
-        if raw.endswith(unit):
-            return raw[:-len(unit)], unit
-    return raw, ""
+        if before_half.endswith(unit):
+            return before_half[:-len(unit)].rstrip(), unit, before_half != raw
+    return raw, "", False
 
 
 def _decimal(raw, locale):
@@ -112,10 +113,15 @@ def _amount(raw, locale):
 
 def parse_literal(text, locale):
     raw = canonical(text).replace("−", "-").translate(WORD_FORMS)
-    raw, _ = split_unit(raw)
+    raw, _, extra_half = split_unit(raw)
     negative = raw.startswith(("-", "负"))
     raw = raw[1:] if raw.startswith(("-", "+", "负", "正")) else raw
-    if "分之" in raw:
+    if extra_half:
+        value = _amount(raw, locale)
+        if value is None or value != value.to_integral_value():
+            return None
+        value += Decimal("0.5")
+    elif "分之" in raw:
         bottom, _, top = raw.partition("分之")
         denominator, numerator = _amount(bottom, locale), _amount(top, locale)
         if denominator is None or denominator == 0 or numerator is None:
@@ -134,6 +140,6 @@ def parse_literal(text, locale):
 
 def noticeable_literal(text):
     raw = canonical(text).translate(WORD_FORMS)
-    amount, unit = split_unit(raw)
+    amount, unit, _ = split_unit(raw)
     return (bool(unit) or any(c in "十百千万亿点.,%‰成折" for c in amount)
             or "分之" in amount or sum(c.isdecimal() or c in DIGITS for c in amount) >= 2)

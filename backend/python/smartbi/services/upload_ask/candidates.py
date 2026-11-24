@@ -178,18 +178,17 @@ async def pick_plan(decisions, cards, producer, config, kind):
         tid, plan = first
         d, _ = cards[tid]
         for slot in ("per", "group", "measure", "ask", "share", "agg"):
+            if slot == "ask":
+                # The final plan ranking already decides whether to clarify.
+                ask_alternative = "反问（候选计划仅将 ask 改为需要反问）\n" + json.dumps(
+                    {"table": tid, "plan": plan.model_dump(mode="json"), "ask": True}, ensure_ascii=False)
+                continue
             if slot == "share" and plan.share is None:
                 continue
             offered = options(slot, d.card, detail=plan.kind == "detail")
             if len(offered) < 2:
                 continue
             ranked = await d.rank(slot, offered, context=plan)
-            if slot == "ask":
-                if ranked[1].value == ("yes",):
-                    ask_alternative = "反问（候选计划仅将 ask 改为需要反问）\n" + json.dumps(
-                        {"table": tid, "plan": plan.model_dump(mode="json"), "ask": True}, ensure_ascii=False)
-                    break
-                continue
             if append(tid, _alternative(plan, slot, ranked[1].value, d.card)):
                 break
 

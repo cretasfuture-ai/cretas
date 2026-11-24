@@ -74,6 +74,8 @@ def selected_number(entity, quote, locale):
 
 
 def validate(plan: Plan, card, entities, *, question=None, locale="en-US", number_uses=None):
+    if any(e.kind == "date" and e.value is None for e in entities):
+        raise PlanError("unresolved calendar interval", code="date_span")
     fields = card.fields
     found = {e.id: e for e in entities}
     used = Counter()

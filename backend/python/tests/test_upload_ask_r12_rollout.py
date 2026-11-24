@@ -202,12 +202,12 @@ async def test_registered_subtotal_excluded_otherwise_clarify(registered):
 
 
 @pytest.mark.parametrize(("locale", "question", "literal"), [
-    ("en-US", "over 1,234.75 kg", "1,234.75"), ("it-IT", "oltre 1.234,75 kg", "1.234,75"),
+    ("en-US", "over 1,234.75 kg", "1,234.75 kg"), ("it-IT", "oltre 1.234,75 kg", "1.234,75 kg"),
 ])
 async def test_full_grouped_threshold_selects_one_row(locale, question, literal):
     source = upload([{"Quantity (kg)": 1234.50}, {"Quantity (kg)": 1234.90}])
     e, = scan(question, source.schema(), locale=locale)
-    assert e.quote == literal and e.value == Decimal("1234.75")
+    assert (e.quote, e.value, e.unit) == (literal, Decimal("1234.75"), "kg")
     first = plan("Quantity (kg)", filters=[Filter(col="Quantity (kg)", op="gt", ent=[e.id], quote=literal)])
     factory, _ = setup(first)
     result = await answer_upload(factory, [source], question, (), locale)

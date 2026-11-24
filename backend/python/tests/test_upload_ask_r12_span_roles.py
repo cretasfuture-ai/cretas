@@ -11,7 +11,7 @@ from smartbi.services.upload_ask.candidates import ProposalConfig
 from smartbi.services.upload_ask.capability import Factory
 from smartbi.services.upload_ask.entity_scan import scan
 from smartbi.services.upload_ask.executor import execute
-from smartbi.services.upload_ask.plan import Filter, Group, Measure, Order
+from smartbi.services.upload_ask.plan import Filter, Group, Measure, Order, Time
 from smartbi.services.upload_ask.plan_validate import PlanError, SpanUse, require_consumption
 from tests.test_upload_ask_r12_rollout import plan, proposal, setup, upload
 
@@ -130,15 +130,102 @@ async def test_no_number_emits_no_batch_and_ask_single_slot_variant_can_win():
         assert req.batch is None
         if req.slot == "plan_pick":
             trace.append(req.slot)
-            assert len(req.choices) == 2
             label, payload = req.choices[-1][1].split("\n", 1)
             assert "仅将 ask 改为" in label
             assert json.loads(payload) == {"table": "sheet", "plan": first.model_dump(mode="json"), "ask": True}
-            return {req.choices[0][0]: .1, req.choices[1][0]: .9}
+            return {key: .9 if key == req.choices[-1][0] else .1 if key == req.choices[0][0] else 0
+                    for key, _ in req.choices}
         return await fallback(req)
 
     outcome = await answer_upload(replace(factory, decision_transport=judge), [source], "请汇总", (), "zh-CN")
-    assert outcome.status == "clarify" and trace == ["proposal", "per", "group", "measure", "ask", "plan_pick"]
+    assert outcome.status == "clarify" and trace == ["proposal", "per", "group", "measure", "agg", "plan_pick"]
+
+
+@pytest.mark.parametrize(("literal", "unit", "threshold"), [
+    ("三斤半", "斤", "3.5"), ("两箱半", "箱", "2.5"), ("一吨半", "吨", "1.5"),
+    ("一百二斤半", "斤", None),
+], ids=["jin", "box", "ton", "ambiguous"])
+async def test_half_after_unit_is_one_threshold(literal, unit, threshold):
+    boundary = Decimal(threshold or "3.5")
+    rows = [boundary - Decimal(".25"), boundary + Decimal(".5")]
+    source = upload([{"Quantity": n} for n in rows], ({"original_name": "Quantity", "unit": unit},))
+    query = "高于" + literal
+    entity, = scan(query, source.schema(), locale="zh-CN")
+    assert (entity.quote, entity.start, entity.end, entity.value, entity.unit) == (
+        literal, 2, len(query), Decimal(threshold) if threshold else None, unit)
+    first = plan(filters=[Filter(col="Quantity", op="gt", ent=[entity.id], quote=literal)])
+    factory, _, _ = scripted(first, ["比较或筛选：Report / Quantity"])
+    outcome = await answer_upload(factory, [source], query, (), "zh-CN")
+    if threshold is None:
+        assert outcome.status == "clarify" and outcome.reason == "numeric_span"
+    else:
+        assert outcome.status == "result" and outcome.result.matched_rows == 1
+        assert outcome.result.rows[0].cells[0].value == rows[-1]
+
+
+@pytest.mark.parametrize(("literal", "unit", "value"), [
+    ("2 盒", "盒", 2), ("４　袋", "袋", 4), ("5\u00a0吨", "吨", 5),
+], ids=["space", "ideographic-space", "nbsp"])
+async def test_spaced_unit_is_validated_and_disclosed(literal, unit, value):
+    source = upload([{"Quantity": n} for n in (1, 8)], ({"original_name": "Quantity", "unit": "公斤"},))
+    query = "高于" + literal
+    entity, = scan(query, source.schema(), locale="zh-CN")
+    assert (entity.quote, entity.start, entity.end, entity.value, entity.unit) == (
+        literal, 2, len(query), value, unit)
+    first = plan(filters=[Filter(col="Quantity", op="gt", ent=[entity.id], quote=literal)])
+    factory, _, _ = scripted(first, ["比较或筛选：Report / Quantity"])
+    outcome = await answer_upload(factory, [source], query, (), "zh-CN")
+    assert outcome.status != "result" and outcome.response is None
+
+    factory, _, _ = scripted(plan(), ["不是条件"])
+    outcome = await answer_upload(factory, [source], "备注" + literal, (), "zh-CN")
+    assert outcome.status == "result"
+    assert f"未按「{literal}」筛选" in outcome.response["answer"].splitlines()
+
+
+@pytest.mark.parametrize(("literal", "locale", "matched"), [
+    ("2026-00", "zh-CN", None), ("2026-13-01", "zh-CN", None),
+    ("2026-08-00", "zh-CN", None), ("2026年八月三十二日", "zh-CN", None),
+    ("2026-02-29", "zh-CN", None), ("29/02/2026", "it-IT", None),
+    ("00/08/2026", "en-US", None), ("2026-08", "zh-CN", 2),
+    ("2024-02-29", "zh-CN", 1),
+], ids=["month-zero", "month-thirteen", "day-zero", "day-thirty-two",
+        "non-leap", "local-non-leap", "local-zero", "month-only", "leap"])
+async def test_invalid_calendar_literal_cannot_expand_to_valid_period(literal, locale, matched):
+    source = upload([{"Date": d, "Quantity": n} for d, n in [
+        ("2024-02-29", 5), ("2026-08-01", 3), ("2026-08-15", 7),
+    ]])
+    query = "汇总" + literal
+    entity, = scan(query, source.schema(), locale=locale)
+    assert entity.kind == "date" and entity.quote == literal
+    factory, _ = setup(plan(time=Time(col="Date", ent=[entity.id])))
+    outcome = await answer_upload(factory, [source], query, (), locale)
+    if matched is None:
+        assert entity.value is None
+        assert outcome.status == "clarify" and outcome.reason == "date_span" and outcome.response is None
+    else:
+        assert outcome.status == "result" and outcome.result.matched_rows == matched
+
+
+@pytest.mark.parametrize(("query", "p", "expected"), [
+    ("麻烦汇总", .9, "result"), ("查总量", .61, "result"), ("告诉我合计", .51, "clarify"),
+], ids=["clear-winner", "narrow-winner", "low-margin"])
+async def test_no_span_uses_only_existing_plan_rankings(query, p, expected):
+    source = upload([{"Quantity": 7}])
+    factory, trace = setup(plan())
+    fallback = factory.decision_transport
+
+    async def judge(req):
+        assert req.batch is None and req.slot != "ask"
+        if req.slot == "plan_pick":
+            trace.append(req.slot)
+            return {key: p if i == 0 else 1-p if i == len(req.choices)-1 else 0
+                    for i, (key, _) in enumerate(req.choices)}
+        return await fallback(req)
+
+    outcome = await answer_upload(replace(factory, decision_transport=judge), [source], query, (), "zh-CN")
+    assert outcome.status == expected
+    assert trace == ["proposal", "per", "group", "measure", "agg", "plan_pick"]
 
 
 @pytest.mark.parametrize(("query", "role", "kind"), [

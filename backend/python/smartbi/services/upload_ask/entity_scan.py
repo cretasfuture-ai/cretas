@@ -35,7 +35,7 @@ QUANTITY_UNIT = "|".join(map(re.escape, sorted(set(map(canonical, UNIT_NAMES)), 
 # Entity: full signed numeral, including magnitude, ratio and attached measure word.
 NUMBER = re.compile(
     rf"[+\-−负負正±]*{NUMBER_CORE}(?:e[+-]?\d+)?(?:分之(?:[+\-−负負正]*{NUMBER_CORE})?)?"
-    rf"(?:[%‰成折]+{NUMERAL}*)?(?:(?:{QUANTITY_UNIT})(?![a-z]))?", re.I,
+    rf"(?:[%‰成折]+{NUMERAL}*)?(?: *(?:{QUANTITY_UNIT})(?![a-z])(?: *半)?)?", re.I,
 )
 
 
@@ -60,17 +60,19 @@ def _period(match, years):
     year = match["iso"] or match["zh"] or match["year"]
     month = parse_literal(match["m"] or match["zm"], "zh-CN") if match["m"] or match["zm"] else MONTH_NUMBERS[
         match["month"].casefold()]
-    day = match["d"] or match["zd"] or match["id"] or match["ed"]
+    day_text = match["d"] or match["zd"] or match["id"] or match["ed"]
     if year is None and len(years) != 1:
         return None
     year = parse_literal(year, "zh-CN") if year else next(iter(years))
-    day = parse_literal(day, "zh-CN") if day else None
-    if year is None or month is None or (day is None and any(match[k] for k in ("d", "zd", "id", "ed"))):
+    day = parse_literal(day_text, "zh-CN") if day_text is not None else None
+    if year is None or month is None or (day_text is not None and day is None):
         return None
     year, month = int(year), int(month)
     try:
-        first = date(year, month, int(day or 1))
-        return first, date(year, month, int(day or calendar.monthrange(year, month)[1]))
+        if day is not None:
+            current = date(year, month, int(day))
+            return current, current
+        return date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
     except ValueError:
         return None
 
@@ -80,9 +82,9 @@ def _local_dates(normalized, locale):
         a, b, year = map(int, match.groups())
         month, day = (a, b) if locale == "en-US" else (b, a)
         try:
-            current = date(year, month, day)
+            current = (date(year, month, day),) * 2
         except ValueError:
-            continue
+            current = None
         yield *normalized.original(*match.span()), current
 
 
@@ -116,7 +118,7 @@ def scan(question, card, *, locale="en-US"):
     calendar_spans = [(a, b) for a, b, _, kind, *_ in hits if kind == "date"]
     for a, b, value in _local_dates(normalized, locale):
         if not any(a < y and x < b for x, y in calendar_spans):
-            add(a, b, -1, "date", (value, value))
+            add(a, b, -1, "date", value)
             calendar_spans.append((a, b))
 
     fields = card.fields
@@ -182,7 +184,7 @@ def scan(question, card, *, locale="en-US"):
     for match in NUMBER.finditer(key_question):
         a, b = normalized.original(*match.span())
         if not any(x <= a and b <= y for x, y in calendar_spans):
-            _, unit = split_unit(match[0])
+            _, unit, _ = split_unit(match[0])
             add(a, b, 0, "number", parse_literal(question[a:b], locale), unit=unit)
 
     # Retain partial value candidates without interpreting the surrounding sentence.
