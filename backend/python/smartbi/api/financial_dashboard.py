@@ -14,7 +14,7 @@ import pandas as pd
 import io
 
 from smartbi.services.financial_dashboard import FinancialDashboardService
-from smartbi.services.insight_price_visibility import can_view_insight_prices
+from smartbi.services.insight_price_visibility import can_view_insight_prices, financial_chart_scope
 from smartbi.services.financial.base import _sanitize_for_json
 from smartbi.services.financial.export_conclusions import conclusion_rows as _conclusion_rows
 from smartbi.services.factory_charts.export_guard import ExportGuardRoute, validate_export
@@ -1658,7 +1658,7 @@ _chart_analysis_router = APIRouter(route_class=ChartInputRoute)
 @_chart_analysis_router.post("/analyze")
 async def analyze_chart(request: AnalyzeRequest, http_request: Request):
     """AI analysis for a single chart, with optional follow-up conversation."""
-    from common.smartbi_analysis_cache import cached_response, request_scope, result_key
+    from common.smartbi_analysis_cache import cached_response, result_key
 
     def denied():
         return chart_error(403, "PERMISSION_DENIED", "当前账号无法查看这张图的分析。")
@@ -1667,7 +1667,7 @@ async def analyze_chart(request: AnalyzeRequest, http_request: Request):
         return denied()
 
     key = result_key(
-        request_scope(http_request, permission="financial-chart:price-visible"), "financial-chart-analysis",
+        financial_chart_scope(http_request), "financial-chart-analysis",
         request.model_dump(exclude={'follow_up_question'}),
         prompt_version="financial-analysis-v2", model_version="insights-routing-v1",
         question=request.follow_up_question or "",

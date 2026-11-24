@@ -128,7 +128,7 @@ def test_finance_permission_projection_and_versioned_minimal_capture():
     assert "78123" not in _build_insight_prompt(replace(hidden, y_metric="quantity", series_unit="kg", series_metric="生产成本"), hidden.permission_tier)
     operating = replace(context([72, 12]), permission_tier="finance_hidden", source_class="operating")
     assert "72" in _build_insight_prompt(operating, operating.permission_tier)
-    assert CHART_PROMPT_VERSION == "chart-insight-v6-source"
+    assert CHART_PROMPT_VERSION == "chart-insight-v7-dimension"
     assert _corpus_input_text(operating).startswith(f"chart_insight:{CHART_PROMPT_VERSION}:")
 
 

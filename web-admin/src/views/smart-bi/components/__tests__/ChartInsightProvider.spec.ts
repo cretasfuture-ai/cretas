@@ -96,6 +96,17 @@ describe('ChartInsightProvider', () => {
     vi.useRealTimers();
   });
 
+  it.each([undefined, 'snapshot'])('only renders denial without the opt-out (%s)', async (dataVersion) => {
+    const props = { chart: makeRankingChart(), perms: NO_FINANCE_PERMS, dataVersion, requireTier2: true };
+    const wrapper = mount(ChartInsightProvider, { props: { ...props, hidePermissionDenied: true } });
+    await vi.runAllTimersAsync();
+    expect(wrapper.find('[role="status"]').exists()).toBe(false);
+    expect(wrapper.find('.chart-insight-finding').exists()).toBe(false);
+    await wrapper.setProps({ hidePermissionDenied: false });
+    expect(wrapper.get('[role="status"]').text()).toContain('当前账号无法查看这张图的分析');
+    wrapper.unmount();
+  });
+
   it.each([
     ['INSUFFICIENT_DATA', '可扩大日期范围'],
     ['BUDGET_EXHAUSTED', '请联系管理员确认用量'],

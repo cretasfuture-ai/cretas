@@ -14,6 +14,7 @@ from common import llm_router
 from smartbi.api import chart_insight, chat
 from smartbi.services import insight_price_visibility
 from smartbi.services.insights import chart_insight_service
+from smartbi.services.insights.chart_source import ChartMeasure
 from tests.analysis_cache_fixtures import analysis_cache  # noqa: F401
 from tests.test_chart_insight_answer_cache import FACTORY, PATH, SECRET, headers, payload
 
@@ -97,7 +98,7 @@ async def test_live_chart_grant_and_revoke_split_cached_prompt_and_output(entry,
     assert await analyse() == hidden
     policy.available = False
     assert await analyse() == hidden
-    assert len(prompts) == 1 and len(policy.calls) == (11 if stream else 9)
+    assert len(prompts) == 1 and len(policy.calls) == (12 if stream else 10)
 
 
 async def test_live_chart_hidden_cost_never_calls_model_or_creates_cache(entry, monkeypatch):
@@ -120,6 +121,9 @@ async def test_hidden_price_category_cannot_enter_preview_final_or_model(entry, 
     client, _ = entry
     model = AsyncMock()
     monkeypatch.setattr(llm_router, "call_chain", model)
+    monkeypatch.setattr(chart_insight, "resolve_upload_chart", AsyncMock(
+        return_value=ChartMeasure("quantity", "kg", "operating", "sum", False, category_verified=False),
+    ))
     response = await client.post(PATH, json=payload(series_labels=[label, "订单"],
                                  series_values=[78123, 19]), headers=headers(role="viewer", stream=True))
     [(event, body)] = _events(response)

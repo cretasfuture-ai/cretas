@@ -2739,6 +2739,7 @@ function handleKeydown(event: KeyboardEvent) {
                         :chart="messageChartWithMeta(message, message.blockCharts?.[index])"
                         :perms="chartInsightPerms"
                         :factory-id="factoryId ?? ''"
+                        hide-permission-denied
                         depth="detailed"
                       />
                     </div>
@@ -2813,6 +2814,7 @@ function handleKeydown(event: KeyboardEvent) {
                   :chart="messageChartWithMeta(message)"
                   :perms="chartInsightPerms"
                   :factory-id="factoryId ?? ''"
+                  hide-permission-denied
                   depth="detailed"
                 />
                 <!-- P2 综合分析: multi-chart stack (评价/门店/VIP/时段 …) -->
@@ -2838,6 +2840,7 @@ function handleKeydown(event: KeyboardEvent) {
                     :chart="messageChartWithMeta(message, c)"
                     :perms="chartInsightPerms"
                     :factory-id="factoryId ?? ''"
+                    hide-permission-denied
                     depth="detailed"
                   />
                 </template>

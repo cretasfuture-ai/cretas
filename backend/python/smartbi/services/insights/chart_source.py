@@ -4,10 +4,9 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 import json
-import re
-import unicodedata
+from smartbi.services.domain_standard_fields import registered_dimension_kind
 
-from .chart_facts import calendar_key, chart_number, detail_label
+from .chart_facts import chart_number, detail_label
 
 
 @dataclass(frozen=True)
@@ -19,6 +18,7 @@ class ChartMeasure:
     time_axis: bool
     stack_field: str | None = None
     points: tuple[Decimal, ...] | None = None
+    category_verified: bool = True
 
 
 # Canonical field IDs are registered by the import pipeline. Do not use the
@@ -41,11 +41,6 @@ _CURRENCIES = {"CNY": "元", "RMB": "元", "元": "元", "USD": "USD", "EUR": "E
 _CATEGORIES = {"product", "product_name", "store", "store_name", "department", "region", "channel", "category"}
 _PERIODS = {"date", "report_date", "order_date", "period", "month", "year"}
 _BLACKLAKE_GOOD = {"blacklake_good_daily", "blacklake_good_rank"}
-
-
-def _numeric_label(label: str) -> bool:
-    label = unicodedata.normalize("NFKC", label)
-    return any(char.isdecimal() for char in label) and re.fullmatch(r"[\d.,'’+\-−\s]+", label) is not None
 
 
 async def resolve_upload_chart(dataset_id, factory_id, labels, values, stack=()) -> ChartMeasure | None:
@@ -78,6 +73,7 @@ async def resolve_upload_chart(dataset_id, factory_id, labels, values, stack=())
         dimensions = [f for f in fields if f["standard_name"] == f["confirmed_standard"] and (
             (f["is_dimension"] and f["standard_name"] in _CATEGORIES)
             or (f["is_time"] and f["standard_name"] in _PERIODS)
+            or registered_dimension_kind(f["confirmed_standard"]) is not None
         )]
         if not measures or not dimensions or len(measures) * len(dimensions) > 64:
             return None
@@ -123,10 +119,6 @@ def match_upload_chart(frame, fields, measures, dimensions, labels, values, stac
             category = dim["original_name"]
             if category == name or category not in frame:
                 continue
-            if price_class == "operating" and any(
-                _numeric_label(label) and not (dim["is_time"] and calendar_key(label)) for label in plotted
-            ):
-                continue
             totals: dict[str, list[Decimal]] = {}
             for key, raw in zip(frame[category], frame[name]):
                 label = str(key).strip()
@@ -143,10 +135,13 @@ def match_upload_chart(frame, fields, measures, dimensions, labels, values, stac
                 plotted[key] is not None and abs(value - plotted[key]) <= Decimal("0.000000001")
                 for key, value in computed.items()
             ):
-                stack_fields = verified_stack_fields(frame, fields, category, name, labels, stack) if stack else [None]
-                for stack_field in stack_fields:
+                stack_fields = verified_stack_fields(frame, fields, category, name, labels, stack) if stack else [(None, True)]
+                for stack_field, stack_verified in stack_fields:
                     points = tuple(computed[label] for label in labels)
-                    matches.add(ChartMeasure(metric, unit, price_class, aggregation, bool(dim["is_time"]), stack_field, points))
+                    kind = registered_dimension_kind(dim.get("confirmed_standard"))
+                    time_axis = kind == "time" if kind is not None else bool(dim["is_time"])
+                    matches.add(ChartMeasure(metric, unit, price_class, aggregation, time_axis, stack_field, points,
+                                             kind is not None and stack_verified))
     return next(iter(matches)) if len(matches) == 1 else None
 
 
@@ -154,14 +149,20 @@ def verified_stack_fields(frame, fields, category, measure, labels, stack):
     groups = {name.strip(): tuple(map(chart_number, values)) for name, values in stack}
     if len(groups) != len(stack) or not all(detail_label(name) for name in groups):
         return []
-    candidates = [field["original_name"] for field in fields
-                  if field["original_name"] in frame and field["original_name"] not in {category, measure}
-                  and field["is_dimension"] and not field["is_time"] and field["confirmed_standard"] in _CATEGORIES
-                  and field["standard_name"] == field["confirmed_standard"]]
+    candidates = []
+    for field in fields:
+        column, confirmed = field["original_name"], field["confirmed_standard"]
+        if column not in frame or column in {category, measure} or field["standard_name"] != confirmed:
+            continue
+        kind = registered_dimension_kind(confirmed)
+        if kind is not None and kind != "time":
+            candidates.append((column, True))
+        elif kind is None and field["is_dimension"] and not field["is_time"] and confirmed in _CATEGORIES:
+            candidates.append((column, False))
     if len(candidates) > 8:
         return []
     matches = []
-    for column in candidates:
+    for column, trusted in candidates:
         totals: dict[tuple[str, str], Decimal] = {}
         extra_group = False
         for raw_category, raw_group, raw_value in zip(frame[category], frame[column], frame[measure]):
@@ -182,7 +183,7 @@ def verified_stack_fields(frame, fields, category, measure, labels, stack):
                 for label, value in zip(labels, values)
             ) for name, values in groups.items()
         ) and all(any(group == name for _, group in totals) for name in groups):
-            matches.append(column)
+            matches.append((column, trusted))
     return matches
 
 
@@ -232,6 +233,6 @@ async def resolve_business_chart(query_id, factory_id, role, snapshot, labels, v
         return None
     for label, value in zip(labels, values):
         point = chart_number(value)
-        if point is None or (not daily and _numeric_label(label)) or abs(totals[label] - point) > Decimal("0.000000001"):
+        if point is None or abs(totals[label] - point) > Decimal("0.000000001"):
             return None
     return ChartMeasure("quantity", unit, "operating", "sum", daily, points=tuple(totals[label] for label in labels))

@@ -124,6 +124,7 @@ import AIQuery from '../AIQuery.vue';
 import ChartInsightProvider from '../components/ChartInsightProvider.vue';
 import { usePermissionStore } from '@/store/modules/permission';
 import { logFeedback } from '@/api/smartbi';
+import { executeIntent } from '@/api/smartbi/intent-chat';
 
 const globalStubs = {
   UButton: { template: '<button><slot /></button>' },
@@ -150,12 +151,12 @@ interface Vm {
   handleSendMessage: () => Promise<void>;
 }
 
-async function askShareAs(role: string): Promise<VueWrapper> {
+async function askShareAs(role: string, selectUpload = true): Promise<VueWrapper> {
   usePermissionStore().setRole(role, 'F006', 'FACTORY', 1, { skipDbLoad: true });
   const w = mount(AIQuery, { global: { stubs: globalStubs }, attachTo: document.body });
   await flushPromises();
   const vm = w.vm as unknown as Vm;
-  vm.selectedUploadId = 1;
+  if (selectUpload) vm.selectedUploadId = 1;
   await flushPromises();
   vm.inputQuery = '各产品的销售额占比是多少？用图表展示';
   await vm.handleSendMessage();
@@ -203,9 +204,40 @@ it('shows the verified chart finding for allowed amounts and clears it on role c
     expect(visible.find('.chart-insight-finding').exists()).toBe(false);
     await settleChartFacts();
     expect(visible.find('.chart-insight-finding').exists()).toBe(false);
-    expect(visible.text()).toContain('当前账号无法查看这张图的分析');
+    expect(visible.findComponent(ChartInsightProvider).props('hidePermissionDenied')).toBe(true);
+    expect(visible.text()).not.toContain('当前账号无法查看这张图的分析');
   } finally {
     visible.unmount();
+  }
+});
+
+it.each(['blocks', 'multiple'] as const)('keeps refused %s chart findings silent', async (surface) => {
+  if (surface === 'blocks') {
+    replyBlocks = {
+      schema: 1, conclusion: { text: '可见问数正文', emphasis: [] },
+      items: [{ type: 'table', initialView: 'chart', tableCollapsed: false, rowCount: 3, previewRows: 3,
+        chartRowIndices: [0, 1, 2], columns: [{ kind: 'text', label: '产品' }, { kind: 'number', label: '销售额' }],
+        rows: SHARE_PIE.option.series[0].data.map(row => [row.name, { value: row.value, display: String(row.value) }]),
+      }],
+    };
+  } else {
+    vi.mocked(executeIntent).mockResolvedValueOnce({
+      status: 'COMPLETED', intentRecognized: true, intentCode: 'FIND_SAMPLE', intentName: '合成图',
+      message: '可见问数正文', formattedText: '', resultData: { charts: [SHARE_PIE, WAN_YUAN_PIE] },
+    });
+  }
+  const wrapper = await askShareAs('warehouse_manager', surface === 'blocks');
+  try {
+    const charts = wrapper.findAllComponents(ChartInsightProvider);
+    expect(charts).toHaveLength(surface === 'blocks' ? 1 : 2);
+    expect(fetchChartFacts.mock.calls.filter(([url]) => String(url).endsWith('/chart-insight'))).toHaveLength(surface === 'blocks' ? 1 : 0);
+    for (const chart of charts) {
+      expect(chart.props('hidePermissionDenied')).toBe(true);
+      expect(chart.find('[role="status"]').exists()).toBe(false);
+      expect(chart.find('.chart-insight-finding').exists()).toBe(false);
+    }
+  } finally {
+    wrapper.unmount();
   }
 });
 

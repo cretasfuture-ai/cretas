@@ -19,7 +19,7 @@ import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from common.smartbi_analysis_cache import AnalysisScope, analysis_result, result_key
 from smartbi.services.insight_price_visibility import contains_amount_label
@@ -45,7 +45,7 @@ _POISON_VERB_RE = re.compile(r"复制|引流|加大|扩张|推广")
 
 # Default promote threshold (retained for test import compatibility)
 DEFAULT_PROMOTE_THRESHOLD = 3
-CHART_PROMPT_VERSION = "chart-insight-v6-source"
+CHART_PROMPT_VERSION = "chart-insight-v7-dimension"
 CHART_MODEL_VERSION = "chart-insight-routing-v1"
 _FAILURE_TTL_SECONDS = 30
 
@@ -237,13 +237,8 @@ def build_rule_preview(ctx: ChartInsightContext) -> Optional[InsightResult]:
     facts = build_facts(ctx)
     if not facts or facts[0].relation == "point":
         return None
-    finding = _render_allowed_facts(ctx, [(facts[0], "")])
+    finding = render_selection([(facts[0], "")], ctx.locale)
     return InsightResult(finding=finding, source="rules", tier=1) if finding else None
-
-
-def _render_allowed_facts(ctx, selections) -> str:
-    finding = render_selection(selections, ctx.locale)
-    return "" if ctx.permission_tier == "finance_hidden" and contains_amount_label(finding) else finding
 
 
 async def _may_capture_factory_chart(factory_id: str) -> bool:
@@ -990,6 +985,7 @@ class ChartInsightService:
         caller_role: Optional[str] = None,
         jwt_factory_id: Optional[str] = None,
         serve_corpus: bool = True,
+        may_continue: Callable[[], Awaitable[bool]] | None = None,
     ) -> InsightResult | InsightUnavailable | None:
         """Return verified or rule-generated text, or a reason when analysis is unavailable.
 
@@ -1027,13 +1023,13 @@ class ChartInsightService:
                  if jwt_factory_id and not serve_corpus else None)
         key = result_key(scope, "chart-insight", _chart_data(resolved_ctx),
                          prompt_version=CHART_PROMPT_VERSION, model_version=CHART_MODEL_VERSION)
-        pending = asyncio.create_task(self._generate_and_store(key, resolved_ctx, serve_corpus))
+        pending = asyncio.create_task(self._generate_and_store(key, resolved_ctx, serve_corpus, may_continue))
         self._pending_answers.add(pending)
         pending.add_done_callback(self._pending_answers.discard)
         pending.add_done_callback(self._observe_generation_failure)
         return await asyncio.shield(pending)
 
-    async def _generate_and_store(self, key, ctx: ChartInsightContext, serve_corpus: bool) -> InsightResult | InsightUnavailable:
+    async def _generate_and_store(self, key, ctx, serve_corpus, may_continue):
         async with analysis_result(key) as cached:
             if cached.entry.hit and "retry_after" in cached.entry.value:
                 if cached.entry.value["retry_after"] > time.time():
@@ -1044,16 +1040,16 @@ class ChartInsightService:
                     logger.warning("[chart-insight] expired failure invalidation unavailable")
                     return InsightUnavailable.RESULT_UNAVAILABLE
             else:
-                return await self._complete_generation(cached, ctx, serve_corpus)
+                return await self._complete_generation(cached, ctx, serve_corpus, may_continue)
         async with analysis_result(key) as cached:
             if cached.entry.hit and "retry_after" in cached.entry.value:
                 return InsightUnavailable.RESULT_UNAVAILABLE
-            return await self._complete_generation(cached, ctx, serve_corpus)
+            return await self._complete_generation(cached, ctx, serve_corpus, may_continue)
 
-    async def _complete_generation(self, cached, ctx, serve_corpus):
+    async def _complete_generation(self, cached, ctx, serve_corpus, may_continue):
         if cached.entry.hit:
             return replace(InsightResult(**cached.entry.value), cache_hit=True, cache_token=cached.entry.token)
-        result = await self._generate_insight(ctx, serve_corpus=serve_corpus)
+        result = await self._generate_insight(ctx, serve_corpus=serve_corpus, may_continue=may_continue)
         if result is InsightUnavailable.RESULT_UNAVAILABLE:
             await cached.store({"retry_after": time.time() + _FAILURE_TTL_SECONDS})
         elif isinstance(result, InsightResult):
@@ -1072,7 +1068,9 @@ class ChartInsightService:
         if not pending.cancelled() and (error := pending.exception()) is not None:
             logger.error("[chart-insight] generation failed", exc_info=error)
 
-    async def _generate_insight(self, resolved_ctx: ChartInsightContext, *, serve_corpus: bool = True) -> InsightResult | InsightUnavailable:
+    async def _generate_insight(self, resolved_ctx: ChartInsightContext, *, serve_corpus: bool = True,
+                                may_continue: Callable[[], Awaitable[bool]] | None = None
+                                ) -> InsightResult | InsightUnavailable | None:
         facts = build_facts(resolved_ctx)
         if not facts:
             return InsightUnavailable.INSUFFICIENT_DATA
@@ -1085,7 +1083,7 @@ class ChartInsightService:
                 cached_output, row_hash = cached
                 selections = select_facts(facts, _extract_json_object(cached_output))
                 if selections:
-                    finding = _render_allowed_facts(resolved_ctx, selections)
+                    finding = render_selection(selections, resolved_ctx.locale)
                     if finding:
                         return InsightResult(finding, source="cache", input_hash=row_hash, cache_hit=True)
                     selections = []
@@ -1094,14 +1092,21 @@ class ChartInsightService:
         rules_first = resolved_ctx.rules_only or os.getenv("CHART_INSIGHT_DETERMINISTIC_FIRST") == "1"
         source = "rules"
         if not rules_first:
+            from common.llm_client import EgressAuthorizationRevoked, llm_egress_authorization
+
             if budget is None:
                 return InsightUnavailable.SERVICE_UNAVAILABLE
             entitlement = await budget.check_budget(resolved_ctx.factory_id)
             if entitlement.blocked:
                 return InsightUnavailable.BUDGET_EXHAUSTED
+            if may_continue is not None and not await may_continue():
+                return None
             try:
-                llm_obj = await self._call_llm(resolved_ctx)
+                with llm_egress_authorization(may_continue):
+                    llm_obj = await self._call_llm(resolved_ctx)
                 selections = select_facts(facts, llm_obj)
+            except EgressAuthorizationRevoked:
+                return None
             except Exception:
                 logger.info("[chart-insight] provider did not complete a fact selection")
                 return InsightUnavailable.RESULT_UNAVAILABLE
@@ -1120,7 +1125,7 @@ class ChartInsightService:
             extra = next((by_relation[relation] for relation in preferred if relation in by_relation), None)
             selections = [(facts[0], "")] + ([(extra, "")] if extra else [])
 
-        finding = _render_allowed_facts(resolved_ctx, selections)
+        finding = render_selection(selections, resolved_ctx.locale)
         if not finding:
             return InsightUnavailable.RESULT_UNAVAILABLE
 
@@ -1128,7 +1133,7 @@ class ChartInsightService:
         # Keep fact IDs with the rendered result so a corpus hit is rendered again from current facts.
         if (source == "llm" or rules_first) and not resolved_ctx.rules_only and resolved_ctx.domain != "restaurant" and resolved_ctx.source_class != "unknown" and (
             serve_corpus or (self._pool is not None and await _may_capture_factory_chart(resolved_ctx.factory_id))
-        ):
+        ) and (may_continue is None or await may_continue()):
             await persist_distillation_sample(
                 self._pool, source="chart_insight", task_type="insights", input_text=input_text,
                 teacher_output=json.dumps({
@@ -1255,6 +1260,7 @@ class ChartInsightService:
         """
         try:
             from common.llm_router import call_chain, is_complete_finish_reason, SLOT
+            from common.llm_client import EgressAuthorizationRevoked
             from common.llm_metrics import llm_caller_context
         except ImportError:
             logger.warning("[chart-insight] llm_router not available, skipping LLM call")
@@ -1290,6 +1296,8 @@ class ChartInsightService:
         try:
             with llm_caller_context("chart_insight", factory_id=ctx.factory_id):
                 resp = await call_chain(_slot, payload)
+        except EgressAuthorizationRevoked:
+            raise
         except Exception as exc:
             logger.warning("[chart-insight] LLM call failed: %s", exc)
             raise _IncompleteChartAnswer from exc

@@ -7,8 +7,6 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import re
 from typing import TYPE_CHECKING
 
-from smartbi.services.insight_price_visibility import contains_amount_label
-
 if TYPE_CHECKING:
     from .chart_insight_service import ChartInsightContext
 
@@ -22,10 +20,7 @@ _WEEKDAYS = tuple(days.casefold().split() for days in (
 
 
 def can_build_facts(ctx: ChartInsightContext) -> bool:
-    return ctx.permission_tier == "finance_visible" or (
-        ctx.source_class == "operating"
-        and not any(contains_amount_label(label) for label in ctx.series_labels)
-    )
+    return ctx.permission_tier == "finance_visible" or ctx.source_class == "operating"
 
 
 def detail_label(label: str) -> bool:

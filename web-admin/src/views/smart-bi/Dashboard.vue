@@ -133,7 +133,7 @@ const dynamicInsights = ref<string[]>([]);
 
 // Dashboard 数据
 const dashboardData = ref<DashboardResponse | null>(null);
-const canViewPrice = computed(() => permissionStore.canViewPrice === true);
+const canViewPrice = computed(() => permissionStore.canViewPrice);
 
 // 后端按价格权限去掉了金额: 金额区不显示 (不写 0、不写「暂无数据 / 请上传」), 计数照常
 const amountsHidden = computed(() => !canViewPrice.value || dashboardData.value?.amountsHidden === true);

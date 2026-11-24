@@ -15,6 +15,12 @@ from __future__ import annotations
 
 # ── 共享维度(各域通用,合并时只定义一次)──────────────────────────────
 COMMON_FIELDS: dict[str, dict] = {
+    "store_name": {"synonyms": [], "category": "entity", "description": "Registered store name"},
+    "product_name": {"synonyms": [], "category": "entity", "description": "Registered product name"},
+    "team_name": {"synonyms": [], "category": "entity", "description": "Registered work team name"},
+    "equipment_name": {"synonyms": [], "category": "entity", "description": "Registered equipment name"},
+    "order_date": {"synonyms": [], "category": "time", "description": "Order date"},
+    "serial_number": {"synonyms": [], "category": "id", "description": "Record identifier"},
     "period": {
         "synonyms": ["期间", "Period", "月份", "日期", "时间"],
         "category": "time", "description": "Time period",
@@ -266,6 +272,15 @@ STANDARD_FIELDS: dict[str, dict] = {
 
 # LLM 兜底输出验证白名单(不在此集合 → 进复核队列,不写库)
 ALL_CANONICAL_FIELDS: frozenset[str] = frozenset(STANDARD_FIELDS.keys())
+
+
+def registered_dimension_kind(confirmed_role: str | None) -> str | None:
+    """Only concrete registered dimensions are eligible for restricted chart analysis."""
+    field = STANDARD_FIELDS.get(confirmed_role) if confirmed_role else None
+    if not field or confirmed_role == "category":
+        return None
+    kind = field["category"]
+    return kind if kind in {"entity", "category", "id", "time"} else None
 
 
 def get_standard_fields(domain: str | None = None) -> dict[str, dict]:

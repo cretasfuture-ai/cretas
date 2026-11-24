@@ -199,11 +199,12 @@ async def test_same_chart_hits_and_body_order_is_irrelevant(entry):
     budget.consume.assert_awaited_once()
 
 
-async def test_v4_cache_cannot_serve_v6_insight(entry, monkeypatch):
+@pytest.mark.parametrize("old_version", ["chart-insight-v4", "chart-insight-v6-source"])
+async def test_legacy_cache_cannot_serve_dimension_verified_insight(entry, monkeypatch, old_version):
     client, model, _, _ = entry
-    assert chart_insight_service.CHART_PROMPT_VERSION == "chart-insight-v6-source"
+    assert chart_insight_service.CHART_PROMPT_VERSION == "chart-insight-v7-dimension"
     with monkeypatch.context() as past:
-        past.setattr(chart_insight_service, "CHART_PROMPT_VERSION", "chart-insight-v4")
+        past.setattr(chart_insight_service, "CHART_PROMPT_VERSION", old_version)
         old = answer(await client.post(PATH, json=payload(), headers=headers()))
         assert not old["cacheHit"]
     fresh = answer(await client.post(PATH, json=payload(), headers=headers()))

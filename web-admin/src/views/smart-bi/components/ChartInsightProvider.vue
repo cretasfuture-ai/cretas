@@ -138,6 +138,7 @@ const unavailableMessages = new Map([
 ]);
 const statusText = computed(() => {
   const reason = unavailableReason.value;
+  if (props.hidePermissionDenied && reason === 'PERMISSION_DENIED') return undefined;
   if (reason) {
     return unavailableMessages.get(reason) ?? unavailableMessages.get('RESULT_UNAVAILABLE');
   }

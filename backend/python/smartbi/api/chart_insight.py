@@ -34,7 +34,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from common.smartbi_analysis_cache import AnalysisCacheUnavailable, fingerprint, invalidate, request_scope
-from smartbi.services.insight_price_visibility import can_view_insight_prices, contains_amount_label, restricted_chat_scope
+from smartbi.services.insight_price_visibility import (
+    can_view_insight_prices, contains_amount_label, financial_chart_scope, restricted_chat_scope,
+)
 from common.ai_output_language import DEFAULT_AI_LOCALE, request_ai_locale
 from common.locale import CONTENT_LANGUAGE
 from .chart_errors import ChartInputRoute, chart_error
@@ -228,6 +230,8 @@ async def chart_insight(request: Request, body: ChartInsightRequest) -> Dict[str
     except Exception:
         logger.warning("[chart-insight] source verification unavailable")
         measure = None
+    if measure and server_permission_tier == "finance_hidden" and not measure.category_verified:
+        measure = None
 
     verified_values = [float(value) for value in measure.points] if measure and measure.points is not None else None
     if verified_values is None:
@@ -267,6 +271,7 @@ async def chart_insight(request: Request, body: ChartInsightRequest) -> Dict[str
             caller_role=caller_role,
             jwt_factory_id=jwt_factory_id,  # Pass explicitly for internal cross-tenant guard
             serve_corpus=False,  # Redis is the sole serve cache for HTTP feedback.
+            may_continue=may_send,
         )
 
     if request.headers.get("accept") == "text/event-stream":
@@ -396,6 +401,8 @@ async def analysis_feedback(request: Request, body: AnalysisFeedbackRequest):
         removed = await invalidate(scope, body.cache_token)
         if not removed:
             removed = await invalidate(restricted_chat_scope(request), body.cache_token)
+        if not removed and await can_view_insight_prices(request):
+            removed = await invalidate(financial_chart_scope(request), body.cache_token)
     except AnalysisCacheUnavailable:
         return JSONResponse(status_code=503, content={"success": False, "code": "CACHE_UNAVAILABLE"})
     if body.upload_id is not None:
