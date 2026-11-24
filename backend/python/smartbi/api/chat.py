@@ -1279,7 +1279,9 @@ def _restricted_operating_rows(rows, *, sample_only=True) -> list[dict]:
             if OPERATING_MEASURE.fullmatch(field) and isinstance(value, (int, float)):
                 if not isinstance(value, bool) and math.isfinite(value):
                     projected[field] = value
-            elif field.lower() in _OPERATING_DIMENSIONS and isinstance(value, str) and not contains_amount_label(value):
+            elif (field.lower() in _OPERATING_DIMENSIONS and isinstance(value, str)
+                  and not contains_amount_label(value)
+                  and (sample_only or not contains_amount(value, include_unqualified=True))):
                 projected[field] = value
         # Reuse Gold financial projection without mutating the shared upload cache.
         safe = {key: value for key, value in _apply_rbac_strip(projected, None).items() if value is not None}
@@ -1293,9 +1295,19 @@ async def _select_upload_facts(generator, prompt, system):
     return answer if is_complete_finish_reason(reason) else ""
 
 
+def _has_restricted_price_text(value):
+    if isinstance(value, dict):
+        return any(_has_restricted_price_text(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_restricted_price_text(item) for item in value)
+    return isinstance(value, str) and (
+        contains_amount_label(value) or contains_amount(value, include_unqualified=True)
+    )
+
+
 async def _bound_upload_json(request, factory_id, upload_id, locale, *, restricted=False, query=None):
     from smartbi.config import get_pg_pool
-    from smartbi.services.row_level_qa import all_field_names, answer_row_level, load_upload_frame
+    from smartbi.services.row_level_qa import all_field_names, answer_row_level, load_upload_frame, parse_plan
     from smartbi.services.upload_answer_binding import bind_upload_answer, unavailable_upload_answer
     from smartbi.services.upload_daily_ask import answer_upload_aggregate, daily_request
 
@@ -1316,20 +1328,29 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                     frame = pd.DataFrame(_restricted_operating_rows(frame.to_dict("records"), sample_only=False))
                 if not frame.empty:
                     select = partial(_select_upload_facts, InsightGenerator())
+
+                    async def plan(prompt, system):
+                        raw = await select(prompt, system)
+                        if restricted and _has_restricted_price_text(parse_plan(raw)):
+                            return ""
+                        return raw
+
                     outcome = None if restricted else answer_upload_aggregate(query, frame, None, locale)
                     if outcome is None:
                         outcome = await asyncio.wait_for(answer_row_level(
-                            query, frame, all_field_names(None, frame), select,
+                            query, frame, all_field_names(None, frame), plan,
                             daily_locale=locale if daily_request(query) else None,
                         ), _UPLOAD_LLM_SOFT_TIMEOUT_S)
                     bound = await bind_upload_answer(outcome, query, locale, select,
                                                      timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S)
+                    if restricted and _has_restricted_price_text(bound.text):
+                        bound = unavailable_upload_answer(locale, "restricted")
         except asyncio.TimeoutError:
             bound = unavailable_upload_answer(locale, "deadline_exceeded")
         except Exception:
             logger.warning("Unable to bind JSON upload answer", exc_info=True)
     return GeneralAnalysisResponse(success=True, answer=bound.text, aiAnalysis=bound.text,
-                                   charts=outcome.charts if bound.direct and outcome else [],
+                                   charts=outcome.charts if not restricted and bound.direct and outcome else [],
                                    sessionId=request.session_id,
                                    processing_time_ms=int((time.monotonic() - started) * 1000))
 
