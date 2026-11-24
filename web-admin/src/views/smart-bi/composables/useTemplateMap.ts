@@ -43,10 +43,11 @@ export type TemplatePageKey = keyof typeof PAGE_TEMPLATE_MAP;
 export const TEMPLATE_TITLES: Record<string, string> = {
   // W1 generic
   monthly_trend: '时间趋势',
-  top_n_by_dim: '维度 Top N',
+  top_n_by_dim: '排名前几',
+  defect_rate_top_n: '不良率最高的几项',
   category_distribution: '分类占比',
   anomaly_detection: '异常值检测',
-  pareto_analysis: '帕累托分析',
+  pareto_analysis: '哪些项目贡献最多',
   // 财务
   profit_loss_statement: '利润表',
   revenue_management_report: '营收管理报表',

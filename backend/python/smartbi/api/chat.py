@@ -625,8 +625,7 @@ class GeneralAnalysisRequest(BaseModel):
     context: Optional[Dict[str, Any]] = Field(None, description="Additional context")
     fields: Optional[List[Dict[str, str]]] = Field(None, description="Field mappings")
 
-            # W2.2: Try template router first — if user query matches a known analysis,
-            # stream cached result (fast, deterministic) instead of invoking LLM.
+    template_code: Optional[str] = Field(None, description="Materialized analysis selected by a shortcut")
     user_id: Optional[str] = Field(None, description="User ID (Java compat)")
     session_id: Optional[str] = Field(None, description="Session ID (Java compat)")
     turn_id: Optional[UUID] = Field(None, description="Stable browser turn ID shared by retries")
@@ -1442,8 +1441,6 @@ async def _general_analysis(
             # >20 length was a proxy for "this is Java-injected cost text" but
             # it also discarded every genuine short user question. Relax to a
             # 2-char minimum so a real short query gets a real LLM answer; the
-            # phrase-shortcut router catches the materialized-template cases
-            # upstream, so by the time we reach here it's truly cache-miss.
             query = request.effective_query
             if query and len(query.strip()) >= 2:
                 # Use LLM to analyze the text directly
@@ -1882,7 +1879,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
     product_share = is_product_revenue_share(user_question)
     from smartbi.services.upload_daily_ask import upload_rollup_intent, upload_rollup_refusal
     selected_rollup = validated_upload_id is not None and not request.data and upload_rollup_intent(user_question)
-    production_synthesis = (validated_upload_id is None and not request.data and request.allow_tenant_data_fallback
+    production_synthesis = (not request.template_code and validated_upload_id is None and not request.data and request.allow_tenant_data_fallback
                             and match_factory_synthesis(user_question)
                             and await is_factory_synthesis(trusted_factory_id))
     if production_synthesis:
@@ -1979,28 +1976,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             )
             return {"incompleteReason": reason}
 
-        # Apr 24 2026 — C-quality.md C-rec 12 + Direction 1: extract N /
-        # frequency / role intent signals once per request, log for
-        # observability, and pass to format_cached_as_sse so cached
-        # template results honor user's requested top-N (re-slice) and
-        # annotate role mismatches. Pure regex, <1ms; safe to run always.
-        intent_signals: Dict[str, Any] = {}
-        try:
-            from smartbi.services.intent.query_intent_extractor import extract_intent
-            intent_signals = dict(extract_intent(request.effective_query or ""))
-            if intent_signals:
-                _parts = []
-                if 'n' in intent_signals:
-                    _parts.append(f"N={intent_signals['n']}")
-                if 'role' in intent_signals:
-                    _parts.append(f"role={intent_signals['role']}")
-                if 'frequency' in intent_signals:
-                    _parts.append(f"freq={intent_signals['frequency']}")
-                logger.info(f"[intent] extracted {' '.join(_parts)} from query")
-        except Exception as e:
-            logger.warning(f"[intent] extraction failed (non-fatal): {e}")
-            intent_signals = {}
-
         # Apr 26 2026 v2 conversation memory: Phase 0 session lookup. If FE sent
         # session_id, fetch parent_query + parent_answer_summary so this turn can
         # reference the previous answer (covers "为什么"/"怎么办" follow-ups
@@ -2068,7 +2043,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             try:
                 user_q = (request.effective_query or "").strip()
                 factory_id_hdr = trusted_factory_id
-                if user_q and factory_id_hdr:
+                if user_q and factory_id_hdr and not request.template_code:
                     from smartbi.agent.synthesis_router import match_comprehensive_synthesis
                     if (
                         production_synthesis or match_comprehensive_synthesis(user_q)
@@ -2180,6 +2155,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 if (
                     request.allow_tenant_data_fallback
                     and not upload_id
+                    and not request.template_code
                     and user_q
                     and trusted_factory_id
                 ):
@@ -2206,338 +2182,156 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     except Exception as _ae:
                         logger.warning(f"[stream] question-matched upload select failed: {_ae}")
                         _auto_pick = None
-                # Bug G phase 2 (Apr 26 2026): template-aware upload selection.
-                # Phase 1 picked largest upload — broke for qhj where 32K 卡详情
-                # (no menu data) was largest but 6K 营业概况月报 (with menu data)
-                # was the right answer. Phase 2 routes by template availability:
-                #   query → match_template_hybrid → template_code →
-                #   SQL "which factory upload has this template materialized?" →
-                #   pick that upload (semantic match).
-                # If no template matches OR no upload has it, fall back to phase 1
-                # (largest non-empty).
-                from smartbi.services.materialized_analytics.query_router import (
-                    match_template_hybrid, format_cached_as_sse
-                )
                 from smartbi.config import get_pg_pool
                 pool = await get_pg_pool()
-                matched_code = None  # captured here so cache-serve block can reuse
-                if (
-                    request.allow_tenant_data_fallback
-                    and not upload_id
-                    and user_q
-                    and pool is not None
-                ):
-                    factory_id_for_select = trusted_factory_id
-                    if factory_id_for_select:
-                        try:
-                            # Step 1: query → template_code
-                            matched_code = await match_template_hybrid(user_q, pool)
-                            async with pool.acquire() as _conn:
-                                # Step 2: template_code → upload_id (semantic match)
-                                if matched_code:
-                                    # Phase 3 (Apr 26 2026): for top_n_by_dim, prefer
-                                    # upload whose all_dims contains a key matching
-                                    # the user's intended dim (e.g. "卖得最好的菜" →
-                                    # need upload with 商品/菜品 in all_dims, not just
-                                    # any upload with top_n_by_dim materialized).
-                                    upload_id_dim_aware = None
-                                    if matched_code == 'top_n_by_dim':
-                                        try:
-                                            from smartbi.services.materialized_analytics.query_router import (
-                                                pick_dim_from_query as _pick_dim
-                                            )
-                                            _dim_rows = await _conn.fetch(
-                                                """
-                                                SELECT a.upload_id, u.row_count,
-                                                       jsonb_object_keys(
-                                                         a.analysis_result -> 'data' -> 'all_dims'
-                                                       ) AS dim_key
-                                                FROM smart_bi_pg_analysis_results a
-                                                JOIN smart_bi_pg_excel_uploads u
-                                                  ON u.id = a.upload_id
-                                                WHERE a.factory_id = $1
-                                                  AND u.factory_id = $1
-                                                  AND a.template_code = 'top_n_by_dim'
-                                                  AND u.upload_status = 'COMPLETED'
-                                                  AND u.row_count > 0
-                                                """,
-                                                factory_id_for_select,
-                                            )
-                                            # Group by upload_id with available dims.
-                                            uploads_dims: Dict[int, List[str]] = {}
-                                            uploads_rc: Dict[int, int] = {}
-                                            for r in _dim_rows:
-                                                uid = r['upload_id']
-                                                uploads_dims.setdefault(uid, []).append(r['dim_key'])
-                                                uploads_rc[uid] = r['row_count']
-                                            # Score each upload: does its dim list contain
-                                            # something matching user intent?
-                                            best_uid = None
-                                            best_rc = 0
-                                            for uid, dims in uploads_dims.items():
-                                                picked = _pick_dim(user_q, dims)
-                                                if picked and uploads_rc[uid] > best_rc:
-                                                    best_uid = uid
-                                                    best_rc = uploads_rc[uid]
-                                            if best_uid is not None:
-                                                upload_id_dim_aware = best_uid
-                                                logger.info(
-                                                    f"[stream] dim-aware top_n_by_dim upload "
-                                                    f"{best_uid} (factory={factory_id_for_select})"
-                                                )
-                                        except Exception as _e:
-                                            logger.warning(f"[stream] dim-aware select failed: {_e}")
-
-                                    if upload_id_dim_aware is not None:
-                                        upload_id = upload_id_dim_aware
-                                    elif matched_code == 'top_n_by_dim':
-                                        # S4 audit P0 fix (Apr 26 2026): when
-                                        # dim-aware search finds no upload with
-                                        # a dim matching user intent, AND user
-                                        # has clear domain hint, force LLM
-                                        # (with v2 parent context) instead of
-                                        # falling to "largest upload" with
-                                        # mismatched dim. xmx-fu-29-2 case:
-                                        # query 'store domain' but xmx data has
-                                        # no store dim → fallback gave 订单类型
-                                        # Top 2 instead of forcing LLM.
-                                        try:
-                                            from smartbi.services.cache_intent_classifier import (
-                                                classify_query_domain as _cdom,
-                                            )
-                                            if _cdom(user_q):
-                                                logger.info(
-                                                    f"[stream] top_n_by_dim dim-aware miss + "
-                                                    f"user has domain hint → forcing LLM "
-                                                    f"(query={user_q[:30]!r})"
-                                                )
-                                                matched_code = None  # fall through to LLM
-                                        except Exception:
-                                            pass
-                                    else:
-                                        _row = await _conn.fetchrow(
-                                            """
-                                            SELECT a.upload_id
-                                            FROM smart_bi_pg_analysis_results a
-                                            JOIN smart_bi_pg_excel_uploads u
-                                              ON u.id = a.upload_id
-                                            WHERE a.factory_id = $1
-                                              AND u.factory_id = $1
-                                              AND a.template_code = $2
-                                              AND u.upload_status = 'COMPLETED'
-                                              AND u.row_count > 0
-                                            ORDER BY u.row_count DESC, u.created_at DESC
-                                            LIMIT 1
-                                            """,
-                                            factory_id_for_select, matched_code,
-                                        )
-                                        if _row:
-                                            upload_id = _row['upload_id']
-                                            logger.info(
-                                                f"[stream] template-matched upload {upload_id} "
-                                                f"(factory={factory_id_for_select}, "
-                                                f"template={matched_code})"
-                                            )
-                                # Step 3 (fallback): largest non-empty when no
-                                # template match OR matched template has no upload.
-                                #
-                                # 措施①-bug3 (May 31 2026, LLM-parity critical):
-                                # the old fallback picked the absolute largest
-                                # upload by row_count — but the largest upload
-                                # may have 0 materialized templates / 0 field
-                                # definitions (e.g. a raw dump that never finished
-                                # analysis). The LLM then gets an upload with no
-                                # usable schema → "暂无数据" dead-end, even though
-                                # a smaller-but-analyzed upload could answer.
-                                #
-                                # New: prefer the largest upload that has at least
-                                # one materialized template OR field_definitions,
-                                # so the LLM lands on data it can actually reason
-                                # over (= pure-LLM quality, not "暂无数据").
-                                # Risk#2: conservative — fall back to the old
-                                # "largest non-empty" if NO upload has any
-                                # template/fields, and log WHY either way.
-                                if not upload_id:
-                                    _row = await _conn.fetchrow(
-                                        """
-                                        SELECT u.id FROM smart_bi_pg_excel_uploads u
-                                        WHERE u.factory_id = $1
-                                          AND u.upload_status = 'COMPLETED'
-                                          AND u.row_count > 0
-                                          AND (
-                                            EXISTS (
-                                              SELECT 1 FROM smart_bi_pg_analysis_results a
-                                              WHERE a.upload_id = u.id
-                                                AND a.template_code IS NOT NULL
-                                            )
-                                            OR EXISTS (
-                                              SELECT 1 FROM smart_bi_pg_field_definitions fd
-                                              WHERE fd.upload_id = u.id
-                                            )
-                                          )
-                                        ORDER BY u.row_count DESC, u.created_at DESC
-                                        LIMIT 1
-                                        """,
-                                        factory_id_for_select,
-                                    )
-                                    if _row:
-                                        upload_id = _row['id']
-                                        logger.info(
-                                            f"[stream] phase-1 fallback upload {upload_id} "
-                                            f"(factory={factory_id_for_select}, "
-                                            f"no template match; picked largest "
-                                            f"upload WITH templates/field_definitions)"
-                                        )
-                                    else:
-                                        # Risk#2 conservative fallback: no upload
-                                        # has any template/fields — take the
-                                        # absolute largest non-empty (old behavior)
-                                        # so we never regress to picking nothing.
-                                        _row = await _conn.fetchrow(
-                                            """
-                                            SELECT id FROM smart_bi_pg_excel_uploads
-                                            WHERE factory_id = $1
-                                              AND upload_status = 'COMPLETED'
-                                              AND row_count > 0
-                                            ORDER BY row_count DESC, created_at DESC
-                                            LIMIT 1
-                                            """,
-                                            factory_id_for_select,
-                                        )
-                                        if _row:
-                                            upload_id = _row['id']
-                                            logger.warning(
-                                                f"[stream] phase-1 fallback upload {upload_id} "
-                                                f"(factory={factory_id_for_select}, "
-                                                f"no template match AND no upload has "
-                                                f"templates/field_definitions; "
-                                                f"picked absolute largest non-empty)"
-                                            )
-                        except Exception as _e:
-                            logger.warning(f"[stream] auto-select upload failed: {_e}")
-                if upload_id and user_q:
-                    # Avoid double-call to match_template_hybrid if phase 2 already
-                    # resolved it. Still call here when sheet_id was explicit
-                    # (matched_code stays None until first call).
-                    if matched_code is None:
-                        matched_code = await match_template_hybrid(user_q, pool)
-                    if (matched_code and not selected_rollup
-                            and not (product_share and product_revenue_share_month(user_q) is not None)):
-                        # Factory-scoped load
-                        from smartbi.services.materialized_analytics.persistence import (
-                            load_materialization_results
-                        )
-                        if pool is not None:
-                            cached_results = await load_materialization_results(
-                                pool, upload_id, factory_id=trusted_factory_id
+                matched_code = request.template_code
+                if request.allow_tenant_data_fallback and not upload_id and pool is not None:
+                    async with pool.acquire() as conn:
+                        if matched_code:
+                            row = await conn.fetchrow(
+                                """
+                                SELECT u.id
+                                FROM smart_bi_pg_excel_uploads u
+                                JOIN smart_bi_pg_analysis_results a ON a.upload_id = u.id
+                                WHERE u.factory_id = $1 AND a.factory_id = $1
+                                  AND a.template_code = $2
+                                  AND u.upload_status = 'COMPLETED' AND u.row_count > 0
+                                ORDER BY u.row_count DESC, u.created_at DESC
+                                LIMIT 1
+                                """,
+                                trusted_factory_id, matched_code,
                             )
-                            cached_by_code = {r["code"]: r for r in cached_results}
-                            # Phase 6 P1 (Apr 26 2026): reject cache when query
-                            # intent diverges from template domain. Catches the
-                            # F4-class bug from S3 audit (xmx-fu-29-2 "单店 vs 同业"
-                            # mistakenly hitting payment_method_mix). Conservative —
-                            # only rejects when both sides are confidently classified
-                            # AND different. Falls through to LLM (which has v2
-                            # parent context to do better than a mis-routed cache).
-                            try:
-                                from smartbi.services.cache_intent_classifier import (
-                                    should_reject_cache as _intent_reject,
-                                )
-                                from smartbi.services.smartbi_metrics import (
-                                    CACHE_REJECT, CACHE_HIT_KEPT,
-                                )
-                                if matched_code in cached_by_code and _intent_reject(user_q, matched_code):
-                                    reason = ('top_n_unsuitable' if matched_code == 'top_n_by_dim'
-                                              else 'domain_mismatch')
-                                    CACHE_REJECT.labels(reason=reason).inc()
-                                    logger.info(
-                                        f"[stream] cache rejected by intent-classifier "
-                                        f"(query={user_q[:30]!r} template={matched_code})"
+                            if row:
+                                upload_id = row["id"]
+                        if not upload_id:
+                            _row = await conn.fetchrow(
+                                """
+                                SELECT u.id FROM smart_bi_pg_excel_uploads u
+                                WHERE u.factory_id = $1
+                                  AND u.upload_status = 'COMPLETED'
+                                  AND u.row_count > 0
+                                  AND (
+                                    EXISTS (
+                                      SELECT 1 FROM smart_bi_pg_analysis_results a
+                                      WHERE a.upload_id = u.id
+                                        AND a.template_code IS NOT NULL
                                     )
-                                    cached_by_code = {}  # force fall-through to LLM
-                                elif matched_code in cached_by_code:
-                                    CACHE_HIT_KEPT.labels(template_code=matched_code).inc()
-                            except Exception as _intent_err:
-                                from smartbi.services.smartbi_metrics import CACHE_REJECT
-                                CACHE_REJECT.labels(reason='classifier_error').inc()
-                                logger.warning(f"[stream] intent classifier failed (non-fatal): {_intent_err}")
-                            if matched_code in cached_by_code:
-                                tpl = cached_by_code[matched_code]
-                                payload = format_cached_as_sse(
-                                    tpl, user_q, intent_signals=intent_signals
+                                    OR EXISTS (
+                                      SELECT 1 FROM smart_bi_pg_field_definitions fd
+                                      WHERE fd.upload_id = u.id
+                                    )
+                                  )
+                                ORDER BY u.row_count DESC, u.created_at DESC
+                                LIMIT 1
+                                """,
+                                trusted_factory_id,
+                            )
+                            if _row:
+                                upload_id = _row['id']
+                                logger.info(
+                                    f"[stream] phase-1 fallback upload {upload_id} "
+                                    f"(factory={trusted_factory_id}, "
+                                    f"picked largest "
+                                    f"upload WITH templates/field_definitions)"
                                 )
-                                # 问题 51: 按问题点名的维度改写占比缓存; 图型改成
-                                # ChartInsight 认得的 pie/bar/line (一图一分析)。
-                                from smartbi.services.question_chart import (
-                                    adapt_category_distribution, normalize_cached_charts,
-                                )
-                                payload = adapt_category_distribution(payload, user_q)
-                                payload["charts"] = normalize_cached_charts(payload.get("charts") or [])
-                                # Stream as SSE
-                                yield _sse_event("status", "正在整理已有经营分析...")
-                                # Chunk the answer in small pieces for streaming feel
-                                answer_text = sanitize_customer_ai_text(payload["answer"])
-                                chunk_size = 40
-                                for i in range(0, len(answer_text), chunk_size):
-                                    yield _sse_event("chunk", answer_text[i:i + chunk_size])
-                                if payload["charts"]:
-                                    yield _sse_event("charts", payload["charts"])
-                                wall_ms = int((time.time() - start_time) * 1000)
-                                # Fire-and-forget template hit log so the user can 👍/👎.
-                                # Apr 25 2026 D1.C1 fix: previous code wrapped the coroutine
-                                # in asyncio.shield(<coro>) BEFORE asyncio.create_task, but
-                                # shield() requires a Future/Task not a coroutine — that
-                                # raised TypeError every call, the outer except logged
-                                # 'template router failed' as WARNING and silently fell
-                                # through to the 60s LLM path. Result: cached templates
-                                # were NEVER served via AIQuery despite being materialized.
-                                # Use _spawn_bg (the proven detach-and-anchor helper) and
-                                # shield only the wait_for, mirroring line 1814 idiom.
-                                from smartbi.api.materialized_analytics import _spawn_bg
-                                _tpl_log_task = _spawn_bg(_log_template_hit_safe(
-                                    pool, user_q,
+                            else:
+                                # Risk#2 conservative fallback: no upload
+                                # has any template/fields — take the
+                                # absolute largest non-empty (old behavior)
+                                # so we never regress to picking nothing.
+                                _row = await conn.fetchrow(
+                                    """
+                                    SELECT id FROM smart_bi_pg_excel_uploads
+                                    WHERE factory_id = $1
+                                      AND upload_status = 'COMPLETED'
+                                      AND row_count > 0
+                                    ORDER BY row_count DESC, created_at DESC
+                                    LIMIT 1
+                                    """,
                                     trusted_factory_id,
-                                    upload_id, matched_code, answer_text, wall_ms,
-                                ))
-                                try:
-                                    tpl_log_id = await asyncio.wait_for(
-                                        asyncio.shield(_tpl_log_task), timeout=1.5
+                                )
+                                if _row:
+                                    upload_id = _row['id']
+                                    logger.warning(
+                                        f"[stream] phase-1 fallback upload {upload_id} "
+                                        f"(factory={trusted_factory_id}, "
+                                        f"no upload has "
+                                        f"templates/field_definitions; "
+                                        f"picked absolute largest non-empty)"
                                     )
-                                except (asyncio.TimeoutError, Exception):
-                                    tpl_log_id = None
-                                if _session_can_persist and turn:
-                                    stage_turn(user_q, matched_code, upload_id)
-                                yield _sse_event("done", {
-                                    "success": True,
-                                    "answer": answer_text,
-                                    "charts": payload["charts"],
-                                    "kpis": payload["kpis"],
-                                    "source": "materialized_cache",
-                                    "template_code": matched_code,
-                                    "processingTimeMs": wall_ms,
-                                    "log_id": tpl_log_id,
-                                })
-                                # Apr 26 2026 v2 conversation memory: write back
-                                # parent context for the template cache path.
-                                if _session_can_persist and not turn:
-                                    try:
-                                        from smartbi.services.chat_session_service import (
-                                            ChatSessionService as _CSS_TPL,
-                                        )
-                                        from smartbi.api.materialized_analytics import _spawn_bg as _spawn_tpl
-                                        _spawn_tpl(_CSS_TPL(pool).upsert(
-                                            session_id=request.session_id,
-                                            factory_id=_session_factory_id,
-                                            parent_query=user_q,
-                                            parent_answer_summary=answer_text,
-                                            parent_template_code=matched_code,
-                                            parent_upload_id=upload_id,
-                                            user_id=_session_user_id,  # H2 binding
-                                        ))
-                                    except Exception as _e:
-                                        logger.warning(f"[chat-session] writeback (template) failed: {_e}")
-                                logger.info(f"[stream] served upload {upload_id} via cache: template={matched_code}, wall={time.time() - start_time:.2f}s, log_id={tpl_log_id}")  # noqa: E501
-                                return  # early exit — don't invoke LLM
+                if upload_id and matched_code:
+                    from smartbi.services.materialized_analytics.persistence import load_materialization_results
+                    from smartbi.services.materialized_analytics.query_router import format_selected_template
+
+                    if pool is not None:
+                        results = await load_materialization_results(pool, upload_id, trusted_factory_id)
+                        template = next((row for row in results if row["code"] == matched_code), None)
+                        if template is not None:
+                            payload = format_selected_template(template)
+                            yield _sse_event("status", "正在整理已有经营分析...")
+                            # Chunk the answer in small pieces for streaming feel
+                            answer_text = sanitize_customer_ai_text(payload["answer"])
+                            chunk_size = 40
+                            for i in range(0, len(answer_text), chunk_size):
+                                yield _sse_event("chunk", answer_text[i:i + chunk_size])
+                            if payload["charts"]:
+                                yield _sse_event("charts", payload["charts"])
+                            wall_ms = int((time.time() - start_time) * 1000)
+                            # Fire-and-forget template hit log so the user can 👍/👎.
+                            # Apr 25 2026 D1.C1 fix: previous code wrapped the coroutine
+                            # in asyncio.shield(<coro>) BEFORE asyncio.create_task, but
+                            # shield() requires a Future/Task not a coroutine — that
+                            # raised TypeError every call, the outer except logged
+                            # 'template router failed' as WARNING and silently fell
+                            # through to the 60s LLM path. Result: cached templates
+                            # were NEVER served via AIQuery despite being materialized.
+                            # Use _spawn_bg (the proven detach-and-anchor helper) and
+                            # shield only the wait_for, mirroring line 1814 idiom.
+                            from smartbi.api.materialized_analytics import _spawn_bg
+                            _tpl_log_task = _spawn_bg(_log_template_hit_safe(
+                                pool, user_q,
+                                trusted_factory_id,
+                                upload_id, matched_code, answer_text, wall_ms,
+                            ))
+                            try:
+                                tpl_log_id = await asyncio.wait_for(
+                                    asyncio.shield(_tpl_log_task), timeout=1.5
+                                )
+                            except (asyncio.TimeoutError, Exception):
+                                tpl_log_id = None
+                            if _session_can_persist and turn:
+                                stage_turn(user_q, matched_code, upload_id)
+                            yield _sse_event("done", {
+                                "success": True,
+                                "answer": answer_text,
+                                "charts": payload["charts"],
+                                "kpis": payload["kpis"],
+                                "source": "materialized_cache",
+                                "template_code": matched_code,
+                                "processingTimeMs": wall_ms,
+                                "log_id": tpl_log_id,
+                            })
+                            # Apr 26 2026 v2 conversation memory: write back
+                            # parent context for the template cache path.
+                            if _session_can_persist and not turn:
+                                try:
+                                    from smartbi.services.chat_session_service import (
+                                        ChatSessionService as _CSS_TPL,
+                                    )
+                                    from smartbi.api.materialized_analytics import _spawn_bg as _spawn_tpl
+                                    _spawn_tpl(_CSS_TPL(pool).upsert(
+                                        session_id=request.session_id,
+                                        factory_id=_session_factory_id,
+                                        parent_query=user_q,
+                                        parent_answer_summary=answer_text,
+                                        parent_template_code=matched_code,
+                                        parent_upload_id=upload_id,
+                                        user_id=_session_user_id,  # H2 binding
+                                    ))
+                                except Exception as _e:
+                                    logger.warning(f"[chat-session] writeback (template) failed: {_e}")
+                            logger.info(f"[stream] served upload {upload_id} via cache: template={matched_code}, wall={time.time() - start_time:.2f}s, log_id={tpl_log_id}")  # noqa: E501
+                            return  # early exit — don't invoke LLM
             except Exception as e:
                 # Router is best-effort; fall through to LLM on any error
                 logger.warning(f"[stream] template router failed, falling back to LLM: {e}")
