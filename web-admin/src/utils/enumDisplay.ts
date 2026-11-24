@@ -420,6 +420,12 @@ export function traceStatusLabel(
   return enumLabel(status, TRACE_STATUS_LABELS_BY_DOCUMENT_TYPE[type] ?? {}, empty);
 }
 
+function knownEnumLabel(code: string, localLabels: Record<string, string>): string | undefined {
+  return (Object.hasOwn(localLabels, code) ? localLabels[code] : undefined)
+    || (Object.hasOwn(COMMON_ENUM_LABELS, code) ? COMMON_ENUM_LABELS[code] : undefined)
+    || (Object.hasOwn(ROLE_LABELS, code) ? ROLE_LABELS[code] : undefined);
+}
+
 export function enumLabel(
   code: unknown,
   localLabels: Record<string, string> = {},
@@ -427,10 +433,16 @@ export function enumLabel(
 ): string {
   const normalized = String(code ?? '').trim();
   if (!normalized) return empty;
-  return localLabels[normalized]
-    || COMMON_ENUM_LABELS[normalized]
-    || ROLE_LABELS[normalized]
+  return knownEnumLabel(normalized, localLabels)
     || t('common.enum_display.unknown_c9a180cc4af1', { code: normalized });
+}
+
+/** For user-facing workflows that must keep unknown internal codes out of display text. */
+export function enumLabelWithoutCode(
+  code: unknown,
+  localLabels: Record<string, string> = {},
+): string {
+  return knownEnumLabel(String(code ?? '').trim(), localLabels) || '—';
 }
 
 /** 财务交易流水类型 (finance/costs 交易记录) —— 之前写在页面里, 抽到这里与其它枚举同源。 */
