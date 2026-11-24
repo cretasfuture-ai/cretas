@@ -280,6 +280,17 @@ describe('quality recalls page', () => {
     const wrapper = await openPage();
     expect(wrapper.get('[data-testid="recall-scope-incomplete"]').attributes('title')).toContain('召回范围不全');
     expect(wrapper.get('[data-testid="recall-scoped-batches"]').text()).toContain('FG-FIRST、FG-SECOND');
+    const previousLocale = i18n.global.locale.value;
+    try {
+      for (const locale of ['en-US', 'it-IT']) {
+        i18n.global.locale.value = locale;
+        await flushPromises();
+        expect(wrapper.get('[data-testid="recall-scoped-batches"]').text()).toContain('FG-FIRST, FG-SECOND');
+      }
+    } finally {
+      i18n.global.locale.value = previousLocale;
+      await flushPromises();
+    }
     expect(wrapper.findAll('.shipment-row')).toHaveLength(2);
     expect(wrapper.findAll('button').find(button => button.text() === '确认结案')?.attributes()).toHaveProperty('disabled');
     const vm = wrapper.vm as unknown as {

@@ -155,6 +155,8 @@ class FactoryRecallServiceContractTest {
                 .thenReturn(Optional.of(source));
         lenient().when(finishedGoodsBatchRepository.findByFactoryIdAndBatchNumberForUpdate(FACTORY, "PB-41"))
                 .thenReturn(Optional.of(source));
+        lenient().when(finishedGoodsBatchRepository.findByFactoryIdAndIdIn(FACTORY, List.of(source.getId())))
+                .thenReturn(List.of(source));
         lenient().when(salesDeliveryRecordRepository.findByFactoryIdAndDeliveryNumber(FACTORY, "SO-DEL-1"))
                 .thenReturn(Optional.of(delivery));
         lenient().when(allocationRepository.findByFactoryIdAndFinishedGoodsBatchId(FACTORY, source.getId()))

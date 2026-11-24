@@ -309,6 +309,8 @@ class FactoryRecallLineageWritePostgresContractTest {
     @Test
     void transferChildRequiresUniqueProvenSource() {
         var proven = transferFixture("TRANSFER-PROVEN", false);
+        tx(() -> historicalStock("foreign-transfer-peer", "FOREIGN-PEER", OTHER, proven.sku(), "0",
+                SHIPPED_AT.minusHours(1)));
         var result = recall.create(FACTORY, proven.batchId(), "追查转仓出货", 7L);
         assertThat(result.getScopeIncomplete()).isFalse();
         assertThat(linkTargets(result.getId(), "FINISHED_GOODS_BATCH"))
@@ -323,6 +325,170 @@ class FactoryRecallLineageWritePostgresContractTest {
         assertThat(linkTargets(partial.getId(), "FINISHED_GOODS_BATCH")).containsExactly(mixed.first());
         assertThat(linkTargets(partial.getId(), "SALES_DELIVERY")).containsExactly(mixed.delivery());
         assertThat(stockStatus(mixed.second())).isEqualTo("AVAILABLE");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void freezesShipmentCommittedWhileWaitingForStockLock(boolean legacy) throws Exception {
+        String prefix = legacy ? "RACE-SAME" : "RACE-MULTI";
+        String lateDelivery = prefix + "-late";
+        Fixture f = legacy ? tx(() -> {
+            var fixture = fixture(prefix);
+            var batch = production(prefix, fixture.sku(), "g");
+            stock(fixture.first(), prefix, FACTORY, fixture.sku(), "g", "2");
+            var order = orderLine(prefix, fixture.sku(), "g");
+            shipmentLine(delivery(fixture.delivery(), order, "LEGACY"), order, fixture.first(), prefix, "g", "2");
+            return new Fixture(batch.getId(), fixture.sku(), fixture.first(), null, prefix, null, fixture.delivery());
+        }) : twoLots(prefix);
+        long lateLine = tx(() -> {
+            var order = orderLine(lateDelivery, f.sku(), "g");
+            var pending = delivery(lateDelivery, order, "SHIPMENT");
+            pending.setStatus(SalesDeliveryStatus.PENDING_WAREHOUSE_CONFIRM);
+            return shipmentLine(pending, order, f.first(), f.firstNumber(), "g", "2");
+        });
+        if (legacy) {
+            when(traceability.getFullTrace(FACTORY, prefix)).thenReturn(TraceabilityDTO.FullTraceResponse.builder()
+                    .shipments(List.of(
+                            TraceabilityDTO.ShipmentInfo.builder().shipmentNumber(f.delivery()).quantity(2d).unit("g").build(),
+                            TraceabilityDTO.ShipmentInfo.builder().shipmentNumber(lateDelivery).quantity(1d).unit("g").build()))
+                    .build());
+        }
+
+        var created = recallWhileStockLocked(f, connection -> {
+            updateOne(connection, "UPDATE sales_delivery_records SET status = 'SHIPPED' WHERE id = ?", lateDelivery);
+            updateOne(connection, "UPDATE sales_delivery_items SET delivered_quantity = 1, unit_price = 7 WHERE id = ?", lateLine);
+            updateOne(connection, "UPDATE sales_delivery_item_batch_allocations SET allocated_qty = 1 WHERE delivery_item_id = ?",
+                    Long.toString(lateLine));
+            updateOne(connection, "UPDATE finished_goods_batches SET shipped_quantity = 3 WHERE id = ?", f.first());
+        }, true);
+
+        assertThat(linkTargets(created.getId(), "SALES_DELIVERY")).containsExactlyInAnyOrder(f.delivery(), lateDelivery);
+        assertThat(created.getScopeIncomplete()).isFalse();
+        assertThat(jdbc.queryForList("""
+                SELECT (shipment->>'quantity')::numeric
+                FROM recall_actions r, jsonb_array_elements(r.execution_notes::jsonb->'scope'->'shipments') shipment
+                WHERE r.recall_event_id = ? AND shipment->>'shipmentId' = ? AND (shipment->>'unitPrice')::numeric = 7
+                """, BigDecimal.class, created.getId(), lateDelivery)).singleElement()
+                .satisfies(quantity -> assertThat(quantity).isEqualByComparingTo(BigDecimal.ONE));
+        assertThat(jdbc.queryForObject("SELECT shipped_quantity FROM finished_goods_batches WHERE id = ?",
+                BigDecimal.class, f.first())).isEqualByComparingTo("3");
+        assertThat(stockStatus(f.first())).isEqualTo("DEFECTIVE");
+    }
+
+    @Test
+    void rejectsTransferConfirmedWhileWaitingForStockLock() throws Exception {
+        String prefix = "RACE-TRANSFER";
+        var f = transferFixture(prefix, false);
+        String sourceDelivery = prefix + "-source-sale";
+        tx(() -> {
+            em.find(InternalTransfer.class, prefix).setStatus(TransferStatus.RECEIVED);
+            jdbc.update("UPDATE internal_transfer_items SET received_quantity = 4 WHERE transfer_id = ?", prefix);
+            em.find(FinishedGoodsBatch.class, f.first()).setShippedQuantity(new BigDecimal("2"));
+            var order = orderLine(sourceDelivery, f.sku(), "kg");
+            shipmentLine(delivery(sourceDelivery, order, "SHIPMENT"), order, f.first(), f.firstNumber(), "kg", "2");
+            return null;
+        });
+
+        assertThatThrownBy(() -> recallWhileStockLocked(f, connection -> {
+            updateOne(connection, "UPDATE internal_transfers SET status = 'CONFIRMED' WHERE id = ?", prefix);
+            updateOne(connection, "UPDATE internal_transfer_items SET received_quantity = 5 WHERE transfer_id = ?", prefix);
+        }, false)).cause().isInstanceOfSatisfying(BusinessException.class, error ->
+                assertThat(error.getErrorCode()).isEqualTo("RECALL_FINISHED_SCOPE_CHANGED"));
+        assertUnchangedAfterScopeConflict(f);
+
+        var retry = recall.create(FACTORY, f.batchId(), "调拨确认后重试", 7L);
+        assertThat(retry.getScopeIncomplete()).isFalse();
+        assertThat(linkTargets(retry.getId(), "FINISHED_GOODS_BATCH")).containsExactlyInAnyOrder(f.first(), f.second());
+        assertThat(linkTargets(retry.getId(), "SALES_DELIVERY")).containsExactlyInAnyOrder(sourceDelivery, f.delivery());
+    }
+
+    @Test
+    void rejectsNewLineageWhileWaitingForStockLock() throws Exception {
+        var f = twoLots("RACE-LINEAGE");
+        String extra = "RACE-LINEAGE-3";
+        tx(() -> stock(extra, "RACE-LINEAGE-C", FACTORY, f.sku(), "g", "0"));
+
+        assertThatThrownBy(() -> recallWhileStockLocked(f, connection -> updateOne(connection, """
+                INSERT INTO batch_lineage_edges (id, factory_id, edge_type, source_type, source_id, target_type,
+                                                 target_id, created_at, updated_at)
+                VALUES (?, ?, 'PRODUCTION_TO_FINISHED', 'PRODUCTION_BATCH', ?, 'FINISHED_BATCH', ?, now(), now())
+                """, "race-new-edge", FACTORY, f.batchId().toString(), extra), false))
+                .cause().isInstanceOfSatisfying(BusinessException.class, error ->
+                        assertThat(error.getErrorCode()).isEqualTo("RECALL_FINISHED_SCOPE_CHANGED"));
+        assertUnchangedAfterScopeConflict(f);
+        assertThat(stockStatus(extra)).isEqualTo("AVAILABLE");
+        var retry = recall.create(FACTORY, f.batchId(), "血缘补全后重试", 7L);
+        assertThat(linkTargets(retry.getId(), "FINISHED_GOODS_BATCH")).containsExactlyInAnyOrder(f.first(), f.second(), extra);
+    }
+
+    private FactoryRecallDTO.RecallView recallWhileStockLocked(Fixture f, LockedChange change,
+                                                               boolean probeProductionLock) throws Exception {
+        try (var gate = connect(); var eventGate = connect(); var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            gate.setAutoCommit(false);
+            eventGate.setAutoCommit(false);
+            try (var statement = gate.createStatement()) {
+                statement.execute("SET LOCAL search_path TO " + SCHEMA);
+            }
+            lock(gate, f.first(), false);
+            int gatePid = backendPid(gate);
+            int eventGatePid = backendPid(eventGate);
+            if (probeProductionLock) {
+                try (var statement = eventGate.createStatement()) {
+                    // Pause persistence after the reload. The recall's earlier event lookup can still read.
+                    statement.execute("LOCK TABLE " + SCHEMA + ".recall_events IN SHARE MODE");
+                }
+            }
+            var result = pool.submit(() -> recall.create(FACTORY, f.batchId(), "并发复核 " + f.first(), 7L));
+            try {
+                int recallPid = await().atMost(Duration.ofSeconds(15)).until(() -> jdbc.queryForObject("""
+                        SELECT MAX(pid) FROM pg_stat_activity
+                        WHERE ? = ANY(pg_blocking_pids(pid)) AND lower(query) LIKE 'select%for %update%'
+                        """, Integer.class, gatePid), java.util.Objects::nonNull);
+                change.apply(gate);
+                gate.commit();
+                if (probeProductionLock) {
+                    await().atMost(Duration.ofSeconds(15)).until(() -> jdbc.queryForObject(
+                            "SELECT ? = ANY(pg_blocking_pids(?))", Boolean.class, eventGatePid, recallPid));
+                    try (var probe = connect(); var statement = probe.prepareStatement(
+                            "SELECT id FROM " + SCHEMA + ".production_batches WHERE id = ? FOR UPDATE NOWAIT")) {
+                        statement.setLong(1, f.batchId());
+                        assertThatThrownBy(statement::executeQuery)
+                                .isInstanceOfSatisfying(SQLException.class, error -> assertThat(error.getSQLState()).isEqualTo("55P03"));
+                    }
+                    eventGate.commit();
+                }
+                return result.get(15, TimeUnit.SECONDS);
+            } finally {
+                gate.rollback();
+                eventGate.rollback();
+            }
+        }
+    }
+
+    private void assertUnchangedAfterScopeConflict(Fixture f) {
+        assertThat(stockStatus(f.first())).isEqualTo("AVAILABLE");
+        assertThat(stockStatus(f.second())).isEqualTo("AVAILABLE");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM recall_events WHERE trigger_reason = ?",
+                Long.class, "并发复核 " + f.first())).isZero();
+    }
+
+    private static int backendPid(Connection connection) throws SQLException {
+        try (var statement = connection.createStatement(); var result = statement.executeQuery("SELECT pg_backend_pid()")) {
+            assertThat(result.next()).isTrue();
+            return result.getInt(1);
+        }
+    }
+
+    private static void updateOne(Connection connection, String sql, Object... values) throws SQLException {
+        try (var statement = connection.prepareStatement(sql)) {
+            for (int i = 0; i < values.length; i++) statement.setObject(i + 1, values[i]);
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+    }
+
+    @FunctionalInterface
+    private interface LockedChange {
+        void apply(Connection connection) throws SQLException;
     }
 
     @Test
@@ -497,10 +663,10 @@ class FactoryRecallLineageWritePostgresContractTest {
         return tx(() -> {
             var f = fixture(prefix);
             var batch = production(prefix, f.sku(), "kg");
-            var source = historicalStock(f.first(), f.firstNumber(), f.sku(), mixed ? "2" : "0", SHIPPED_AT.minusDays(1));
-            var child = historicalStock(f.second(), f.secondNumber(), f.sku(), mixed ? "0" : "2", SHIPPED_AT.plusSeconds(1));
+            var source = historicalStock(f.first(), f.firstNumber(), FACTORY, f.sku(), mixed ? "2" : "0", SHIPPED_AT.minusDays(1));
+            var child = historicalStock(f.second(), f.secondNumber(), FACTORY, f.sku(), mixed ? "0" : "2", SHIPPED_AT.plusSeconds(1));
             if (mixed) {
-                var peer = historicalStock(prefix + "-peer", prefix + "-PEER", f.sku(), "0", SHIPPED_AT.minusHours(1));
+                var peer = historicalStock(prefix + "-peer", prefix + "-PEER", FACTORY, f.sku(), "0", SHIPPED_AT.minusHours(1));
                 peer.setDeletedAt(SHIPPED_AT.plusDays(2));
             }
             edge(batch, source.getId());
@@ -566,13 +732,13 @@ class FactoryRecallLineageWritePostgresContractTest {
         return stock;
     }
 
-    private FinishedGoodsBatch historicalStock(String id, String number, String sku, String shipped,
+    private FinishedGoodsBatch historicalStock(String id, String number, String factory, String sku, String shipped,
                                                LocalDateTime createdAt) {
-        var stock = stock(id, number, FACTORY, sku, "kg", shipped);
+        var stock = stock(id, number, factory, sku, "kg", shipped);
         // Auditing can set @CreatedDate on persist in a shared test JVM. Seed the historical time after insert.
         em.flush();
         assertThat(jdbc.update("UPDATE finished_goods_batches SET created_at = ? WHERE factory_id = ? AND id = ?",
-                createdAt, FACTORY, id)).isEqualTo(1);
+                createdAt, factory, id)).isEqualTo(1);
         return stock;
     }
 
@@ -621,7 +787,7 @@ class FactoryRecallLineageWritePostgresContractTest {
         return delivery;
     }
 
-    private void shipmentLine(SalesDeliveryRecord delivery, SalesOrderItem orderLine, String stockId,
+    private long shipmentLine(SalesDeliveryRecord delivery, SalesOrderItem orderLine, String stockId,
                               String stockNumber, String unit, String quantity) {
         var line = new SalesDeliveryItem();
         line.setDeliveryRecordId(delivery.getId());
@@ -639,6 +805,7 @@ class FactoryRecallLineageWritePostgresContractTest {
         allocation.setAllocatedQty(new BigDecimal(quantity));
         allocation.setUnit(unit);
         em.persist(allocation);
+        return line.getId();
     }
 
     private void recordCompletedReceipt(String returnId, String originalBatch, String unit, String sku) {

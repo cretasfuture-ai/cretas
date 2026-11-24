@@ -266,8 +266,16 @@ public class FactoryRecallService {
         RecallScope scope = prospectiveScope(factoryId, batch);
         requireShipmentEvidence(scope);
 
-        List<FinishedGoodsBatch> locked = lockForFreeze(factoryId, batch, scope);
-        // Re-read evidence after the stock locks, including a transfer committed during discovery.
+        lockForFreeze(factoryId, batch, scope);
+        // Clear Hibernate's first-level cache while the transaction still holds the database locks.
+        entityManager.flush();
+        entityManager.clear();
+        batch = loadBatch(factoryId, batchId, false);
+        Map<String, FinishedGoodsBatch> reloaded = scopedStock(factoryId, scope.batches(), false);
+        if (scope.batches().stream().anyMatch(ref -> !matches(factoryId, ref, reloaded.get(ref.id())))) {
+            throw scopeChanged();
+        }
+        List<FinishedGoodsBatch> locked = scope.batches().stream().map(ref -> reloaded.get(ref.id())).toList();
         RecallScope verified = prospectiveScope(factoryId, batch);
         if (!scope.batches().equals(verified.batches()) || scope.legacy() != verified.legacy()) {
             throw scopeChanged();
@@ -716,17 +724,16 @@ public class FactoryRecallService {
                 .map(BusinessLink::getTargetId).collect(Collectors.toSet());
     }
 
-    private List<FinishedGoodsBatch> lockForFreeze(String factoryId, ProductionBatch production, RecallScope scope) {
+    private void lockForFreeze(String factoryId, ProductionBatch production, RecallScope scope) {
         if (scope.legacy()) {
             FinishedGoodsBatch stock = lockSourceFinishedGoods(factoryId, production);
             if (!matches(factoryId, scope.batches().getFirst(), stock)) throw scopeChanged();
-            return List.of(stock);
+            return;
         }
         Map<String, FinishedGoodsBatch> stock = scopedStock(factoryId, scope.batches(), true);
         if (scope.batches().stream().anyMatch(batch -> !matches(factoryId, batch, stock.get(batch.id())))) {
             throw scopeChanged();
         }
-        return List.copyOf(stock.values());
     }
 
     private Map<String, FinishedGoodsBatch> scopedStock(String factoryId, List<BatchRef> batches, boolean lock) {

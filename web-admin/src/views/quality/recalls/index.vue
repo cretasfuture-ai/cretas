@@ -682,7 +682,7 @@ onActivated(() => {
           <el-alert v-if="preview.scopeIncomplete" data-testid="recall-scope-incomplete"
             type="warning" :closable="false" :title="t('quality.recall.scopeIncomplete')" />
           <p v-if="preview.scopedBatches?.length" data-testid="recall-scoped-batches">
-            {{ t('quality.recall.inScope', { batches: preview.scopedBatches.map(batch => batch.batchNumber).join('、') }) }}
+            {{ t('quality.recall.inScope', { batches: preview.scopedBatches.map(batch => batch.batchNumber).join(t('quality.recall.batchSeparator')) }) }}
           </p>
           <el-alert v-if="transferWarning" data-testid="recall-transfer-warning" type="warning" :closable="false"
             :title="transferWarning" :description="t('quality.recall.transferProvenance')" />
