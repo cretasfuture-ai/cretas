@@ -69,6 +69,7 @@ class ChartInsightRequest(BaseModel):
     factory_id: str = Field(..., description="Tenant ID (must match JWT factoryId; body value used for context only)")
     series_values: List[float] = Field(default_factory=list, description="Numeric series data")
     series_labels: List[str] = Field(default_factory=list, description="Labels for series items")
+    series_unit: str = Field("", max_length=8, description="Explicit unit of the numeric series")
     data_version: str = Field("", max_length=256, description="Source snapshot and requested date range")
 
 
@@ -208,6 +209,7 @@ async def chart_insight(request: Request, body: ChartInsightRequest) -> Dict[str
         factory_id=jwt_factory_id,  # Use JWT factoryId, NOT body.factory_id
         series_values=body.series_values,
         series_labels=[safe_metadata(label, f"分组{index}") for index, label in enumerate(body.series_labels, 1)],
+        series_unit="万元" if not restricted and body.series_unit == "万元" else "",
         data_version=body.data_version,
         locale=request_ai_locale(request),
     )

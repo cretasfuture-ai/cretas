@@ -1403,7 +1403,7 @@ async def _general_analysis(
     use_legacy_cache = (locale == DEFAULT_AI_LOCALE and not no_capture
                         and not getattr(http_request.state, "auth_method", None))
     cache_key = _make_chat_cache_key(
-        "general_analysis_v3" if request.allow_tenant_data_fallback and not request.data else "general_analysis",
+        "general_analysis_v4" if request.allow_tenant_data_fallback and not request.data else "general_analysis_v2",
         factory_id=trusted_factory_id,
         trusted_user_id=trusted_user_key,
         trusted_role=trusted_role or "__LEAST_PRIVILEGE__",
@@ -1772,7 +1772,7 @@ async def _general_analysis(
 
                 if any(is_rate_column(str(column)) for column in df.columns) or requested_metric_patterns(query):
                     charts = _build_charts_for_query(query, df, data)
-                charts = _prefer_question_chart(query, df, charts)
+                charts = _prefer_question_chart(query, df, charts, locale=locale)
                 charts, missing_chart = guard_requested_chart_metrics(query, charts)
                 answer, _ = _reconcile_answer_with_question_chart(answer, charts)
                 grounding_frame = df
@@ -1797,7 +1797,7 @@ async def _general_analysis(
                 answer, charts = original_answer, []
                 grounding_failed = True
         else:
-            charts = _prefer_question_chart(query, df, charts, upload_grounding=False)
+            charts = _prefer_question_chart(query, df, charts, upload_grounding=False, locale=locale)
             answer, _ = _reconcile_answer_with_question_chart(answer, charts)
 
         # Sanitize insights to remove NaN/Infinity before JSON serialization
@@ -3584,7 +3584,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                               *(("upload-grounding-v8",) if upload_grounding else ()),
                               trusted_session_user_id if chat_session_parent else None,
                               *(("upload-language-v6",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
-                             prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
+                             prompt_version="chat-general-sse-v4" if upload_grounding else "chat-general-sse-v2",
                              model_version="insights-routing-v1",
                              question=request.effective_query)
             cached = await leases.enter_async_context(analysis_result(key))
@@ -3933,10 +3933,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 elif _question_chart_upload_id is not None:
                     charts = await _prefer_question_chart_for_upload(
                         query, df, charts, _question_chart_upload_id, trusted_factory_id,
-                        upload_grounding=upload_grounding,
+                        upload_grounding=upload_grounding, locale=locale,
                     )
                 else:
-                    charts = _prefer_question_chart(query, df, charts, upload_grounding=upload_grounding)
+                    charts = _prefer_question_chart(query, df, charts, upload_grounding=upload_grounding, locale=locale)
                 if upload_grounding:
                     charts, missing_chart = guard_requested_chart_metrics(query, charts)
             except Exception:
@@ -3945,6 +3945,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             # 问题 51: 文字结论必须和图同源。图表口径可能改写结论，因此这类问题先完成核对。
             full_text, _answer_corrected = _reconcile_answer_with_question_chart(full_text, charts)
+            formatted_share = next((chart["question_chart"]["display_answer"] for chart in charts
+                                    if chart.get("question_chart", {}).get("display_answer")), None)
+            if formatted_share and locale != DEFAULT_AI_LOCALE:
+                answer_names.update(point["name"] for point in charts[0]["option"]["series"][0]["data"])
 
             # 味美 11-19 复测: 「全月一共多少卷」答成最大品类的 52 (总数 133)。提示词里已写明合计, 小模型
             # 仍会答错, 所以最终回答里没有代码算的合计就换掉那一句 (done.answer + answer_corrected)。
@@ -4087,10 +4091,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 try:
                     if _guard_warning:
                         raise AnswerLanguageError
-                    full_text = await localize_answer(
-                        plain_model_answer(full_text), locale, cache_scope, insight_gen._call_llm_stream_text,
-                        names=answer_names,
-                    )
+                    if full_text != formatted_share:
+                        full_text = await localize_answer(
+                            plain_model_answer(full_text), locale, cache_scope, insight_gen._call_llm_stream_text,
+                            names=answer_names,
+                        )
                 except AnswerLanguageError:
                     yield verified_upload_fallback()
                     return
@@ -4875,11 +4880,11 @@ async def multi_dimension_analysis_stream(request: MultiDimensionRequest, http_r
 
 
 def _prefer_question_chart(query: Optional[str], df, charts: List[Dict[str, Any]], *,
-                           upload_grounding: bool = True) -> List[Dict[str, Any]]:
+                           upload_grounding: bool = True, locale: str = DEFAULT_AI_LOCALE) -> List[Dict[str, Any]]:
     """问题点名了维度时返回 [按问题现算的那张图]; 认不出就原样返回 charts。"""
     try:
         from smartbi.services.question_chart import build_question_chart, guard_requested_chart_metrics
-        qchart = build_question_chart(query or "", df)
+        qchart = build_question_chart(query or "", df, **({"locale": locale} if locale != DEFAULT_AI_LOCALE else {}))
     except Exception as exc:  # 出图失败不影响文字答案
         logger.warning(f"[question-chart] build failed (keep generic charts): {exc}")
         return charts
@@ -4907,7 +4912,7 @@ def _reconcile_answer_with_question_chart(answer: str, charts: List[Dict[str, An
 async def _prefer_question_chart_for_upload(
     query: Optional[str], sample_df, charts: List[Dict[str, Any]],
     upload_id: int, factory_id: str,
-    *, upload_grounding: bool = True,
+    *, upload_grounding: bool = True, locale: str = DEFAULT_AI_LOCALE,
 ) -> List[Dict[str, Any]]:
     """同 _prefer_question_chart, 但 sample_df 只是样本: 数在库里对整份上传汇总。"""
     try:
@@ -4919,6 +4924,7 @@ async def _prefer_question_chart_for_upload(
         async with pool.acquire() as conn:
             qchart = await build_question_chart_for_upload(
                 conn, upload_id, factory_id, query or "", sample_df,
+                **({"locale": locale} if locale != DEFAULT_AI_LOCALE else {}),
             )
     except Exception as exc:  # 出图失败不影响文字答案
         logger.warning(f"[question-chart] upload aggregate failed (keep generic charts): {exc}")

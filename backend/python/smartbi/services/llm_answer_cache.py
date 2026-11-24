@@ -23,7 +23,7 @@ from typing import Any, Optional
 import asyncpg
 
 logger = logging.getLogger(__name__)
-ANSWER_CACHE_VERSION = "chat-general-answer-v7"
+ANSWER_CACHE_VERSION = "chat-general-answer-v8"
 
 
 def compute_cache_key(factory_id: str, normalized_q: str, upload_id: Optional[int], *,
@@ -35,7 +35,7 @@ def compute_cache_key(factory_id: str, normalized_q: str, upload_id: Optional[in
     because the tenant, question and upload are required matches.
     """
     parts = [
-        *([ANSWER_CACHE_VERSION] if upload_grounding else []),
+        *([ANSWER_CACHE_VERSION] if upload_grounding else ["chat-general-legacy-share-v2"]),
         (factory_id or "").strip(),
         (normalized_q or "").strip().lower(),  # lowered to match more variations
         str(upload_id or 0),
