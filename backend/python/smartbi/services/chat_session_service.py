@@ -741,25 +741,27 @@ class ChatSessionService:
 
 
 def parent_for_upload(
-    parent: Optional[Dict[str, Any]], upload_id: Optional[int],
+    parent: Optional[Dict[str, Any]], upload_id: Optional[int], *, require_same_source: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Drop the session parent when it was produced on a different data source.
 
     A7 (2026-11-19): in one conversation the user switched the data source and the
     next question came back as a verbatim repeat of the previous answer, because
     the previous turn (a different upload) was injected as "延续上一轮的实体和数字".
-    The parent is only valid on the upload it was written for. When either side
-    does not know its upload (factory-wide synthesis turns write None) we keep it.
+    For an explicit selection, only the last answer has a recorded upload ID.
+    Older history entries may span sources and cannot attest to the selected upload.
     """
     if not parent or upload_id is None:
-        return parent
+        return None if require_same_source else parent
     parent_upload = parent.get("parent_upload_id")
     if parent_upload is None:
-        return parent
+        return None if require_same_source else parent
     try:
         same = int(parent_upload) == int(upload_id)
     except (TypeError, ValueError):
-        return parent
+        return None if require_same_source else parent
+    if same and require_same_source:
+        return {**parent, "turns_history": []}
     return parent if same else None
 
 
