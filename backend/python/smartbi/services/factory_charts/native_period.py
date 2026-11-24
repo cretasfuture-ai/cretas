@@ -46,6 +46,9 @@ MULTIPLE = "问题包含多个不明确期间，请明确一个期间"
 CURRENT_STOCK_SOURCES = {"inventory", "finished-goods-inventory", "wip-inventory"}
 CORE_STOCK_SOURCES = CURRENT_STOCK_SOURCES - {"wip-inventory"}
 SNAPSHOT_SOURCES = CURRENT_STOCK_SOURCES | {"historical-inventory"}
+STOCK_EVIDENCE_SOURCES = SNAPSHOT_SOURCES | {
+    "purchase", "purchase-batch-lineage", "finished-goods-shipment", "wip-flow", "wip-plan-flow",
+}
 QUANTITY_CHART_PREFIXES = {
     "inventory": ("inventory.stock.materials@",),
     "finished-goods-inventory": ("finished-goods-inventory.finished_goods.inventory.current@",),
@@ -54,7 +57,7 @@ QUANTITY_CHART_PREFIXES = {
 }
 
 _STOCK_TOPIC = re.compile(
-    r"(?P<zh>库存|在库)|\b(?:(?P<en>stocks?|inventory)|(?P<it>inventario|giacenz[ae]|scorte|magazzino))\b", re.I
+    r"(?P<zh>库存|在库)|\b(?:(?P<en>stocks?|inventory)|(?P<it>inventario|giacenz[ae]|scorte)|(?P<warehouse>magazzino))\b", re.I
 )
 _STOCK_ELLIPSIS = re.compile(r"(?:今天|现在|目前|当前|昨天|上周|本月)?\s*还有多少")
 _ZH_STOCK = r"(?:半成品|成品|物料|原料|在制品)?(?:库存|在库)"
@@ -86,6 +89,9 @@ _STOCK_FLOW = re.compile(
     r"入库|出库|收货|发货|领料|退料|盘点|\b(?:inbound|outbound|incoming|outgoing|receipts?|receiving|shipments?|shipping|"
     r"goods issue|returns?|stocktak(?:e|ing)|stock count|received|dispatched|shipped|unloaded)\b"
     r"|\b(?:entrate|uscite|ricezion\w*|spedizion\w*|preliev\w*|res[oi]|inventariazion\w*|spedit[oaie]|scaricat[oaie]|ricevut[oaie])\b", re.I)
+_WAREHOUSE_LOCATION = re.compile(
+    r"\b(?:dove|ubicazion\w*|indirizz\w*|organizzat\w*|orari|accesso|lavor\w*)\b", re.I
+)
 _STOCK_CHANGE = re.compile(
     r"变化|变动|波动|增减|增幅|减少|增加|差额|对比|比较|环比|同比|(?:比|较)(?:昨天|昨日|前天|上周|上月|上个月)"
     r"|\b(?:chang\w*|increas\w*|decreas\w*|compar\w*|against|versus|vs\.?|differences?)\b"
@@ -102,8 +108,17 @@ def _stock_sentence(question: str) -> str:
     return " ".join(question.lower().replace("’", "'").strip().rstrip("？！?!.。").split())
 
 
+def _stock_topic_match(question: str) -> re.Match[str] | None:
+    for match in _STOCK_TOPIC.finditer(question):
+        # Keep the existing source and period routing when magazzino is the
+        # place of a movement or the warehouse building itself.
+        if match.lastgroup != "warehouse" or not (_STOCK_FLOW.search(question) or _WAREHOUSE_LOCATION.search(question)):
+            return match
+    return None
+
+
 def stock_topic(question: str) -> bool:
-    return bool(_STOCK_TOPIC.search(question) or _STOCK_ELLIPSIS.fullmatch(_stock_sentence(question)))
+    return bool(_stock_topic_match(question) or _STOCK_ELLIPSIS.fullmatch(_stock_sentence(question)))
 
 
 def stock_question(question: str) -> bool:
@@ -117,11 +132,11 @@ def stock_question(question: str) -> bool:
 
 
 def stock_change_question(question: str) -> bool:
-    return bool(_STOCK_TOPIC.search(question) and _STOCK_CHANGE.search(question) and not _STOCK_FLOW.search(question))
+    return bool(_stock_topic_match(question) and _STOCK_CHANGE.search(question) and not _STOCK_FLOW.search(question))
 
 
 def stock_in_transit_question(question: str) -> bool:
-    return bool(_STOCK_TOPIC.search(question) and _STOCK_IN_TRANSIT.search(question) and not _STOCK_FLOW.search(question))
+    return bool(_stock_topic_match(question) and _STOCK_IN_TRANSIT.search(question) and not _STOCK_FLOW.search(question))
 
 
 def historical_stock_question(question: str) -> bool:
@@ -131,16 +146,17 @@ def historical_stock_question(question: str) -> bool:
     return bool(_HISTORY_STOCK.search(question) or recent or any(token != "今天" for token in tokens))
 
 
-def unrecognized_stock_question(question: str) -> bool:
-    return bool(stock_topic(question) and not (
-        stock_question(question) or _STOCK_FLOW.search(question) or _OTHER_STOCK_METRIC.search(question)
-        or stock_change_question(question) or stock_in_transit_question(question) or historical_stock_question(question)
-    ))
+def has_stock_evidence(selected: Iterable[Mapping[str, Any]], facts: Iterable[Mapping[str, Any]]) -> bool:
+    from itertools import chain
+
+    return any(str(item.get("source") or "").split(" · ", 1)[0] in STOCK_EVIDENCE_SOURCES
+               for item in chain(selected, facts))
 
 
 def stock_rephrase(question: str, locale: str) -> tuple[str, str]:
-    topic = _STOCK_TOPIC.search(question)
-    language = {"zh": "zh-CN", "en": "en-US", "it": "it-IT"}.get(topic.lastgroup if topic else None, locale)
+    topic = _stock_topic_match(question)
+    language = {"zh": "zh-CN", "en": "en-US", "it": "it-IT", "warehouse": "it-IT"}.get(
+        topic.lastgroup if topic else None, locale)
     if language == "it-IT":
         prompt = "Quanto c'è in magazzino?"
         return f"Puoi riformulare la domanda sulle giacenze? Per esempio, «{prompt}»", prompt
@@ -167,7 +183,7 @@ def stock_sources(question: str) -> set[str]:
 
 
 def _period_words(question: str, source: str) -> str:
-    if source == "business" and _STOCK_TOPIC.search(question):
+    if source == "business" and _stock_topic_match(question):
         question = FOREIGN_PERIOD.sub(lambda match: FOREIGN_PERIOD_WORDS[match[0].lower()], question)
         question = FOREIGN_RECENT.sub(lambda match: f"近{match[1] or match[2]}天", question)
     return question

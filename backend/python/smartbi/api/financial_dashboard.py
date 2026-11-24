@@ -817,7 +817,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     effective_scope = scope or context.scope
     locale = request_ai_locale(http_request)
     stock_topic = context.source == 'business' and native_period.stock_topic(request.question)
-    if stock_topic and native_period.unrecognized_stock_question(request.question) and not conversation.is_joint_intent(request.question):
+
+    def rephrase_stock():
         answer, prompt = native_period.stock_rephrase(request.question, locale)
         conversation.touch_context(context, request.question, [], scope=effective_scope,
                                    unresolved_period=False, period_error=None)
@@ -826,6 +827,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                   selected_ids=[], recommendations=[], catalog=[], facts=[],
                                   limitations=[answer], context_id=context.context_id, subjects=subjects,
                                   follow_up_questions=[prompt])
+
     if stock_topic and (period_error or native_period.stock_change_question(request.question)
                         or native_period.stock_in_transit_question(request.question)):
         if native_period.stock_in_transit_question(request.question):
@@ -937,6 +939,11 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     stock_fallback, stock_prompt = native_period.history_notice(locale) if stock_topic else ('', '')
     stock_analysis = (stock_question and not historical_stock and 'currentStock' in recommendation_data
                       and (window or not native_period.production_question(request.question)))
+    # Explicit combined questions keep their existing multi-metric response.
+    guard_stock_selection = stock_topic and not (
+        stock_question or historical_stock or native_period.production_question(request.question)
+        or conversation.is_joint_intent(request.question)
+    )
     if stock_question and not historical_stock and current_stock_scope and 'currentStock' not in recommendation_data:
         answer = {
             'en-US': 'Current stock is unavailable. Please retry the source read.',
@@ -1021,6 +1028,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 **({'nativeWindowVersion': native_period.WINDOW_CACHE_VERSION} if window else {}),
             })
     if planner_mode.get('mode') not in {'ai', 'rule'} or not selected_ids:
+        if guard_stock_selection:
+            return rephrase_stock()
         reason = planner_mode.get('reason', '图表规划不可用')
         conversation.touch_context(context, request.question, [], scope=scope)
         return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
@@ -1129,6 +1138,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                       context_id=context.context_id, subjects=subjects,
                                       follow_up_questions=factory_analysis_prompts(locale, 'joint'))
     facts = conversation.facts_for(selected)
+    if guard_stock_selection and not native_period.has_stock_evidence(selected, facts):
+        return rephrase_stock()
     limitations = conversation.limitations_for(selected, catalog, request.question)
     if conversation.is_joint_intent(request.question):
         required_families = required_joint_families
