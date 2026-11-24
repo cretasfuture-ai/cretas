@@ -303,7 +303,7 @@ try {
           let chartLabels;
           try {
             if (surface === 'report') {
-              const view = page.getByRole('button', { name: catalog['common.report.view'], exact: true });
+              const view = page.getByRole('button', { name: catalog['common.operatingReport.view'], exact: true });
               await view.waitFor();
               await visibleCopy(page, locale);
               const reportTable = page.locator('.report-page .el-scrollbar__wrap');
@@ -320,9 +320,9 @@ try {
               await view.press('Enter');
               const dialog = page.getByRole('dialog');
               await dialog.getByTestId('report-body').locator('table').waitFor();
-              const pdf = dialog.getByRole('button', { name: catalog['common.report.exportPdf'], exact: true });
-              const ppt = dialog.getByRole('button', { name: catalog['common.report.exportPpt'], exact: true });
-              const download = dialog.getByRole('button', { name: catalog['common.report.download'], exact: true });
+              const pdf = dialog.getByRole('button', { name: catalog['common.operatingReport.exportPdf'], exact: true });
+              const ppt = dialog.getByRole('button', { name: catalog['common.operatingReport.exportPpt'], exact: true });
+              const download = dialog.getByRole('button', { name: catalog['common.operatingReport.download'], exact: true });
               await checkControls([pdf, ppt, download], true);
               geometry = await measure(page, viewport, fixture);
               if (viewport.width <= 390) assert.ok(geometry.tableScrollWidth > geometry.tableWidth, 'Report body table must scroll locally');

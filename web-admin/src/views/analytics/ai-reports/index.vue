@@ -21,7 +21,7 @@ const report = ref<AIReportDetail | null>(null);
 const loading = ref(false);
 // 首次读取完成前不许显示「暂无报告」: 列表还没回来时空表格会把空态文字露在加载遮罩下面 (E13: 首次打开像没有报告, 刷新才出现)
 const loaded = ref(false);
-const emptyText = computed(() => (loading.value || !loaded.value) && !error.value ? t('common.report.loading') : t('common.report.empty'));
+const emptyText = computed(() => (loading.value || !loaded.value) && !error.value ? t('common.operatingReport.loading') : t('common.operatingReport.empty'));
 const generating = ref(false);
 const detailLoading = ref(false);
 const error = ref('');
@@ -39,7 +39,7 @@ const body = computed(() => report.value?.reportAnalysis ?? report.value?.analys
 let readEpoch = 0;
 let detailSequence = 0;
 const labels = computed<Record<string, string>>(() => ({
-  daily: t('common.report.daily'), weekly: t('common.report.weekly'), monthly: t('common.report.monthly'), batch: t('common.report.batch'), custom: t('common.report.custom'),
+  daily: t('common.operatingReport.daily'), weekly: t('common.operatingReport.weekly'), monthly: t('common.operatingReport.monthly'), batch: t('common.operatingReport.batch'), custom: t('common.operatingReport.custom'),
 }));
 const dateText = formatReportTime;
 const bodyHtml = computed(() => renderReportMarkdown(body.value));
@@ -47,15 +47,15 @@ const localDate = (value: Date) => `${value.getFullYear()}-${String(value.getMon
 // 列表预览：摘要里常带 Markdown 标记（# ## - **），先转纯文本再取前 80 字。
 // 说明列里的取数时间是纳秒 ISO，先格式化为 YYYY-MM-DD HH:mm 再截断（复用详情页的 formatReportTime）。
 const stripReportTimes = (text?: string | null) => (text ? formatReportTime(text) : '');
-const summaryPreview = (row: AIReportSummary) => markdownToPlainSummary(stripReportTimes(row.failureReason || row.financialSummaryText || row.summaryText), 80) || t('common.report.viewFull');
-const failureText = (failure: unknown) => failure instanceof Error ? failure.message : t('common.report.loadFailed');
+const summaryPreview = (row: AIReportSummary) => markdownToPlainSummary(stripReportTimes(row.failureReason || row.financialSummaryText || row.summaryText), 80) || t('common.operatingReport.viewFull');
+const failureText = (failure: unknown) => failure instanceof Error ? failure.message : t('common.operatingReport.loadFailed');
 async function load() {
-  if (!factoryId.value) { error.value = t('common.report.chooseFactory'); reports.value = []; return; }
+  if (!factoryId.value) { error.value = t('common.operatingReport.chooseFactory'); reports.value = []; return; }
   const epoch = readEpoch;
   loading.value = true; error.value = ''; reports.value = [];
   try {
     const response = await listAIReports(factoryId.value, filter.value || undefined);
-    if (!response.success || !response.data) throw new Error(response.message || t('common.report.listFailed'));
+    if (!response.success || !response.data) throw new Error(response.message || t('common.operatingReport.listFailed'));
     if (epoch === readEpoch) { reports.value = response.data.reports; loaded.value = true; }
   } catch (failure) { if (epoch === readEpoch) { error.value = failureText(failure); loaded.value = true; } }
   finally { if (epoch === readEpoch) loading.value = false; }
@@ -68,7 +68,7 @@ async function openReport(id: number, updateRoute = true) {
   if (updateRoute) void router.push({ name: 'AnalyticsAIReportDetail', params: { reportId: id } });
   try {
     const response = await getAIReport(factoryId.value, id);
-    if (!response.success || !response.data) throw new Error(response.message || t('common.report.detailFailed'));
+    if (!response.success || !response.data) throw new Error(response.message || t('common.operatingReport.detailFailed'));
     if (epoch === readEpoch && sequence === detailSequence) report.value = response.data;
   } catch (failure) { if (epoch === readEpoch && sequence === detailSequence) detailError.value = failureText(failure); }
   finally { if (epoch === readEpoch && sequence === detailSequence) detailLoading.value = false; }
@@ -85,10 +85,10 @@ async function generate() {
   generating.value = true;
   try {
     const response = await generateAIReport(factoryId.value, generationType.value, localDate(start), localDate(end));
-    if (!response.success || !response.data) throw new Error(response.message || t('common.report.generateFailed'));
+    if (!response.success || !response.data) throw new Error(response.message || t('common.operatingReport.generateFailed'));
     await load();
-    if (response.data.generationStatus === 'FAILED') ElMessage.error(response.data.errorMessage || t('common.report.failedHistory'));
-    else ElMessage.success(t('common.report.success'));
+    if (response.data.generationStatus === 'FAILED') ElMessage.error(response.data.errorMessage || t('common.operatingReport.failedHistory'));
+    else ElMessage.success(t('common.operatingReport.success'));
     await openReport(response.data.reportId);
   } catch (failure) { ElMessage.error(failureText(failure)); }
   finally { generating.value = false; }
@@ -96,7 +96,7 @@ async function generate() {
 function download() {
   if (!body.value || !report.value) return;
   const url = URL.createObjectURL(new Blob([body.value], { type: 'text/markdown;charset=utf-8' }));
-  const anchor = document.createElement('a'); anchor.href = url; anchor.download = `${t('common.report.filename')}-${report.value.reportId}.md`; anchor.click();
+  const anchor = document.createElement('a'); anchor.href = url; anchor.download = `${t('common.operatingReport.filename')}-${report.value.reportId}.md`; anchor.click();
   URL.revokeObjectURL(url);
 }
 const exporting = ref<ReportExportFormat | ''>('');
@@ -106,7 +106,7 @@ async function exportFile(format: ReportExportFormat) {
   try {
     const blob = await exportAIReport(factoryId.value, report.value.reportId, format);
     const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a'); anchor.href = url; anchor.download = `${t('common.report.filename')}-${report.value.reportId}.${format}`; anchor.click();
+    const anchor = document.createElement('a'); anchor.href = url; anchor.download = `${t('common.operatingReport.filename')}-${report.value.reportId}.${format}`; anchor.click();
     URL.revokeObjectURL(url);
   } catch (failure) { ElMessage.error(failureText(failure)); }
   finally { exporting.value = ''; }
@@ -124,51 +124,51 @@ onMounted(() => { void load(); if (route.params.reportId) void openReport(Number
 <template>
   <section class="report-page">
     <header class="page-heading">
-      <div><h1>{{ t('common.report.title') }}</h1><p>{{ t('common.report.description') }}</p></div>
-      <el-button :loading="loading" @click="load">{{ t('common.report.refresh') }}</el-button>
+      <div><h1>{{ t('common.operatingReport.title') }}</h1><p>{{ t('common.operatingReport.description') }}</p></div>
+      <el-button :loading="loading" @click="load">{{ t('common.operatingReport.refresh') }}</el-button>
     </header>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <div class="report-toolbar">
-      <el-select v-model="filter" :aria-label="t('common.report.type')" :placeholder="t('common.report.all')" class="report-filter">
-        <el-option :label="t('common.report.all')" value="" /><el-option :label="t('common.report.daily')" value="daily" />
-        <el-option :label="t('common.report.weekly')" value="weekly" /><el-option :label="t('common.report.monthly')" value="monthly" />
+      <el-select v-model="filter" :aria-label="t('common.operatingReport.type')" :placeholder="t('common.operatingReport.all')" class="report-filter">
+        <el-option :label="t('common.operatingReport.all')" value="" /><el-option :label="t('common.operatingReport.daily')" value="daily" />
+        <el-option :label="t('common.operatingReport.weekly')" value="weekly" /><el-option :label="t('common.operatingReport.monthly')" value="monthly" />
       </el-select>
       <div v-if="canGenerate" class="generation-controls">
-        <el-select v-model="generationType" :aria-label="t('common.report.generationType')" class="generation-type">
-          <el-option :label="t('common.report.generateDaily')" value="daily" /><el-option :label="t('common.report.generateWeekly')" value="weekly" /><el-option :label="t('common.report.generateMonthly')" value="monthly" />
+        <el-select v-model="generationType" :aria-label="t('common.operatingReport.generationType')" class="generation-type">
+          <el-option :label="t('common.operatingReport.generateDaily')" value="daily" /><el-option :label="t('common.operatingReport.generateWeekly')" value="weekly" /><el-option :label="t('common.operatingReport.generateMonthly')" value="monthly" />
         </el-select>
         <el-date-picker v-model="selectedDate" :type="generationType === 'monthly' ? 'month' : 'date'"
-          :placeholder="generationType === 'weekly' ? t('common.report.weekStart') : t('common.report.selectPeriod')" :clearable="false" />
-        <el-button type="primary" :loading="generating" @click="generate">{{ t('common.report.generate') }}</el-button>
+          :placeholder="generationType === 'weekly' ? t('common.operatingReport.weekStart') : t('common.operatingReport.selectPeriod')" :clearable="false" />
+        <el-button type="primary" :loading="generating" @click="generate">{{ t('common.operatingReport.generate') }}</el-button>
       </div>
     </div>
     <el-table v-loading="loading" :data="reports" :empty-text="emptyText" :scrollbar-tabindex="0" scrollbar-always-on @row-click="rowClick">
-      <el-table-column :label="t('common.report.type')" width="144"><template #default="{ row }">{{ labels[row.reportType] || row.reportType }}</template></el-table-column>
-      <el-table-column :label="t('common.report.period')" min-width="210"><template #default="{ row }">{{ t('common.report.range', { start: row.periodStart || '—', end: row.periodEnd || '—' }) }}</template></el-table-column>
-      <el-table-column :label="t('common.report.status')" min-width="320"><template #default="{ row }">
-        <el-tag :type="row.generationStatus === 'FAILED' ? 'danger' : 'success'">{{ row.generationStatus === 'FAILED' ? t('common.report.failed') : t('common.report.generated') }}</el-tag>
+      <el-table-column :label="t('common.operatingReport.type')" width="144"><template #default="{ row }">{{ labels[row.reportType] || row.reportType }}</template></el-table-column>
+      <el-table-column :label="t('common.operatingReport.period')" min-width="210"><template #default="{ row }">{{ t('common.operatingReport.range', { start: row.periodStart || '—', end: row.periodEnd || '—' }) }}</template></el-table-column>
+      <el-table-column :label="t('common.operatingReport.status')" min-width="320"><template #default="{ row }">
+        <el-tag :type="row.generationStatus === 'FAILED' ? 'danger' : 'success'">{{ row.generationStatus === 'FAILED' ? t('common.operatingReport.failed') : t('common.operatingReport.generated') }}</el-tag>
         <p class="summary">{{ summaryPreview(row) }}</p>
       </template></el-table-column>
-      <el-table-column :label="t('common.report.createdAt')" width="180"><template #default="{ row }">{{ dateText(row.createdAt) }}</template></el-table-column>
-      <el-table-column width="152"><template #default="{ row }"><el-button link type="primary" @click.stop="openReport(row.id)">{{ t('common.report.view') }}</el-button></template></el-table-column>
+      <el-table-column :label="t('common.operatingReport.createdAt')" width="180"><template #default="{ row }">{{ dateText(row.createdAt) }}</template></el-table-column>
+      <el-table-column width="152"><template #default="{ row }"><el-button link type="primary" @click.stop="openReport(row.id)">{{ t('common.operatingReport.view') }}</el-button></template></el-table-column>
     </el-table>
-    <el-dialog v-model="detailOpen" class="operating-report-dialog" :title="t('common.report.detail')" width="min(960px, calc(100vw - 24px))" @closed="closeDetail">
+    <el-dialog v-model="detailOpen" class="operating-report-dialog" :title="t('common.operatingReport.detail')" width="min(960px, calc(100vw - 24px))" @closed="closeDetail">
       <div v-loading="detailLoading" class="detail-content">
         <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" show-icon />
         <template v-if="report">
-          <p class="detail-time">{{ t('common.report.createdAtValue', { date: dateText(report.generatedAt) }) }}</p>
-          <el-alert v-if="report.generationStatus === 'FAILED' || !report.success" :title="t('common.report.failed')" :description="report.errorMessage || t('common.report.failedDetail')" type="error" :closable="false" show-icon />
+          <p class="detail-time">{{ t('common.operatingReport.createdAtValue', { date: dateText(report.generatedAt) }) }}</p>
+          <el-alert v-if="report.generationStatus === 'FAILED' || !report.success" :title="t('common.operatingReport.failed')" :description="report.errorMessage || t('common.operatingReport.failedDetail')" type="error" :closable="false" show-icon />
           <div class="report-body ai-answer-markdown" data-testid="report-body" v-html="bodyHtml" />
         </template>
       </div>
       <template #footer>
         <div class="report-actions">
           <template v-if="body && report && report.success">
-            <el-button type="primary" :loading="exporting === 'pdf'" @click="exportFile('pdf')">{{ t('common.report.exportPdf') }}</el-button>
-            <el-button :loading="exporting === 'pptx'" @click="exportFile('pptx')">{{ t('common.report.exportPpt') }}</el-button>
+            <el-button type="primary" :loading="exporting === 'pdf'" @click="exportFile('pdf')">{{ t('common.operatingReport.exportPdf') }}</el-button>
+            <el-button :loading="exporting === 'pptx'" @click="exportFile('pptx')">{{ t('common.operatingReport.exportPpt') }}</el-button>
           </template>
-          <el-button v-if="body" @click="download">{{ t('common.report.download') }}</el-button>
-          <el-button @click="detailOpen = false">{{ t('common.report.close') }}</el-button>
+          <el-button v-if="body" @click="download">{{ t('common.operatingReport.download') }}</el-button>
+          <el-button @click="detailOpen = false">{{ t('common.operatingReport.close') }}</el-button>
         </div>
       </template>
     </el-dialog>
