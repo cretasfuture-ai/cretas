@@ -82,6 +82,7 @@ import com.cretas.aims.service.product.impl.ProductPackagingSpecServiceImpl;
 import com.cretas.aims.service.production.CustomerSuppliedSettlementCoverageGuard;
 import com.cretas.aims.service.production.SecondaryPlanFeedService;
 import com.cretas.aims.service.production.SettlementSemiStockingService;
+import com.cretas.aims.service.quality.FinishedGoodsRecallGuard;
 import com.cretas.aims.service.sales.OperationalQuoteOrderGuard;
 import com.cretas.aims.service.sales.SalesDeliveryBatchAllocationService;
 import com.cretas.aims.service.sales.impl.SalesDeliveryBatchAllocationServiceImpl;
@@ -169,7 +170,7 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
     @EntityScan("com.cretas.aims.entity")
     @EnableJpaRepositories("com.cretas.aims.repository")
     @Import({ProductionPlanServiceImpl.class, ProcessSheetServiceImpl.class, ClerkProcessEntryServiceImpl.class,
-            WipInventoryServiceImpl.class, FinishedGoodsFeedServiceImpl.class, WarehouseResolver.class,
+            WipInventoryServiceImpl.class, FinishedGoodsFeedServiceImpl.class, FinishedGoodsRecallGuard.class, WarehouseResolver.class,
             UnitContractServiceImpl.class, ProductPackagingSpecServiceImpl.class, SalesServiceImpl.class,
             FgReservationLedgerService.class, SalesDeliveryBatchAllocationServiceImpl.class,
             ProductionStockAllocationServiceImpl.class,
