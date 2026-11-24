@@ -311,6 +311,13 @@ class ProductionPlanStopProductionTest {
         }
     }
 
+    private void stubPostedFinishedGoods(ProductionPlan plan) {
+        String batch = "FG-STOP";
+        stubInterimBridge(plan, List.of(interimSettlement("interim-1", 1, batch, "1")),
+                finishedGoods("FG-ID-STOP", batch, "1", "kg", FinishedGoodsBatch.Status.AVAILABLE,
+                        InventoryOwnership.COMPANY_OWNED, null));
+    }
+
     // ─── tests ───────────────────────────────────────────────────────────────
 
     @Test
@@ -318,11 +325,7 @@ class ProductionPlanStopProductionTest {
     void stopProduction_byStock_setsCompletedAndSaves() {
         ProductionPlan plan = byStockPlan();
         plan.setStartTime(LocalDateTime.now().minusHours(2));
-
-        when(productionPlanRepository.findByIdAndFactoryId(PLAN_ID, FACTORY_ID))
-                .thenReturn(Optional.of(plan));
-        when(productionPlanRepository.save(any(ProductionPlan.class))).thenAnswer(inv -> inv.getArgument(0));
-        stubSettledSubmittedActivity();
+        stubPostedFinishedGoods(plan);
 
         service.stopProduction(FACTORY_ID, PLAN_ID);
 
@@ -336,11 +339,7 @@ class ProductionPlanStopProductionTest {
     void stopProduction_publishesNoEvent() {
         ProductionPlan plan = byStockPlan();
         plan.setStartTime(LocalDateTime.now().minusHours(1));
-
-        when(productionPlanRepository.findByIdAndFactoryId(PLAN_ID, FACTORY_ID))
-                .thenReturn(Optional.of(plan));
-        when(productionPlanRepository.save(any(ProductionPlan.class))).thenAnswer(inv -> inv.getArgument(0));
-        stubSettledSubmittedActivity();
+        stubPostedFinishedGoods(plan);
 
         service.stopProduction(FACTORY_ID, PLAN_ID);
 
@@ -355,11 +354,7 @@ class ProductionPlanStopProductionTest {
     void stopProduction_noStartTime_keepsStartTimeNull() {
         ProductionPlan plan = byStockPlan();
         plan.setStartTime(null);
-
-        when(productionPlanRepository.findByIdAndFactoryId(PLAN_ID, FACTORY_ID))
-                .thenReturn(Optional.of(plan));
-        when(productionPlanRepository.save(any(ProductionPlan.class))).thenAnswer(inv -> inv.getArgument(0));
-        stubSettledSubmittedActivity();
+        stubPostedFinishedGoods(plan);
 
         service.stopProduction(FACTORY_ID, PLAN_ID);
 
@@ -450,6 +445,7 @@ class ProductionPlanStopProductionTest {
     void stopProduction_allConsumptionSettled_completes() {
         ProductionPlan plan = byStockPlan();
         plan.setStartTime(LocalDateTime.now().minusHours(2));
+        stubPostedFinishedGoods(plan);
 
         ProcessSheetRow row = new ProcessSheetRow();
         row.setBatchId(777L);

@@ -3,14 +3,26 @@ package com.cretas.aims.integration;
 import com.cretas.aims.entity.MaterialConsumption;
 import com.cretas.aims.entity.ProductionBatch;
 import com.cretas.aims.entity.ProductionPlan;
+import com.cretas.aims.entity.ProductionInterimSettlement;
+import com.cretas.aims.entity.SemiFinishedInventory;
+import com.cretas.aims.entity.SemiFinishedInventoryTransaction;
+import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
+import com.cretas.aims.entity.processentry.ProcessSheetRow;
+import com.cretas.aims.dto.production.ProductionPlanDTO;
 import com.cretas.aims.entity.enums.PlanSourceType;
 import com.cretas.aims.entity.enums.ProductionBatchStatus;
 import com.cretas.aims.entity.enums.ProductionPlanStatus;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.mapper.ProductionPlanMapper;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.repository.MaterialConsumptionRepository;
 import com.cretas.aims.repository.ProductionBatchRepository;
 import com.cretas.aims.repository.ProductionPlanRepository;
+import com.cretas.aims.repository.ProductionInterimSettlementRepository;
+import com.cretas.aims.repository.ProcessSheetRowRepository;
+import com.cretas.aims.repository.SemiFinishedInventoryRepository;
+import com.cretas.aims.repository.SemiFinishedInventoryTransactionRepository;
+import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
 import com.cretas.aims.service.ProductionPlanService;
 import com.cretas.aims.service.SchedulingService;
 import com.cretas.aims.service.alerts.InventoryLowStockEventPublisher;
@@ -20,11 +32,15 @@ import com.cretas.aims.service.production.SecondaryPlanFeedService;
 import com.cretas.aims.service.production.SettlementSemiStockingService;
 import com.cretas.aims.service.unit.UnitContractService;
 import com.cretas.aims.service.wip.ProductFamilyResolver;
+import com.cretas.aims.service.wip.WipInventoryService;
+import com.cretas.aims.service.wip.WipLedgerEntries;
 import com.cretas.aims.service.wip.impl.WipInventoryServiceImpl;
 import com.cretas.aims.utils.ExcelUtil;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.autoconfigure.domain.EntityScan;
@@ -44,10 +60,13 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
 
 /**
  * 真 PostgreSQL + 真 Hibernate: 报工全部撤回后, 计划能不能取消 (2026-11-10 F006 计划 f86d2c6d)。
@@ -126,6 +145,11 @@ class PlanCancelAfterMaterialReturnPostgresContractTest {
     @Autowired ProductionPlanRepository plans;
     @Autowired ProductionBatchRepository batches;
     @Autowired MaterialConsumptionRepository consumptions;
+    @Autowired ProcessSheetRowRepository processRows;
+    @Autowired ProductionInterimSettlementRepository interimSettlements;
+    @Autowired SemiFinishedInventoryRepository semiFinished;
+    @Autowired SemiFinishedInventoryTransactionRepository semiLedger;
+    @Autowired FinishedGoodsBatchRepository finishedGoods;
 
     private TransactionTemplate tx;
 
@@ -210,6 +234,176 @@ class PlanCancelAfterMaterialReturnPostgresContractTest {
     private int liveReturnRows(Fixture f) {
         return jdbc.queryForObject("select count(*) from material_consumptions where production_plan_id = ? "
                 + "and source_type = 'MATERIAL_RETURN' and deleted_at is null", Integer.class, f.planId());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "zh-CN, 成本是否已完整归集",
+            "en-US, cost allocation",
+            "it-IT, imputazione dei costi"
+    })
+    void zeroFinishedGoodsWithUnprovenCostsCannotBeStoppedFromEitherEntry(String language, String wording) {
+        Fixture f = postedStockPlan(false, Map.of("finishedQuantity", 0, "finishedGoodsBatchNumbers", List.of()), F);
+        try (var ignored = RequestLocaleContext.bind(language)) {
+            assertStopBlocked(f, "BY_STOCK_INTERIM_FINISHED_GOODS_INVALID", wording);
+        }
+    }
+
+    @Test
+    void missingSummaryCannotBeStoppedFromEitherEntry() {
+        assertStopBlocked(postedStockPlan(false, null, F),
+                "BY_STOCK_INTERIM_FINISHED_GOODS_INVALID", "摘要缺失");
+    }
+
+    @Test
+    void missingFinishedQuantityCannotBeTreatedAsAnExplicitZero() {
+        assertStopBlocked(postedStockPlan(false, Map.of("finishedGoodsBatchNumbers", List.of()), F),
+                "BY_STOCK_INTERIM_FINISHED_GOODS_INVALID", "成品数量缺失");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "zh-CN, 单位成本",
+            "en-US, no unit cost",
+            "it-IT, manca il costo unitario"
+    })
+    void missingReceiptUnitCostIdentifiesTheOperationAndSemiFinishedProduct(String language, String wording) {
+        Fixture f = postedStockPlan(false, Map.of("finishedQuantity", 0), F);
+        String anchor = WipInventoryService.clerkSemiAnchor(f.planId(), "SFI-1");
+        tx.executeWithoutResult(ignored -> {
+            var stock = semiFinished.save(SemiFinishedInventory.builder().factoryId(F)
+                    .productTypeId("SFI-1").intermediateBatchNo(anchor).unit("kg")
+                    .status(SemiFinishedInventory.Status.AVAILABLE)
+                    .producedQuantity(BigDecimal.ONE).availableQuantity(BigDecimal.ONE).build());
+            semiLedger.save(WipLedgerEntries.clerkProductionRow(F, stock, BigDecimal.ONE, null, 7L));
+        });
+        try (var ignored = RequestLocaleContext.bind(language)) {
+            assertStopBlocked(f, "BY_STOCK_INTERIM_FINISHED_GOODS_INVALID", wording);
+            assertThat(planService.getProductionPlanById(F, f.planId()).getStopBlockedReason())
+                    .contains("Seasoning", "SFI-1", anchor);
+        }
+        assertThat(jdbc.queryForObject("select count(*) from semi_finished_inventory_transactions where source_ref = ?",
+                Long.class, WipLedgerEntries.CLERK_IN_REF_PREFIX + anchor)).isEqualTo(1L);
+    }
+
+    @Test
+    void existingFinishedGoodsCanStopAndWriteTheWarehouseBridge() {
+        String batch = "FG-" + UUID.randomUUID().toString().substring(0, 8);
+        Fixture f = postedStockPlan(true, Map.of("finishedQuantity", 1, "finishedGoodsBatchNumbers", List.of(batch)), F);
+        tx.executeWithoutResult(ignored -> {
+            var output = new FinishedGoodsBatch();
+            output.setFactoryId(F);
+            output.setProductionPlanId(f.planId());
+            output.setProductTypeId("FG-1");
+            output.setBatchNumber(batch);
+            output.setProducedQuantity(BigDecimal.ONE);
+            output.setStatus(FinishedGoodsBatch.Status.AVAILABLE);
+            output.setUnit("盒");
+            output.setWarehouseId("WH");
+            finishedGoods.save(output);
+        });
+        var view = planService.getProductionPlanById(F, f.planId());
+        assertThat(view.getCanStop()).isTrue();
+        assertThat(view.getNextActionCode()).isEqualTo("STOP_PLAN");
+        planService.stopProduction(F, f.planId());
+        planService.stopProduction(F, f.planId());
+        assertThat(status(f)).isEqualTo("COMPLETED");
+        assertThat(jdbc.queryForList("select posting_status from production_settlements where production_plan_id = ?",
+                String.class, f.planId())).containsExactly("POSTED");
+        assertThat(finishedGoods.findByFactoryIdAndBatchNumber(F, batch).orElseThrow().getProducedQuantity())
+                .isEqualByComparingTo("1");
+    }
+
+    @Test
+    void finishedBatchNumberFromAnotherFactoryCannotEnableStop() {
+        String batch = "FG-FOREIGN-" + UUID.randomUUID().toString().substring(0, 8);
+        Fixture f = postedStockPlan(true, Map.of("finishedQuantity", 1, "finishedGoodsBatchNumbers", List.of(batch)), F);
+        tx.executeWithoutResult(ignored -> {
+            var output = new FinishedGoodsBatch();
+            output.setFactoryId("OTHER");
+            output.setProductionPlanId(f.planId());
+            output.setProductTypeId("FG-1");
+            output.setBatchNumber(batch);
+            output.setProducedQuantity(BigDecimal.ONE);
+            output.setStatus(FinishedGoodsBatch.Status.AVAILABLE);
+            output.setUnit("盒");
+            output.setWarehouseId("OTHER-WH");
+            finishedGoods.save(output);
+        });
+        assertStopBlocked(f, "BY_STOCK_INTERIM_FINISHED_GOODS_INVALID", "成品批次不存在");
+        assertThat(finishedGoods.findByFactoryIdAndBatchNumber("OTHER", batch).orElseThrow().getProducedQuantity())
+                .isEqualByComparingTo("1");
+    }
+
+    @Test
+    void ordinaryOrderPlanKeepsItsCloseoutGuidanceAndCannotUseStockStop() {
+        Fixture f = postedStockPlan(false, Map.of("finishedQuantity", 0), F);
+        tx.executeWithoutResult(ignored -> plans.findById(f.planId()).orElseThrow().setSourceType(PlanSourceType.CUSTOMER_ORDER));
+        var view = planService.getProductionPlanById(F, f.planId());
+        assertThat(view.getCanStop()).isFalse();
+        assertThat(view.getNextActionCode()).isEqualTo("REVIEW_SETTLEMENT");
+        assertThatThrownBy(() -> planService.stopProduction(F, f.planId()))
+                .isInstanceOfSatisfying(BusinessException.class, error -> assertThat(error.getCode()).isEqualTo(400));
+    }
+
+    @Test
+    void anUnpostedRowWithOutputCannotBeStoppedFromEitherEntry() {
+        Fixture f = postedStockPlan(false, Map.of("finishedQuantity", 0), F);
+        jdbc.update("update process_sheet_rows set interim_settled_at = null where plan_id = ?", f.planId());
+        assertStopBlocked(f, "STOP_BLOCKED_UNSETTLED_CONSUMPTION", "小结");
+    }
+
+    @Test
+    void aFinishedOutputWithoutABatchCannotBeStoppedFromEitherEntry() {
+        assertStopBlocked(postedStockPlan(true, Map.of("finishedQuantity", 0), F),
+                "BY_STOCK_INTERIM_FINISHED_GOODS_INVALID", "成品批次");
+    }
+
+    @Test
+    void anotherFactorysMatchingPlanIdDoesNotSupplyTheSummary() {
+        assertStopBlocked(postedStockPlan(false, Map.of("finishedQuantity", 0), "OTHER"),
+                "BY_STOCK_INTERIM_SETTLEMENT_REQUIRED", "小结");
+    }
+
+    private Fixture postedStockPlan(boolean finished, Map<String, Object> summary, String sessionFactory) {
+        Fixture f = startedPlanWithReportConsumptionAndReturns();
+        reverseReportConsumption(f);
+        tx.executeWithoutResult(ignored -> {
+            LocalDateTime postedAt = LocalDateTime.of(2026, 11, 23, 9, 0);
+            ProcessSheetRow row = new ProcessSheetRow();
+            row.setFactoryId(F);
+            row.setPlanId(f.planId());
+            row.setProcessCode("SEASON");
+            row.setClientRowId("report-1");
+            row.setBatchNumber(WipInventoryService.clerkSemiAnchor(f.planId(), "SFI-1"));
+            row.setSubmissionStatus(ProcessSheetRow.SUBMISSION_SUBMITTED);
+            row.setRowStatus(ProcessSheetRow.STATUS_SAVED_SFI);
+            row.setInterimSettledAt(postedAt);
+            row.setRowPayload("""
+                    {"processName":"Seasoning","productTypeId":"SFI-1","outputQuantity":1,"finished":%s}
+                    """.formatted(finished));
+            processRows.save(row);
+            interimSettlements.save(ProductionInterimSettlement.builder()
+                    .factoryId(sessionFactory).productionPlanId(f.planId()).sessionSeq(1)
+                    .postedAt(postedAt).postedBy(7L).summary(summary).build());
+        });
+        when(planMapper.toDTO(any(ProductionPlan.class))).thenAnswer(call -> new ProductionPlanDTO());
+        return f;
+    }
+
+    private void assertStopBlocked(Fixture f, String code, String expectedText) {
+        var view = planService.getProductionPlanById(F, f.planId());
+        assertThat(view.getCanStop()).isFalse();
+        assertThat(view.getStopBlockedReason()).contains(expectedText);
+        assertThatThrownBy(() -> planService.stopProduction(F, f.planId()))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(409);
+                    assertThat(error.getErrorCode()).isEqualTo(code);
+                    assertThat(error.getActionHint()).isEqualTo(view.getStopBlockedReason());
+                });
+        assertThat(status(f)).isEqualTo("IN_PROGRESS");
+        assertThat(jdbc.queryForObject("select count(*) from production_settlements where production_plan_id = ?",
+                Long.class, f.planId())).isZero();
     }
 
     @Test
