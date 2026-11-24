@@ -1028,8 +1028,6 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 **({'nativeWindowVersion': native_period.WINDOW_CACHE_VERSION} if window else {}),
             })
     if planner_mode.get('mode') not in {'ai', 'rule'} or not selected_ids:
-        if guard_stock_selection:
-            return rephrase_stock()
         reason = planner_mode.get('reason', '图表规划不可用')
         conversation.touch_context(context, request.question, [], scope=scope)
         return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,

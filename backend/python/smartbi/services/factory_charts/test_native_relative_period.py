@@ -349,6 +349,22 @@ async def test_unrecognized_stock_asks_for_rephrasing_after_unrelated_selection(
     assert len(harness["plan_versions"]) == planned
 
 
+async def test_planner_failure_on_stock_question_is_not_blamed_on_wording(monkeypatch, harness):
+    async def broken(*args, **kwargs):
+        return [], {"mode": "unavailable", "reason": "规划服务暂不可用"}
+
+    monkeypatch.setattr(conversation, "plan", broken)
+    result = await ask("哪些物料库存不足")
+    assert result["status"] == "unavailable"
+    assert "请换一种说法" not in result["answer"]
+
+
+@pytest.mark.parametrize("source", ["commerce-joint · 订单-发货-当前库存", "wip-ledger · 半成品库存流水"])
+def test_joint_and_wip_ledger_charts_count_as_stock_evidence(source):
+    assert native_period.has_stock_evidence([{"source": source}], [])
+    assert not native_period.has_stock_evidence([{"source": "production · 已完成生产批次"}], [])
+
+
 # Route answers captured on main e822a578a0 with the same source and planner fixtures.
 MATERIAL_STOCK_ANSWER_ZH = (
     "可用库存数量（合计）为17,000kg。\n"

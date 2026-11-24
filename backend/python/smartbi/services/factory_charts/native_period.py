@@ -48,6 +48,7 @@ CORE_STOCK_SOURCES = CURRENT_STOCK_SOURCES - {"wip-inventory"}
 SNAPSHOT_SOURCES = CURRENT_STOCK_SOURCES | {"historical-inventory"}
 STOCK_EVIDENCE_SOURCES = SNAPSHOT_SOURCES | {
     "purchase", "purchase-batch-lineage", "finished-goods-shipment", "wip-flow", "wip-plan-flow",
+    "wip-ledger", "commerce-joint",
 }
 QUANTITY_CHART_PREFIXES = {
     "inventory": ("inventory.stock.materials@",),
