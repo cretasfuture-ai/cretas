@@ -1,8 +1,13 @@
 """Resolve chart measure policy from a tenant-owned upload, never from chart text."""
+from collections import defaultdict
 from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal
+import json
+import re
+import unicodedata
 
-from .chart_facts import chart_number, detail_label
+from .chart_facts import calendar_key, chart_number, detail_label
 
 
 @dataclass(frozen=True)
@@ -13,6 +18,7 @@ class ChartMeasure:
     aggregation: str
     time_axis: bool
     stack_field: str | None = None
+    points: tuple[Decimal, ...] | None = None
 
 
 # Canonical field IDs are registered by the import pipeline. Do not use the
@@ -22,7 +28,9 @@ _MEASURES = {
     "bill_count": ("count", "单", "operating"),
     "store_count": ("count", "家", "operating"),
     "revenue": ("revenue", "", "monetary"),
+    "sales_amount": ("revenue", "", "monetary"),
     "total_amount": ("revenue", "", "monetary"),
+    "cost": ("cost", "", "monetary"),
     "total_cost": ("cost", "", "monetary"),
 }
 _QUANTITY = {"output_quantity", "good_quantity", "production_quantity", "sales_quantity"}
@@ -30,6 +38,14 @@ _PHYSICAL_UNITS = {"kg", "g", "t", "件", "箱", "袋", "盒", "卷", "瓶", "�
 _UNIT_FIELDS = {"unit", "quantity_unit", "production_unit", "output_unit"}
 _CURRENCY_FIELDS = {"currency", "currency_code", "currency_unit"}
 _CURRENCIES = {"CNY": "元", "RMB": "元", "元": "元", "USD": "USD", "EUR": "EUR"}
+_CATEGORIES = {"product", "product_name", "store", "store_name", "department", "region", "channel", "category"}
+_PERIODS = {"date", "report_date", "order_date", "period", "month", "year"}
+_BLACKLAKE_GOOD = {"blacklake_good_daily", "blacklake_good_rank"}
+
+
+def _numeric_label(label: str) -> bool:
+    label = unicodedata.normalize("NFKC", label)
+    return any(char.isdecimal() for char in label) and re.fullmatch(r"[\d.,'’+\-−\s]+", label) is not None
 
 
 async def resolve_upload_chart(dataset_id, factory_id, labels, values, stack=()) -> ChartMeasure | None:
@@ -41,7 +57,8 @@ async def resolve_upload_chart(dataset_id, factory_id, labels, values, stack=())
     pool = await get_pg_pool()
     if pool is None:
         return None
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction(readonly=True, isolation="repeatable_read"):
+        await conn.execute("SELECT set_config('app.factory_id', $1, true)", factory_id)
         fields = await conn.fetch(
             """SELECT f.original_name, f.standard_name, f.is_measure, f.is_dimension, f.is_time,
                       f.agg_strategy, confirmed.user_confirmed_standard AS confirmed_standard
@@ -51,13 +68,17 @@ async def resolve_upload_chart(dataset_id, factory_id, labels, values, stack=())
                  ON confirmed.upload_id = u.id AND confirmed.factory_id = u.factory_id
                  AND confirmed.column_name = LOWER(BTRIM(f.original_name))
                  AND confirmed.review_status = 'CONFIRMED'
+                 AND confirmed.chart_source_attested
                WHERE u.id = $1 AND u.factory_id = $2""",
             dataset_id, factory_id,
         )
         measures = [f for f in fields if f["is_measure"]
                     and f["standard_name"] == f["confirmed_standard"]
                     and f["standard_name"] in (_MEASURES.keys() | _QUANTITY)]
-        dimensions = [f for f in fields if f["is_dimension"] or f["is_time"]]
+        dimensions = [f for f in fields if f["standard_name"] == f["confirmed_standard"] and (
+            (f["is_dimension"] and f["standard_name"] in _CATEGORIES)
+            or (f["is_time"] and f["standard_name"] in _PERIODS)
+        )]
         if not measures or not dimensions or len(measures) * len(dimensions) > 64:
             return None
         try:
@@ -102,6 +123,10 @@ def match_upload_chart(frame, fields, measures, dimensions, labels, values, stac
             category = dim["original_name"]
             if category == name or category not in frame:
                 continue
+            if price_class == "operating" and any(
+                _numeric_label(label) and not (dim["is_time"] and calendar_key(label)) for label in plotted
+            ):
+                continue
             totals: dict[str, list[Decimal]] = {}
             for key, raw in zip(frame[category], frame[name]):
                 label = str(key).strip()
@@ -120,7 +145,8 @@ def match_upload_chart(frame, fields, measures, dimensions, labels, values, stac
             ):
                 stack_fields = verified_stack_fields(frame, fields, category, name, labels, stack) if stack else [None]
                 for stack_field in stack_fields:
-                    matches.add(ChartMeasure(metric, unit, price_class, aggregation, bool(dim["is_time"]), stack_field))
+                    points = tuple(computed[label] for label in labels)
+                    matches.add(ChartMeasure(metric, unit, price_class, aggregation, bool(dim["is_time"]), stack_field, points))
     return next(iter(matches)) if len(matches) == 1 else None
 
 
@@ -130,7 +156,7 @@ def verified_stack_fields(frame, fields, category, measure, labels, stack):
         return []
     candidates = [field["original_name"] for field in fields
                   if field["original_name"] in frame and field["original_name"] not in {category, measure}
-                  and field["is_dimension"] and not field["is_time"] and field["confirmed_standard"]
+                  and field["is_dimension"] and not field["is_time"] and field["confirmed_standard"] in _CATEGORIES
                   and field["standard_name"] == field["confirmed_standard"]]
     if len(candidates) > 8:
         return []
@@ -158,3 +184,54 @@ def verified_stack_fields(frame, fields, category, measure, labels, stack):
         ) and all(any(group == name for _, group in totals) for name in groups):
             matches.append(column)
     return matches
+
+
+async def resolve_business_chart(query_id, factory_id, role, snapshot, labels, values) -> ChartMeasure | None:
+    from smartbi.services.external_production import FINISHED_PROCESS, load_external_production
+    from smartbi_compat._rbac_role import ANALYTICS_READ_ROLES
+
+    if query_id not in _BLACKLAKE_GOOD or role not in ANALYTICS_READ_ROLES:
+        return None
+    daily = query_id == "blacklake_good_daily"
+    try:
+        filters = json.loads(snapshot)
+        if not isinstance(filters, list) or len(filters) != (5 if daily else 3):
+            return None
+        collected, date_range, unit, *detail = filters
+        if not isinstance(unit, str) or unit.lower() not in _PHYSICAL_UNITS | {"只", "个", "份"}:
+            return None
+        expected = datetime.fromisoformat(collected)
+        start, end = map(date.fromisoformat, date_range.split("/")) if date_range else (None, None)
+        if start and end < start:
+            return None
+    except (TypeError, ValueError, AttributeError):
+        return None
+    data = await load_external_production(factory_id, start, end)
+    if data is None or data.collected_at != expected:
+        return None
+    process, product = detail if daily else (FINISHED_PROCESS, None)
+    totals: dict[str, Decimal] = defaultdict(Decimal)
+    names: dict[str, str] = {}
+    for row in data.rows:
+        if row["unit"] != unit or not process or row["process_name"] != process:
+            continue
+        code = row["product_code"]
+        if (product is not None and product != code) or (not daily and not code):
+            continue
+        key = row["report_date"].isoformat() if daily else code
+        totals[key] += row["good_qty"]
+        if not daily and row["product_name"]:
+            names[key] = row["product_name"]
+    if not daily:
+        labeled = {f"{names[code]} · {code}" if code in names and names[code] != code else code: value
+                   for code, value in totals.items()}
+        if len(labeled) != len(totals):
+            return None
+        totals = labeled
+    if not labels or len(labels) != len(values) or len(set(labels)) != len(labels) or totals.keys() != set(labels):
+        return None
+    for label, value in zip(labels, values):
+        point = chart_number(value)
+        if point is None or (not daily and _numeric_label(label)) or abs(totals[label] - point) > Decimal("0.000000001"):
+            return None
+    return ChartMeasure("quantity", unit, "operating", "sum", daily, points=tuple(totals[label] for label in labels))

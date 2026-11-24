@@ -1,6 +1,8 @@
 """Trust and response contracts for server-originated chart facts."""
 import json
 from dataclasses import replace
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -76,6 +78,14 @@ def test_stacked_total_requires_registered_breakdown_even_if_totals_match():
     assert match_upload_chart(frame, [stack_field], [field], [dim], ["A", "B"], [14, 23], fake) is None
 
 
+@pytest.mark.parametrize("labels", [["78123", "20000"], ["78,123.00", "20,000.00"], ["−78.123,00", "20.000,00"]])
+def test_raw_amounts_cannot_be_operating_categories(labels):
+    frame = pd.DataFrame({"key": labels, "metric": [5, 2]})
+    field = {"original_name": "metric", "standard_name": "order_count", "agg_strategy": "sum"}
+    dimensions = [{"original_name": "key", "is_time": False}]
+    assert match_upload_chart(frame, [], [field], dimensions, labels, [5, 2]) is None
+
+
 @pytest.fixture
 async def chart_endpoint(monkeypatch, analysis_cache):
     policy = AsyncMock(return_value=True)
@@ -114,6 +124,47 @@ async def test_paid_generation_revoked_before_transport(chart_endpoint, stream):
     assert allowed.json()["data"]["cacheHit"] and "78,123.00" in allowed.text
     provider.assert_awaited_once()
     budget.consume.assert_awaited_once()
+
+
+async def test_revocation_during_source_resolution_stops_json_before_provider(chart_endpoint, monkeypatch):
+    client, policy, provider, budget, _ = chart_endpoint
+
+    async def resolve(*_):
+        policy.return_value = False
+        return ChartMeasure("revenue", "元", "monetary", "sum", False)
+
+    monkeypatch.setattr(chart_insight, "resolve_upload_chart", resolve)
+    response = await client.post(PATH, json=payload(series_values=[78123, 20000]), headers=headers())
+    assert response.json()["code"] == "PERMISSION_DENIED" and "78123" not in response.text
+    provider.assert_not_awaited()
+    budget.consume.assert_not_awaited()
+
+
+@pytest.mark.parametrize("daily", [True, False])
+async def test_blacklake_query_replays_source_for_actor_without_price(chart_endpoint, monkeypatch, daily):
+    client, policy, provider, _, _ = chart_endpoint
+    policy.return_value = False
+    collected = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    source = SimpleNamespace(collected_at=collected, rows=[
+        {"report_date": date(2026, 11, day), "process_name": "成品入库", "unit": "KG",
+         "product_code": code, "product_name": name, "good_qty": Decimal(value)}
+        for day, code, name, value in [(18, "P1", "样品一", 10), (19, "P2", "样品二", 15)]
+    ])
+    loader = AsyncMock(return_value=source)
+    monkeypatch.setattr("smartbi.services.external_production.load_external_production", loader)
+    filters = [collected.isoformat(), "2026-11-18/2026-11-20", "KG"]
+    request = payload(dataset_id=None, rules_only=True, series_values=[10, 15], business_query_id="blacklake_good_rank",
+                      series_labels=["样品一 · P1", "样品二 · P2"])
+    if daily:
+        filters += ["成品入库", None]
+        request.update(business_query_id="blacklake_good_daily", series_labels=["2026-11-18", "2026-11-19"])
+    request["data_version"] = json.dumps(filters)
+    answer = await client.post(PATH, json=request, headers=headers(stream=True))
+    assert "event: preview" in answer.text and "event: final" in answer.text and "15.00 KG" in answer.text
+    loader.assert_awaited_once_with(FACTORY, date(2026, 11, 18), date(2026, 11, 20))
+    forged = await client.post(PATH, json=dict(request, series_values=[78123, 15]), headers=headers(stream=True))
+    assert "PERMISSION_DENIED" in forged.text and "preview" not in forged.text and "78123" not in forged.text
+    provider.assert_not_awaited()
 
 
 @pytest.mark.parametrize("result", [None, {"selections": []}, chart_insight_service._IncompleteChartAnswer(), RuntimeError("78123")])

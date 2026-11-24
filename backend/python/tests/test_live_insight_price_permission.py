@@ -97,7 +97,7 @@ async def test_live_chart_grant_and_revoke_split_cached_prompt_and_output(entry,
     assert await analyse() == hidden
     policy.available = False
     assert await analyse() == hidden
-    assert len(prompts) == 1 and len(policy.calls) == 7
+    assert len(prompts) == 1 and len(policy.calls) == (11 if stream else 9)
 
 
 async def test_live_chart_hidden_cost_never_calls_model_or_creates_cache(entry, monkeypatch):

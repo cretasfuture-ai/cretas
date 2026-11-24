@@ -80,6 +80,7 @@ export interface ChartWithMeta {
   title?: string;
   meta?: ChartMeta | null;
   datasetId?: number;
+  businessQueryId?: 'blacklake_good_daily' | 'blacklake_good_rank';
   amountsHidden?: boolean;
   config?: {
     xAxis?: { data?: string[] };
@@ -921,7 +922,8 @@ export function buildFlowInsight(
  * - 'comparison' chartType (explicit): COMPARISON family
  * - otherwise: null (Phase 2+ will add more families)
  *
- * Callers should fall back to fetchTier2Insight when null is returned.
+ * Legacy deterministic renderer. Web chart analysis uses the authenticated
+ * server response via useChartInsight.
  */
 export function buildChartInsight(
   chart: ChartWithMeta,
@@ -1253,6 +1255,7 @@ interface Tier2Request {
   series_metric?: string;
   data_version?: string;
   dataset_id?: number;
+  business_query_id?: ChartWithMeta['businessQueryId'];
   projected_stack?: boolean;
   stack_series?: Array<{ name: string; values: Array<number | null> }>;
 }
@@ -1330,13 +1333,14 @@ export function chartFactRequest(
     series_values: values,
     series_labels: labels,
     ...(chart.datasetId && { dataset_id: chart.datasetId }),
+    ...(chart.businessQueryId && { business_query_id: chart.businessQueryId }),
     ...(stackSeries && { projected_stack: true, stack_series: stackSeries }),
     ...(dataVersion !== undefined && { data_version: dataVersion }),
   };
 }
 
 export function hiddenChartMetric(chart: ChartWithMeta, perms: UserPermissions): boolean {
-  return chart.amountsHidden === true || (!perms.canViewFinance && !chart.datasetId);
+  return chart.amountsHidden === true || (!perms.canViewFinance && !chart.datasetId && !chart.businessQueryId);
 }
 
 /**

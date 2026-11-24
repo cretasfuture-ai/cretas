@@ -43,7 +43,7 @@ def chart_number(raw) -> Decimal | None:
     return number if number.is_finite() and abs(number.adjusted()) <= 308 else None
 
 
-def _calendar_key(label: str):
+def calendar_key(label: str):
     match = re.fullmatch(r"(\d{4})[-/年](\d{1,2})(?:[-/月](\d{1,2})日?)?月?", label)
     if match:
         try:
@@ -146,7 +146,7 @@ def build_facts(ctx: ChartInsightContext) -> list[ChartFact]:
         return facts
 
     if time:
-        keys = [_calendar_key(label) for label in labels]
+        keys = [calendar_key(label) for label in labels]
         for weekdays in _WEEKDAYS:
             if all(label.casefold() in weekdays for label in labels):
                 keys = [("weekday", weekdays.index(label.casefold())) for label in labels]

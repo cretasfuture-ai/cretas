@@ -232,7 +232,7 @@ def _comparison_insight(ctx: ChartInsightContext) -> Optional[InsightResult]:
 
 
 def build_rule_preview(ctx: ChartInsightContext) -> Optional[InsightResult]:
-    if not _is_comparison_chart(ctx):
+    if ctx.source_class == "unknown":
         return None
     facts = build_facts(ctx)
     if not facts or facts[0].relation == "point":

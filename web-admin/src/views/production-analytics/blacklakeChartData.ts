@@ -8,6 +8,7 @@ export function blacklakeInsightChart(
   if (!points.length) return null;
   return {
     chartType, title,
+    ...(metric === 'quantity' && { businessQueryId: chartType === 'line' ? 'blacklake_good_daily' : 'blacklake_good_rank' }),
     meta: { domain: 'factory', xDim: chartType === 'line' ? 'time' : 'product',
       yMetric: metric, aggregation: 'sum', unit: metric === 'cost' ? '元' : unit },
     config: {
