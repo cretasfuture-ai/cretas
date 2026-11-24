@@ -1,0 +1,138 @@
+"""Structural and grounding gates. No question interpretation takes place here."""
+from collections import Counter
+
+from .plan import Plan
+
+
+class PlanError(ValueError):
+    pass
+
+
+def _require(condition, message):
+    if not condition:
+        raise PlanError(message)
+
+
+def date_field(plan, card):
+    if plan.time:
+        return plan.time.col
+    names = [c.name for c in card.columns if c.role == "time"]
+    _require(len(names) == 1, "select a date column")
+    return names[0]
+
+
+def filter_values(f, entities):
+    args = [entities[e] for e in f.ent if entities[e].kind != "column"]
+    if f.candidate is not None:
+        _require(len(args) == 1 and (f.col, f.candidate) in args[0].candidates, "unknown value candidate")
+        return [f.candidate]
+    _require(not any(e.kind == "partial" for e in args), "partial name requires an enumerated choice")
+    return [next((v for col, v in e.candidates if col == f.col and v.casefold() == str(e.value).casefold()), e.value)
+            for e in args]
+
+
+def validate(plan: Plan, card, entities, *, question=None):
+    fields = card.fields
+    found = {e.id: e for e in entities}
+    used = Counter()
+
+    def field(name):
+        _require(name in fields, f"unknown column: {name}")
+        return fields[name]
+
+    def evidence(node, kinds, columns=()):
+        result = []
+        for eid in node.ent:
+            _require(eid in found, f"unknown entity: {eid}")
+            e = found[eid]
+            _require(e.kind in kinds and (e.kind != "column" or e.value in columns), f"invalid binding: {e.quote}")
+            used[eid] += 1
+            result.append(e)
+        return result
+
+    ids = {m.id for m in plan.measures}
+    _require(len(ids) == len(plan.measures) and all(ids), "duplicate or empty measure ID")
+    for m in plan.measures:
+        c = field(m.col)
+        evidence(m, {"column"}, [c.name])
+        _require(not c.mixed_units, f"incompatible units: {m.col}")
+        if plan.kind == "detail":
+            _require(m.per == "row" and not m.num and not m.den, "detail only supports row values")
+            continue
+        _require(c.role == "rate" if m.agg == "ratio" else c.role != "rate", "rate needs a ratio")
+        if m.agg == "ratio":
+            _require(c.num and c.den and (m.num, m.den) == (c.num, c.den), "invalid ratio operands")
+            _require(all(field(n).role == "measure" for n in (*m.num, *m.den)), "invalid ratio column")
+        else:
+            _require(not m.num and not m.den, "unexpected ratio operands")
+            _require(c.role == "measure" or m.agg in {"count", "nunique"}, "not a measure")
+            if m.agg == "sum" or (m.per != "row" and m.agg not in {"count", "nunique"}):
+                _require(c.additive, f"not additive: {m.col}")
+        if m.per != "row":
+            date_field(plan, card)
+
+    if plan.kind == "detail":
+        _require(not (plan.group_by or plan.order or plan.share), "incompatible detail plan")
+    if plan.kind == "ranking":
+        _require(plan.order and plan.group_by, "ranking requires order and groups")
+    if plan.kind == "grouped":
+        _require(plan.group_by, "grouped question needs a group")
+    if plan.time:
+        _require(field(plan.time.col).role == "time", "not a date column")
+        parts = evidence(plan.time, {"column", "date"}, [plan.time.col])
+        _require(all(e.value for e in parts), "unresolved calendar interval")
+        _require(parts, "time selection has no entity")
+    keys = set()
+    for g in plan.group_by:
+        _require(bool(g.grain) != bool(g.col), "specify one grouping key")
+        name = g.col or date_field(plan, card)
+        _require(field(name).role in {"time", "dimension"}, "not a grouping column")
+        evidence(g, {"column"}, [name])
+        _require((name, g.grain) not in keys, "repeated grouping key")
+        keys.add((name, g.grain))
+    for f in plan.filters:
+        c = field(f.col)
+        parts = evidence(f, {"column", "value", "code", "literal", "partial", "number"}, [f.col])
+        args = [e for e in parts if e.kind != "column"]
+        values = filter_values(f, found)
+        if f.op in {"eq", "ne", "in", "not_in"}:
+            _require(c.role == "dimension" and values and all(v in c.values for v in values),
+                     f"value absent from {f.col}: {values}")
+            _require(f.op in {"in", "not_in"} or len(values) == 1, "expected one value")
+        elif f.op in {"gt", "ge", "lt", "le"}:
+            _require(c.role in {"rate", "measure"} and len(args) == 1 and args[0].kind == "number",
+                     "numeric filter requires threshold")
+            _require(not args[0].unit or args[0].unit.casefold() == c.unit.casefold(), "threshold unit mismatch")
+        else:
+            _require(not args and f.quote and question is not None and f.quote in question, "ungrounded null filter")
+        if f.quote:
+            _require(question is not None and f.quote in question, "unverified filter quote")
+
+    if plan.share:
+        source = next((m for m in plan.measures if m.id == plan.share.of), None)
+        _require(source and source.agg in {"sum", "count"} and source.per == "row", "invalid share measure")
+        if plan.share.base_col:
+            base = field(plan.share.base_col)
+            _require(base.additive and not base.mixed_units and base.unit == fields[source.col].unit,
+                     "incompatible share denominator")
+        evidence(plan.share, {"column"}, [plan.share.base_col] if plan.share.base_col else [])
+        _require(plan.share.denominator != "parent_group" or len(keys) >= 2, "parent group missing")
+    if plan.order:
+        _require(plan.order.by in ids, "unknown order measure")
+    for r in plan.rejected:
+        _require(r.quote and question is not None and r.quote in question, "unverified rejected phrase")
+        for eid in r.ent:
+            _require(eid in found and found[eid].quote == r.quote, "rejected quote mismatch")
+            if r.why == "not_candidate":
+                _require(found[eid].kind in {"column", "partial", "literal", "code", "value"},
+                         "not an optional name candidate")
+            used[eid] += 1
+    for claim in plan.claims:
+        _require(field(claim.col).role in {"measure", "rate"} and any(m.col == claim.col for m in plan.measures),
+                 "claim is not about a planned measure")
+        parts = evidence(claim, {"number"} if claim.kind == "threshold" else {"date"})
+        _require(parts and all(e.value is not None for e in parts), "claim lacks evidence")
+        _require(all(not e.unit or e.unit == fields[claim.col].unit for e in parts), "claim unit mismatch")
+    for e in entities:
+        _require(used[e.id] == 1, f"entity must be bound exactly once: {e.quote}")
+    return plan

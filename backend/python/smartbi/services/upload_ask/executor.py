@@ -1,0 +1,207 @@
+"""Execute a validated plan against all detail rows of the selected upload."""
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
+
+import pandas as pd
+
+from .plan import Plan
+from .plan_validate import PlanError, date_field, filter_values, validate
+from .schema_card import dates, detail_rows, numeric
+
+
+@dataclass(frozen=True)
+class Cell:
+    value: object
+    denominator: Decimal | None = None
+    periods: tuple = ()
+
+
+@dataclass(frozen=True)
+class ResultRow:
+    keys: tuple
+    cells: tuple[Cell, ...]
+    share: Cell | None = None
+
+
+@dataclass(frozen=True)
+class Result:
+    plan: Plan
+    units: tuple[str, ...]
+    rows: tuple[ResultRow, ...]
+    matched_rows: int
+    scope: tuple[str, ...]
+    overall_share: Cell | None
+    overall: tuple[Cell, ...]
+
+
+def _bucket(day, grain):
+    if grain == "week":
+        day -= timedelta(days=day.weekday())
+    return day.isoformat()[:7] if grain == "month" else day.isoformat()
+
+
+def _numeric(series):
+    values = []
+    for raw in series.dropna():
+        if str(raw).strip():
+            value = numeric(raw)
+            if value is None:
+                raise PlanError(f"invalid numeric cell: {series.name}")
+            values.append(value)
+    return values
+
+
+def _ratio(frame, m):
+    totals = {}
+    for name in (*m.num, *m.den):
+        values = _numeric(frame[name])
+        if len(values) != len(frame) or not values or any(v < 0 for v in values):
+            return Cell(None)
+        totals[name] = sum(values)
+    den = sum(totals[n] for n in m.den)
+    return Cell(sum(totals[n] for n in m.num) / den if den else None, den)
+
+
+def _aggregate(frame, m, days):
+    if m.agg == "ratio":
+        if m.per != "row":
+            frame = frame.loc[days.loc[frame.index].notna()]
+        return _ratio(frame, m)
+    if m.per != "row":
+        dated = days.loc[frame.index].dropna()
+        buckets = {}
+        for period, group in frame.loc[dated.index].groupby(dated.map(lambda day: _bucket(day, m.per))):
+            if m.agg in {"count", "nunique"}:
+                values = group[m.col].dropna()
+                buckets[period] = len(values) if m.agg == "count" else values.nunique()
+            else:
+                vals = _numeric(group[m.col])
+                if vals:
+                    buckets[period] = sum(vals)
+        values = list(buckets.values())
+    elif m.agg in {"count", "nunique"}:
+        values = frame[m.col].dropna()
+        return Cell(len(values) if m.agg == "count" else values.nunique())
+    else:
+        values = _numeric(frame[m.col])
+    if not len(values):
+        return Cell(None)
+    if m.agg == "mean":
+        return Cell(sum(values) / len(values), Decimal(len(values)))
+    if m.agg in {"max", "min"}:
+        value = (max if m.agg == "max" else min)(values)
+        ties = tuple(k for k, v in buckets.items() if v == value) if m.per != "row" else ()
+        return Cell(value, periods=ties)
+    return Cell(sum(values))
+
+
+def _select(frame, plan, fields, evidence, days):
+    selected = pd.Series(True, index=frame.index)
+    if plan.time:
+        for eid in plan.time.ent:
+            if evidence[eid].kind == "date":
+                start, end = evidence[eid].value
+                selected &= days.map(lambda d: pd.notna(d) and start <= d <= end)
+    for f in plan.filters:
+        s = frame[f.col]
+        args = filter_values(f, evidence)
+        if f.op in {"is_null", "not_null"}:
+            missing = s.isna() | s.astype("string").str.strip().eq("").fillna(False)
+            mask = missing if f.op == "is_null" else ~missing
+        elif f.op in {"eq", "ne", "in", "not_in"}:
+            column = fields[f.col]
+            hit = s.map(column.compare).isin([column.compare(v) for v in args])
+            present = s.notna() & s.astype("string").str.strip().ne("").fillna(False)
+            mask = present & (~hit if f.op in {"ne", "not_in"} else hit)
+        else:
+            values = s.map(numeric)
+            threshold = args[0]
+            if fields[f.col].role == "rate" and evidence[next(e for e in f.ent if evidence[e].kind == "number")].unit == "%":
+                threshold /= 100
+            mask = getattr(values, f.op)(threshold) & values.notna()
+        selected &= mask
+    return frame.loc[selected]
+
+
+def _rank(rows, index, order):
+    ranked = sorted((r for r in rows if r.cells[index].value is not None),
+                    key=lambda r: r.cells[index].value, reverse=order.dir == "desc")
+    if len(ranked) <= order.limit:
+        return ranked
+    cutoff = ranked[order.limit-1].cells[index].value
+    return ranked[:order.limit] + [r for r in ranked[order.limit:] if r.cells[index].value == cutoff]
+
+
+def execute(frame, card, plan, entities=(), *, question=None):
+    validate(plan, card, entities, question=question)
+    if tuple(frame.columns) != tuple(card.fields):
+        raise PlanError("schema and source columns differ")
+    fields = card.fields
+    data = detail_rows(frame).reset_index(drop=True)
+    evidence = {e.id: e for e in entities}
+    needs_date = plan.time or any(m.per != "row" for m in plan.measures) or any(g.grain for g in plan.group_by)
+    days = dates(data[date_field(plan, card)]) if needs_date else None
+    matched = _select(data, plan, fields, evidence, days)
+    if matched.empty:
+        raise PlanError("no matching detail rows")
+    key_columns = []
+    overall_share = None
+    for g in plan.group_by:
+        if g.grain:
+            key_columns.append(days.loc[matched.index].map(lambda day: _bucket(day, g.grain) if pd.notna(day) else None))
+        else:
+            key_columns.append(matched[g.col].map(lambda v: fields[g.col].literal(v) if pd.notna(v) else None))
+
+    if plan.kind == "detail":
+        rows = [ResultRow((), tuple(Cell(v if pd.notna(v) else None) for v in record))
+                for record in matched[[m.col for m in plan.measures]].itertuples(index=False, name=None)]
+    else:
+        groups = defaultdict(list)
+        for i in matched.index:
+            key = tuple(col.at[i] for col in key_columns)
+            if None not in key:
+                groups[key].append(i)
+        rows = []
+        measures = {m.id: m for m in plan.measures}
+        den_cache = {}
+        if plan.share:
+            numerator = measures[plan.share.of]
+            base = numerator.model_copy(update={"col": plan.share.base_col, "agg": "sum"}) if plan.share.base_col else numerator
+            pool = data if plan.share.denominator == "all_rows" else matched
+            total_den = _aggregate(pool, base, days).value
+            total_num = _aggregate(matched, numerator, days).value
+            overall_share = Cell(total_num / Decimal(total_den) if total_den and total_num is not None else None, total_den)
+        for key, indices in sorted(groups.items()):
+            group = matched.loc[indices]
+            cells = tuple(_aggregate(group, m, days) for m in plan.measures)
+            share = None
+            if plan.share:
+                m = measures[plan.share.of]
+                parent = key[:-1] if plan.share.denominator == "parent_group" else ()
+                group_base = plan.share.base_col and plan.share.denominator == "same_filters"
+                if group_base:
+                    parent = key
+                if parent not in den_cache:
+                    if plan.share.denominator == "parent_group":
+                        pool = matched.loc[[i for k, idx in groups.items() if k[:-1] == parent for i in idx]]
+                    elif group_base:
+                        pool = group
+                    else:
+                        pool = data if plan.share.denominator == "all_rows" else matched
+                    den_cache[parent] = _aggregate(pool, base, days).value
+                den = den_cache[parent]
+                val = cells[list(measures).index(m.id)].value
+                share = Cell(val / Decimal(den) if den and val is not None else None, den)
+            rows.append(ResultRow(key, cells, share))
+        if plan.order:
+            rows = _rank(rows, list(measures).index(plan.order.by), plan.order)
+    if not rows:
+        raise PlanError("no eligible result rows")
+    units = tuple("" if m.agg in {"count", "nunique"} and plan.kind != "detail" else fields[m.col].unit
+                  for m in plan.measures)
+    scope = tuple(e.quote for e in entities if any(e.id in n.ent for n in (*plan.filters, *((plan.time,) if plan.time else ()))))
+    scope += tuple(f.quote for f in plan.filters if not f.ent and f.quote)
+    overall = tuple(_aggregate(matched, m, days) for m in plan.measures) if plan.group_by else ()
+    return Result(plan, units, tuple(rows), len(matched), scope, overall_share, overall)
