@@ -25,6 +25,7 @@ from typing import List
 
 from ai.embedding import get_embedding_cached, vec_to_pgvector_text
 from ai.factory_catalog import canonical_code, is_retired
+from ai.learning.learning_rules import is_global_factory
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +45,7 @@ FROM ai_learned_expressions
 WHERE embedding_vec IS NOT NULL
   AND is_active = true
   AND (is_verified IS TRUE OR source_type = 'MANUAL')
-  AND ((factory_id = $2 AND btrim(factory_id) NOT IN ('', '*'))
-       OR (factory_id IS NULL AND source_type = 'MANUAL'))
+  AND (factory_id = $2 OR (factory_id IS NULL AND source_type = 'MANUAL'))
 ORDER BY similarity DESC
 LIMIT $3
 """
@@ -67,8 +67,9 @@ class RAGRetriever:
     def __init__(self, pool):
         self.pool = pool
 
-    async def retrieve(self, query: str, factory_id: str, top_k: int = 5) -> List[RAGCase]:
+    async def retrieve(self, query: str, factory_id: str | None, top_k: int = 5) -> List[RAGCase]:
         """Returns top-K most similar historical cases. Empty if embedding fails or DB error."""
+        factory_scope = None if is_global_factory(factory_id) else factory_id
         vec = await get_embedding_cached(query)
         if vec is None:
             logger.warning("RAG: embedding unavailable, returning empty")
@@ -76,7 +77,7 @@ class RAGRetriever:
         vec_text = vec_to_pgvector_text(vec)
         try:
             async with self.pool.acquire() as conn:
-                rows = await conn.fetch(RAG_SQL, vec_text, factory_id, top_k)
+                rows = await conn.fetch(RAG_SQL, vec_text, factory_scope, top_k)
         except Exception:
             logger.exception("RAG retrieval failed (table missing? schema mismatch?)")
             return []

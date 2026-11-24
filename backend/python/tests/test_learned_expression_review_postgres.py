@@ -196,3 +196,31 @@ async def test_match_retrieves_only_reviewed_or_manual_cases_and_preserves_null_
         assert [case.query for case in await orchestrator.rag_retriever.retrieve(
             "查看库存", scope,
         )] == ["global manual"]
+
+
+PSEUDO_FACTORY_IDS = ("\t", "\t*\t", "\u3000", "\xa0", "*", "", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", (*PSEUDO_FACTORY_IDS, "FA"))
+async def test_rag_uses_only_null_manual_seeds_for_pseudo_factories(conn, monkeypatch, scope):
+    monkeypatch.setattr(retrieval, "get_embedding_cached", AsyncMock(return_value=[1.0, 0.0]))
+    rows = [
+        (f"历史自动表达{index}", factory_id, "SEMANTIC_HIGH", True, "[1,0]")
+        for index, factory_id in enumerate(PSEUDO_FACTORY_IDS)
+    ]
+    rows.extend([
+        ("本厂已审核表达", "FA", "SEMANTIC_HIGH", True, "[1,0]"),
+        ("别厂已审核表达", "FB", "SEMANTIC_HIGH", True, "[1,0]"),
+        ("全局人工种子", None, "MANUAL", False, "[0.8,0.6]"),
+    ])
+    await conn.executemany("""
+        INSERT INTO ai_learned_expressions (
+            id, expression_hash, expression, intent_code, factory_id, source_type,
+            is_active, is_verified, embedding_vec
+        )
+        VALUES ($1, $1, $1, 'INVENTORY_QUERY', $2, $3, true, $4, $5::vector)
+    """, rows)
+    retriever = retrieval.RAGRetriever(ConnectionPool(conn))
+    expected = ["本厂已审核表达", "全局人工种子"] if scope == "FA" else ["全局人工种子"]
+    assert [case.query for case in await retriever.retrieve("查看库存", scope)] == expected
