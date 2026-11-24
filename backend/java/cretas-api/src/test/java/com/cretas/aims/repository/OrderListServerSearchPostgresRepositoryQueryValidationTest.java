@@ -3,6 +3,8 @@ package com.cretas.aims.repository;
 import com.cretas.aims.ai.dto.ToolCall;
 import com.cretas.aims.ai.tool.impl.purchase.PurchaseOrderListTool;
 import com.cretas.aims.ai.tool.impl.purchase.PurchaseOrderPeriodSummaryTool;
+import com.cretas.aims.dto.listsummary.ListSummaryRequest;
+import com.cretas.aims.entity.inventory.PurchaseOrderItem;
 import com.cretas.aims.service.impl.PermissionServiceImpl;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -12,6 +14,10 @@ import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.security.DataScopeContext;
 import com.cretas.aims.security.DataScopeResolver;
+import com.cretas.aims.security.PriceFieldResponseAdvice;
+import com.cretas.aims.security.PriceSensitive;
+import com.cretas.aims.security.PriceSensitiveContext;
+import com.cretas.aims.service.listsummary.impl.ListSummaryServiceImpl;
 import com.cretas.aims.utils.SecurityUtils;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.math.BigDecimal;
@@ -30,6 +36,7 @@ import com.cretas.aims.repository.inventory.PurchaseOrderRepository;
 import com.cretas.aims.repository.inventory.SalesOrderRepository;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,6 +58,7 @@ import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -117,6 +125,7 @@ class OrderListServerSearchPostgresRepositoryQueryValidationTest {
 
     @BeforeEach
     void seed() {
+        PriceSensitiveContext.clear();
         // Drop the FKs Hibernate generated in this disposable schema: only the rows under test are seeded.
         jdbc.execute("""
                 DO $$ DECLARE r record; BEGIN
@@ -155,6 +164,11 @@ class OrderListServerSearchPostgresRepositoryQueryValidationTest {
         jdbc.update("UPDATE sales_orders SET created_at = TIMESTAMP '2020-01-01 00:00:00' WHERE id = 'SO-PG-TARGET'");
         jdbc.update("UPDATE purchase_orders SET created_at = TIMESTAMP '2020-01-01 00:00:00' WHERE id = 'PO-PG-TARGET'");
         em.clear();
+    }
+
+    @AfterEach
+    void clearPriceContext() {
+        PriceSensitiveContext.clear();
     }
 
     // ---------------- sales ----------------
@@ -343,9 +357,77 @@ class OrderListServerSearchPostgresRepositoryQueryValidationTest {
             assertThat(forbidden.toString()).contains("无权查看待财审采购单");
             var summaryResult = mapper.readTree(summary.execute(ToolCall.of("b413-sum", summary.getToolName(),
                     "{\"startDate\":\"2026-11-01\",\"endDate\":\"2026-11-30\"}"), context));
-            assertThat(summaryResult.at("/data/totalElements").asInt()).isEqualTo(6);
+            assertThat(summaryResult.at("/data/totalElements").asInt()).isEqualTo(7);
             assertThat(summaryResult.at("/data/appliedTimeRange/from").asText()).isEqualTo("2026-11-01");
             assertThat(summaryResult.at("/data/orderAmount").isMissingNode()).isTrue();
+        }
+    }
+
+    @Test
+    void purchasePeriodSummaryMatchesLedgerForTheSameViewerIncludingPendingFinance() throws Exception {
+        jdbc.update("DELETE FROM purchase_orders");
+        LocalDate from = LocalDate.of(2026, 11, 1);
+        LocalDate to = LocalDate.of(2026, 11, 30);
+        var item = new PurchaseOrderItem();
+        item.setQuantity(new BigDecimal("3"));
+        item.setQuantityToPriceFactor(new BigDecimal("2.5"));
+        item.setUnitPrice(new BigDecimal("7.40"));
+        BigDecimal pendingAmount = item.getLineAmount();
+        assertThat(pendingAmount).isEqualByComparingTo("55.50");
+
+        purchase("RED-PENDING", FACTORY, "S-ALPHA", PurchaseOrderStatus.PENDING_FINANCE_REVIEW, to, 7L);
+        purchase("RED-DRAFT", FACTORY, "S-ALPHA", PurchaseOrderStatus.DRAFT, from, 7L);
+        purchase("RED-CANCELLED", FACTORY, "S-ALPHA", PurchaseOrderStatus.CANCELLED, from.plusDays(1), 7L);
+        em.flush();
+        jdbc.update("UPDATE purchase_orders SET total_amount=? WHERE id='RED-PENDING'", pendingAmount);
+        jdbc.update("UPDATE purchase_orders SET total_amount=12.25 WHERE id='RED-DRAFT'");
+        jdbc.update("UPDATE purchase_orders SET total_amount=1.05 WHERE id='RED-CANCELLED'");
+        em.clear();
+
+        var actor = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, 7L, FACTORY, "viewer");
+        assertThat(PermissionServiceImpl.canViewFinanceReview(actor.role())).isFalse();
+        var scope = DataScopeContext.builder().factoryId(FACTORY).userId(actor.id())
+                .roleCode(actor.role()).scope(DataScope.SELF).build();
+        var resolver = mock(DataScopeResolver.class);
+        when(resolver.resolve(actor.id())).thenReturn(scope);
+        when(resolver.resolveCreatedByChain(scope)).thenReturn(List.of(actor.id()));
+        var ledger = new ListSummaryServiceImpl(null, resolver);
+        ReflectionTestUtils.setField(ledger, "em", em);
+        var summary = new PurchaseOrderPeriodSummaryTool(ledger, new BusinessRowScope(resolver, jdbc));
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        var priceView = mock(PriceFieldResponseAdvice.class);
+        var showPrices = new AtomicBoolean(true);
+        when(priceView.showsSpec(actor.id(), PriceSensitive.PURCHASE)).thenAnswer(call -> showPrices.get());
+        when(priceView.toolPriceVisibility(actor.id(), summary.getToolName()))
+                .thenReturn(spec -> showPrices.get());
+        ReflectionTestUtils.setField(summary, "objectMapper", mapper);
+        ReflectionTestUtils.setField(summary, "priceView", priceView);
+        var context = Map.<String, Object>of("factoryId", FACTORY, "userId", actor.id(), "userRole", actor.role());
+        String dates = mapper.writeValueAsString(Map.of("startDate", from.toString(), "endDate", to.toString()));
+
+        DataScopeContext.push(scope);
+        try (var identity = AuthenticatedActor.trustedAsyncScope(actor)) {
+            var footer = ledger.computeSummary(FACTORY, "purchaseOrder", new ListSummaryRequest(Map.of(), null, from, to));
+            long ledgerCount = ((Number) footer.getStats().get(0).getValue()).longValue();
+            var ledgerAmount = (BigDecimal) footer.getStats().get(1).getValue();
+            assertThat(ledgerCount).isEqualTo(3);
+            assertThat(ledgerAmount).isEqualByComparingTo("68.80");
+            var excludingPending = ledger.summarizePurchaseOrders(FACTORY, from, to, List.of(actor.id()), true, true);
+            assertThat(excludingPending.count()).isEqualTo(2);
+            assertThat(excludingPending.totalAmount()).isEqualByComparingTo("13.30");
+
+            var visible = mapper.readTree(summary.execute(ToolCall.of("priced", summary.getToolName(), dates), context));
+            assertThat(visible.path("success").asBoolean()).as(visible.toString()).isTrue();
+            assertThat(visible.at("/data/totalElements").asLong()).isEqualTo(ledgerCount);
+            assertThat(visible.at("/data/orderAmount/totalAmount").decimalValue()).isEqualByComparingTo(ledgerAmount);
+
+            showPrices.set(false);
+            var masked = mapper.readTree(summary.execute(ToolCall.of("count-only", summary.getToolName(), dates), context));
+            assertThat(masked.path("success").asBoolean()).as(masked.toString()).isTrue();
+            assertThat(masked.at("/data/totalElements").asLong()).isEqualTo(ledgerCount);
+            assertThat(masked.at("/data/orderAmount").isMissingNode()).isTrue();
+        } finally {
+            DataScopeContext.pop();
         }
     }
 

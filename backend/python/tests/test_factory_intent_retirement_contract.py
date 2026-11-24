@@ -48,6 +48,13 @@ def test_generated_migration_does_not_accidentally_open_a_flyway_placeholder():
     assert module.TARGET.read_text(encoding="utf-8") == rendered
 
 
+def test_purchase_period_summary_migration_follows_production_read_views():
+    migrations = catalog.JAVA_CATALOG_PATH.parent.parent / "db" / "flyway"
+    assert [path.name for path in migrations.glob("V*__purchase_order_period_summary_intent.sql")] == [
+        "V20261125_415__purchase_order_period_summary_intent.sql"
+    ]
+
+
 @pytest.mark.parametrize("retained", sorted(catalog.load_catalog()["reclassified"]))
 def test_retired_and_restaurant_rows_are_rejected_but_custom_rows_survive(retained):
     cat = catalog.load_catalog()

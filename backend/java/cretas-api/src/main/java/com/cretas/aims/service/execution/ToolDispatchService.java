@@ -674,10 +674,14 @@ public class ToolDispatchService {
             }
             params.put("intentCode", intent.getIntentCode());
 
+            // The purchase page already carries the dates actually used by the preceding page.
+            boolean purchaseList = "purchase_order_list".equals(tool.getToolName());
+            boolean purchaseListReplay = !writeOperation && purchaseList && request.isServerPaginationReplay();
+
             // 2.5. 从预处理结果中提取解析的引用
             // 识别分支带着管线的预处理结果; 短语直达 / 显式意图分支没有, 补跑规则预处理 (ERP-S6-10 同因):
             // 以前那条分支上「这个批次」「上个月」直接丢了, 同一句话走哪条分支结果不同。
-            PreprocessedQuery preprocessed = boundConfirmation ? null
+            PreprocessedQuery preprocessed = boundConfirmation || purchaseListReplay ? null
                     : matchResult != null && matchResult.getPreprocessedQuery() != null
                     ? matchResult.getPreprocessedQuery()
                     : shortcutPreprocess(request, factoryId, userId);
@@ -686,7 +690,7 @@ public class ToolDispatchService {
                     && MaterialExpiringAlertTool.applyFutureExpiryWindow(params, request.getUserInput(), LocalDate.now());
             String originalInput = request.getUserInput();
             Map<String, Object> parametersSchema = tool.getParametersSchema();
-            if (!boundConfirmation && !writeOperation) {
+            if (!boundConfirmation && !writeOperation && !purchaseListReplay) {
                 try {
                     var explicitPeriod = TimeRangeFilter.explicitDeclaredPeriod(parametersSchema, originalInput, LocalDate.now());
                     if (explicitPeriod != null) {
@@ -722,9 +726,9 @@ public class ToolDispatchService {
                 params.put(TimeRangeFilter.SAID, params.get("startDate") + "~" + params.get("endDate"));
             }
             com.cretas.aims.util.DateRangeUtils.DateRange orderWindow = null;
-            boolean purchaseRead = "purchase_order_list".equals(tool.getToolName())
-                    || "purchase_order_period_summary".equals(tool.getToolName());
-            if (!writeOperation && !boundConfirmation && (purchaseRead || "order_list".equals(tool.getToolName()))) {
+            boolean purchaseRead = purchaseList || "purchase_order_period_summary".equals(tool.getToolName());
+            if (!writeOperation && !boundConfirmation && !purchaseListReplay
+                    && (purchaseRead || "order_list".equals(tool.getToolName()))) {
                 try {
                     orderWindow = purchaseRead
                             ? TimeRangeFilter.orderRangeFromSentence(originalInput,
@@ -869,7 +873,8 @@ public class ToolDispatchService {
 
             // 2.8. LLM 提取剩余参数
             // 整句入库日和明确损耗区间已经绑定参数。
-            Map<String, Object> llmExtractedParams = boundConfirmation || explicitLossWindow != null || datedBatch
+            Map<String, Object> llmExtractedParams = boundConfirmation || purchaseListReplay
+                    || explicitLossWindow != null || datedBatch
                     ? new HashMap<>()
                     : extractParametersWithLLM(factoryId, userInputToUse, tool, params);
             if (readTurn) llmExtractedParams = withoutModelPaging(llmExtractedParams, readSources);
@@ -945,7 +950,7 @@ public class ToolDispatchService {
 
             // 4. 冗余检查 (ET-Agent 行为校准)
             String sessionId = request.getSessionId() != null ? request.getSessionId() : "default";
-            boolean boundRead = datedBatch || orderWindow != null;
+            boolean boundRead = datedBatch || orderWindow != null || purchaseListReplay;
             var priceDecision = replayPrice != null ? replayPrice : currentToolPriceDecision(factoryId, userId, userRole);
             var publicationGuard = writeOperation || priceDecision == null || replayPrice != null ? null
                     : new ToolReadPriceGuard(priceDecision, () -> currentToolPriceDecision(factoryId, userId, userRole),

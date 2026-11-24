@@ -5,7 +5,6 @@ import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.security.PriceSensitive;
-import com.cretas.aims.service.impl.PermissionServiceImpl;
 import com.cretas.aims.service.listsummary.ListSummaryService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
@@ -68,7 +67,7 @@ public class PurchaseOrderPeriodSummaryTool extends AbstractBusinessTool {
         var access = rowScope.recordAccessForExecution(factoryId, getUserId(context), getUserRole(context));
         boolean includeAmount = access.factoryUser() && replyShowsPriceSpec(context, PriceSensitive.PURCHASE);
         var totals = listSummaryService.summarizePurchaseOrders(factoryId, from, to, access.creatorIds(),
-                !PermissionServiceImpl.canViewFinanceReview(access.role()), includeAmount);
+                false, includeAmount);
         var result = new LinkedHashMap<String, Object>();
         result.put("totalElements", totals.count());
         if (includeAmount) {
