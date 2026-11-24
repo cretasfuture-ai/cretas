@@ -897,7 +897,10 @@ public class ReportReversalServiceImpl implements ReportReversalService {
 
         reverseClerkPoolOutputs(factoryId, log_, reversedRows, revertedTxnIds);
         recomputeClerkTaskProgress(factoryId, batchId, log_.getPlanId(), reversedRows, batchTasks);
-        retireClerkMaterialization(factoryId, batchId, reversedRows, now);
+        // 结单撤回已复位原正式批次，后续重报和再结单仍使用该批次。
+        if (!settlementRestored) {
+            retireClerkMaterialization(factoryId, batchId, reversedRows, now);
+        }
 
         // ④ 更新 ReportReversalLog → DONE
         log_.setStatus(ReportReversalLog.ReversalStatus.DONE);
