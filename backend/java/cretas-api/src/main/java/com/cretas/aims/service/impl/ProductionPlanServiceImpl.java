@@ -61,7 +61,6 @@ import com.cretas.aims.entity.product.ProductPackagingSpec;
 import com.cretas.aims.service.LinkArrayService;
 import com.cretas.aims.service.ProductionPlanService;
 import com.cretas.aims.service.SchedulingService;
-import com.cretas.aims.security.FactoryModuleAccess;
 import com.cretas.aims.service.scheduling.PendingForceInsertSlotRelease;
 import com.cretas.aims.service.alerts.InventoryLowStockEventPublisher;
 import com.cretas.aims.service.factory.WarehouseResolver;
@@ -508,9 +507,6 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
     /** Optional so existing non-HTTP jobs and unit tests retain their original contract. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BusinessRowScope businessRowScope;
-
-    @Autowired
-    private FactoryModuleAccess productionModuleAccess;
 
     private List<Long> visiblePlanCreators(String factoryId) {
         return BusinessRowScope.creators(businessRowScope, factoryId);
@@ -3371,7 +3367,6 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
     public List<PlanStatusSummary> getProductionPlansByStatusForExecution(String factoryId,
             Collection<ProductionPlanStatus> statuses, Long userId, String userRole) {
         List<Long> creatorIds = businessRowScope.creatorIdsForExecution(factoryId, userId, userRole);
-        productionModuleAccess.requireForExecution(factoryId, "production_plan");
         Specification<ProductionPlan> status = (root, query, cb) -> root.get("status").in(statuses);
         var builder = entityManager.getCriteriaBuilder();
         var query = builder.createQuery(PlanStatusSummary.class);

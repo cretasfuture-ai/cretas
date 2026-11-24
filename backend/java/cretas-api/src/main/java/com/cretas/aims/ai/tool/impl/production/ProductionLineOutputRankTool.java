@@ -55,8 +55,9 @@ public class ProductionLineOutputRankTool extends AbstractBusinessTool {
         var window = ProductionReadWindow.resolve(getString(params, "period", "week"),
                 getString(params, "startDate"), getString(params, "endDate"), ProductionReadWindow.today(clock));
         int topN = Math.clamp(getInteger(params, "topN", 1), 1, 100);
-        var groups = output.rankCompletedOutput(factoryId, window.start(), window.end())
-                .stream().collect(Collectors.groupingBy(LineOutput::getUnit, LinkedHashMap::new, Collectors.toList()));
+        var ranking = output.rankCompletedOutput(factoryId, window.start(), window.end());
+        var groups = ranking.lines().stream()
+                .collect(Collectors.groupingBy(LineOutput::getUnit, LinkedHashMap::new, Collectors.toList()));
         Map<String, List<RankedLine>> rankings = new LinkedHashMap<>();
         StringBuilder message = new StringBuilder(window.dates())
                 .append("，按批次完工日期统计合格产出，仅计可唯一归属实际产线的完工批次。");
@@ -79,9 +80,13 @@ public class ProductionLineOutputRankTool extends AbstractBusinessTool {
             }
             rankings.put(unit, ranked);
         });
+        if (ranking.unassignedBatchCount() > 0) {
+            message.append("\n另有 ").append(ranking.unassignedBatchCount()).append(" 批没有可用的产线记录，未计入。");
+        }
         return buildSimpleResult(message.toString(), Map.of(
                 "startDate", window.start().toString(), "endDate", window.end().toString(), "dateAxis", "endTime",
-                "metric", "goodQuantity", "topN", topN, "rankingsByUnit", rankings));
+                "metric", "goodQuantity", "topN", topN, "rankingsByUnit", rankings,
+                "unassignedBatchCount", ranking.unassignedBatchCount()));
     }
 
     public record RankedLine(int rank, String lineId, String lineName, BigDecimal quantity) {}

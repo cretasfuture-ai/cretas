@@ -7,10 +7,17 @@ import com.cretas.aims.ai.tool.impl.production.ProductionBatchCountTool;
 import com.cretas.aims.ai.tool.impl.production.ProductionReadWindow;
 import com.cretas.aims.config.ModuleEnabledInterceptor;
 import com.cretas.aims.controller.ProcessingController;
+import com.cretas.aims.entity.LineSchedule;
+import com.cretas.aims.entity.SchedulingPlan;
 import com.cretas.aims.entity.UserModuleAccess;
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.security.FactoryModuleAccess;
 import com.cretas.aims.repository.UserModuleAccessRepository;
+import com.cretas.aims.repository.LineScheduleRepository;
+import com.cretas.aims.repository.ProductionLineRepository;
+import com.cretas.aims.repository.SchedulingPlanRepository;
+import com.cretas.aims.repository.WorkerAssignmentRepository;
+import com.cretas.aims.repository.scheduling.CancelledPlanScheduleRepository;
 import com.cretas.aims.service.PermissionService;
 import com.cretas.aims.service.impl.UserModuleAccessServiceImpl;
 import com.cretas.aims.ai.tool.impl.production.ProductionLineOutputRankTool;
@@ -35,6 +42,7 @@ import com.cretas.aims.service.impl.ProductionPlanServiceImpl;
 import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
 import com.cretas.aims.service.processsecret.ProcessSecretAggregateExclusions;
 import com.cretas.aims.service.production.ProductionLineOutputReadService;
+import com.cretas.aims.service.scheduling.impl.LineScheduleServiceImpl;
 import com.cretas.aims.utils.JwtUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -45,6 +53,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -73,6 +82,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -297,7 +307,7 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
         when(resolver.resolve(SAME.id())).thenReturn(actorScope);
         when(resolver.resolveCreatedByChain(actorScope)).thenReturn(List.of(11L));
 
-        JsonNode result = execute(new ProductionPlanOpenListTool(service), "PRODUCTION_PLAN_OPEN_LIST",
+        JsonNode result = execute(new ProductionPlanOpenListTool(service, access.modules), "PRODUCTION_PLAN_OPEN_LIST",
                 "哪些生产计划还没完成", Map.of());
         verify(resolver).resolveCreatedByChain(actorScope);
         assertThat(result.findValue("totalCount").asInt()).isEqualTo(4);
@@ -332,6 +342,11 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
 
     private JsonNode execute(ToolExecutor tool, String code, String question, Map<String, Object> params,
                              Entry entry, boolean allowed, String... dateRange) throws Exception {
+        return execute(tool, code, question, params, entry, allowed, true, dateRange);
+    }
+
+    private JsonNode execute(ToolExecutor tool, String code, String question, Map<String, Object> params,
+                             Entry entry, boolean allowed, boolean bindActor, String... dateRange) throws Exception {
         var h = new StreamTurnCollectorEntryParityContractTest.Harness(StreamTurnCollectorEntryParityContractTest.Entry.EXECUTE);
         try {
             h.useRealDispatch();
@@ -364,11 +379,12 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
                     h.recognizer, h.facade(), null, null, null, jwt, h.configService)).build();
             Map<String, Object> body = new HashMap<>(Map.of("userInput", question, "context", params));
             if (entry != Entry.EXECUTE) body.put("mode", "READ");
-            var action = mvc.perform(post("/api/mobile/{factory}/ai-intents/execute"
+            var requestBuilder = post("/api/mobile/{factory}/ai-intents/execute"
                             + (entry == Entry.STREAM ? "/stream" : ""), FACTORY)
-                            .header("Authorization", "Bearer test-only").requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor)
-                            .contentType("application/json").content(MAPPER.writeValueAsBytes(body)))
-                    .andExpect(status().isOk());
+                            .header("Authorization", "Bearer test-only")
+                            .contentType("application/json").content(MAPPER.writeValueAsBytes(body));
+            if (bindActor) requestBuilder.requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor);
+            var action = mvc.perform(requestBuilder).andExpect(status().isOk());
             String result;
             JsonNode response;
             if (entry == Entry.STREAM) {
@@ -449,7 +465,6 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
                 null, null, null, fixture.users, null, null, null);
         ReflectionTestUtils.setField(service, "businessRowScope", new BusinessRowScope(resolver, jdbc));
         ReflectionTestUtils.setField(service, "entityManager", entityManager);
-        ReflectionTestUtils.setField(service, "productionModuleAccess", fixture.modules);
         return service;
     }
 
@@ -493,7 +508,7 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
                 "kg", 7, false, null);
         schedule("S71", "A", 71, true);
         plan("OPEN-ENTRY", FACTORY, "PLANNED", 11, false);
-        for (String scenario : List.of("ordinary", "module-deny", "disabled", "finance", "foreign", "platform")) {
+        for (String scenario : List.of("ordinary", "module-deny", "disabled", "finance", "foreign", "platform", "unbound")) {
             var actor = switch (scenario) {
                 case "foreign" -> FOREIGN;
                 case "platform" -> PLATFORM;
@@ -511,14 +526,15 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
                     .thenReturn(ProcessSecretAggregateExclusions.Scope.EMPTY);
             var rank = new ProductionLineOutputRankTool(new ProductionLineOutputReadService(batches, exclusions),
                     access.modules, NOVEMBER_CLOCK);
+            boolean bindActor = !scenario.equals("unbound");
             var rankReply = execute(rank, "PRODUCTION_LINE_OUTPUT_RANK", "上周哪条线出得最多",
-                    Map.of(), entry, rankAllowed, "2026-11-16", "2026-11-22");
+                    Map.of(), entry, rankAllowed, bindActor, "2026-11-16", "2026-11-22");
             var resolver = mock(DataScopeResolver.class);
             when(resolver.resolve(actor.id())).thenReturn(DataScopeContext.builder().factoryId(actor.factoryId())
                     .userId(actor.id()).roleCode(actor.role()).scope(DataScope.ALL).build());
-            var planTool = new ProductionPlanOpenListTool(planService(access, resolver));
+            var planTool = new ProductionPlanOpenListTool(planService(access, resolver), access.modules);
             var planReply = execute(planTool, "PRODUCTION_PLAN_OPEN_LIST", "哪些生产计划还没完成",
-                    Map.of(), entry, planAllowed);
+                    Map.of(), entry, planAllowed, bindActor);
             if (rankAllowed) {
                 assertThat(rankReply.findValue("rankingsByUnit").path("kg").get(0).path("quantity").asInt()).isEqualTo(7);
             } else {
@@ -528,6 +544,7 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
                 assertThat(planReply.findValuesAsText("planNumber")).containsExactly("OPEN-ENTRY");
             } else {
                 assertThat(planReply.findValue("items")).isNull();
+                if (!bindActor) verifyNoInteractions(resolver);
             }
         }
     }
@@ -561,6 +578,113 @@ class ProductionReadViewPostgresRepositoryQueryValidationTest {
         } else {
             assertThat(results).as(scenario).isEmpty();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void directScheduleAfterRepeatedStartUsesOnlySurvivingEvidence(boolean completesAgain) throws Exception {
+        line("A", "一线");
+        batch(203, FACTORY, "COMPLETED", "REGULAR", "2026-11-20 08:00:00", "2026-11-20 12:00:00",
+                "kg", 43, false, null);
+        directSchedule("S203", 203, "A", "2026-11-20 09:00:00", "2026-11-20 11:00:00");
+        var before = rankWeek(ProcessSecretAggregateExclusions.Scope.EMPTY);
+        assertThat(before.findValue("rankingsByUnit").path("kg").get(0).path("quantity").asInt()).isEqualTo(43);
+        assertThat(before.findValue("unassignedBatchCount").asInt()).isZero();
+
+        var initialEnd = LocalDateTime.parse("2026-11-20T11:00:00");
+        var schedule = new LineSchedule();
+        schedule.setId("S203");
+        var parent = new SchedulingPlan();
+        parent.setId("SP");
+        parent.setFactoryId(FACTORY);
+        parent.setStatus(SchedulingPlan.PlanStatus.completed);
+        schedule.setPlan(parent);
+        schedule.setBatchId(203L);
+        schedule.setProductionLineId("A");
+        schedule.setActualStartTime(LocalDateTime.parse("2026-11-20T09:00:00"));
+        schedule.setActualEndTime(initialEnd);
+        schedule.setStatus(LineSchedule.ScheduleStatus.completed);
+        var schedules = mock(LineScheduleRepository.class);
+        var schedulePlans = mock(SchedulingPlanRepository.class);
+        when(schedules.findById("S203")).thenReturn(Optional.of(schedule));
+        when(schedules.lockStatusForUpdate("S203")).thenReturn(Optional.of("completed"));
+        when(schedulePlans.lockStatusForUpdate("SP", FACTORY)).thenReturn(Optional.of("completed"));
+        when(schedules.saveAndFlush(any(LineSchedule.class))).thenAnswer(call -> {
+            LineSchedule changed = call.getArgument(0);
+            jdbc.update("UPDATE line_schedules SET status=?, actual_start_time=?, actual_end_time=? WHERE id=?",
+                    changed.getStatus().name(), changed.getActualStartTime(), changed.getActualEndTime(), changed.getId());
+            return changed;
+        });
+        var service = new LineScheduleServiceImpl(schedules, schedulePlans, mock(ProductionLineRepository.class),
+                mock(ProductionBatchRepository.class), mock(WorkerAssignmentRepository.class), null, null,
+                null, null, null, null, null, mock(CancelledPlanScheduleRepository.class));
+        service.startSchedule(FACTORY, "S203");
+        assertThat(schedule.getActualStartTime()).isAfter(LocalDateTime.parse("2026-11-20T12:00:00"));
+        assertThat(schedule.getActualEndTime()).isEqualTo(initialEnd);
+        if (completesAgain) {
+            service.completeSchedule(FACTORY, "S203", 43);
+            assertThat(schedule.getActualEndTime()).isAfter(LocalDateTime.parse("2026-11-20T12:00:00"));
+        }
+
+        var after = rankWeek(ProcessSecretAggregateExclusions.Scope.EMPTY);
+        assertThat(after.findValue("unassignedBatchCount").asInt()).isEqualTo(completesAgain ? 1 : 0);
+        if (completesAgain) {
+            assertThat(after.findValue("rankingsByUnit").isEmpty()).isTrue();
+            assertThat(after.path("formattedText").asText()).contains("另有 1 批没有可用的产线记录，未计入");
+        } else {
+            var line = after.findValue("rankingsByUnit").path("kg").get(0);
+            assertThat(line.path("lineId").asText()).isEqualTo("A");
+            assertThat(line.path("quantity").asInt()).isEqualTo(43);
+            assertThat(after.path("formattedText").asText()).doesNotContain("没有可用的产线记录");
+        }
+    }
+
+    @Test
+    void oldDirectLineThatEndedByBatchStartDoesNotCreateAmbiguity() throws Exception {
+        line("A", "旧线");
+        line("B", "新线");
+        batch(205, FACTORY, "COMPLETED", "REGULAR", "2026-11-20 08:00:00", "2026-11-20 12:00:00",
+                "kg", 45, false, null);
+        directSchedule("OLD", 205, "A", "2026-11-18 09:00:00", "2026-11-20 08:00:00");
+        directSchedule("CURRENT", 205, "B", "2026-11-20 09:00:00", "2026-11-20 11:00:00");
+        var result = rankWeek(ProcessSecretAggregateExclusions.Scope.EMPTY);
+        assertThat(result.findValue("rankingsByUnit").path("kg").get(0).path("lineId").asText()).isEqualTo("B");
+        assertThat(result.findValue("unassignedBatchCount").asInt()).isZero();
+        assertThat(result.path("formattedText").asText()).doesNotContain("没有可用的产线记录");
+    }
+
+    @Test
+    void hiddenProductsAndPlansAreExcludedFromUnassignedCount() throws Exception {
+        batch(211, FACTORY, "COMPLETED", "REGULAR", "2026-11-20 08:00:00", "2026-11-20 12:00:00",
+                "kg", 12, false, null);
+        batch(212, FACTORY, "COMPLETED", "REGULAR", "2026-11-20 08:00:00", "2026-11-20 12:00:00",
+                "kg", 23, false, null);
+        jdbc.update("UPDATE production_batches SET product_type_id='HIDDEN-PT' WHERE id=212");
+        batch(213, FACTORY, "COMPLETED", "REGULAR", "2026-11-20 08:00:00", "2026-11-20 12:00:00",
+                "箱", 34, false, "HIDDEN-PLAN");
+        assertThat(rankWeek(ProcessSecretAggregateExclusions.Scope.EMPTY).findValue("unassignedBatchCount").asInt())
+                .isEqualTo(3);
+        var restricted = rankWeek(new ProcessSecretAggregateExclusions.Scope(List.of("HIDDEN-PT"), List.of("HIDDEN-PLAN")));
+        assertThat(restricted.findValue("unassignedBatchCount").asInt()).isEqualTo(1);
+        assertThat(restricted.path("formattedText").asText()).contains("另有 1 批没有可用的产线记录，未计入");
+    }
+
+    private JsonNode rankWeek(ProcessSecretAggregateExclusions.Scope scope) throws Exception {
+        var exclusions = mock(ProcessSecretAggregateExclusions.class);
+        when(exclusions.forCurrentCaller(FACTORY, "production_line_output_rank")).thenReturn(scope);
+        var tool = new ProductionLineOutputRankTool(new ProductionLineOutputReadService(batches, exclusions),
+                access.modules, NOVEMBER_CLOCK);
+        return execute(tool, "PRODUCTION_LINE_OUTPUT_RANK", "上周哪条线出得最多",
+                Map.of(), "2026-11-16", "2026-11-22");
+    }
+
+    private void directSchedule(String id, long batchId, String lineId, String start, String end) {
+        scheduleHeader();
+        jdbc.update("""
+                INSERT INTO line_schedules (id, plan_id, production_line_id, batch_id, status, version,
+                                            actual_start_time, actual_end_time)
+                VALUES (?, 'SP', ?, ?, 'completed', 0, CAST(? AS timestamp), CAST(? AS timestamp))
+                """, id, lineId, batchId, start, end);
     }
 
     @Test

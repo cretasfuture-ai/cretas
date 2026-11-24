@@ -16,10 +16,15 @@ public class ProductionLineOutputReadService {
     private final ProductionBatchRepository batches;
     private final ProcessSecretAggregateExclusions exclusions;
 
+    public record Ranking(List<LineOutput> lines, long unassignedBatchCount) {}
+
     @Transactional(readOnly = true)
-    public List<LineOutput> rankCompletedOutput(String factoryId, LocalDate start, LocalDate end) {
+    public Ranking rankCompletedOutput(String factoryId, LocalDate start, LocalDate end) {
         var scope = exclusions.forCurrentCaller(factoryId, "production_line_output_rank");
-        return batches.rankCompletedLineOutput(factoryId, start.atStartOfDay(), end.plusDays(1).atStartOfDay(),
+        var rows = batches.rankCompletedLineOutputWithCoverage(factoryId, start.atStartOfDay(), end.plusDays(1).atStartOfDay(),
                 scope.productTypeIdsOrSentinel(), scope.planIdsOrSentinel());
+        return new Ranking(rows.stream().filter(row -> row.getLineId() != null).toList(),
+                rows.stream().filter(row -> row.getLineId() == null).findFirst()
+                        .map(LineOutput::getUnassignedBatchCount).orElse(0L));
     }
 }
