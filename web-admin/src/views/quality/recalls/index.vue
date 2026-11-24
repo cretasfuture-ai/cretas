@@ -369,7 +369,7 @@ async function startRecall(): Promise<void> {
       reason: recallReason.value,
     });
     if (!isCurrentBatchContext(expectedRequest, expectedBatchId)) return;
-    ElMessage.success('召回已发起，已隔离纳入范围的成品库存');
+    ElMessage.success(t('quality.recall.startedScope'));
     reasonChoice.value = '';
     customReason.value = '';
     await loadBatchContext(expectedBatchId);

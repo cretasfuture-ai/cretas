@@ -4,6 +4,7 @@ import com.cretas.aims.dto.quality.FactoryRecallDTO;
 import com.cretas.aims.dto.traceability.TraceabilityDTO;
 import com.cretas.aims.entity.ProductionBatch;
 import com.cretas.aims.entity.enums.ProductionBatchStatus;
+import com.cretas.aims.entity.enums.QualityStatus;
 import com.cretas.aims.entity.enums.SalesDeliveryStatus;
 import com.cretas.aims.entity.enums.TransferItemType;
 import com.cretas.aims.entity.enums.TransferStatus;
@@ -34,6 +35,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
@@ -55,6 +58,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -76,7 +82,8 @@ import static org.mockito.Mockito.when;
         "logging.level.org.hibernate.tool.schema.internal.ExceptionHandlerLoggedImpl=ERROR",
         "management.endpoint.health.validate-group-membership=false"
 })
-@Import({LinkArrayServiceImpl.class, ReturnOrderServiceImpl.class, FactoryRecallFollowUpService.class})
+@Import({LinkArrayServiceImpl.class, ReturnOrderServiceImpl.class, FactoryRecallFollowUpService.class,
+        QualityDispositionInventoryService.class})
 @EnabledIfEnvironmentVariable(named = "CRETAS_WORKFLOW_PG_VERIFY", matches = "true")
 class FactoryRecallLineageWritePostgresContractTest {
     private static final String FACTORY = "QA-RECALL-WRITE";
@@ -90,6 +97,7 @@ class FactoryRecallLineageWritePostgresContractTest {
     @MockBean private ArApService arAp;
     @Autowired private FactoryRecallService recall;
     @Autowired private FactoryRecallFollowUpService followUp;
+    @Autowired private QualityDispositionInventoryService disposition;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private EntityManager em;
     @Autowired private PlatformTransactionManager transactionManager;
@@ -350,6 +358,102 @@ class FactoryRecallLineageWritePostgresContractTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void recallRaceWithPassedBatchReleaseKeepsLinkedGoodsIsolated(boolean recallFirst) throws Exception {
+        String prefix = recallFirst ? "PLAN-FREEZE-FIRST" : "PLAN-RELEASE-FIRST";
+        String plan = "P-" + prefix;
+        String unrelated = prefix + "-free";
+        Long siblingId = tx(() -> {
+            var sibling = production(prefix + "-OTHER", "SKU-" + prefix, "g");
+            sibling.setProductionPlanId(plan);
+            sibling.setQualityStatus(QualityStatus.PASSED);
+            return sibling.getId();
+        });
+        Fixture f = twoLots(prefix);
+        tx(() -> {
+            var anchor = em.find(ProductionBatch.class, f.batchId());
+            anchor.setProductionPlanId(plan);
+            anchor.setQualityStatus(QualityStatus.PASSED);
+            for (String id : List.of(f.first(), f.second())) {
+                var batch = em.find(FinishedGoodsBatch.class, id);
+                batch.setProductionPlanId(plan);
+                batch.setStatus(FinishedGoodsBatch.Status.DEFECTIVE);
+            }
+            var batch = stock(unrelated, prefix + "-UNRELATED", FACTORY, f.sku(), "g", "0");
+            batch.setProductionPlanId(plan);
+            batch.setStatus(FinishedGoodsBatch.Status.DEFECTIVE);
+            edge(em.find(ProductionBatch.class, siblingId), unrelated);
+            return null;
+        });
+        assertThat(siblingId).isLessThan(f.batchId());
+        assertThat(disposition.listPassedBatchesWithHeldGoods(FACTORY)).filteredOn(item -> plan.equals(item.productionPlanId()))
+                .singleElement().extracting(QualityDispositionInventoryService.HeldGoodsBatch::releasableNow).isEqualTo(3);
+
+        var firstPid = new CompletableFuture<Integer>();
+        var letFirstCommit = new CountDownLatch(1);
+        Callable<FactoryRecallDTO.RecallView> freeze = () -> tx(() -> {
+            var result = recall.create(FACTORY, f.batchId(), "计划级放行并发核对", 7L);
+            if (recallFirst) {
+                // Corrected live lineage points at the other batch. The freeze link still names the exact goods.
+                assertThat(jdbc.update("UPDATE batch_lineage_edges SET source_id = ? WHERE factory_id = ? AND target_id = ?",
+                        siblingId.toString(), FACTORY, f.first())).isEqualTo(1);
+                waitBeforeCommit(firstPid, letFirstCommit);
+            }
+            return result;
+        });
+        Callable<QualityDispositionInventoryService.InventoryDispositionResult> release = () -> tx(() -> {
+            var result = disposition.releaseHeldGoodsOfPassedBatch(FACTORY, siblingId);
+            if (!recallFirst) waitBeforeCommit(firstPid, letFirstCommit);
+            return result;
+        });
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var freezeResult = recallFirst ? threads.submit(freeze) : null;
+            var releaseResult = recallFirst ? null : threads.submit(release);
+            try {
+                int blocker = firstPid.get(20, TimeUnit.SECONDS);
+                if (recallFirst) releaseResult = threads.submit(release);
+                else freezeResult = threads.submit(freeze);
+                await().atMost(Duration.ofSeconds(15)).until(() -> jdbc.queryForObject("""
+                        SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database()
+                        AND wait_event_type = 'Lock' AND ? = ANY(pg_blocking_pids(pid))
+                        """, Integer.class, blocker) > 0);
+                letFirstCommit.countDown();
+                var event = freezeResult.get(20, TimeUnit.SECONDS);
+                var result = releaseResult.get(20, TimeUnit.SECONDS);
+                assertThat(stockStatus(unrelated)).isEqualTo("AVAILABLE");
+                assertThat(stockStatus(f.first())).isEqualTo("DEFECTIVE");
+                assertThat(stockStatus(f.second())).isEqualTo("DEFECTIVE");
+                if (recallFirst) {
+                    assertThat(result.getFinishedGoodsReleased()).isEqualTo(1);
+                    assertThat(result.getFinishedGoodsHeld()).isEqualTo(2);
+                    assertThat(result.getFinishedGoodsNotice()).contains("召回批次的成品 2 个");
+                    jdbc.update("UPDATE recall_events SET status = 'COMPLETED' WHERE id = ?", event.getId());
+                    var repeat = disposition.releaseHeldGoodsOfPassedBatch(FACTORY, siblingId);
+                    assertThat(repeat.getFinishedGoodsReleased()).isZero();
+                    assertThat(repeat.getFinishedGoodsHeld()).isEqualTo(2);
+                    assertThat(repeat.getFinishedGoodsNotice()).contains("召回批次的成品 2 个");
+                    assertThat(disposition.listPassedBatchesWithHeldGoods(FACTORY)).noneMatch(item -> plan.equals(item.productionPlanId()));
+                } else {
+                    assertThat(result.getFinishedGoodsReleased()).isEqualTo(3);
+                    assertThat(result.getFinishedGoodsHeld()).isZero();
+                }
+            } finally {
+                letFirstCommit.countDown();
+            }
+        }
+    }
+
+    private void waitBeforeCommit(CompletableFuture<Integer> firstPid, CountDownLatch letFirstCommit) {
+        firstPid.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+        try {
+            assertThat(letFirstCommit.await(25, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted before committing the first transaction", e);
+        }
+    }
+
     @Test
     void failureAfterFreezeAndLinksRollsEverythingBack() {
         Fixture f = twoLots("ROLLBACK");
@@ -393,10 +497,10 @@ class FactoryRecallLineageWritePostgresContractTest {
         return tx(() -> {
             var f = fixture(prefix);
             var batch = production(prefix, f.sku(), "kg");
-            var source = stock(f.first(), f.firstNumber(), FACTORY, f.sku(), "kg", mixed ? "2" : "0", SHIPPED_AT.minusDays(1));
-            var child = stock(f.second(), f.secondNumber(), FACTORY, f.sku(), "kg", mixed ? "0" : "2", SHIPPED_AT.plusSeconds(1));
+            var source = historicalStock(f.first(), f.firstNumber(), f.sku(), mixed ? "2" : "0", SHIPPED_AT.minusDays(1));
+            var child = historicalStock(f.second(), f.secondNumber(), f.sku(), mixed ? "0" : "2", SHIPPED_AT.plusSeconds(1));
             if (mixed) {
-                var peer = stock(prefix + "-peer", prefix + "-PEER", FACTORY, f.sku(), "kg", "0", SHIPPED_AT.minusHours(1));
+                var peer = historicalStock(prefix + "-peer", prefix + "-PEER", f.sku(), "0", SHIPPED_AT.minusHours(1));
                 peer.setDeletedAt(SHIPPED_AT.plusDays(2));
             }
             edge(batch, source.getId());
@@ -447,11 +551,6 @@ class FactoryRecallLineageWritePostgresContractTest {
     }
 
     private FinishedGoodsBatch stock(String id, String number, String factory, String sku, String unit, String shipped) {
-        return stock(id, number, factory, sku, unit, shipped, null);
-    }
-
-    private FinishedGoodsBatch stock(String id, String number, String factory, String sku, String unit, String shipped,
-                                      LocalDateTime createdAt) {
         var stock = new FinishedGoodsBatch();
         stock.setId(id);
         stock.setFactoryId(factory);
@@ -463,8 +562,17 @@ class FactoryRecallLineageWritePostgresContractTest {
         stock.setReservedQuantity(BigDecimal.ZERO);
         stock.setUnit(unit);
         stock.setWarehouseId("QA-WH-1");
-        stock.setCreatedAt(createdAt);
         em.persist(stock);
+        return stock;
+    }
+
+    private FinishedGoodsBatch historicalStock(String id, String number, String sku, String shipped,
+                                               LocalDateTime createdAt) {
+        var stock = stock(id, number, FACTORY, sku, "kg", shipped);
+        // Auditing can set @CreatedDate on persist in a shared test JVM. Seed the historical time after insert.
+        em.flush();
+        assertThat(jdbc.update("UPDATE finished_goods_batches SET created_at = ? WHERE factory_id = ? AND id = ?",
+                createdAt, FACTORY, id)).isEqualTo(1);
         return stock;
     }
 

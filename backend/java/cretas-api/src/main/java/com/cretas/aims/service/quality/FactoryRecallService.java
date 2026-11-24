@@ -518,6 +518,12 @@ public class FactoryRecallService {
         }).orElse(false);
     }
 
+    /** The saved finished-goods scope remains authoritative after the event closes or lineage changes. */
+    boolean hasFinishedGoodsRecallRecord(String factoryId, FinishedGoodsBatch stock) {
+        return Objects.equals(factoryId, stock.getFactoryId())
+                && !linkedEvents(factoryId, FINISHED_BATCH_TARGET, stock.getId()).isEmpty();
+    }
+
     private FactoryRecallDTO.RecallView previewView(String factoryId, ProductionBatch batch,
                                                      List<ShipmentEvidence> evidence, RecallScope scope) {
         boolean showLegacyInventory = scope == null || scope.legacy() || scope.batches().isEmpty();
@@ -682,7 +688,8 @@ public class FactoryRecallService {
                 return saved;
             } catch (JsonProcessingException ex) {
                 throw new BusinessException(409, "召回冻结范围记录无法读取，请核对事件审计记录")
-                        .withCode("RECALL_SCOPE_AUDIT_INVALID");
+                        .withCode("RECALL_SCOPE_AUDIT_INVALID")
+                        .withHint("请联系质量管理员，按召回事件编号核对冻结操作记录");
             }
         }
         if (!eventTargets(factoryId, event.getId(), FINISHED_BATCH_TARGET).isEmpty()) throw scopeChanged();
@@ -746,12 +753,13 @@ public class FactoryRecallService {
     private boolean matches(String factoryId, BatchRef expected, FinishedGoodsBatch actual) {
         return actual != null && factoryId.equals(actual.getFactoryId()) && expected.id().equals(actual.getId())
                 && expected.number().equals(actual.getBatchNumber()) && expected.productTypeId().equals(actual.getProductTypeId())
-                && Objects.equals(expected.unit(), actual.getUnit()) && actual.getReturnOrderItemId() == null;
+                && sameUnit(factoryId, expected.unit(), actual.getUnit()) && actual.getReturnOrderItemId() == null;
     }
 
     private BusinessException scopeChanged() {
         return new BusinessException(409, "召回成品范围已变更，请刷新并核对批次关联")
-                .withCode("RECALL_FINISHED_SCOPE_CHANGED");
+                .withCode("RECALL_FINISHED_SCOPE_CHANGED")
+                .withHint("请重新打开召回预览，核对成品批次和出货记录后重试");
     }
 
     private boolean strictSameNumber(String factoryId, ProductionBatch batch, FinishedGoodsBatch source) {
