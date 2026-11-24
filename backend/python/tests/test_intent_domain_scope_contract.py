@@ -299,7 +299,7 @@ def test_purpose_restricted_clarification_cannot_retry_into_a_write(monkeypatch)
 
     monkeypatch.setitem(next(r for r in ALL if r["intent_code"] == "CLOCK_IN"), "sensitivity_level", "HIGH")
     dec = ConflictingPurpose(["ATTENDANCE_MONTHLY", "CLOCK_IN"], [
-        {"ATTENDANCE_MONTHLY": 0.45, "CLOCK_IN": 0.05, CLARIFY_KEY: 0.5},
+        {"ATTENDANCE_MONTHLY": 0.50, "CLOCK_IN": 0.05, CLARIFY_KEY: 0.45},
         {"CLOCK_IN": 0.95},
     ])
     result, trace = _match_cfg(dec, "考勤看一下", VERSION, replace(CFG, decision_special_options=True))
@@ -319,8 +319,8 @@ def test_purpose_restricted_zero_confidence_read_is_terminal_clarification():
     dec = MissingPurpose(["ATTENDANCE_MONTHLY"], {"ATTENDANCE_MONTHLY": 0.0, CLARIFY_KEY: 1.0})
     result, trace = _match_cfg(dec, "考勤看一下", VERSION, replace(CFG, decision_special_options=True))
     assert result.bestMatch is None and result.requiresConfirmation
-    assert result.timingMs["decisionNone"] == result.timingMs["purposeConfirmationOnly"] == 1
-    assert [c.intentCode for c in result.topCandidates] == ["ATTENDANCE_MONTHLY"]
+    assert result.timingMs["decisionNone"] == result.timingMs["requestPurposeUnavailable"] == 1
+    assert result.clarificationQuestion and not result.topCandidates
     assert trace["decisionAttempts"][0]["choice"] == CLARIFY_KEY
 
 

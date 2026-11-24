@@ -717,8 +717,6 @@ class DecisionMatcher:
         """
         if not options:
             return None
-        if len(options[: self.k]) == 1 and not special_options:
-            return {str(options[0]["intent_code"]): 1.0}
         # 2026-11-12 (LLM-PROVIDER-SWITCH): 有出口时先问 OpenAI Decisions(gpt-6-luna) —— 原生全选项概率,
         # 一次调用; E 线同一套考题实测意图执行对 73.8%, 读 logprobs 的千问 64.7%。没出口 / 拿不到就走下面的
         # 阿里云 qwen 读 logprobs 链, 都拿不到 -> None。概率**不重新归一化**(与原契约一致)。

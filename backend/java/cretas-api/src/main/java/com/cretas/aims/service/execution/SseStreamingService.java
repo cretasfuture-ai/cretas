@@ -2511,7 +2511,7 @@ public class SseStreamingService {
             IntentExecuteResponse streamed = lastStreamedResult.get(emitter);
             String completeStatus = streamedCompleteStatus.get(emitter);
             String resolvedIntent = streamedIntentCode.get(emitter);
-            // 只抄记录要的四个字段 (状态 / 意图 / 会话 / 确认卡), 不改推出去的那个对象
+            // 保存结论及实际展示的选项，飞轮据此区分文字澄清与按钮。
             String status = streamed == null ? (completeStatus == null ? "UNKNOWN" : completeStatus) : streamed.getStatus();
             if ("NO_MATCH".equals(completeStatus) && streamed != null && "NEED_CLARIFICATION".equals(streamed.getStatus())) {
                 status = "NO_MATCH";
@@ -2521,6 +2521,7 @@ public class SseStreamingService {
                     .intentCode(streamed != null && streamed.getIntentCode() != null ? streamed.getIntentCode() : resolvedIntent)
                     .sessionId(streamed == null ? null : streamed.getSessionId())
                     .confirmableAction(streamed == null ? null : streamed.getConfirmableAction())
+                    .suggestedActions(streamed == null ? null : streamed.getSuggestedActions())
                     .build();
             flywheelRecorder.recordTurn(com.cretas.aims.entity.intent.IntentFlywheelTurn.Entry.STREAM, factoryId, userId,
                     request, recorded, turn, (System.nanoTime() - startedNanos) / 1_000_000L);

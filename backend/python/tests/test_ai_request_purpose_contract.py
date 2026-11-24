@@ -35,7 +35,7 @@ class Pool:
 
 @pytest.mark.parametrize('query,choice,purpose,write,matched',[
     ('请介绍仓库页面上的筛选控件怎么使用','NONE','CURRENT',False,False),
-    ('等新品到货以后可能需要预留一些材料，现在先讨论方案','CLARIFY','UNRESOLVED',False,True),
+    ('等新品到货以后可能需要预留一些材料，现在先讨论方案','CLARIFY','UNRESOLVED',False,False),
     ('请查当前原料的可用库存','MATERIAL_BATCH_QUERY','INFORMATION_ONLY',False,True),
     ('为安排下一班生产，需要了解目前还剩多少原料','MATERIAL_BATCH_QUERY','UNRESOLVED',False,True),
     ('请查原料库存','MATERIAL_BATCH_QUERY','unavailable',False,True),
@@ -44,6 +44,7 @@ class Pool:
     ('这张采购审批怎么弄？','PURCHASE_ORDER_APPROVE','UNRESOLVED',True,False),
     ('审批这张采购订单','PURCHASE_ORDER_APPROVE','unavailable',True,False),
     ('审批采购订单的按钮在哪？','PURCHASE_ORDER_APPROVE','malformed',True,False),
+    ('采购审批该怎么处理？','CLARIFY','INFORMATION_ONLY',True,False),
 ])
 def test_request_purpose_in_real_match_entry(monkeypatch,query,choice,purpose,write,matched):
     observed=[]
@@ -97,7 +98,7 @@ def test_request_purpose_in_real_match_entry(monkeypatch,query,choice,purpose,wr
     assert bool(data['bestMatch'])==matched
     assert {p['max_tokens'] for p in observed} >= {1, 32}
     attempt, = data['decisionTrace']['decisionAttempts']
-    assert attempt['selectedIntent'] == (code if choice != 'NONE' else None)
+    assert attempt['selectedIntent'] == (None if choice in ('NONE', 'CLARIFY') else code)
     assert code in attempt['candidateCodes']
     assert attempt['purpose'] == ('UNAVAILABLE' if purpose in ('unavailable', 'malformed') else purpose)
     assert attempt['decisionMs'] >= 0 and attempt['purposeMs'] >= 0
@@ -105,6 +106,10 @@ def test_request_purpose_in_real_match_entry(monkeypatch,query,choice,purpose,wr
         assert data['timingMs']['decisionNone']==1
         assert attempt['choice'] == '__NONE__'
         assert data['requiresConfirmation'] is False
+    elif choice == 'CLARIFY':
+        assert data['requiresConfirmation'] is True
+        assert data['clarificationQuestion'] and not data['topCandidates']
+        assert attempt['choice'] == '__CLARIFY__'
     elif write:
         assert data['requiresConfirmation'] is True
         assert data['clarificationQuestion']
@@ -112,9 +117,6 @@ def test_request_purpose_in_real_match_entry(monkeypatch,query,choice,purpose,wr
         assert data['timingMs']['purposeConfirmationOnly'] == 1
         assert data['timingMs']['decisionNone'] == 1
         assert attempt['probabilities'][code] == 1.0
-    elif choice == 'CLARIFY':
-        assert data['requiresConfirmation'] is True
-        assert attempt['choice'] == '__CLARIFY__'
     else:
         assert data['bestMatch']['intentCode']=='MATERIAL_BATCH_QUERY'
         assert data['requiresConfirmation'] is False

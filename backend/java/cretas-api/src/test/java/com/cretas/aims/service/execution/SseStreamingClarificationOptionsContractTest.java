@@ -26,6 +26,7 @@ import com.cretas.aims.security.AuthenticatedActorType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -53,8 +54,8 @@ class SseStreamingClarificationOptionsContractTest {
     private static final String FACTORY = "F006";
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void confirmationSseReturnsCanonicalChoicesWithoutToolCalls(boolean purposeHeldWrite) throws Exception {
+    @CsvSource({"false,false", "true,false", "true,true"})
+    void confirmationSseReturnsCanonicalChoicesWithoutToolCalls(boolean purposeHeldWrite, boolean ambiguous) throws Exception {
         AIIntentService aiIntentService = mock(AIIntentService.class);
         SemanticCacheService semanticCache = mock(SemanticCacheService.class);
         IntentKnowledgeBase knowledgeBase = mock(IntentKnowledgeBase.class);
@@ -127,12 +128,16 @@ class SseStreamingClarificationOptionsContractTest {
         String query = purposeHeldWrite ? "采购订单审批怎么操作" : "查看库存";
         String mode = purposeHeldWrite ? "OPERATE" : "READ";
         if (purposeHeldWrite) {
+            var writeCandidate = IntentMatchResult.CandidateIntent.builder()
+                    .intentCode(heldWrite.getIntentCode()).confidence(0.94).build();
+            var deniedCandidate = IntentMatchResult.CandidateIntent.builder()
+                    .intentCode(denied.getIntentCode()).confidence(0.03).build();
             match = IntentMatchResult.empty(query).toBuilder()
                     .matchMethod(IntentMatchResult.MatchMethod.LLM)
                     .requiresConfirmation(true)
-                    .timingMs(Map.of("decisionNone", 1L, "purposeConfirmationOnly", 1L))
-                    .topCandidates(List.of(IntentMatchResult.CandidateIntent.builder()
-                            .intentCode(heldWrite.getIntentCode()).confidence(0.94).build()))
+                    .timingMs(Map.of("decisionNone", 1L, "purposeConfirmationOnly", 1L,
+                            "decisionMultiChoiceOnly", ambiguous ? 1L : 0L))
+                    .topCandidates(ambiguous ? List.of(writeCandidate, deniedCandidate) : List.of(writeCandidate))
                     .build();
         }
         when(semanticCache.queryCache(FACTORY, query)).thenReturn(
@@ -179,14 +184,21 @@ class SseStreamingClarificationOptionsContractTest {
                 .findFirst().orElseThrow();
 
         assertThat(result.getStatus()).isEqualTo("NEED_CLARIFICATION");
-        List<String> expectedChoices = purposeHeldWrite ? List.of("审批采购订单") : List.of("当前库存", "当前生产批次");
+        List<String> expectedChoices = ambiguous ? List.of()
+                : purposeHeldWrite ? List.of("审批采购订单") : List.of("当前库存", "当前生产批次");
         assertThat(result.getSuggestedActions()).filteredOn(a -> "SELECT_INTENT".equals(a.getActionCode()))
                 .extracting(IntentExecuteResponse.SuggestedAction::getActionName)
                 .containsExactlyElementsOf(expectedChoices);
         assertThat(result.getSuggestedActions()).filteredOn(a -> "SELECT_INTENT".equals(a.getActionCode()))
                 .allSatisfy(a -> assertThat(a.getParameters()).containsKey("intentCode"));
         assertThat(result.getMessage()).doesNotContain("DENIED_RAW", "INACTIVE_RAW", "FOREIGN_RAW", "WRITE_RAW");
-        assertThat(result.getMessage()).contains(expectedChoices.toArray(String[]::new));
+        if (ambiguous) {
+            assertThat(result.getSuggestedActions()).extracting(IntentExecuteResponse.SuggestedAction::getActionCode)
+                    .containsExactly("REPHRASE");
+            assertThat(result.getMessage()).doesNotContain("审批采购订单");
+        } else {
+            assertThat(result.getMessage()).contains(expectedChoices.toArray(String[]::new));
+        }
         if (purposeHeldWrite) {
             assertThat(result.getIntentRecognized()).isFalse();
             assertThat(result.getIntentCode()).isNull();
