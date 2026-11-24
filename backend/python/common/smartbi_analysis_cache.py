@@ -139,11 +139,13 @@ def result_key(scope: AnalysisScope | None, surface: str, data, *,
                prompt_version: str, model_version: str, question: str = "") -> AnalysisKey | None:
     if scope is None:
         return None
+    from common.ai_level_context import cache_identity
+
     if (surface, prompt_version) in _UPLOAD_CALCULATION_PROMPTS:
         prompt_version = f"{prompt_version}:{UPLOAD_CALCULATION_SCHEMA_VERSION}"
-    return AnalysisKey(scope, fingerprint((
-        surface, prompt_version, model_version, normalize_question(question), data,
-    )))
+    identity = (surface, prompt_version, model_version, normalize_question(question), data)
+    partition = cache_identity()
+    return AnalysisKey(scope, fingerprint((*identity, partition) if partition else identity))
 
 
 @dataclass
@@ -297,6 +299,9 @@ class analysis_result:
             try:
                 self.cache = get_cache()
                 self.entry = await self.cache.acquire(self.key)
+                if self.entry.hit:
+                    from common.ai_level_context import note_cache_hit
+                    note_cache_hit()
                 if self.entry.leased:
                     self._renewal = asyncio.create_task(self.cache.renew_until_released(self.entry))
             except (RedisError, ValueError):
