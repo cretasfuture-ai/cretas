@@ -115,7 +115,10 @@ describe('FactoryAnalysisChat mounted workflow', () => {
     const rejectAnalysis: AxiosAdapter = async config => {
       throw new AxiosError('Request failed with status code 409', 'ERR_BAD_REQUEST', config, {}, {
         config, headers: {}, status: 409, statusText: 'Conflict',
-        data: { success: false, code: 409, errorCode: 'DEMO_SANDBOX_ANALYSIS_UNAVAILABLE', message },
+        data: {
+          success: false, code: 409, errorCode: 'DEMO_SANDBOX_ANALYSIS_UNAVAILABLE', message,
+          actionHint: '请先点击「结束演示并清空」，再提交问题。',
+        },
       });
     };
     const adapter = vi.fn(rejectAnalysis);

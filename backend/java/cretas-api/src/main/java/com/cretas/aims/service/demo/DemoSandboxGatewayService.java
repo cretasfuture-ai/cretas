@@ -129,7 +129,8 @@ public class DemoSandboxGatewayService {
                 && "/api/mobile/F006/smart-bi/factory-analysis".equals(targetPath.replaceAll(";[^/]*", ""))) {
             assertAnalysisSessionReady(actor, checkedId);
             throw new BusinessException(409, ErrorMessages.text("demoSandbox.analysisUnavailable"))
-                    .withCode("DEMO_SANDBOX_ANALYSIS_UNAVAILABLE");
+                    .withCode("DEMO_SANDBOX_ANALYSIS_UNAVAILABLE")
+                    .withHint(ErrorMessages.text("demoSandbox.analysisUnavailableHint"));
         }
         String path = "/sessions/" + checkedId + "/proxy" + targetPath;
         String url = managerUrl(path, query);
@@ -162,7 +163,8 @@ public class DemoSandboxGatewayService {
             session = Map.of();
         }
         if (!"READY".equals(session.get("status"))) {
-            throw new BusinessException(409, "演示沙盒请求未完成；请核对状态或重试结束演示");
+            throw new BusinessException(409, "演示沙盒请求未完成；请核对状态或重试结束演示")
+                    .withHint(ErrorMessages.text("demoSandbox.sessionConflictHint"));
         }
     }
 

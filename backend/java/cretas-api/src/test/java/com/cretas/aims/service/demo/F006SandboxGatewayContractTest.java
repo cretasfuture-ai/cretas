@@ -97,16 +97,19 @@ class F006SandboxGatewayContractTest {
     void factoryAnalysisStopsAtGatewayWithLocalizedConflict() throws Exception {
         MockMvc mvc = authenticatedProxy();
         for (String[] translation : new String[][]{
-                {"zh-CN", "演示沙盒未接入数据分析，请结束演示后再提问。"},
-                {"en-US", "Data analysis is unavailable in the demo sandbox. End the demo and ask again."},
-                {"it-IT", "L’analisi dei dati non è disponibile nell’ambiente demo. Termina la demo e riprova."}
+                {"zh-CN", "演示沙盒未接入数据分析，请结束演示后再提问。", "请先点击「结束演示并清空」，再提交问题。"},
+                {"en-US", "Data analysis is unavailable in the demo sandbox. End the demo and ask again.",
+                        "Select End Demo before submitting another question."},
+                {"it-IT", "L’analisi dei dati non è disponibile nell’ambiente demo. Termina la demo e riprova.",
+                        "Seleziona Termina demo prima di inviare un’altra domanda."}
         }) {
             expectReadyAnalysisSession();
             try (var locale = RequestLocaleContext.bind(translation[0])) {
                 mvc.perform(post(proxyUrl("/smart-bi/factory-analysis")))
                         .andExpect(status().isConflict())
                         .andExpect(jsonPath("$.errorCode").value("DEMO_SANDBOX_ANALYSIS_UNAVAILABLE"))
-                        .andExpect(jsonPath("$.message").value(translation[1]));
+                        .andExpect(jsonPath("$.message").value(translation[1]))
+                        .andExpect(jsonPath("$.actionHint").value(translation[2]));
             }
             assertOnlySessionRead();
         }
@@ -198,6 +201,7 @@ class F006SandboxGatewayContractTest {
         mvc.perform(post(proxyUrl("/smart-bi/factory-analysis")))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.message").value("演示沙盒请求未完成；请核对状态或重试结束演示"))
+                .andExpect(jsonPath("$.actionHint").value("请查看当前演示会话的状态，等会话就绪后再操作。"))
                 .andExpect(jsonPath("$.errorCode").doesNotExist());
         assertOnlySessionRead();
         assertThat(manager.getRequestCount()).isEqualTo(1);
