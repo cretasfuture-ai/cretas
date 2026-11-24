@@ -5,13 +5,16 @@ import com.cretas.aims.ai.tool.impl.finance.VoucherBatchGenerateTool;
 import com.cretas.aims.ai.tool.impl.workdesk.PeriodConfirmCloseTool;
 import com.cretas.aims.ai.tool.impl.workdesk.PeriodReopenTool;
 import com.cretas.aims.ai.tool.impl.workdesk.PeriodRequestCloseTool;
+import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.entity.User;
+import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.service.PermissionService;
+import com.cretas.aims.service.execution.ToolDispatchService;
 import com.cretas.aims.service.execution.TrustedExecutionContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -86,6 +89,24 @@ class FactoryWideWriteAdmissionContractTest {
         // 范围里一个人都没有也是受限, 不是全厂 (Mockito 对 List 的默认返回也是空表)
         when(scope.creatorIdsForSubject(FACTORY, CLERK)).thenReturn(List.of());
         factoryWide.forEach(this::assertRefused);
+    }
+
+    @Test
+    void dispatchRefusesPreviewBeforeToolInvocationForRestrictedScope() throws Exception {
+        when(scope.creatorIdsForSubject(FACTORY, CLERK)).thenReturn(List.of(ID));
+        ToolExecutor tool = mock(ToolExecutor.class);
+        when(tool.getToolName()).thenReturn("period_request_close");
+        when(tool.isFactoryWideWrite()).thenReturn(true);
+        ToolDispatchService dispatch = new ToolDispatchService(
+                null, null, null, null, null, null, null, null, null);
+        ReflectionTestUtils.setField(dispatch, "toolRbacEnforcer", enforcer);
+        AIIntentConfig intent = new AIIntentConfig();
+        intent.setIntentCode("PERIOD_REQUEST_CLOSE");
+
+        var response = dispatch.executeToolPreview(tool, FACTORY, new IntentExecuteRequest(), intent, ID, ROLE);
+        assertThat(response.getStatus()).isEqualTo("PERMISSION_DENIED");
+        assertThat(response.getMessage()).contains("全工厂数据范围");
+        verify(tool, never()).preview(any(), any());
     }
 
     @Test
