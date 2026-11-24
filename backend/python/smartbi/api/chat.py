@@ -82,6 +82,7 @@ logger = logging.getLogger(__name__)
 _INCOMPLETE_ANALYSIS_NOTICE = "AI 分析未完整生成，请重试。"
 _CHINESE_ANSWER_UNAVAILABLE = "暂时无法提供可核实的中文答复，请重试。"
 _UPLOAD_LLM_SOFT_TIMEOUT_S = 25.0
+_CHAT_WRITEBACK_TIMEOUT_S = 2.5
 router = APIRouter(tags=["Chat"])
 
 
@@ -1963,11 +1964,17 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
         from smartbi.services.chat_session_service import ChatSessionService
         from smartbi.config import get_pg_pool
 
-        # Persist before done so a follow-up cannot race the visible answer's writeback.
-        try:
+        async def persist_turn():
             pool = await get_pg_pool()
             if pool is not None:
                 await ChatSessionService(pool).upsert(parent_answer_summary=payload["answer"], **writeback)
+
+        # Keep successful writeback ordered before done. Cancel a stalled
+        # upsert so its transaction can roll back before the stream finishes.
+        try:
+            await asyncio.wait_for(persist_turn(), timeout=_CHAT_WRITEBACK_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("[chat-session] displayed turn writeback timed out")
         except Exception:
             logger.warning("[chat-session] displayed turn writeback failed", exc_info=True)
 
