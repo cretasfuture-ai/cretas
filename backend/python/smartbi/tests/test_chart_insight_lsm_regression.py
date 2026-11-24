@@ -93,42 +93,25 @@ def entry(monkeypatch, analysis_cache):
 
 
 @pytest.mark.parametrize(
-    ("payload", "rejected_finding", "expected_finding", "expected_suggestion"),
+    ("payload", "rejected_finding", "expected_parts"),
     [
-        (
-            _COST_TREND, "2026-11-19最高。",
-            "有记录的日期里，2026-11-10的成本最高，2026-10-26最低。"
-            "从首条记录（2026-10-24）到末条记录（2026-11-19），成本增加60.0%。",
-            "2026-10-26的成本很低，可能当天工单较少或存在缺价。可对照2026-11-10和2026-10-26的工单明细，"
-            "核对工单数，以及材料费和人工费哪一项相差更多。",
-        ),
-        (
-            _COST_RANK, "样品1 · BCP2026100001成本最高。",
-            "参与比较的产品中，样品1的成本最高，样品10最低。样品1占这些产品合计18.2%。",
-            "样品1的成本是样品10的10.0倍。可对照这两处的工单明细，"
-            "核对工单数，以及材料费和人工费哪一项相差更多。",
-        ),
-        (
-            _PRODUCTION_TREND, "11日良品下降。",
-            "有记录的日期里，2026-11-16的数量最高，2026-11-17最低。"
-            "从首条记录（2026-11-16）到末条记录（2026-11-17），数量减少51.0%。",
-            "2026-11-17的数量比2026-11-16少51.0%。可打开2026-11-17的报工明细，"
-            "核对是否有工序漏报，以及两处的计量单位是否一致。",
-        ),
+        (_COST_TREND, "2026-11-19最高。", ("2026-11-10最高，为 300.00", "首期2026-10-24到末期2026-11-19，上升 60.0%")),
+        (_COST_RANK, "样品1 · BCP2026100001成本最高。", ("样品1 · BCP2026100001最高，为 100.00", "占图内合计的 18.2%")),
+        (_PRODUCTION_TREND, "11日良品下降。", ("2026-11-16最高，为 6,300.00", "2026-11-17较图中上一期2026-11-16，下降 51.0%")),
     ],
     ids=["cost-daily-23", "cost-products-9plus", "production-daily-2"],
 )
-def test_rejected_model_output_uses_chart_numbers(entry, payload, rejected_finding, expected_finding, expected_suggestion):
+def test_rejected_model_output_uses_chart_numbers(entry, payload, rejected_finding, expected_parts):
     client, budget, model, persist = entry
-    model.return_value = {"finding": rejected_finding, "claims": []}
+    model.return_value = {"selections": [{"id": "F1", "connector": rejected_finding}]}
     response = client.post(_PATH, json=payload, headers=_headers())
 
     assert response.status_code == 200
     result = response.json()["data"]
     assert result is not None
     assert result["source"] == "rules"
-    assert result["finding"] == expected_finding
-    assert result["suggestion"] == expected_suggestion
+    assert all(part in result["finding"] for part in expected_parts)
+    assert rejected_finding not in result["finding"] and result["suggestion"] is None
     assert result["input_hash"] and result["cacheToken"]
     assert result["cacheHit"] is False
     assert model.await_args.args[0].permission_tier == "finance_visible"
@@ -142,13 +125,13 @@ def test_model_unavailable_uses_chart_numbers(entry):
     response = client.post(_PATH, json=_PRODUCTION_TREND, headers=_headers())
     assert response.status_code == 200
     assert response.json()["data"]["source"] == "rules"
-    assert "数量减少51.0%" in response.json()["data"]["finding"]
+    assert "下降 51.0%" in response.json()["data"]["finding"]
     budget.consume.assert_awaited_once_with("LIUSHANMEN", 800)
 
 
-def test_same_name_products_keep_codes_in_the_finding_and_suggestion(entry):
+def test_same_name_products_keep_codes_in_both_sides_of_the_comparison(entry):
     client, _, model, _ = entry
-    model.return_value = None
+    model.return_value = {"selections": [{"id": "F1"}, {"id": "F2"}]}
     payload = _request(
         "BAR", "product", "cost", [100, 20, 30],
         ["样品 · C P2026100001", "样品 · BCP2026100002", "套装 · PLUS"], "ranking:top-share:50-80:n2-3",
@@ -157,8 +140,8 @@ def test_same_name_products_keep_codes_in_the_finding_and_suggestion(entry):
 
     assert response.status_code == 200
     result = response.json()["data"]
-    assert "样品 · C P2026100001的成本最高，样品 · BCP2026100002最低" in result["finding"]
-    assert "样品 · C P2026100001的成本是样品 · BCP2026100002的5.0倍" in result["suggestion"]
+    assert "样品 · C P2026100001最高" in result["finding"]
+    assert "样品 · C P2026100001是样品 · BCP2026100002的 5.0 倍" in result["finding"]
 
 
 def test_zero_cost_baseline_has_no_ratio(entry):
@@ -170,38 +153,24 @@ def test_zero_cost_baseline_has_no_ratio(entry):
     assert response.status_code == 200
     result = response.json()["data"]
     assert "%" not in result["finding"]
-    assert "2026-10-24的成本记录为0，可能当天工单较少或存在缺价。" in result["suggestion"]
-    assert "可对照2026-10-27和2026-10-24的工单明细" in result["suggestion"]
-    assert "倍" not in result["suggestion"]
+    assert "2026-10-27较图中上一期2026-10-24，上升 30.00" in result["finding"]
+    assert "倍" not in result["finding"] and result["suggestion"] is None
 
 
-@pytest.mark.parametrize(
-    ("high", "low", "expected"),
-    [
-        (200, 10, "套装 · PLUS的成本是进口原切牛腩块500g的20.0倍"),
-        (104, 100, "套装 · PLUS的成本比进口原切牛腩块500g高4.0%"),
-        (201, 10, "进口原切牛腩块500g的成本很低，可能该产品工单较少或存在缺价"),
-        (201, 0, "进口原切牛腩块500g的成本记录为0，可能该产品工单较少或存在缺价"),
-    ],
-)
-def test_product_cost_uses_name_and_explains_low_baseline(entry, high, low, expected):
+@pytest.mark.parametrize(("high", "low", "ratio"), [(200, 10, "20.0"), (104, 100, "1.0"), (201, 10, "20.1"), (201, 0, None)])
+def test_product_cost_binds_ratio_to_the_named_baseline(entry, high, low, ratio):
     client, _, model, _ = entry
-    model.return_value = None
-    payload = _request(
-        "BAR", "product", "cost", [high, low],
-        ["套装 · PLUS", "进口原切牛腩块500g · C P2026100020"], "ranking:top-share:80+:n2-3",
-    )
+    model.return_value = {"selections": [{"id": "F1"}, {"id": "F2"}]}
+    labels = ["套装 · PLUS", "进口原切牛腩块500g · C P2026100020"]
+    payload = _request("BAR", "product", "cost", [high, low], labels, "ranking:top-share:80+:n2-3")
     response = client.post(_PATH, json=payload, headers=_headers())
-
     assert response.status_code == 200
     result = response.json()["data"]
-    assert result["source"] == "rules"
-    assert "套装 · PLUS的成本最高，进口原切牛腩块500g最低" in result["finding"]
-    assert expected in result["suggestion"]
-    assert "C P2026100020" not in result["finding"] + result["suggestion"]
-    if high > 20 * low:
-        assert "倍" not in result["suggestion"]
-        assert "可对照套装 · PLUS和进口原切牛腩块500g的工单明细" in result["suggestion"]
+    assert result["source"] == "llm" and f"{labels[0]}最高" in result["finding"]
+    if ratio is None:
+        assert "倍" not in result["finding"]
+    else:
+        assert f"{labels[0]}是{labels[1]}的 {ratio} 倍" in result["finding"]
 
 
 def test_single_product_has_clear_reason_and_never_calls_model(entry):
@@ -235,8 +204,8 @@ def test_lower_role_cannot_select_finance_rules_in_body(entry):
     )
     assert response.status_code == 200
     assert response.json()["data"] is None
-    assert model.await_args.args[0].permission_tier == "finance_hidden"
-    assert response.json().get("code") == "RESULT_UNAVAILABLE"
+    model.assert_not_awaited()
+    assert response.json().get("code") == "PERMISSION_DENIED"
 
 
 def test_other_factory_cannot_reach_lsm_budget_cache_or_model(entry):

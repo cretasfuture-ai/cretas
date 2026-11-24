@@ -99,7 +99,7 @@ describe('Ask chart rule insight', () => {
       await fetchTier2Insight({ meta, chartType: 'bar', config: option }, perms, 'F006');
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
-        series_values: [10, 30], series_labels: ['A01', 'C01'],
+        series_values: [10, null, 30], series_labels: ['A01', 'B01', 'C01'], series_unit: 'kg',
       });
     } finally {
       vi.unstubAllGlobals();

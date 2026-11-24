@@ -64,12 +64,13 @@ class ChartInsightRequest(BaseModel):
     x_dim: str = Field(..., description="time|store|product|channel|category|other")
     y_metric: str = Field(..., description="revenue|quantity|margin|cost|count|pct|other")
     aggregation: str = Field("sum", description="sum|avg|max|count")
-    domain: str = Field("factory", description="factory|finance")
+    domain: str = Field("factory", description="factory|finance|restaurant")
     data_pattern: str = Field(..., description="Canonical bucket string e.g. ranking:top-share:65-80:n4-8")
     factory_id: str = Field(..., description="Tenant ID (must match JWT factoryId; body value used for context only)")
-    series_values: List[float] = Field(default_factory=list, description="Numeric series data")
+    series_values: List[Optional[float]] = Field(default_factory=list, description="Numeric series data with null for missing points")
     series_labels: List[str] = Field(default_factory=list, description="Labels for series items")
-    series_unit: str = Field("", max_length=8, description="Explicit unit of the numeric series")
+    series_unit: str = Field("", max_length=32, description="Explicit unit of the numeric series")
+    series_metric: str = Field("", max_length=120, description="Display name of the numeric series")
     data_version: str = Field("", max_length=256, description="Source snapshot and requested date range")
 
 
@@ -177,12 +178,12 @@ async def chart_insight(request: Request, body: ChartInsightRequest) -> Dict[str
                 "code": "FACTORY_MISMATCH",
             },
         )
-    if body.domain not in {"factory", "finance"}:
+    if body.domain not in {"factory", "finance", "restaurant"}:
         return JSONResponse(
             status_code=400,
             content={
                 "success": False,
-                "message": "Unsupported chart domain; use factory or finance.",
+                "message": "Unsupported chart domain.",
                 "code": "UNSUPPORTED_DOMAIN",
             },
         )
@@ -202,15 +203,16 @@ async def chart_insight(request: Request, body: ChartInsightRequest) -> Dict[str
     ctx = ChartInsightContext(
         chart_type=safe_metadata(body.chart_type, "other"),
         x_dim=safe_metadata(body.x_dim, "other"),
-        y_metric=safe_metadata(body.y_metric, "other"),
+        y_metric=body.y_metric,
         aggregation=safe_metadata(body.aggregation, "sum"),
         domain=body.domain,
         data_pattern=safe_metadata(body.data_pattern, "other"),
         permission_tier=server_permission_tier,  # U1.4: server-derived, body ignored
         factory_id=jwt_factory_id,  # Use JWT factoryId, NOT body.factory_id
         series_values=body.series_values,
-        series_labels=[safe_metadata(label, f"分组{index}") for index, label in enumerate(body.series_labels, 1)],
-        series_unit="万元" if not restricted and locale != DEFAULT_AI_LOCALE and body.series_unit == "万元" else "",
+        series_labels=body.series_labels,
+        series_unit=body.series_unit.strip(),
+        series_metric=body.series_metric.strip(),
         data_version=body.data_version,
         locale=locale,
     )
@@ -281,6 +283,14 @@ _ITALIAN_CHART_STATUS = {
     "RESULT_UNAVAILABLE": "Per questo grafico non è disponibile un’analisi verificata.",
 }
 
+_CHINESE_CHART_STATUS = {
+    "PERMISSION_DENIED": "当前账号无法查看这张图的分析。",
+    "INSUFFICIENT_DATA": "这张图没有可用于分析的数据。",
+    "BUDGET_EXHAUSTED": "工厂的图表分析用量已达上限。",
+    "SERVICE_UNAVAILABLE": "图表分析服务暂不可用。",
+    "RESULT_UNAVAILABLE": "暂时没有可核实的分析结论，请查看图表与明细。",
+}
+
 
 def _insight_response(result, locale: str = DEFAULT_AI_LOCALE) -> Dict[str, Any]:
     from smartbi.services.insights.chart_insight_service import InsightUnavailable
@@ -291,7 +301,7 @@ def _insight_response(result, locale: str = DEFAULT_AI_LOCALE) -> Dict[str, Any]
             "success": True,
             "data": None,
             "code": code,
-            "message": (_ITALIAN_CHART_STATUS if locale == "it-IT" else {
+            "message": (_CHINESE_CHART_STATUS if locale == "zh-CN" else _ITALIAN_CHART_STATUS if locale == "it-IT" else {
                 "PERMISSION_DENIED": "Chart analysis access denied.",
                 "INSUFFICIENT_DATA": "At least two data points are needed for comparison.",
                 "BUDGET_EXHAUSTED": "The factory has reached its chart analysis usage limit.",

@@ -45,7 +45,7 @@ async def _serve(channel, redis_keys, signing_key):
     from services.parallel_processor import ParallelProcessor, SheetResult, WorkbookResult
     from services.structure_detector import StructureDetectionResult, StructureDetector
     from services.unified_analyzer import Insight, UnifiedAnalysisResult, UnifiedAnalyzer
-    from tests.test_chart_insight_answer_cache import PATH as CHART_PATH, model_result
+    from tests.test_chart_insight_answer_cache import PATH as CHART_PATH
     from tests.test_smartbi_shared_alerts import ROWS
 
     for name, value in redis_keys.items():
@@ -112,20 +112,8 @@ async def _serve(channel, redis_keys, signing_key):
         return f"营业收入为{state.data}元。{suffix}"
 
     async def chart_model(ctx):
-        reply = model_result(ctx)
-        if ctx.locale != "zh-CN":
-            text()  # count the model call as usual
-            label = ctx.series_labels[0]
-            share = reply["claims"][0]["value"]
-            reply["finding"] = (
-                f"The share of {label} was {share:.1f}% of the total."
-                if ctx.locale == "en-US" else
-                f"La quota di {label} è del {share:.1f}% sul totale.".replace(".", ",", 1)
-            )
-            reply["suggestion"] = None
-            return reply
-        reply["finding"] += text()
-        return reply
+        text()
+        return {"selections": [{"id": "F2" if state.generation == "更新结论" else "F1"}]}
 
     async def route_model(_slot, payload, **kwargs):
         if state.path.split("?", 1)[0] == CHART_PATH:

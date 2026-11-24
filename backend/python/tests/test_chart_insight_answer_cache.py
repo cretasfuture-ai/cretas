@@ -43,14 +43,7 @@ def payload(**overrides):
 
 
 def model_result(ctx):
-    label = ctx.series_labels[0]
-    share = round(ctx.series_values[0] / sum(ctx.series_values) * 100, 1)
-    marker = "金额权限内" if ctx.permission_tier == "finance_visible" else "数量"
-    return {
-        "claims": [{"entity": label, "stat_type": "share", "value": share}],
-        "finding": f"{label}占{share:.1f}%，按{marker}口径统计。",
-        "suggestion": "可核对两种产品的报工范围是否一致。",
-    }
+    return {"selections": [{"id": "F1"}]}
 
 
 @pytest.fixture
@@ -96,13 +89,14 @@ def answer(response):
 async def test_chart_claim_context_numbers_are_not_statistics(entry, caplog, finding, labels):
     client, model, _, _ = entry
     model.side_effect = None
-    model.return_value = {"finding": finding, "claims": []}
+    model.return_value = {"selections": [{"id": "F1"}]}
     body = payload(factory_id="LIUSHANMEN", series_values=[730, 270], series_labels=labels)
     with caplog.at_level("INFO", logger=chart_insight_service.__name__):
         first = answer(await client.post(PATH, json=body, headers=headers("LIUSHANMEN")))
         print(f"POST {PATH}: source={first['source']}, cacheHit={first['cacheHit']}, finding={first['finding']}")
         assert first["source"] == "llm"
-        assert first["finding"] == finding
+        assert labels[0] in first["finding"] and "730.00" in first["finding"]
+        assert finding not in first["finding"]
         assert first["cacheHit"] is False
         again = answer(await client.post(PATH, json=body, headers=headers("LIUSHANMEN")))
         assert again == {**first, "cacheHit": True}
@@ -127,13 +121,13 @@ async def test_chart_claim_context_numbers_are_not_statistics(entry, caplog, fin
 async def test_invalid_chart_model_result_stores_only_completed_rules(entry, caplog, finding):
     client, model, budget, _ = entry
     model.side_effect = None
-    model.return_value = {"finding": finding, "claims": []} if finding is not None else None
+    model.return_value = {"selections": [{"id": "F1", "connector": finding}]} if finding is not None else None
     body = payload(series_values=[730, 270], series_labels=["蒸饺 · 2026100001", "锅贴"])
     with caplog.at_level("INFO", logger=chart_insight_service.__name__):
         first = answer(await client.post(PATH, json=body, headers=headers()))
         assert first["source"] == "rules"
-        assert first["finding"] == "参与比较的产品中，蒸饺的数量最高，锅贴最低。蒸饺占这些产品合计73.0%。"
-        assert first["suggestion"] and first["input_hash"] and first["cacheToken"]
+        assert first["finding"] == "数量合计 · 蒸饺 · 2026100001最高，为 730.00。 数量合计 · 蒸饺 · 2026100001占图内合计的 73.0%" + "。"
+        assert first["suggestion"] is None and first["input_hash"] and first["cacheToken"]
         assert first["cacheHit"] is False
         model.assert_awaited_once()
 
@@ -142,7 +136,7 @@ async def test_invalid_chart_model_result_stores_only_completed_rules(entry, cap
         print(f"POST {PATH} refresh: source={again['source']}, cacheHit={again['cacheHit']}, model_calls={model.await_count}")
         model.assert_awaited_once()
     budget.consume.assert_awaited_once()
-    assert ("reason=claims_rejected" if finding is not None else "reason=no_response") in caplog.text
+    assert ("reason=selection_rejected" if finding is not None else "reason=no_response") in caplog.text
 
 
 async def test_cached_rules_downvote_invalidates_only_the_callers_entry(entry):
@@ -198,6 +192,19 @@ async def test_same_chart_hits_and_body_order_is_irrelevant(entry):
     assert again == {**first, "cacheHit": True}
     model.assert_awaited_once()
     budget.consume.assert_awaited_once()
+
+
+async def test_v4_cache_cannot_serve_v5_insight(entry, monkeypatch):
+    client, model, _, _ = entry
+    assert chart_insight_service.CHART_PROMPT_VERSION == "chart-insight-v5-facts"
+    with monkeypatch.context() as past:
+        past.setattr(chart_insight_service, "CHART_PROMPT_VERSION", "chart-insight-v4")
+        old = answer(await client.post(PATH, json=payload(), headers=headers()))
+        assert not old["cacheHit"]
+    fresh = answer(await client.post(PATH, json=payload(), headers=headers()))
+    assert not fresh["cacheHit"] and model.await_count == 2
+    assert fresh["cacheToken"].split(".")[0] != old["cacheToken"].split(".")[0]
+    assert answer(await client.post(PATH, json=payload(), headers=headers()))["cacheHit"]
 
 
 async def test_same_chart_cannot_hit_another_factory(entry):
@@ -449,8 +456,8 @@ async def test_stream_never_previews_cost_for_hidden_role(entry):
     hidden = events(await client.post(PATH, json=body, headers=headers(role="warehouse_worker", stream=True)))
     assert [kind for kind, _ in privileged] == ["preview", "final"]
     assert [kind for kind, _ in hidden] == ["final"]
-    assert hidden[0][1]["data"]["cacheHit"] is False
-    assert model.await_count == 2
+    assert hidden[0][1]["data"] is None and hidden[0][1]["code"] == "PERMISSION_DENIED"
+    model.assert_awaited_once()
 
 
 async def test_feedback_is_tenant_scoped_and_invalidates_downvoted_answer(entry, monkeypatch):

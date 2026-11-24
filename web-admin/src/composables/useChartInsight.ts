@@ -27,7 +27,9 @@ import { fetchChartInsightStream } from '@/api/smartbi/chartInsightStream';
 import { effectiveLocale } from '@/i18n/preferences';
 import {
   buildChartInsight,
+  chartFactRequest,
   fetchTier2Insight,
+  hiddenChartMetric,
   type InsightResult,
   type ChartWithMeta,
   type UserPermissions,
@@ -116,6 +118,8 @@ export interface UseChartInsightOpts {
   autoTier2?: boolean;
   /** Use the authenticated insight service for charts that require server analysis. */
   requireTier2?: boolean;
+  /** Prefer server-rendered facts for chart shapes represented by the shared request. */
+  preferFacts?: boolean;
   /** Use the progressive Blacklake endpoint with the displayed snapshot and filter range. */
   dataVersion?: () => string | undefined;
 }
@@ -157,9 +161,9 @@ export function useChartInsight(
   const unavailableReason = ref<string | null>(null);
   const ruleInsight = computed(() => {
     const chart = source()?.chart;
-    return chart && !opts?.requireTier2
-      ? buildChartInsight(chart, safePerms(perms), effectiveLocale.value)
-      : null;
+    const permissions = safePerms(perms);
+    if (!chart || opts?.requireTier2 || (opts?.preferFacts && hiddenChartMetric(chart, permissions))) return null;
+    return buildChartInsight(chart, permissions, effectiveLocale.value);
   });
 
   // Stale-guard token: bumped whenever source or factoryId changes.
@@ -168,7 +172,7 @@ export function useChartInsight(
 
   watch(
     // Watch source deeply so changes inside the chart object trigger re-evaluation.
-    [source, getFactoryId, () => safePerms(perms).canViewFinance, () => opts?.dataVersion?.(), ruleInsight] as const,
+    [source, getFactoryId, () => safePerms(perms).canViewFinance, () => opts?.dataVersion?.(), ruleInsight, effectiveLocale] as const,
     async ([newSource, factoryId, , dataVersion, tier1], _previous, onCleanup) => {
       // Bump stale token — any previous in-flight request will see a mismatch.
       const token = ++_staleToken;
@@ -185,12 +189,20 @@ export function useChartInsight(
         return;
       }
 
-      // --- Tier 1: synchronous, 0 tokens ---
+      if (opts?.preferFacts && hiddenChartMetric(newSource.chart, safePerms(perms))) {
+        insight.value = null;
+        loading.value = false;
+        unavailableReason.value = 'PERMISSION_DENIED';
+        return;
+      }
+
+      const requestFacts = opts?.preferFacts && autoTier2 && factoryId
+        && chartFactRequest(newSource.chart, safePerms(perms), factoryId);
+      // Keep the synchronous rule preview while the verified result is loading.
       if (tier1 !== null) {
-        // Tier1 hit — set immediately, no Tier2.
         insight.value = tier1;
         loading.value = false;
-        return;
+        if (!requestFacts) return;
       }
 
       // --- Tier 1 null: proceed to Tier 2 if enabled ---
@@ -201,7 +213,7 @@ export function useChartInsight(
       }
 
       // Signal loading while we wait for slot + debounce + fetch.
-      insight.value = null;
+      insight.value = tier1;
       loading.value = true;
 
       // Debounce: short delay to coalesce rapid watch triggers.
@@ -238,7 +250,10 @@ export function useChartInsight(
         // Final stale check after await.
         if (_staleToken !== token) return;
 
-        if (result === null) return;
+        if (result === null) {
+          if (opts?.requireTier2 || opts?.preferFacts) unavailableReason.value = 'RESULT_UNAVAILABLE';
+          return;
+        }
         if ('reason' in result) {
           unavailableReason.value = result.reason;
           return;

@@ -44,8 +44,7 @@ import TemplateGrid from './components/TemplateGrid.vue';
 import RegionSalesList from './components/RegionSalesList.vue';
 import { manufacturingQuickQuestions } from './components/dashboardQuickQuestions';
 import type { ChartWithMeta } from './components/chartInsight';
-import ChartInsight from './components/ChartInsight.vue';
-import { useChartInsight } from '@/composables/useChartInsight';
+import ChartInsightProvider from './components/ChartInsightProvider.vue';
 // Day 8 数据织网 Sub-Project A: capability-driven card visibility
 import { useCapability } from '@/composables/useCapability';
 import CapabilityGate from '@/components/CapabilityGate.vue';
@@ -59,7 +58,6 @@ const factoryId = computed(() => authStore.factoryId);
 const blacklake = useBlacklakeOverview(computed(() => authStore.isFactoryViewReadOnly ? '' : factoryId.value));
 const { data: blacklakeData, cost: blacklakeCost, error: blacklakeError, costError, costLoading, showNative } = blacklake;
 const canUpload = computed(() => permissionStore.canWrite('analytics'));
-const canViewPrice = computed(() => permissionStore.canViewPrice);
 
 // ==================== 类型定义 ====================
 
@@ -138,7 +136,7 @@ const dashboardData = ref<DashboardResponse | null>(null);
 
 // 后端按价格权限去掉了金额: 金额区不显示 (不写 0、不写「暂无数据 / 请上传」), 计数照常
 const amountsHidden = computed(() => dashboardData.value?.amountsHidden === true);
-const showAmounts = computed(() => canViewPrice.value && !amountsHidden.value);
+const showAmounts = computed(() => dashboardData.value !== null && !amountsHidden.value);
 
 // P1 PERF fix: AbortController to cancel pending requests on data source switch / unmount
 let abortController: AbortController | null = null;
@@ -553,9 +551,8 @@ const trendSource = (): { chart: ChartWithMeta } | null => {
     /^\d{4}$/.test(firstX);
   const rawData = Array.isArray(cfg.series?.[0]?.data) ? (cfg.series![0].data as unknown[]) : [];
   const numericData = rawData
-    .map((v) => (typeof v === 'number' && isFinite(v) ? v : null))
-    .filter((v): v is number => v !== null);
-  if (numericData.length === 0) return null;
+    .map((v) => (typeof v === 'number' && isFinite(v) ? v : null));
+  if (!numericData.some(value => value !== null)) return null;
   const chart: ChartWithMeta = {
     chartType: isTime ? 'LINE' : 'BAR',
     meta: {
@@ -563,6 +560,7 @@ const trendSource = (): { chart: ChartWithMeta } | null => {
       yMetric: 'revenue',
       aggregation: 'sum',
       domain: 'restaurant',
+      unit: '元',
     },
     config: {
       xAxis: { data: labels },
@@ -573,35 +571,13 @@ const trendSource = (): { chart: ChartWithMeta } | null => {
 };
 
 /**
- * Source getter for 产品类别占比 — PIE→BAR normalization preserved.
- * The normalization (Dashboard.vue §538-604) converts pie series data to parallel
- * BAR arrays so the RANKING family fires (PIE chartType → null per engine spec).
- * Returns null when data not ready or < 2 categories.
+ * Source getter for the revenue share pie. Keep every valid slice, including
+ * zero, so the insight uses the displayed denominator.
  */
 const categorySource = (): { chart: ChartWithMeta } | null => {
   const charts = dashboardData.value?.charts as Record<string, unknown> | undefined;
   if (!charts) return null;
-  // Mirror the pie resolution logic from initCharts ~line 1104
-  let raw: unknown =
-    charts['category_distribution'] ||
-    charts['产品占比'] ||
-    charts['类别分布'] ||
-    charts['产品销售占比'] ||
-    charts['产品分布'];
-  if (!raw) {
-    // Fallback: first pie-type chart
-    for (const cfg of Object.values(charts)) {
-      const c = cfg as Record<string, unknown>;
-      if (
-        String(c.chartType).toLowerCase() === 'pie' ||
-        (Array.isArray(c.series) &&
-          String((c.series as Record<string, unknown>[])[0]?.type).toLowerCase() === 'pie')
-      ) {
-        raw = cfg;
-        break;
-      }
-    }
-  }
+  const raw = charts['category_distribution'] || charts['产品销售占比'];
   if (!raw) return null;
   // Normalize legacy {data,xaxisField,yaxisField} → {xAxis,series} parallel arrays
   const cfg = normalizeLegacyChart(raw as AnyChartConfig);
@@ -623,45 +599,30 @@ const categorySource = (): { chart: ChartWithMeta } | null => {
         name = obj.name != null ? String(obj.name) : (labels[i] ?? `类别${i + 1}`);
       }
     }
-    if (val != null && val > 0 && name != null) {
-      categoryNames.push(name);
-      categoryValues.push(val);
-    }
+    if (val === null || val < 0 || name === null) return null;
+    categoryNames.push(name);
+    categoryValues.push(val);
   }
-  // Minimum 2 slices required for RANKING insight (PIE→BAR归一后)
-  if (categoryValues.length < 2) return null;
-  // Normalized to BAR shape so RANKING family fires (PIE chartType → null per engine spec)
+  if (categoryValues.length < 2 || !categoryValues.some(value => value > 0)) return null;
   const chart: ChartWithMeta = {
-    chartType: 'BAR',
+    chartType: 'PIE',
     meta: {
       xDim: 'category',
       yMetric: 'revenue',
       aggregation: 'sum',
       domain: 'restaurant',
+      unit: '元',
     },
     config: {
-      xAxis: { data: categoryNames },
-      series: [{ type: 'bar', data: categoryValues }],
+      series: [{ type: 'pie', data: categoryValues.map((value, index) => ({ name: categoryNames[index], value })) }],
     },
   };
   return { chart };
 };
 
-const dashboardPermsGetter = () => ({ canViewFinance: permissionStore.canWrite('finance') });
-
-// U6: 销售趋势 insight — Tier1 instant (rules), Tier2 auto on null (飞轮接通)
-const { insight: trendInsight, loading: trendInsightLoading } = useChartInsight(
-  trendSource,
-  dashboardPermsGetter,
-  { factoryId: () => authStore.factoryId ?? '', autoTier2: true },
-);
-
-// U6: 产品类别占比 insight — PIE→BAR 归一已在 categorySource 中保留
-const { insight: categoryInsight, loading: categoryInsightLoading } = useChartInsight(
-  categorySource,
-  dashboardPermsGetter,
-  { factoryId: () => authStore.factoryId ?? '', autoTier2: true },
-);
+const dashboardInsightPermissions = computed(() => ({ canViewFinance: showAmounts.value }));
+const trendInsightChart = computed(() => trendSource()?.chart ?? null);
+const categoryInsightChart = computed(() => categorySource()?.chart ?? null);
 
 function formatInsightTime(date: Date | string) {
   const d = new Date(date);
@@ -2106,7 +2067,8 @@ onUnmounted(() => {
           <ChartSkeleton v-if="loading && !hasTrendData" type="chart" />
           <div ref="trendChartRef" class="chart-container" v-show="hasTrendData"></div>
           <!-- U6: useChartInsight — Tier1 instant, Tier2 auto on null (飞轮接通) -->
-          <ChartInsight :insight="trendInsight" :loading="trendInsightLoading" depth="detailed" />
+          <ChartInsightProvider :chart="trendInsightChart" :perms="dashboardInsightPermissions"
+            :factory-id="factoryId ?? ''" hide-permission-denied depth="detailed" />
         </el-card>
         </CapabilityGate>
       </el-col>
@@ -2122,7 +2084,8 @@ onUnmounted(() => {
           <ChartSkeleton v-if="loading && !hasPieData" type="chart" />
           <div ref="pieChartRef" class="chart-container" v-show="hasPieData"></div>
           <!-- U6: useChartInsight — PIE→BAR归一已在 source getter 中保留 -->
-          <ChartInsight :insight="categoryInsight" :loading="categoryInsightLoading" depth="detailed" />
+          <ChartInsightProvider :chart="categoryInsightChart" :perms="dashboardInsightPermissions"
+            :factory-id="factoryId ?? ''" hide-permission-denied depth="detailed" />
         </el-card>
         </CapabilityGate>
       </el-col>

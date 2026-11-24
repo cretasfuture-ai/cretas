@@ -145,7 +145,7 @@ describe('ChartInsightProvider', () => {
         chart: makeRankingChart(),
         perms: PERMS,
         factoryId: 'F001',
-        autoTier2: true,
+        autoTier2: false,
         depth: 'concise',
       },
       global: { stubs: elStubs },
@@ -225,6 +225,7 @@ describe('ChartInsightProvider', () => {
             :key="i"
             :chart="c"
             :perms="perms"
+            :auto-tier2="false"
             factory-id="F001"
           />
         </div>
@@ -314,7 +315,7 @@ describe('ChartInsightProvider', () => {
     const wrapper = mount(ChartInsightProvider, {
       props: {
         chart: chartA,
-        perms: NO_FINANCE_PERMS,
+        perms: PERMS,
       },
       global: { stubs: elStubs },
     });
@@ -396,7 +397,7 @@ describe('ChartInsightProvider', () => {
     } as InsightResult);
 
     const wrapper = mount(ChartInsightProvider, {
-      props: { chart, perms: NO_FINANCE_PERMS },
+      props: { chart, perms: PERMS },
       global: { stubs: elStubs },
     });
 

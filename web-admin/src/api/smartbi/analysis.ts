@@ -100,6 +100,15 @@ export function attachMetaToCharts(
       { xField: chart.xField, yFields: [], chartType: chart.chartType, title: chart.title };
 
     chart.meta = deriveChartMeta(plan, monthlyColumns, dataInfoText);
+    if (chart.meta) {
+      const metric = plan.yFields?.[0] ?? '';
+      const scope = `${metric} ${chart.title}`;
+      const unit = metric.match(/[（(]\s*(kg|g|lb|t|件|箱|盒|袋|卷|元|万元|亿元|%)\s*[）)]\s*$/i)?.[1];
+      const factAggregation = /日均|daily average|media giornaliera/i.test(scope) ? 'daily_avg'
+        : /平均|\b(?:avg|average|mean|media)\b/i.test(scope) ? 'avg'
+        : /合计|总计|\b(?:sum|total|totale)\b/i.test(scope) ? 'sum' : 'unknown';
+      chart.meta = { ...chart.meta, factAggregation, ...(unit && { unit }), ...(metric && { seriesMetric: metric }) };
+    }
   }
 }
 

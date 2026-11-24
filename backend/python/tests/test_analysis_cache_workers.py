@@ -722,8 +722,10 @@ async def test_incomplete_model_answer_is_regenerated(analysis_cache, case, gene
                              if frame.startswith("event: done\n"))
                 assert reply["incomplete"] and "AI 分析未完整生成" in reply["answer"]
             elif case == "chart":
-                reply = json.loads(raw)["data"]
-                assert reply["source"] == "rules" and generation not in reply["finding"]
+                reply = json.loads(raw)
+                assert reply["data"] is None and reply["code"] == "RESULT_UNAVAILABLE"
+                assert "cacheHit" not in reply and "cacheToken" not in reply
+                continue
             elif case == "chat-insight-json":
                 reply = json.loads(raw)
                 assert all(item.get("source") != "llm" for item in reply["insights"])

@@ -31,7 +31,6 @@
 
 import { i18n } from '@/i18n';
 import { defaultLocale, localeChain } from '@/i18n/localeRegistry';
-import { requestLanguage } from '@/i18n/network';
 
 // ============================================================
 // Contracts (locked — mirrors plan U2 §契约)
@@ -51,6 +50,9 @@ export interface ChartMeta {
   askChart?: boolean;
   /** The Ask renderer projects series data but keeps a shared stack in the metadata. */
   askStack?: string;
+  /** Chart plans sometimes describe displayed points without a confirmed aggregation. */
+  factAggregation?: ChartMeta['aggregation'] | 'daily_avg' | 'unknown';
+  seriesMetric?: string;
   /** 哪个方向算好：成本默认 lower，其余默认 higher；决定「最该看的那一项」 */
   betterWhen?: 'higher' | 'lower';
 }
@@ -128,28 +130,6 @@ const RANKING_DIMS = new Set<ChartMeta['xDim']>(['store', 'product', 'channel', 
 
 /** Minimum data points for TREND（日度图有 3 个点就能说均值和最差一天） */
 const TREND_MIN_POINTS = 3;
-
-/**
- * Extract numeric series values from a chart config.
- * Returns [] when no valid series data found.
- */
-function extractValues(config: ChartWithMeta['config']): number[] {
-  const series = config?.series;
-  if (!series?.length) return [];
-  const allValues: number[] = [];
-  for (const s of series) {
-    if (!Array.isArray(s.data)) continue;
-    for (const d of s.data) {
-      if (typeof d === 'number' && isFinite(d)) {
-        allValues.push(d);
-      } else if (d !== null && typeof d === 'object' && 'value' in d) {
-        const v = (d as { value?: unknown }).value;
-        if (typeof v === 'number' && isFinite(v)) allValues.push(v);
-      }
-    }
-  }
-  return allValues;
-}
 
 /**
  * Extract xAxis labels (parallel to series values).
@@ -1256,9 +1236,11 @@ interface Tier2Request {
   data_pattern: string;
   permission_tier: 'finance_visible' | 'finance_hidden';
   factory_id: string;
-  series_values: number[];
+  series_values: Array<number | null>;
   series_labels: string[];
-  series_unit?: '万元';
+  series_unit?: string;
+  series_metric?: string;
+  data_version?: string;
 }
 
 interface Tier2ResponseData {
@@ -1279,16 +1261,56 @@ interface Tier2Response {
   code?: string;
 }
 
-/**
- * Extract PIE series values from a pie chart config.
- * For PIE: values are in series[0].data[i].value; labels in .name.
- */
-function extractPieValues(config: ChartWithMeta['config']): number[] {
-  return extractPieSlices(config).map((s) => s.value);
+export function chartFactRequest(
+  chart: ChartWithMeta, perms: UserPermissions, factoryId: string, dataVersion?: string,
+): Tier2Request | null {
+  const { meta, config } = chart;
+  if (!meta || chart.pointUnits?.some(unit => unit && unit !== meta.unit)) return null;
+  if (hiddenChartMetric(chart, perms)) return null;
+  const chartType = (chart.chartType ?? 'bar').toUpperCase();
+  const series = config?.series ?? [];
+  if (!['PIE', 'LINE', 'BAR', 'COMPARISON'].includes(chartType) || !series[0]?.data?.length) return null;
+  const stacked = meta.askStack || sharedSeriesStack(series);
+  if (series.length > 1 && (chartType === 'PIE' || (stacked ? !isAdditive(meta) : !isAskChart(meta)))) return null;
+  let values: Array<number | null>;
+  let labels: string[];
+  if (chartType === 'PIE') {
+    const slices = extractPieSlices(config);
+    if (slices.length !== series[0].data.length || !isAdditive(meta)) return null;
+    values = slices.map(slice => slice.value);
+    labels = slices.map(slice => slice.label);
+  } else {
+    labels = categoryLabels(config);
+    const measureSeries = stacked ? series : series.slice(0, 1);
+    values = labels.map((_, index) => {
+      const components = measureSeries.map(item => numericAt(item.data?.[index]));
+      return components.every(value => value !== null)
+        ? components.reduce((total, value) => total + value, 0) : null;
+    });
+    if (measureSeries.some(item => (item.data?.length ?? 0) > labels.length)) return null;
+  }
+  if (values.length !== labels.length || !hasDistinctLabels(labels) || !values.some(value => value !== null)) return null;
+  return {
+    chart_type: chartType,
+    x_dim: meta.xDim,
+    y_metric: meta.yMetric,
+    aggregation: meta.factAggregation ?? meta.aggregation,
+    domain: meta.domain,
+    data_pattern: computeDataPattern(meta, values.filter(value => value !== null), labels, chart.chartType),
+    permission_tier: perms.canViewFinance ? 'finance_visible' : 'finance_hidden',
+    factory_id: factoryId,
+    series_values: values,
+    series_labels: labels,
+    ...(meta.unit && { series_unit: meta.unit }),
+    ...((meta.seriesMetric || meta.metricName) && { series_metric: meta.seriesMetric || meta.metricName }),
+    ...(dataVersion !== undefined && { data_version: dataVersion }),
+  };
 }
 
-function extractPieLabels(config: ChartWithMeta['config']): string[] {
-  return extractPieSlices(config).map((s) => s.label);
+export function hiddenChartMetric(chart: ChartWithMeta, perms: UserPermissions): boolean {
+  const { meta } = chart;
+  return Boolean(meta && !perms.canViewFinance && (financeGated(meta, perms)
+    || /^(?:[¥￥$€£]|人民币|元(?:[\/／].*)?|万元|亿元|CNY|USD|EUR)$/i.test(meta.unit ?? '')));
 }
 
 /**
@@ -1322,52 +1344,9 @@ export async function fetchTier2Insight(
   factoryId: string,
 ): Promise<InsightResult | { reason: string } | null> {
   if (!chart.meta) return null;
-  // The authenticated Tier 2 endpoint accepts factory/finance only. Restaurant
-  // charts can still use Tier 1; do not issue a known-invalid request or relabel
-  // their domain to obtain an unrelated template.
-  if (chart.meta.domain === 'restaurant') return null;
-
   try {
-    const meta = chart.meta;
-    const chartType = (chart.chartType ?? 'bar').toUpperCase();
-    const isPie = chartType === 'PIE';
-
-    // Extract series data — PIE uses .data[i].value/.name; others use xAxis + series[i].data
-    let seriesValues = isPie ? extractPieValues(chart.config) : extractValues(chart.config);
-    let seriesLabels = isPie ? extractPieLabels(chart.config) : extractLabels(chart.config);
-    if (isAskChart(meta)) {
-      const labels = isPie ? seriesLabels : categoryLabels(chart.config);
-      if (!hasDistinctLabels(labels) || !isAdditive(meta)) return null;
-    }
-    if (isAskChart(meta) && !isPie) {
-      const labels = categoryLabels(chart.config);
-      // The fallback endpoint ranks categories and calculates shares. A row
-      // sample with repeating categories or an intensive metric cannot use it.
-      const points = totalsByIndex(chart.config, meta).flatMap((value, index) =>
-        value === null || !labels[index] ? [] : [{ label: labels[index], value }]);
-      if (!points.length) return null;
-      seriesValues = points.map(point => point.value);
-      seriesLabels = points.map(point => point.label);
-    }
-
-    const dataPattern = computeDataPattern(meta, seriesValues, seriesLabels, chart.chartType);
-    const permissionTier: 'finance_visible' | 'finance_hidden' = perms.canViewFinance
-      ? 'finance_visible'
-      : 'finance_hidden';
-
-    const body: Tier2Request = {
-      chart_type: chartType,
-      x_dim: meta.xDim,
-      y_metric: meta.yMetric,
-      aggregation: meta.aggregation,
-      domain: meta.domain,
-      data_pattern: dataPattern,
-      permission_tier: permissionTier,
-      factory_id: factoryId,
-      series_values: seriesValues,
-      series_labels: seriesLabels,
-      ...(meta.unit === '万元' && requestLanguage() !== defaultLocale && { series_unit: meta.unit }),
-    };
+    const body = chartFactRequest(chart, perms, factoryId);
+    if (!body) return null;
 
     // Auth header — same pattern as getPythonAuthHeaders() in common.ts
     const headers = await getPythonAuthHeaders();

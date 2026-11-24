@@ -170,6 +170,35 @@ function insightText(w: VueWrapper): string {
   return findings.map((f) => f.text()).join('\n');
 }
 
+it('uses the verified chart finding for allowed amounts and sends no amount chart for a hidden role', async () => {
+  const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({
+    success: true,
+    data: { finding: '营收合计 · DEMO产品C占图内合计的 44.0%。', source: 'llm' },
+  }));
+  vi.stubGlobal('fetch', fetchMock);
+  const visible = await askShareAs('factory_super_admin');
+  try {
+    await vi.waitFor(() => expect(insightText(visible)).toContain('占图内合计的 44.0%'));
+    const requests = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/chart-insight'));
+    expect(requests).toHaveLength(1);
+    expect(JSON.parse(String(requests[0][1]?.body))).toMatchObject({
+      factory_id: 'F006', series_values: [4399, 2845, 2756], y_metric: 'revenue',
+    });
+  } finally {
+    visible.unmount();
+  }
+
+  const hidden = await askShareAs('warehouse_manager');
+  try {
+    expect(hidden.find('.chart-insight-finding').exists()).toBe(false);
+    expect(hidden.text()).toContain('当前账号无法查看这张图的分析');
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/chart-insight'))).toHaveLength(1);
+  } finally {
+    hidden.unmount();
+    vi.unstubAllGlobals();
+  }
+});
+
 beforeEach(() => {
   setActivePinia(createPinia());
   sessionStorage.clear();
@@ -288,10 +317,10 @@ describe('BP 环形图销售收入', () => {
 
   it('万元列仍受价格查看权限控制', async () => {
     replyChart = WAN_YUAN_PIE;
-    const text = insightText(await askShareAs('warehouse_manager'));
-    expect(text).toContain('酱牛肉是最大一项');
-    expect(text).toContain('无成本查看权限');
-    expect(text).not.toMatch(/161\.90|万元|¥/);
+    const wrapper = await askShareAs('warehouse_manager');
+    expect(wrapper.find('.chart-insight-finding').exists()).toBe(false);
+    expect(wrapper.find('.chart-insight-suggestion').exists()).toBe(false);
+    wrapper.unmount();
   });
 });
 
@@ -579,14 +608,13 @@ describe('AI 问答图下分析按权限配置判可见 (问题 51 余项)', () 
     expect(text).toContain('¥');
   });
 
-  it('阴性对照: 无价格查看权限的角色 (warehouse_manager) 仍只说排序, 不出 % 和 ¥', async () => {
+  it('阴性对照: 无价格查看权限的角色 (warehouse_manager) 无金额图洞察', async () => {
     expect(usePermissionStore().canViewPrice).toBe(false);
     const w = await askShareAs('warehouse_manager');
     expect(usePermissionStore().canViewPrice).toBe(false);
-    const text = insightText(w);
-    expect(text).toContain('无成本查看权限');
-    expect(text).toContain('DEMO产品C是最大一项');
-    expect(text.replace('（无成本查看权限，不显示金额和占比）', '')).not.toMatch(/[%¥]/);
+    expect(w.find('.chart-insight-finding').exists()).toBe(false);
+    expect(w.find('.chart-insight-suggestion').exists()).toBe(false);
+    w.unmount();
   });
 });
 

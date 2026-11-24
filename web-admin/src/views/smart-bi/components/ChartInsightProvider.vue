@@ -118,6 +118,7 @@ const { insight, loading, unavailableReason } = useChartInsight(
     factoryId: () => props.factoryId ?? '',
     autoTier2: props.autoTier2 !== false,
     requireTier2: props.requireTier2,
+    preferFacts: true,
     dataVersion: () => props.dataVersion,
   },
 );
@@ -146,7 +147,7 @@ const statusText = computed(() => {
 });
 
 function localizeInsight(raw: InsightResult | null, chart: ChartWithMeta | null, locale: string): InsightResult | null {
-  if (!raw || !chart) return raw;
+  if (!raw || !chart || raw.tier === 2) return raw;
   const legacyCopy = raw.tier !== 1 || preservesChartFormat(locale);
   const context = insightContext(chart);
   const apply = (value?: string) => {
