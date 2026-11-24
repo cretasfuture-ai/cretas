@@ -579,15 +579,15 @@ _DAILY_FILLER = re.compile(
     r"(?:有|实际)记录的(?:日期|日子|天)?|所有产品|所有|全体|多少|什么|哪些|哪一个|是多少|是|值|的|和|与|及|为|呢|达到|出现|落在|"
     r"找出|统计|日子|日期|一天|每日|每天|高点|低点|给出|显示|报一下|合起来|加起来|相加|"
     r"先把|把|平均下来|下来|之后|后|能|做了|又|产品合计|总共|那天|具体|何时|"
-    r"\b(?:what|which|how|much|was|were|is|are|the|a|an|and|both|of|for|on|in|across|per|"
+    r"\b(?:what|which|how|much|was|were|is|are|the|an|and|both|of|for|on|in|across|per|"
     r"all|overall|whole|combined|entire|together|at|with|had|has|have|did|does|it|we|"
     r"get|got|show|give|calculate|compute|tell|me|please|report|find|want|see|out|"
-    r"do|could|can|you|i|our|many|when|within|separately|list|to see|average day|typical day|calendar|specific|"
+    r"do|could|can|you|our|many|when|within|separately|list|to see|average day|typical day|calendar|specific|"
     r"recorded|observed|values?|figures?|numbers?|totals?|level|amount|dates?|days?|came|reached|"
     r"selected|current|uploaded|table|sheet|data|dataset|records|then|respectively|listed|kg|"
     r"qual|quale|quali|che|quanto|quanta|quante|quant[oi]|è|era|sono|stato|stata|stati|state|ha|hanno|"
-    r"avuto|raggiunto|registrat[oaie]|risultat[oi]|risulta|il|lo|la|i|gli|le|un[oa]?|e|di|dei|delle|"
-    r"del|della|dell|a|al|alla|per|tra|su|in|nel|nella|nei|con|"
+    r"avuto|raggiunto|registrat[oaie]|risultat[oi]|risulta|il|lo|la|gli|le|un[oa]?|e|di|dei|delle|"
+    r"del|della|dell|al|alla|per|tra|su|in|nel|nella|nei|con|"
     r"complessiv[oaie]|global[ei]|totali?|insieme|tutt[oaie]|giorn[oi]|date|data|valor[ei]|"
     r"indica|dammi|dimmi|mostra|calcola|calcolare|vorrei|sapere|vedere|tabella|selezionat[oaie]|quando|"
     r"periodo|registrazioni|rispettivamente|vale|abbiamo|prodotto|prodott[ei]|qualche|separatamente)\b", re.I,
@@ -670,6 +670,9 @@ def _daily_calendar_scope(bare, question, bucket):
     ):
         raise PlanError("Ambiguous daily calendar range")
     if calendars:
+        # Keep the calendar preposition tied to its literal, so isolated A/I
+        # tokens cannot disappear as articles when they might be product codes.
+        question = re.sub(rf"\b(?:a|ad)\s+(?=(?:{_MONTH_NAME})\b)", "", question, flags=re.I)
         question = _CALENDAR.sub(" ", normalize(question))
     if separate:
         question = re.sub(r"这[两几]个月|(?<=天)各|\b(?:prendendo )?(?:i )?due mesi separatament[eo]\b",
@@ -771,8 +774,6 @@ def validate_daily_plan(plan, question, frame, field_meta):
                 if any(name and re.match(rf"{re.escape(name)}(?!\w)", tail) for name in names):
                     raise PlanError("A product value is not a grouping instruction")
         remainder = re.sub(group_scope, " ", remainder, flags=re.I)
-    if re.search(r"\b(?i:for|per)\s+[AI](?!\w)|(?<!\w)[AI]\s*的", remainder):
-        raise PlanError("A possible product code was not bound to a filter")
     remainder = re.sub(r"(?<=多少)(?:公斤|千克)|\b(?:kilograms?|chili|chilogrammi)\b", " kg", remainder, flags=re.I)
 
     form = re.sub(r"\b(?:after (?:adding|summing) all the rows for each date|"
@@ -786,6 +787,8 @@ def validate_daily_plan(plan, question, frame, field_meta):
         form = _PRODUCTION_MENTION.sub(" ", form)
         if production_verb:
             form = re.sub(r"\byield\b", " ", form, flags=re.I)
+    form = re.sub(r"\ba\s+(?=(?:typical|recorded|average|single) day\b)|"
+                  r"\bi\s+(?=(?:want|need|would like|valori|dati|giorni|risultati)\b)", " ", form, flags=re.I)
     form = re.sub(r"\b(?:across everything|considerando tutti i prodotti(?: insieme)?)\b", " ", form, flags=re.I)
     form = _DAILY_PERIOD.sub(" ", form)
     for stat in ("high", "low", "total"):

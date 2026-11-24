@@ -117,6 +117,8 @@ async def test_daily_plan_supported_scopes(monkeypatch, question, plan, expected
     ("周末的日均产量", daily_plan()),
     ("产品A 的日均产量", daily_plan()),
     ("What is the average daily production for A?", daily_plan()),
+    ("What is the average daily production for 'A'?", daily_plan()),
+    ("What is the average daily production for a?", daily_plan()),
     ("8 月到 9 月的日均产量", daily_plan()),
     ("整体日均产量是多少？", daily_plan(bucket="month")),
     ("整体日均产量是多少？", daily_plan(stats=("max",))),
