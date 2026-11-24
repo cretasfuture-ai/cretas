@@ -52,15 +52,18 @@ import com.cretas.aims.repository.bom.BomItemSubstituteRepository;
 import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
 import com.cretas.aims.repository.inventory.SalesOrderRepository;
 import com.cretas.aims.repository.inventory.SalesOrderItemRepository;
+import com.cretas.aims.repository.product.ProductPackagingSpecRepository;
 import com.cretas.aims.entity.inventory.SalesOrder;
 import com.cretas.aims.entity.inventory.SalesOrderItem;
 import com.cretas.aims.entity.enums.SalesOrderStatus;
+import com.cretas.aims.entity.product.ProductPackagingSpec;
 import com.cretas.aims.service.LinkArrayService;
 import com.cretas.aims.service.ProductionPlanService;
 import com.cretas.aims.service.SchedulingService;
 import com.cretas.aims.service.scheduling.PendingForceInsertSlotRelease;
 import com.cretas.aims.service.alerts.InventoryLowStockEventPublisher;
 import com.cretas.aims.service.factory.WarehouseResolver;
+import com.cretas.aims.service.inventory.FgQuantityUnitConverter;
 import com.cretas.aims.service.processentry.ProductionInventoryOwnershipGuard;
 import com.cretas.aims.service.wip.WipLedgerEntries;
 import com.cretas.aims.utils.ExcelUtil;
@@ -6221,6 +6224,9 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         }
     }
 
+    @Autowired(required = false)
+    private ProductPackagingSpecRepository productPackagingSpecRepository;
+
     private ProductionWarehouseReceiptResponse confirmWorkflowOutputReceipt(
             String factoryId,
             ProductionPlan plan,
@@ -8952,6 +8958,7 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         batch.setShippedQuantity(BigDecimal.ZERO);
         batch.setReservedQuantity(BigDecimal.ZERO);
         batch.setUnit(output.getQuantityUnit());
+        snapshotWorkflowReceiptPackaging(batch);
         batch.setUnitPrice(productType.getUnitPrice());
         batch.setUnitCost(output.getUnitCost());
         batch.setProductionDate(LocalDate.now());
@@ -8983,6 +8990,47 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         recordProductionToFinishedLineage(saved, receiptDelta, receivedBy, "WORKFLOW_OUTPUT_RECEIPT",
                 output.getReportedBatchNumber());
         return saved;
+    }
+
+    private void snapshotWorkflowReceiptPackaging(FinishedGoodsBatch batch) {
+        if (productPackagingSpecRepository == null) {
+            return;
+        }
+        // The receipt has no packaging selection. Freeze the SKU's compatible default carton spec when
+        // the batch is first created. Existing batches keep their original snapshot, even if absent.
+        List<ProductPackagingSpec> activeSpecs = productPackagingSpecRepository
+                .findByFactoryIdAndProductTypeIdAndActiveTrueOrderBySortOrderAscCreatedAtAsc(
+                        batch.getFactoryId(), batch.getProductTypeId());
+        activeSpecs.stream()
+                .filter(spec -> Boolean.TRUE.equals(spec.getDefaultSpec()))
+                .filter(spec -> isCartonUnit(spec.getPackageUnit()))
+                .filter(spec -> FgQuantityUnitConverter.hasPackagingSpec(
+                        spec.getPackageUnit(), spec.getBaseUnit(), spec.getConversionFactor()))
+                .filter(spec -> canSnapshotReceiptPackaging(batch.getUnit(), spec, activeSpecs))
+                .findFirst()
+                .ifPresent(spec -> {
+                    batch.setPackagingSpecId(spec.getId());
+                    batch.setPackagingSpecName(spec.getName());
+                    batch.setPackagingUnit(spec.getPackageUnit());
+                    batch.setPackagingBaseUnit(spec.getBaseUnit());
+                    batch.setPackagingFactor(spec.getConversionFactor());
+                });
+    }
+
+    private boolean canSnapshotReceiptPackaging(
+            String receiptUnit, ProductPackagingSpec spec, List<ProductPackagingSpec> activeSpecs) {
+        if (!isCartonUnit(receiptUnit)) {
+            return FgQuantityUnitConverter.convert(BigDecimal.ONE, receiptUnit, spec.getBaseUnit(), null) != null;
+        }
+        // A base-unit count can use the default ratio. A receipt already counted in the
+        // packaging unit identifies a physical spec only when that unit has a single choice.
+        return activeSpecs.stream()
+                .filter(candidate -> isCartonUnit(candidate.getPackageUnit()))
+                .count() == 1;
+    }
+
+    private boolean isCartonUnit(String unit) {
+        return "箱".equals(canonicalReceiptUnit(unit));
     }
 
     /**
