@@ -118,8 +118,22 @@ class NamedReadParameterPrecedenceEntryContractTest {
     @Test
     void todaysInboundBatchesAreFilteredByReceiptDate() throws Exception {
         var batches = materialTool();
+        harness.recognizerAnswers(IntentMatchResult.builder().matchMethod(IntentMatchResult.MatchMethod.NONE)
+                .questionType(QuestionType.OPERATIONAL_COMMAND).build());
         LocalDate today = LocalDate.now();
-        assertBatch(batches, "今天入库的物料批次", Map.of(), "SYN-BEAN-1", null, null, null, today, today);
+        bothEntries("今天入库的物料批次", Map.of(), () -> clearInvocations(batches, harness.recognizer), wire -> {
+            assertThat(wire).contains("material_batch_query", "SYN-BEAN-1")
+                    .doesNotContain("NEED_CLARIFICATION", "SYN-NUT-1", "SYN-BEEF-1");
+            assertThat(harness.recognitionCalls()).isZero();
+            verify(batches).getMaterialBatchList(eq(actor.factoryId()), any(PageRequest.class),
+                    eq(new MaterialBatchListFilter(null, today, today)));
+        });
+        for (String write : List.of("今天入库一批牛肉", "登记今天入库的物料批次", "把今天入库的批次删掉")) {
+            bothEntries(write, Map.of(), () -> clearInvocations(batches, harness.recognizer), null, wire -> {
+                assertThat(wire).doesNotContain("material_batch_query", "SYN-BEAN-1");
+                verifyNoInteractions(batches);
+            });
+        }
     }
 
     @Test
@@ -275,7 +289,7 @@ class NamedReadParameterPrecedenceEntryContractTest {
                 exchange = mvc.perform(asyncDispatch(exchange)).andExpect(status().isOk()).andReturn();
             }
             String wire = exchange.getResponse().getContentAsString(StandardCharsets.UTF_8);
-            assertThat(wire).as(text + endpoint).contains(expectedStatus);
+            if (expectedStatus != null) assertThat(wire).as(text + endpoint).contains(expectedStatus);
             if (endpoint.endsWith("stream")) {
                 assertThat(wire).containsOnlyOnce("event:result").containsOnlyOnce("event:complete").doesNotContain("event:error");
             }

@@ -185,9 +185,17 @@ class ReadTurnParameterEntryContractTest {
                         stocked(today, "90", "kg", "REVERSED"),
                         stocked(thisMonthStart.minusDays(1), "200", "kg", "AVAILABLE"))));
         var result = h.say(text);
-        String expectedKg = finishedOnly ? "17 kg" : "25 kg";
-        assertThat(result.getMessage()).contains(expectedKg, "20 g", "无法确认重量").doesNotContain("库存总价值", "批次号");
-        assertThat(result.getFormattedText()).contains(expectedKg, "20 g");
+        assertThat(result.getFormattedText()).contains("成品入库：", "17 kg", "20 g", "无法确认重量")
+                .doesNotContain("25 kg", "库存总价值", "批次号");
+        var totals = h.mapper.valueToTree(result.getResultData()).path("inboundWeightByUnit");
+        assertThat(totals.path("finishedGoods").path("weightByUnit").path("kg").asInt()).isEqualTo(17);
+        if (finishedOnly) {
+            assertThat(totals.has("rawMaterials")).isFalse();
+        } else {
+            assertThat(result.getFormattedText()).contains("原料入库：8 kg");
+            assertThat(totals.path("rawMaterials").path("weightByUnit").path("kg").asInt()).isEqualTo(8);
+            assertThat(totals.has("kg")).isFalse();
+        }
         verify(h.finishedGoods).findByFactoryIdOrderByCreatedAtDesc(eq(FACTORY), any());
         verify(h.materials, times(finishedOnly ? 0 : 1)).getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
                 eq(new MaterialBatchListFilter(null, thisMonthStart, thisMonthEnd)));
@@ -211,13 +219,64 @@ class ReadTurnParameterEntryContractTest {
         assertThat(denied.getStatus()).isEqualTo("PERMISSION_DENIED");
         org.mockito.Mockito.verifyNoInteractions(h.finishedGoods);
         org.mockito.Mockito.doReturn(true).when(h.finishedReadPermissions).hasAnyPermission(anyMap(), any(String[].class));
-        when(h.rowScope.creatorIdsForExecution(FACTORY, USER, ROLE)).thenReturn(List.of(219L));
-        when(h.finishedGoods.findByFactoryIdAndCreatedByInOrderByCreatedAtDesc(eq(FACTORY), eq(List.of(219L)), any()))
+        when(h.rowScope.creatorIdsForExecution(FACTORY, USER, ROLE)).thenReturn(List.of(USER));
+        when(h.finishedGoods.findByFactoryIdAndCreatedByInOrderByCreatedAtDesc(eq(FACTORY), eq(List.of(USER)), any()))
                 .thenReturn(new org.springframework.data.domain.PageImpl<>(List.of(stocked(today, "7", "kg", "AVAILABLE"))));
         var allowed = h.say(text);
-        assertThat(allowed.getMessage()).contains("7 kg");
-        verify(h.finishedGoods).findByFactoryIdAndCreatedByInOrderByCreatedAtDesc(eq(FACTORY), eq(List.of(219L)), any());
+        assertThat(allowed.getFormattedText()).contains("7 kg", "仅含你有权查看的批次");
+        assertThat(h.mapper.valueToTree(allowed.getResultData()).path("inboundWeightByUnit")
+                .path("finishedGoods").path("restrictedToVisibleRows").asBoolean()).isTrue();
+        verify(h.finishedGoods).findByFactoryIdAndCreatedByInOrderByCreatedAtDesc(eq(FACTORY), eq(List.of(USER)), any());
         verify(h.finishedGoods, never()).findByFactoryIdOrderByCreatedAtDesc(anyString(), any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void reroutedRawQuestionRequiresCanonicalIntentPermission(Entry entry) throws Exception {
+        Harness h = new Harness(entry);
+        String text = "本月原料入库重量";
+        h.inventoryReport.setRequiredPermission("finance:read");
+        h.materialBatches.setRequiredPermission("warehouse:read");
+        h.allowedIntentPermissionCodes = java.util.Set.of("finance:read");
+        h.recognize(text, h.inventoryReport);
+        var denied = h.say(text);
+        assertThat(denied.getStatus()).isEqualTo("PERMISSION_DENIED");
+        assertThat(denied.getIntentCode()).isEqualTo("MATERIAL_BATCH_QUERY");
+        org.mockito.Mockito.verifyNoInteractions(h.materials, h.finishedGoods, h.reportService);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void canonicalToolPermissionStillAppliesAfterIntentPermissionSucceeds(Entry entry) throws Exception {
+        Harness h = new Harness(entry);
+        String text = "本月原料入库重量";
+        h.recognize(text, h.inventoryReport);
+        when(h.toolRbac.check(org.mockito.ArgumentMatchers.argThat(tool ->
+                "material_batch_query".equals(tool.getToolName())), anyMap()))
+                .thenReturn(ToolRbacEnforcer.Decision.deny("原料批次读取权限不足", java.util.Set.of("warehouse:read")));
+        var denied = h.say(text);
+        assertThat(denied.getStatus()).isEqualTo("PERMISSION_DENIED");
+        assertThat(denied.getMessage()).contains("原料批次读取权限不足");
+        org.mockito.Mockito.verifyNoInteractions(h.materials, h.finishedGoods, h.reportService);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void unrestrictedQuestionKeepsRawResultWhenFinishedPermissionIsDenied(Entry entry) throws Exception {
+        Harness h = new Harness(entry);
+        String text = "本月入库重量";
+        h.recognize(text, h.inventoryReport);
+        org.mockito.Mockito.doReturn(false).when(h.finishedReadPermissions).hasAnyPermission(anyMap(), any(String[].class));
+        when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
+                eq(new MaterialBatchListFilter(null, thisMonthStart, thisMonthEnd))))
+                .thenReturn(PageResponse.of(List.of(receipt("8", "kg")), 1, 100, 1L));
+        var result = h.say(text);
+        assertThat(result.getStatus()).isEqualTo("SUCCESS");
+        assertThat(result.getFormattedText()).contains("原料入库：8 kg", "成品入库：当前账号没有权限");
+        var totals = h.mapper.valueToTree(result.getResultData()).path("inboundWeightByUnit");
+        assertThat(totals.path("finishedGoods").path("status").asText()).isEqualTo("PERMISSION_DENIED");
+        assertThat(totals.path("finishedGoods").has("weightByUnit")).isFalse();
+        org.mockito.Mockito.verifyNoInteractions(h.finishedGoods);
     }
 
     private static FinishedGoodsBatch stocked(LocalDate date, String quantity, String unit, String status) {
@@ -549,6 +608,8 @@ class ReadTurnParameterEntryContractTest {
         private final FinishedGoodsBatchRepository finishedGoods = mock(FinishedGoodsBatchRepository.class);
         private final ToolRbacGuard finishedReadPermissions = mock(ToolRbacGuard.class);
         private final BusinessRowScope rowScope = mock(BusinessRowScope.class);
+        private final ToolRbacEnforcer toolRbac = mock(ToolRbacEnforcer.class);
+        private java.util.Set<String> allowedIntentPermissionCodes = java.util.Set.of();
         private final ReportService reportService = mock(ReportService.class);
         private final ToolCallRedundancyService redundancy = mock(ToolCallRedundancyService.class);
         private final ProductSalesRankingService ranking = mock(ProductSalesRankingService.class);
@@ -650,9 +711,8 @@ class ReadTurnParameterEntryContractTest {
                     mock(ExternalVerifierService.class), mock(ToolResultValidatorService.class),
                     mock(ParameterExtractionLearningService.class));
             ReflectionTestUtils.setField(dispatch, "writeGuardService", new WriteGuardService());
-            ToolRbacEnforcer rbac = mock(ToolRbacEnforcer.class);
-            when(rbac.check(any(), anyMap())).thenReturn(ToolRbacEnforcer.Decision.allow());
-            ReflectionTestUtils.setField(dispatch, "toolRbacEnforcer", rbac);
+            when(toolRbac.check(any(), anyMap())).thenReturn(ToolRbacEnforcer.Decision.allow());
+            ReflectionTestUtils.setField(dispatch, "toolRbacEnforcer", toolRbac);
             ReflectionTestUtils.setField(dispatch, "queryPreprocessorService", new QueryPreprocessorServiceImpl(
                     new TimeNormalizationRules(), new ColloquialMappings(), null, null, mapper, null, null));
             ReflectionTestUtils.setField(dispatch, "conversationMemoryService", memory);
@@ -663,8 +723,13 @@ class ReadTurnParameterEntryContractTest {
             when(priceView.maskedViewFor(any(), any())).thenAnswer(call -> call.getArgument(0));
             ReflectionTestUtils.setField(formatter, "priceView", priceView);
 
-            IntentPermissionGate gate = mock(IntentPermissionGate.class);
-            when(gate.check(any(), any(), anyString())).thenReturn(IntentPermissionGate.PermissionCheck.allowed());
+            IntentPermissionGate gate = new IntentPermissionGate();
+            ToolRbacGuard intentRbac = mock(ToolRbacGuard.class);
+            when(intentRbac.hasAnyPermission(anyMap(), any(String[].class))).thenAnswer(call ->
+                    java.util.Arrays.stream((String[]) call.getRawArguments()[1]).anyMatch(allowedIntentPermissionCodes::contains));
+            ReflectionTestUtils.setField(gate, "rbacGuard", intentRbac);
+            ReflectionTestUtils.setField(dispatch, "intentPermissionGate", gate);
+            ReflectionTestUtils.setField(dispatch, "aiIntentService", recognizer);
             BusinessTypeGate businessTypeGate = mock(BusinessTypeGate.class);
             when(businessTypeGate.check(anyString(), any())).thenReturn(Optional.empty());
             when(businessTypeGate.resolveDomain(FACTORY)).thenReturn("FACTORY");

@@ -20,6 +20,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -69,7 +71,8 @@ public class InboundWeightSummary {
         var actor = AuthenticatedActor.fromCurrentExecution()
                 .filter(a -> a.hasFactoryBypass() || factoryId.equals(a.factoryId()))
                 .orElseThrow(() -> new BusinessException(403, "缺少已认证的工厂数据访问身份。"));
-        if (scope != Scope.RAW && !permissions.hasAnyPermission(context, FINISHED_READ)) {
+        boolean canReadFinished = scope != Scope.RAW && permissions.hasAnyPermission(context, FINISHED_READ);
+        if (scope == Scope.FINISHED && !canReadFinished) {
             throw new BusinessException(403, "当前账号没有读取成品入库明细的权限。");
         }
         DateRange range;
@@ -83,26 +86,30 @@ public class InboundWeightSummary {
         }
         LocalDate from = range.getStartDate();
         LocalDate to = range.getEndDate();
-        var total = new WeightTotal();
-        if (scope != Scope.FINISHED) addMaterials(factoryId, from, to, total);
-        if (scope != Scope.RAW) {
-            addFinished(factoryId, rowScope.creatorIdsForExecution(factoryId, actor.id(), actor.role()), from, to, total);
+        var groups = new LinkedHashMap<String, Object>();
+        var lines = new ArrayList<String>();
+        if (scope != Scope.FINISHED) {
+            var raw = new WeightTotal();
+            addMaterials(factoryId, from, to, raw);
+            groups.put("rawMaterials", raw.data(false));
+            lines.add("原料入库：" + raw.message());
         }
-        String label = switch (scope) {
-            case ALL -> "原料与成品入库重量";
-            case RAW -> "原料入库重量";
-            case FINISHED -> "成品入库重量";
-        };
-        String breakdown = total.byUnit.entrySet().stream()
-                .map(e -> e.getValue().stripTrailingZeros().toPlainString() + " " + e.getKey())
-                .collect(Collectors.joining("、"));
-        String message = from + " 至 " + to + "，" + label + "："
-                + (total.records == 0 ? "没有入库批次。"
-                : breakdown.isEmpty() ? "没有可确认的重量。"
-                : breakdown + "（按单位分别合计）。")
-                + (total.unknown == 0 ? "" : "另有 " + total.unknown + " 个批次无法确认重量，未计入合计。");
-        return Map.of("message", message, TOTALS, total.byUnit, "inboundBatchCount", total.records,
-                "unknownWeightBatchCount", total.unknown, TimeRangeFilter.APPLIED, Map.of("from", from.toString(), "to", to.toString()));
+        if (scope != Scope.RAW) {
+            if (canReadFinished) {
+                var finished = new WeightTotal();
+                var creators = rowScope.creatorIdsForExecution(factoryId, actor.id(), actor.role());
+                addFinished(factoryId, creators, from, to, finished);
+                boolean restricted = creators != null;
+                groups.put("finishedGoods", finished.data(restricted));
+                lines.add("成品入库：" + finished.message() + (restricted ? "仅含你有权查看的批次。" : ""));
+            } else {
+                groups.put("finishedGoods", Map.of("status", "PERMISSION_DENIED"));
+                lines.add("成品入库：当前账号没有权限。");
+            }
+        }
+        String message = from + " 至 " + to + "，入库重量：\n" + String.join("\n", lines);
+        return Map.of("message", message, TOTALS, groups,
+                TimeRangeFilter.APPLIED, Map.of("from", from.toString(), "to", to.toString()));
     }
 
     private void addMaterials(String factoryId, LocalDate from, LocalDate to, WeightTotal total) {
@@ -142,6 +149,20 @@ public class InboundWeightSummary {
         private final Map<String, BigDecimal> byUnit = new TreeMap<>();
         private int records;
         private int unknown;
+
+        private Map<String, Object> data(boolean restricted) {
+            return Map.of("status", "SUCCESS", "weightByUnit", byUnit, "inboundBatchCount", records,
+                    "unknownWeightBatchCount", unknown, "restrictedToVisibleRows", restricted);
+        }
+
+        private String message() {
+            if (records == 0) return "没有入库批次。";
+            String breakdown = byUnit.entrySet().stream()
+                    .map(e -> e.getValue().stripTrailingZeros().toPlainString() + " " + e.getKey())
+                    .collect(Collectors.joining("、"));
+            String weight = breakdown.isEmpty() ? "没有可确认的重量。" : breakdown + "（按单位分别合计）。";
+            return weight + (unknown == 0 ? "" : "另有 " + unknown + " 个批次无法确认重量，未计入合计。");
+        }
 
         private void add(BigDecimal quantity, String unit) {
             records++;

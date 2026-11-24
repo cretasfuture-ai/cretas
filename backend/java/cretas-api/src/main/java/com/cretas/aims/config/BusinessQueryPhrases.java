@@ -1,5 +1,7 @@
 package com.cretas.aims.config;
 
+import com.cretas.aims.ai.tool.TimeRangeFilter;
+
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -33,6 +35,8 @@ public final class BusinessQueryPhrases {
     private static final Pattern EXPIRY_DISPOSAL = Pattern.compile(
             WEEK_EXPIRY + "[？?，,。\\h]+(?:该|应该|要)?怎么处理" + END);
     private static final String LOOKUP = "(?:(?:请(?:帮我)?|帮我|给我)\\h*)?(?:(?:查询|查看|查一下|看一下|查|看)\\h*)?";
+    private static final Pattern DATED_MATERIAL_RECEIPTS = Pattern.compile(
+            LOOKUP + "([^，,。？?；;]{1,60}?)\\h*入库的\\h*(?:物料|原料|原材料)批次" + END);
     private static final Pattern QUANTITY_RANKING = Pattern.compile(
             LOOKUP + "(?:(?:本月|上个月|上月|这个月|当月|本周|这周|上周|今年|去年|近\\h*\\d+\\h*天)的?\\h*)?"
                     + "产品销售(?:排行|排名)\\h*[,，]?\\h*按(?:销售)?(?:数量|销量|件数)(?:排序|排)"
@@ -50,6 +54,9 @@ public final class BusinessQueryPhrases {
             return Optional.of("MATERIAL_EXPIRING_ALERT");
         }
         if (QUANTITY_RANKING.matcher(text).matches()) return Optional.of("PRODUCT_PRODUCT_SALES_RANKING");
+        if (argument(DATED_MATERIAL_RECEIPTS, text).filter(TimeRangeFilter::isStandaloneTimeExpression).isPresent()) {
+            return Optional.of("MATERIAL_BATCH_QUERY");
+        }
         return Optional.empty();
     }
 

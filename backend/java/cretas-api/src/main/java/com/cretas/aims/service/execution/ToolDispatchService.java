@@ -34,6 +34,7 @@ import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.entity.calibration.CorrectionRecord;
 import com.cretas.aims.entity.calibration.ToolCallRecord;
 import com.cretas.aims.entity.config.AIIntentConfig;
+import com.cretas.aims.service.AIIntentService;
 import com.cretas.aims.service.ConversationService;
 import com.cretas.aims.service.ParameterExtractionLearningService;
 import com.cretas.aims.service.PreviewTokenService;
@@ -145,6 +146,13 @@ public class ToolDispatchService {
     @Autowired
     private com.cretas.aims.ai.tool.ToolRbacEnforcer toolRbacEnforcer;
 
+    @Autowired
+    @org.springframework.context.annotation.Lazy
+    private AIIntentService aiIntentService;
+
+    @Autowired
+    private IntentPermissionGate intentPermissionGate;
+
     // 一线角色 AI 写操作开放名单 (owner 2026-10-06: 先收窄, 管理端可开放)。执行与预览两个入口都问它,
     // 未开放的写操作连确认卡都不出。required=true: 生产上由 Spring 保证接上; 只有裸构造的单测里为 null。
     @Autowired
@@ -198,7 +206,21 @@ public class ToolDispatchService {
                 if (!(batchTool instanceof MaterialBatchQueryTool)) {
                     return readTurnRefusal(intent, "FAILED", "入库重量查询暂不可用。");
                 }
+                var batchIntent = aiIntentService.getIntentByCode(factoryId, "MATERIAL_BATCH_QUERY")
+                        .filter(candidate -> Boolean.TRUE.equals(candidate.getIsActive())
+                                && batchTool.getToolName().equals(candidate.getToolName())
+                                && !writeGuardService.isWriteIntent(candidate))
+                        .orElse(null);
+                if (batchIntent == null) {
+                    return readTurnRefusal(intent, "FAILED", "入库重量查询暂不可用。");
+                }
+                var permission = intentPermissionGate.check(batchIntent, userId, userRole);
+                if (permission.isDenied() || (permission.isLegacy()
+                        && !aiIntentService.hasPermission(factoryId, batchIntent.getIntentCode(), userRole))) {
+                    return readTurnRefusal(batchIntent, "PERMISSION_DENIED", "当前账号没有查询原料批次的权限。");
+                }
                 tool = batchTool;
+                intent = batchIntent;
             }
             IntentExecuteResponse response = executeWithToolInScope(tool, factoryId, request, intent, userId, userRole, matchResult);
             if (response.getResultData() instanceof Map<?, ?> data && data.containsKey(InboundWeightSummary.TOTALS)) {
