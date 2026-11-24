@@ -63,6 +63,7 @@ class BoundUploadAnswer:
     text: str
     reason: str | None = None
     computed: bool = False
+    direct: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,10 @@ def _executed_selections(outcome: RowLevelOutcome):
     result = outcome.result
     plan = outcome.plan or {}
     if result is None or not plan:
+        return []
+    # Historical plans can encode literal equality with a null value. Only
+    # the typed null predicates represent missing data in a publishable plan.
+    if any(item["op"] in ("==", "!=") and item["value"] is None for item in plan.get("filters", ())):
         return []
 
     def make(scope, facts=()):
@@ -173,28 +178,31 @@ window, filters, groups, aggregation and ranking direction/limit. For a ratio or
 operands, their scopes, and coverage. Never infer a missing scope from the numbers or the wider
 source dates. Reject an incomplete main operation; drop unsupported secondary commentary.
 Never use an entire period as a substitute for a slice, or row count as a substitute for missing count.
+If the question refers to an earlier scope, use the previous question only to check the plan;
+reject when the earlier scope cannot be established or it is missing from the executed plan.
 Return JSON only, {"decision":"match","selections":[{"id":"..."}]} using only matching IDs.
 Use {"decision":"match","selections":[]} only when the sole executed operation itself exactly answers
 the main question. Otherwise return {"decision":"unavailable"}. No prose, values or new calculations."""
 
 
-async def bind_upload_answer(outcome, question, locale, select, *, timeout):
+async def bind_upload_answer(outcome, question, locale, select, *, timeout, previous_question=None):
     if outcome is None:
         return unavailable_upload_answer(locale, "no_usable_plan")
     if outcome.kind == "refuse":
         return unavailable_upload_answer(locale, "missing_metric")
-    if outcome.plan is None and outcome.kind in {"computed", "text_listing"}:
+    if outcome.direct_computed or (outcome.plan is None and outcome.blocks):
         # These responses are produced by the existing deterministic upload
         # calculators, never by the narrative model or a text cache.
         text = outcome.answer or (outcome.text if outcome.kind == "text_listing" else "")
         if text:
-            return BoundUploadAnswer(text, computed=outcome.kind == "computed" or bool(outcome.blocks))
+            return BoundUploadAnswer(text, computed=True, direct=True)
 
     candidates = _executed_selections(outcome)
     if not candidates:
-        return unavailable_upload_answer(locale, "no_usable_plan")
+        issue = "adjusted_workdays" if outcome.result and outcome.result.mode == "unsupported_calendar" else None
+        return unavailable_upload_answer(locale, "no_usable_plan", issue=issue)
     try:
-        prompt = json.dumps({"question": question, "candidates": [
+        prompt = json.dumps({"question": question, "previous_question": previous_question, "candidates": [
             {"id": candidate.id, **candidate.scope} for candidate in candidates
         ]}, ensure_ascii=False, default=str)
         with decision_phase():

@@ -613,11 +613,11 @@ def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Opti
         text = "\n".join(lines)
         selected = frame.loc[winners.head(MAX_TIE_ROWS).index]
         result = ExecResult(list(selected.columns), selected.values.tolist(), source_rows, len(dates))
-        return RowLevelOutcome("computed", text=text, result=result, answer=text, charts=charts)
+        return RowLevelOutcome("computed", text=text, result=result, answer=text, charts=charts, direct_computed=True)
 
     good = column({"良品", "良品产量", "良品重量"}, "kg|公斤|千克")
     total_output = column({"总产量", "总生产量", "实产总量"}, "kg|公斤|千克")
-    output = good if "良品" in question else total_output or good
+    output = good if "良品" in question else total_output
     if not count or not output:
         return None
     counts = _to_num(frame[count])
@@ -643,12 +643,12 @@ def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Opti
             for field in set(formula[0]) | set(formula[1]):
                 values = _to_num(frame[field])
                 if not (values.ge(0) & values.lt(float("inf"))).all():
-                        return RowLevelOutcome("text_listing", text)
+                        return RowLevelOutcome("text_listing", text, direct_computed=True)
                 sums[field] = values.sum()
             numerator, denominator = (sum(sums[field] for field in side) for side in formula)
             if denominator > 0 and numerator <= denominator:
                 text += f"\n整体加权出成率 {_fmt(float(numerator / denominator), pct=True)}，按源表公式的分子、分母分别求和。"
-    return RowLevelOutcome("text_listing", text)
+    return RowLevelOutcome("text_listing", text, direct_computed=True)
 
 
 def rule_based_plan(question: str, df: pd.DataFrame) -> Optional[tuple]:
@@ -2101,6 +2101,7 @@ class RowLevelOutcome:
     blocks: Optional[dict] = None
     missing: Optional[str] = None
     facts: list[UploadFact] = field(default_factory=list)
+    direct_computed: bool = False
 
 
 def _production_detail_answer(
@@ -2165,7 +2166,7 @@ def _production_detail_answer(
         available = len(work)
     if available > limit:
         lines.append(f"以上列出前 {limit} 项，共 {available} 项。")
-    return RowLevelOutcome("computed", result=result, answer="\n".join(lines))
+    return RowLevelOutcome("computed", result=result, answer="\n".join(lines), direct_computed=True)
 
 
 def _plan_item_comparison_answer(res: ExecResult, month: Optional[str]) -> str:
@@ -2262,7 +2263,7 @@ async def answer_row_level(
 async def _answer_row_plan(question, df, field_names, llm_call, field_meta, upload_key, execution_timer):
     text_listing = _text_listing_answer(question, df, field_meta)
     if text_listing is not None:
-        return RowLevelOutcome("text_listing", text_listing)
+        return RowLevelOutcome("text_listing", text_listing, direct_computed=True)
     production_detail = _production_detail_answer(question, df, field_meta)
     if production_detail is not None:
         return production_detail
@@ -2306,7 +2307,7 @@ async def _answer_row_plan(question, df, field_names, llm_call, field_meta, uplo
         elif vplan["plan_item_comparison"]:
             answer = _plan_item_comparison_answer(res, month)
         return RowLevelOutcome("computed", render_block(question, res), plan=vplan, result=res, facts=res.facts,
-                               answer=answer, charts=charts)
+                               answer=answer, charts=charts, direct_computed=answer is not None)
 
     return await _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer)
 

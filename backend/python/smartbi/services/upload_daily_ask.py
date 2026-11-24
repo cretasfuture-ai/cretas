@@ -571,6 +571,9 @@ def _chart(kind, title, metric, unit, values):
 
 async def cached_upload_aggregate(question, frame, field_meta, locale, scope, upload_id, data_version):
     rollup = _prepare_upload_rollup(question, frame, field_meta, locale)
+    if scope is None:
+        outcome = rollup() if rollup else answer_upload_aggregate(question, frame, field_meta, locale)
+        return outcome, {"cacheHit": False}
     unit_check = any(_UNIT_HEADER.fullmatch(name) for name in frame) and any(_declared_row_unit(name) for name in frame)
     record, cache_fields = await cached_upload_answer(
         scope, question, upload_id, data_version, field_meta,
@@ -1102,7 +1105,8 @@ def answer_daily_plan(plan, question, frame, field_meta, locale, *, infer_scope=
         result = execute_plan(frame, validated, field_meta=field_meta)
         if result.mode == "unsupported_calendar":
             lang = {"en-US": 1, "it-IT": 2}.get(locale, 0)
-            return RowLevelOutcome("computed", answer=_FACT_UNAVAILABLE["adjusted_workdays"][lang])
+            return RowLevelOutcome("uncomputed", answer=_FACT_UNAVAILABLE["adjusted_workdays"][lang],
+                                   result=result)
         return RowLevelOutcome("computed", plan=validated, result=result, facts=result.facts,
                                answer=render_upload_facts(result.facts, locale))
     parsed = validate_daily_plan(plan, question, frame, field_meta, infer_scope=infer_scope)
@@ -1690,6 +1694,8 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
         lines = [message("grouped", group=_display_label(group_label))]
         shares = {}
         valid_share = grand_total > 0 and not amounts.lt(0).any()
+        if rollup == "share" and not valid_share:
+            return RowLevelOutcome("uncomputed")
         for code, value in totals.items():
             if "share" in signals and (valid_share if rollup == "share" else grand_total):
                 shares[code] = value / grand_total
@@ -1709,14 +1715,6 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
         heading, table = blocks.grouped(label, group_label, totals, time_series=group == date_col, shares=shares,
                                         force_table=bool(rollup))
         items = [table]
-        if rollup == "share" and not shares:
-            note = {
-                "zh-CN": "数据包含负值或合计为零，无法计算占比。",
-                "en-US": "Shares are unavailable because the data contains negative values or the total is zero.",
-                "it-IT": "Le quote non sono disponibili perché i dati contengono valori negativi o il totale è zero.",
-            }[locale]
-            lines.append(note)
-            items.append({"type": "note", "text": note})
         operation = "group_share" if shares else "group"
         return answered(lines, [chart], heading, items, operation, groups)
     if anomaly:
@@ -1784,7 +1782,7 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
         chart_values = {day: value * 100 for day, value in by_day.items()} if rate else by_day
         charts.append(_chart("line", message("day_chart"), label, unit, chart_values))
     if not metrics:
-        return RowLevelOutcome("computed", answer="\n".join(lines), charts=charts)
+        return RowLevelOutcome("computed", answer="\n".join(lines), charts=charts, direct_computed=True)
     items = [{"type": "metrics", "items": metrics}]
     if ties:
         items.append({"type": "details", "kind": "dates", "title": blocks.words["dates"], "items": ties})

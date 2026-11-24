@@ -18,6 +18,7 @@ from contextlib import AsyncExitStack, aclosing, contextmanager
 import json as _json
 import logging
 import math
+from functools import partial
 import re
 from datetime import date
 import time
@@ -1293,7 +1294,6 @@ async def _select_upload_facts(generator, prompt, system):
 
 
 async def _bound_upload_json(request, factory_id, upload_id, locale, *, restricted=False, query=None):
-    from functools import partial
     from smartbi.config import get_pg_pool
     from smartbi.services.row_level_qa import all_field_names, answer_row_level, load_upload_frame
     from smartbi.services.upload_answer_binding import bind_upload_answer, unavailable_upload_answer
@@ -1303,6 +1303,7 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
     query = request.effective_query if query is None else query
     reason = "restricted" if restricted else "no_source"
     bound = unavailable_upload_answer(locale, reason)
+    outcome = None
     if query and upload_id is not None:
         try:
             pool = await get_pg_pool()
@@ -1328,7 +1329,9 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
         except Exception:
             logger.warning("Unable to bind JSON upload answer", exc_info=True)
     return GeneralAnalysisResponse(success=True, answer=bound.text, aiAnalysis=bound.text,
-                                   sessionId=request.session_id, processing_time_ms=int((time.monotonic() - started) * 1000))
+                                   charts=outcome.charts if bound.direct and outcome else [],
+                                   sessionId=request.session_id,
+                                   processing_time_ms=int((time.monotonic() - started) * 1000))
 
 
 async def _restricted_general_analysis(
@@ -1416,11 +1419,14 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
     if not await can_view_insight_prices(http_request):
         return await _restricted_general_analysis(request, http_request, factory_id, upload_id, locale)
     selected_upload = request.has_selected_upload(upload_id)
+    source = None
     if selected_upload or (request.allow_tenant_data_fallback and not request.data):
-        _, source_upload_id = await _general_analysis_source(request, factory_id, upload_id)
+        source = await _general_analysis_source(request, factory_id, upload_id)
+        _, source_upload_id = source
         if source_upload_id is not None or selected_upload or upload_id is not None:
             return await _bound_upload_json(request, factory_id, source_upload_id, locale)
-    result = await _general_analysis(request, http_request, locale, factory_id, upload_id, analysis_context)
+    result = await _general_analysis(request, http_request, locale, factory_id, upload_id, analysis_context,
+                                     source=source)
     if locale == DEFAULT_AI_LOCALE:
         return result
     if not result.success:
@@ -1444,6 +1450,7 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
 async def _general_analysis(
     request: GeneralAnalysisRequest, http_request: Request, locale: str,
     trusted_factory_id: str, validated_upload_id: Optional[int], analysis_context: Dict[str, Any],
+    *, source=None,
 ) -> GeneralAnalysisResponse:
     """
     Perform general analysis based on query.
@@ -1499,7 +1506,9 @@ async def _general_analysis(
         return GeneralAnalysisResponse(**cached)
 
     try:
-        data, source_upload_id = await _general_analysis_source(request, trusted_factory_id, validated_upload_id)
+        data, source_upload_id = source if source is not None else await _general_analysis_source(
+            request, trusted_factory_id, validated_upload_id,
+        )
 
         if not data:
             # No SmartBI data — but if there's a message/query, use LLM to analyze it directly
@@ -2073,18 +2082,19 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             )
             return {"incompleteReason": reason}
 
-        def publish_upload(bound, source_id=None, outcome=None, cache_fields=None):
+        def publish_upload(bound, source_id=None, outcome=None, cache_fields=None, *, daily=False):
             # Only this terminal payload reaches the locale wrapper and the
             # displayed-turn writer. No draft, cached narrative or translation
             # can add body text after the binding step.
-            charts = outcome.charts if bound.computed and outcome and outcome.blocks else []
+            charts = outcome.charts if bound.direct and outcome else []
+            source = ("upload_daily_rollup" if daily else "row_level_text") if bound.direct else "upload_bound_facts"
             payload = {
                 "success": True, "answer": bound.text, "charts": charts,
-                "source": "upload_bound_facts",
+                "source": source,
                 "processingTimeMs": int((time.time() - start_time) * 1000),
                 **(cache_fields or {}), **reason_fields(bound.reason),
             }
-            if bound.computed and outcome and outcome.blocks:
+            if bound.direct and outcome and outcome.blocks:
                 payload["blocks"] = outcome.blocks
             if bound.computed and _session_can_persist:
                 if turn:
@@ -3445,17 +3455,17 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     _rl_active = True
 
             if upload_grounding:
-                from functools import partial
-
                 with measure("verification"):
                     if full_source:
                         bound = await bind_upload_answer(
                             _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
                             timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
+                            previous_question=chat_session_parent.get("parent_query") if chat_session_parent else None,
                         )
                     else:
                         bound = unavailable_upload_answer(locale, "no_source")
-                for event in publish_upload(bound, source_upload_id, _rl_out, row_cache_fields):
+                for event in publish_upload(bound, source_upload_id, _rl_out, row_cache_fields,
+                                            daily=_upload_aggregate_answer):
                     yield event
                 return
 
