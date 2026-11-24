@@ -487,9 +487,15 @@ public class AIController {
         boolean prices = canViewReportPrices(factoryId, httpRequest);
         MobileDTO.AICostAnalysisResponse detail = aiEnterpriseService.getReportDetail(factoryId, reportId, prices);
         String language = com.cretas.aims.i18n.SupportedLocale.factoryDefault(detail.getOutputLocale());
-        if (!Boolean.TRUE.equals(detail.getSuccess())) throw new BusinessException(409, message(language, "exportFailed"));
+        if (!Boolean.TRUE.equals(detail.getSuccess())) {
+            throw new BusinessException(409, message(language, "exportFailed"))
+                    .withHint(message(language, "exportFailedHint"));
+        }
         String text = prices && detail.getReportAnalysis() != null ? detail.getReportAnalysis() : detail.getAnalysis();
-        if (text == null || text.isBlank()) throw new BusinessException(409, message(language, "exportEmpty"));
+        if (text == null || text.isBlank()) {
+            throw new BusinessException(409, message(language, "exportEmpty"))
+                    .withHint(message(language, "exportEmptyHint"));
+        }
         String fmt = format == null ? "" : format.toLowerCase(java.util.Locale.ROOT);
         String title = message(language, "title");
         byte[] bytes; String type;

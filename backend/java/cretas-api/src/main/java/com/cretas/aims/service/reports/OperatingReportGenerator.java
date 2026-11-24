@@ -95,7 +95,7 @@ public class OperatingReportGenerator {
                     input.aging(),input.income(),input.inventory(),input.inventoryCostCoverage())).withoutDetails();
             stage=OperatingReportSnapshot.Failure.MODEL_UNAVAILABLE;
             String system = message(language, "prompt.system", language);
-            String prompt = message(language, "prompt.user") + "\n";
+            String prompt = message(language, "prompt.user");
             var config=prompts.findFirstByFactoryIdAndReportTypeAndIsActiveTrueOrderByPriorityDesc(context.factoryId(),type)
                     .orElseGet(()->prompts.findFirstByFactoryIdIsNullAndReportTypeAndIsActiveTrueOrderByPriorityDesc(type).orElse(null));
             system+=llmCostScope.harnessFor(context.factoryId());
@@ -139,7 +139,7 @@ public class OperatingReportGenerator {
             return parseInsights(output, snapshot, identity != null, language, redacted);
         } catch (IllegalArgumentException firstReject) {
             log.warn("Operating report output rejected, retrying once: check={}", rejectionCode(firstReject));
-            String retry = "\n" + message(language, "prompt.retry", language);
+            String retry = message(language, "prompt.retry", language);
             return parseInsights(modelOutput(identity, redacted, retry), snapshot, identity != null,
                     language, redacted);
         }
