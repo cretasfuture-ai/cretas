@@ -3294,7 +3294,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _rl_fm = field_meta if 'field_meta' in locals() else None
             full_source = False
             from smartbi.services.upload_daily_ask import (
-                cached_upload_aggregate, grouped_daily_refusal, grouped_daily_request, upload_missing_field_answer,
+                cached_upload_aggregate, grouped_daily_refusal, grouped_daily_request, upload_missing_field_blocks,
             )
 
             _grouped_daily = upload_grounding and grouped_daily_request(request.effective_query or "")
@@ -3354,28 +3354,26 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         _rl_out = grouped_daily_refusal(locale)
                         _upload_aggregate_answer = True
                     if _rl_out.kind == "refuse":
-                        if upload_grounding and full_source:
-                            _rl_out = upload_missing_field_answer(
-                                _rl_out, request.effective_query, _rl_df, _rl_fm, locale,
-                            )
+                        refusal_blocks = upload_missing_field_blocks(
+                            _rl_out.missing, request.effective_query, _rl_df, _rl_fm, locale,
+                        ) if upload_grounding and full_source else None
                         for i in range(0, len(_rl_out.text), 60):
                             yield _sse_event("chunk", _rl_out.text[i:i + 60])
-                        event = "verified-upload-answer" if _rl_out.blocks and locale != DEFAULT_AI_LOCALE else "done"
-                        yield _sse_event(event, {
+                        yield _sse_event("done", {
                             "success": True,
                             "answer": _rl_out.text,
                             "charts": [],
-                            **({"blocks": _rl_out.blocks} if _rl_out.blocks else {}),
+                            **({"blocks": refusal_blocks} if refusal_blocks else {}),
                             "source": "field_metric_mismatch_refusal",
                             "processingTimeMs": int((time.time() - start_time) * 1000),
                         })
                         return
+                    _rl_answer_blocks = _rl_out.blocks
                     if _rl_out.kind == "text_listing":
                         _rl_text_answer = _rl_out.text
                     elif _rl_out.answer is not None:
                         _rl_text_answer = _rl_out.answer
                         _rl_answer_charts = _rl_out.charts
-                        _rl_answer_blocks = _rl_out.blocks
                     elif _rl_out.kind in ("computed", "uncomputed"):
                         _rl_block = "\n" + _rl_out.text
                         _rl_active = True

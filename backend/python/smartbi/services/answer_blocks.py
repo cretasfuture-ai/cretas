@@ -4,17 +4,12 @@ import re
 from decimal import Decimal
 from fractions import Fraction
 
-from common.llm_egress_text import redact_texts
-from common.llm_redactor import PlaceholderAllocator, redact_text
 from common.smartbi_analysis_cache import cached_response, result_key
-from smartbi.services.insight_price_visibility import contains_amount_label, is_price_label
+from smartbi.services.row_level_qa import _TEXT_MARKDOWN_CHARS
 
 SCHEMA = 1
 _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
-_SECRET = re.compile(
-    r"保密|机密|配方|工艺参数|密码|密钥|身份证|银行卡|token|password|secret|recipe|formula|"
-    r"confiden\w*|ricetta|segreto|codice fiscale", re.I,
-)
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _COPY = {
     "zh-CN": {
         "how": "系统按数据计算，看怎么算的", "dates": "看全部日期", "days": "有记录天数",
@@ -27,7 +22,6 @@ _COPY = {
         "group_mean": "先对组内同一天求和，再除以该组有记录的天数。",
         "daily": "先汇总每天的记录，再按所问指标求日均或极值。",
         "ratio": "分别汇总分子和分母后计算比率。",
-        "hidden": "该结果包含需要隐藏的数据，无法显示。",
         "missing": "当前数据源没有「{field}」，无法回答。",
         "missing_generic": "当前数据源缺少回答这个问题所需的字段。",
         "available": "可用字段", "total_question": "「{field}」合计是多少？",
@@ -45,7 +39,6 @@ _COPY = {
         "group_mean": "Sum the rows for each day within a group, then divide by that group's recorded days.",
         "daily": "Sum each day's records, then calculate the requested average or extreme.",
         "ratio": "Sum the numerator and denominator separately before dividing.",
-        "hidden": "This result contains data that must be hidden.",
         "missing": "The data source does not contain {field}, so the question cannot be answered.",
         "missing_generic": "The data source does not contain the fields needed to answer this question.",
         "available": "Available fields", "total_question": "What is the total for «{field}»?",
@@ -63,7 +56,6 @@ _COPY = {
         "group_mean": "Somma prima le righe per giorno all'interno del gruppo, poi dividi per i giorni registrati nel gruppo.",
         "daily": "Somma i dati di ogni giorno, poi calcola la media o l'estremo richiesto.",
         "ratio": "Somma separatamente numeratore e denominatore prima di calcolare il rapporto.",
-        "hidden": "Il risultato contiene dati che devono essere oscurati.",
         "missing": "La fonte non contiene {field}, quindi non è possibile rispondere.",
         "missing_generic": "La fonte non contiene i campi necessari per rispondere.",
         "available": "Campi disponibili", "total_question": "Qual è il totale di «{field}»?",
@@ -71,21 +63,28 @@ _COPY = {
         "total_label": "Vedi il totale", "daily_label": "Vedi la media giornaliera",
     },
 }
-_STEAM = {"zh-CN": "蒸汽压力", "en-US": "steam pressure", "it-IT": "pressione del vapore"}
+def _display_label(value: str, *, markdown: bool = True) -> str:
+    label = " ".join(value.splitlines())
+    if markdown:
+        return _TEXT_MARKDOWN_CHARS.sub(r"\\\g<0>", label)
+    return _CONTROL.sub(" ", label)
 
 
-def publishable_label(value: str) -> bool:
-    """Guard data-provided labels before sharing them across text and blocks."""
-    if not value.isprintable() or _UUID.search(value) or _SECRET.search(value) or contains_amount_label(value):
-        return False
-    if redact_text(value, allocator=PlaceholderAllocator()).did_redact:
-        return False
-    checked = redact_texts([value], detect_names=False)
-    return not checked.refusal and checked.texts == [value]
+def _wire_labels(value):
+    if isinstance(value, str):
+        label = _display_label(value, markdown=False)
+        if _UUID.search(label):
+            raise _InternalLabel
+        return label
+    if isinstance(value, list):
+        return [_wire_labels(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _wire_labels(item) for key, item in value.items()}
+    return value
 
 
-def withheld(locale):
-    return _COPY[locale]["hidden"]
+class _InternalLabel(ValueError):
+    """Structured displays omit results containing internal identifiers (V2)."""
 
 
 def conclusion(text, *emphasized):
@@ -157,21 +156,21 @@ class AnswerBlocks:
 
     @staticmethod
     def payload(heading, items):
-        return {"schema": SCHEMA, "conclusion": heading, "items": items}
+        try:
+            return _wire_labels({"schema": SCHEMA, "conclusion": heading, "items": items})
+        except _InternalLabel:
+            return None
 
 
 def missing_field_blocks(missing, question, fields, locale, *, metric=None, has_date=False):
     """Display the planner's refusal without reusing its unverified prose."""
     words = _COPY[locale]
-    if missing in _STEAM.values():
-        missing = _STEAM[locale]
     named_parts = [part for part in missing.split("/") if part and part.casefold() in question.casefold()]
     text = words["missing_generic"]
-    if named_parts and all(publishable_label(name) for name in named_parts):
+    if named_parts:
         text = words["missing"].format(field=" / ".join(named_parts))
-    names = [name for name in fields if publishable_label(name) and not is_price_label(name)]
-    items = [{"type": "details", "kind": "fields", "title": words["available"], "fields": names}]
-    if metric in names:
+    items = [{"type": "details", "kind": "fields", "title": words["available"], "fields": fields}]
+    if metric in fields and metric == _display_label(metric, markdown=False):
         items[0]["followUps"] = [
             {"label": words[f"{kind}_label"], "question": words[f"{kind}_question"].format(field=metric)}
             for kind in (("total", "daily") if has_date else ("total",))
@@ -182,7 +181,7 @@ def missing_field_blocks(missing, question, fields, locale, *, metric=None, has_
 async def cached_upload_answer(scope, question, upload_id, data_version, field_meta, generate):
     """Version only the deterministic response cache, leaving text caches readable."""
     key = result_key(scope, "chat-upload-direct", (upload_id, data_version, field_meta),
-                     prompt_version=f"blocks-{SCHEMA}", model_version="deterministic-v1", question=question)
+                     prompt_version=f"blocks-{SCHEMA}", model_version="deterministic-v2", question=question)
 
     async def compute():
         outcome = generate()

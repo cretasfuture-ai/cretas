@@ -1,7 +1,6 @@
 """The production POST/SSE contract for deterministic upload answer blocks."""
 
 from datetime import date, timedelta
-import json
 import re
 
 import pytest
@@ -15,12 +14,12 @@ from tests.test_upload_daily_ask import FIXTURE, assert_complete, number, post, 
                          ids=lambda case: f"{case['locale']}-{case['id']}")
 async def test_blocks_for_fixture_answers(monkeypatch, source_rows, case):
     locale, qid = case["locale"], case["id"]
+    missing = {"zh-CN": "蒸汽压力", "en-US": "steam pressure", "it-IT": "pressione del vapore"}[locale]
     events, done, prompts, plans = await post(
-        monkeypatch, case["question"], source_rows, locale=locale,
-        plans=[{"intent": "no_metric", "missing": "蒸汽压力"}] if qid == "Q5" else None,
+        monkeypatch, case["question"], source_rows, locale=locale, answer=case["recordedBody"],
+        plans=[{"intent": "no_metric", "missing": missing}] if qid == "Q5" else None,
     )
     assert_complete(events, done)
-    assert not prompts
     assert all("blocks" not in data for kind, data in events if kind != "done" and isinstance(data, dict))
     wire = done["blocks"]
     assert wire["schema"] == 1
@@ -30,11 +29,13 @@ async def test_blocks_for_fixture_answers(monkeypatch, source_rows, case):
     first, *rest = wire["items"]
     if qid == "Q5":
         assert plans and not rest and first["kind"] == "fields"
+        assert done["answer"] == case["recordedBody"]
+        assert missing in wire["conclusion"]["text"]
         assert first["fields"] == list(source_rows[0])
         assert len(first["followUps"]) == 2
-        assert all(item["question"] in done["answer"] for item in first["followUps"])
+        assert all("产量" in item["question"] for item in first["followUps"])
     else:
-        assert not plans
+        assert not plans and not prompts
         assert rest[-1]["kind"] == "calculation"
         assert "产量" in rest[-1]["fields"]
         assert rest[-1]["dateRange"] == ["2026-08-08", "2026-11-05"]
@@ -116,39 +117,72 @@ async def test_group_share_and_single_row_presentation(monkeypatch, source_rows)
     assert sum(row[2]["value"] for row in table["rows"]) == pytest.approx(100)
     assert all(f"({row[2]['display']}%)" in done["answer"] for row in table["rows"])
     events, done, prompts, plans = await post(
-        monkeypatch, "每个产品的产量合计", [row for row in source_rows if row["产品ID"] == "A01"],
+        monkeypatch, "按「产品ID」汇总产量", [row for row in source_rows if row["产品ID"] == "A01"],
     )
     assert_complete(events, done)
     assert not prompts and not plans
     assert [part["type"] for part in done["blocks"]["items"]] == ["metrics", "note", "details"]
 
 
-@pytest.mark.parametrize("private_label", ["private@example.test", "保密配方A", "fedcba98-7654-4321-8000-123456789012"])
-async def test_confidential_labels_never_reach_body_charts_or_cache(monkeypatch, private_label):
-    rows = [{"产品ID": key, "产量kg": amount} for key, amount in [("PUBLIC", 21), ("OTHER", 32)]]
-    cache = MemoryCache()
-    question = "按「产品ID」汇总「产量kg」"
-    events, safe, _, _ = await post(monkeypatch, question, rows, cache=cache)
-    assert_complete(events, safe)
-    assert "OTHER" in json.dumps(safe["blocks"]) and safe["charts"]
-    rows[1]["产品ID"] = private_label
-    events, withheld, prompts, plans = await post(monkeypatch, question, rows, cache=cache)
-    assert_complete(events, withheld)
-    assert not prompts and not plans
-    assert private_label not in json.dumps(events, ensure_ascii=False)
-    assert "blocks" not in withheld and not withheld["charts"]
-    assert "需要隐藏" in withheld["answer"]
-    assert len(cache.values) == 1
+GROUP_LABELS = [
+    ("recipe-it", "Ricetta della nonna"), ("formula-snack", "Formula 1 snack"),
+    ("recipe-zh", "配方A"), ("currency-in-product", "5元套餐"),
+    ("barcode-17", "12345678901234567"), ("code-11", "13812345678"),
+    ("formula-label", "formula di calcolo"), ("email-label", "private@example.test"),
+    ("uuid", "fedcba98-7654-4321-8000-123456789012"),
+]
+TOTAL_FIELDS = [
+    ("amount-header", "金额（万元）", {}, "金额（万元）合计：53.00 元"),
+    ("amount-unit", "产量", {"单位": "万元"}, "产量合计：53.00 万元"),
+    ("multiline-header", "产量\n(kg)", {}, "产量合计：53.00 kg"),
+]
 
 
-async def test_missing_fields_are_cleaned_in_both_views(monkeypatch):
+async def authorized_group(monkeypatch, label):
+    rows = [{"产品ID": key, "产量kg": value} for key, value in [(label, 32), ("PUBLIC", 21)]]
+    return await post(monkeypatch, "按「产品ID」汇总「产量kg」", rows, cache=MemoryCache())
+
+
+async def authorized_total(monkeypatch, field, extras):
+    return await post(monkeypatch, f"「{field}」合计", [{field: value, **extras} for value in (21, 32)])
+
+
+@pytest.mark.parametrize("scenario,label", GROUP_LABELS, ids=[case[0] for case in GROUP_LABELS])
+async def test_authorized_group_preserves_main_answer(monkeypatch, scenario, label):
+    events, done, prompts, plans = await authorized_group(monkeypatch, label)
+    assert_complete(events, done)
+    assert not prompts and not plans and done["source"] == "upload_daily_rollup"
+    assert done["answer"] == "按产品ID汇总产量：\n" + "\n".join(
+        f"{key}: {value}.00 kg" for key, value in sorted([(label, 32), ("PUBLIC", 21)])
+    )
+    assert done["charts"][0]["option"]["xAxis"]["data"] == sorted([label, "PUBLIC"])
+    if scenario == "uuid":
+        assert "blocks" not in done and not done.get("cacheToken")
+    else:
+        table = done["blocks"]["items"][0]
+        assert table["rows"] == [[key, {"display": f"{value}.00", "value": value}]
+                                 for key, value in sorted([(label, 32), ("PUBLIC", 21)])]
+
+
+@pytest.mark.parametrize("scenario,field,extras,expected", TOTAL_FIELDS, ids=[case[0] for case in TOTAL_FIELDS])
+async def test_authorized_total_preserves_main_answer(monkeypatch, scenario, field, extras, expected):
+    events, done, prompts, plans = await authorized_total(monkeypatch, field, extras)
+    assert_complete(events, done)
+    assert not prompts and not plans and done["source"] == "upload_daily_rollup"
+    assert done["answer"] == expected
+    assert done["blocks"]["items"][-1]["fields"] == [" ".join(field.splitlines())]
+    assert done["blocks"]["conclusion"]["emphasis"] == [expected.split("：")[1]]
+
+
+async def test_missing_field_blocks_use_authorized_schema_and_generic_conclusion(monkeypatch):
     rows = [{"日期": "2026-08-08", "产量kg": 12, "保密配方": "hidden", "毛利金额": 96170}]
     events, done, _, _ = await post(
-        monkeypatch, "蒸汽压力是多少？", rows, plans=[{"intent": "no_metric", "missing": "蒸汽压力"}],
+        monkeypatch, "如何计算风速？", rows, plans=[{"intent": "no_metric", "missing": "蒸汽压力"}],
     )
     assert_complete(events, done)
-    assert done["blocks"]["items"][0]["fields"] == ["日期", "产量kg"]
-    assert all(value not in json.dumps(done, ensure_ascii=False) for value in ("保密配方", "毛利金额", "96170"))
+    assert done["blocks"]["conclusion"]["text"] == "当前数据源缺少回答这个问题所需的字段。"
+    assert done["blocks"]["items"][0]["fields"] == list(rows[0])
+    assert "96170" not in done["answer"]
 
 
 async def test_blocks_cache_version_and_legacy_text_fallback(monkeypatch, source_rows):
