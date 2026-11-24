@@ -297,6 +297,10 @@ public class SopAgentOrchestratorImpl implements SopAgentOrchestrator {
         Map<String, Object> trusted = new HashMap<>();
         com.cretas.aims.service.execution.TrustedExecutionContext.enforcePrincipal(
                 trusted, String.valueOf(factoryId), userId, user.get().getRoleCode());
+        // 判的是上面核对过的执行人 (可能不是当前登录的人)
+        trusted.put(com.cretas.aims.ai.tool.ToolRbacGuard.SUBJECT_KEY, new com.cretas.aims.security.AuthenticatedActor(
+                com.cretas.aims.security.AuthenticatedActorType.FACTORY_USER, userId, String.valueOf(factoryId),
+                user.get().getRoleCode()));
         return toolPermissionChain.denyReason(executor, String.valueOf(factoryId), user.get().getRoleCode(), null, trusted);
     }
 

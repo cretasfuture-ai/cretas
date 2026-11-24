@@ -249,7 +249,7 @@ public class MCPServerAdapter {
             Optional<String> permissionDenied = toolPermissionChain == null
                     ? Optional.of("权限校验暂不可用，未执行任何操作。")
                     : toolPermissionChain.denyReason(executor, principalFactoryId, principalUserRole, null,
-                            buildServerPrincipalContext());
+                            buildPermissionContext());
             if (permissionDenied.isPresent()) {
                 log.warn("MCP tools/call: 权限拒绝 - tool={}, userId={}", toolName, principalUserId);
                 return ResponseEntity.status(403)
@@ -328,6 +328,15 @@ public class MCPServerAdapter {
         context.put("userId", principalUserId);
         context.put("userRole", principalUserRole);
         context.put("source", "mcp");
+        return context;
+    }
+
+    /** Permission check only: the configured principal is a factory user, stated as a typed subject. */
+    private Map<String, Object> buildPermissionContext() {
+        Map<String, Object> context = buildServerPrincipalContext();
+        context.put(com.cretas.aims.ai.tool.ToolRbacGuard.SUBJECT_KEY, new com.cretas.aims.security.AuthenticatedActor(
+                com.cretas.aims.security.AuthenticatedActorType.FACTORY_USER, principalUserId, principalFactoryId,
+                principalUserRole));
         return context;
     }
 
