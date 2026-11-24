@@ -15,7 +15,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Tuple
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -1953,6 +1953,7 @@ async def manual_chat(request: ManualChatRequest) -> dict:
     - Adaptive max_tokens budget
     - Related questions generated in background task
     """
+    _require_screenshot_factory(request)
     c_key, cacheable, cached = await _prepare_question_and_cache(request)
     if cached is not None:
         return cached
@@ -2020,6 +2021,13 @@ def _set_llm_caller_no_token(name: str) -> None:
     _llm_caller.set(name)
 
 
+def _require_screenshot_factory(request: ManualChatRequest) -> None:
+    from common.llm_client import NoEgressFactoryError, _egress_factory, egress_refusal_message
+
+    if request.image_base64 and not _egress_factory():
+        raise HTTPException(status_code=403, detail=egress_refusal_message(NoEgressFactoryError()))
+
+
 @router.post("/manual-chat/stream")
 async def manual_chat_stream(request: ManualChatRequest):
     """SSE streaming variant of /manual-chat — same semantics, token-level deltas.
@@ -2035,6 +2043,7 @@ async def manual_chat_stream(request: ManualChatRequest):
     _prepare_question_and_cache / _prepare_generation, and the completed answer
     is written into the SAME LRU cache under the same key rules.
     """
+    _require_screenshot_factory(request)
     return StreamingResponse(
         _manual_chat_stream_gen(request),
         media_type="text/event-stream",

@@ -1,5 +1,6 @@
 package com.cretas.aims.event;
 
+import com.cretas.aims.security.AuthenticatedActor;
 import lombok.Getter;
 import org.springframework.context.ApplicationEvent;
 
@@ -57,6 +58,7 @@ public class SopUploadedEvent extends ApplicationEvent {
      * 上传者用户ID
      */
     private final Long uploadedBy;
+    private final AuthenticatedActor authenticatedUploader;
 
     /**
      * 原始文件名
@@ -93,6 +95,7 @@ public class SopUploadedEvent extends ApplicationEvent {
         this.skuCode = skuCode;
         this.productTypeId = productTypeId;
         this.uploadedBy = uploadedBy;
+        this.authenticatedUploader = AuthenticatedActor.fromCurrentExecution().orElse(null);
         this.originalFileName = originalFileName;
     }
 

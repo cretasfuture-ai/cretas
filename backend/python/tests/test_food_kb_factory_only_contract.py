@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from auth_middleware import JWTAuthMiddleware
 import food_kb.api.manual_chat as manual_chat
 
 
@@ -28,8 +31,31 @@ class _Retriever:
 
 def _client():
     app = FastAPI()
+    app.add_middleware(JWTAuthMiddleware, jwt_secret="", enabled=True)
     app.include_router(manual_chat.router, prefix="/api/food-kb")
     return TestClient(app)
+
+
+@pytest.mark.parametrize("path", ["/manual-chat", "/manual-chat/stream"])
+def test_screenshot_requires_a_verified_factory_before_ocr(path, monkeypatch):
+    ocr = AsyncMock(return_value="OCR must not run")
+    monkeypatch.setattr(manual_chat, "_ocr_extract_text", ocr)
+    monkeypatch.setattr(manual_chat, "get_knowledge_retriever", lambda: _Retriever())
+    answer = AsyncMock(return_value={"choices": [{"message": {"content": "stub answer"}}]})
+    monkeypatch.setattr("common.llm_router.call_chain", answer)
+
+    async def stream(*_args, **_kwargs):
+        yield {"type": "delta", "text": "stub answer"}
+
+    monkeypatch.setattr("common.llm_router.call_chain_stream", stream)
+    response = _client().post(
+        "/api/food-kb" + path,
+        headers={"X-Factory-Id": "F006"},
+        json={"question": "批次状态", "image_base64": "aGVsbG8="},
+    )
+    assert response.status_code == 403, response.text
+    ocr.assert_not_awaited()
+    answer.assert_not_awaited()
 
 
 def test_manual_chat_has_no_retired_rag_surface():
@@ -86,9 +112,11 @@ def test_stream_route_and_ocr_use_factory_retrieval(monkeypatch):
     monkeypatch.setattr(manual_chat, "get_knowledge_retriever", lambda: _Retriever())
     monkeypatch.setattr(manual_chat, "_ocr_extract_text", ocr)
     monkeypatch.setattr("common.llm_router.call_chain_stream", call_chain_stream)
+    monkeypatch.setenv("INTERNAL_API_SECRET", "manual-ocr-test-only")
     manual_chat._answer_cache.clear()
     response = _client().post(
         "/api/food-kb/manual-chat/stream",
+        headers={"X-Internal-Secret": "manual-ocr-test-only", "X-Factory-Id": "F006"},
         json={"question": "批次状态", "image_base64": "aGVsbG8="},
     )
     assert response.status_code == 200

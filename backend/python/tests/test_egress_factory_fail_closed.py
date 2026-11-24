@@ -95,6 +95,45 @@ async def test_utterance_mode_is_the_known_exception(pool):
     assert pool.calls == []
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_visual_chain_requires_a_single_factory_even_for_internal_jobs(pool, monkeypatch, streaming):
+    from common import llm_router as router
+
+    provider_calls = []
+    payload = {"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+    ]}]}
+
+    async def complete(*_args, **_kwargs):
+        provider_calls.append("complete")
+        return {}
+
+    async def stream(*_args, **_kwargs):
+        provider_calls.append("stream")
+        yield {}
+
+    monkeypatch.setattr(router, "_call_chain_attempts", complete)
+    monkeypatch.setattr(router, "_call_chain_stream_attempts", stream)
+
+    async def invoke():
+        if streaming:
+            return [event async for event in router.call_chain_stream(router.SLOT.VL, payload)]
+        return await router.call_chain(router.SLOT.VL, payload)
+
+    with lc.all_factories_egress():
+        with pytest.raises(lc.EgressRedactionError, match="NoEgressFactoryError"):
+            await invoke()
+    assert pool.calls == provider_calls == []
+
+    token = _llm_factory.set("F006")
+    try:
+        await invoke()
+    finally:
+        _llm_factory.reset(token)
+    assert pool.calls == ["F006"]
+    assert provider_calls == ["stream" if streaming else "complete"]
+
+
 # ------------------------------------------------------------------ auth_middleware 内部分支
 
 def _drive_internal(monkeypatch, headers):
