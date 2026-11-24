@@ -755,7 +755,7 @@ def _rewrite_vague_share(sentence: str, result: ExecResult | None, locale: str, 
 
 
 def _rewrite_deadlines(text: str, deadlines: set[str], day_deadlines: set[str], locale: str, *,
-                       deadline_section: bool = False) -> str:
+                       deadline_section: bool = False, preserve_observation_dates: bool = False) -> str:
     original = text
     def supported(period: str) -> bool:
         period = period.casefold().strip()
@@ -776,6 +776,9 @@ def _rewrite_deadlines(text: str, deadlines: set[str], day_deadlines: set[str], 
     def inline(m: re.Match) -> str:
         period = m["period"].casefold()
         intro = (m["intro"] or "").strip().casefold()
+        if (preserve_observation_dates and intro in {"", "在", "for", "per"}
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", period)):
+            return m[0]
         timing = (deadline_section or intro not in {"", "在"} or period.endswith(("内", "试点", "pilot", "pilota"))
                   or re.fullmatch(r"下(?:周|月|季度)|立即|immediately|subito", period))
         if not timing or supported(period):
@@ -805,6 +808,15 @@ def upload_sentence_needs_context(sentence: str) -> bool:
         (match["intro"] or "").strip().casefold() not in {"", "在", "for", "per"}
         or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", match["period"])
         for match in _INLINE_DEADLINE.finditer(sentence)
+    ))
+
+
+def upload_line_needs_context(line: str) -> bool:
+    """A dated advice line needs the rest of the line to classify its timing."""
+    return bool(re.search(r"\d{4}-\d{2}-\d{2}", line) and (
+        _ADVICE.search(line) or re.search(_DEADLINE_LABEL, line, re.I)
+        or any(_ADVICE_START.match(sentence) for sentence in _SENTENCES.findall(line))
+        or not line.rstrip().endswith(tuple("。！？!?.”」"))
     ))
 
 
@@ -839,10 +851,19 @@ def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
             advice_section = bool(_ADVICE_SECTION.search(line))
             in_advice = advice_section
             deadline_section = False
-        if in_advice or _ADVICE.search(line) or re.search(_DEADLINE_LABEL, line, re.I):
+        if in_advice:
             updated = _rewrite_deadlines(line, deadlines, day_deadlines, locale, deadline_section=deadline_section)
             removed_deadline_item |= deadline_section and bool(line.strip()) and not updated
             line = updated
+        elif _ADVICE.search(line) or re.search(_DEADLINE_LABEL, line, re.I):
+            # A recommendation later in the same line cannot turn an earlier
+            # completed factual sentence into a deadline.
+            line = "".join(
+                _rewrite_deadlines(sentence, deadlines, day_deadlines, locale, preserve_observation_dates=not (
+                    _ADVICE.search(sentence) or re.search(_DEADLINE_LABEL, sentence, re.I)
+                ))
+                for sentence in _SENTENCES.findall(line)
+            )
         if use_staff_term:
             line = _TRAFFIC.sub(staff, line)
         if audit and not line.lstrip().startswith("|"):

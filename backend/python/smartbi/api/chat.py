@@ -3414,7 +3414,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 {financial_metrics}"""
 
             from smartbi.services.general_analysis_grounding import (
-                ANSWER_RULES, group_claim_present, reconcile_free_answer, upload_sentence_needs_context,
+                ANSWER_RULES, group_claim_present, reconcile_free_answer, upload_line_needs_context,
+                upload_sentence_needs_context,
             )
             from smartbi.services.llm_guard import SOURCE_ACTION_REC_GUARD_CLAUSE, strip_unsupported_money_claims
             from smartbi.services.question_chart import guard_requested_chart_metrics, plan_question_chart
@@ -3658,11 +3659,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 if not upload_grounding:
                     yield _sse_event("chunk", chunk)
                 elif live_sentences:
-                    stable_parts = []
-                    for sentence in _upload_answer_sentences(full_text)[:-1]:
-                        if upload_sentence_needs_context(sentence):
-                            break
-                        stable_parts.append(sentence)
+                    closed, newline, open_line = full_text.rpartition("\n")
+                    stable_parts = [closed, newline]
+                    if not upload_line_needs_context(open_line):
+                        for sentence in _upload_answer_sentences(open_line)[:-1]:
+                            if upload_sentence_needs_context(sentence):
+                                break
+                            stable_parts.append(sentence)
                     prefix = "".join(stable_parts)
                     boundary = len(prefix)
                     if boundary <= checked_through:

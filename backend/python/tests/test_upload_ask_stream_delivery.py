@@ -107,6 +107,49 @@ async def test_observation_date_is_not_a_verification_deadline(monkeypatch, body
     assert "".join(text for event, text in events if event == "chunk") == done["answer"]
 
 
+@pytest.mark.parametrize("locale,observation,advice", [
+    ("zh-CN", "2026-08-08 是源表中的生产日期。", "建议核对产品编码。"),
+    ("en-US", "The table has production records for 2026-08-08.", "We recommend checking the product codes."),
+    ("it-IT", "La tabella riporta le date di produzione del 2026-08-08.", "Si raccomanda di controllare i codici."),
+])
+async def test_dated_advice_line_waits_for_line_end(monkeypatch, locale, observation, advice):
+    events = []
+    first_line = f"{observation} {advice}"
+
+    async def tokens():
+        yield observation
+        yield " " + advice
+        assert not [text for kind, text in events if kind == "chunk"]
+        yield "\n"
+        assert "".join(text for kind, text in events if kind == "chunk") == first_line
+
+    _, done, prompts, _ = await post(monkeypatch, "请概述源表记录。", tokens(), locale, observe_event=events.append)
+    assert len(prompts) == 1
+    assert done["success"] and not done.get("incomplete")
+    assert [kind for kind, _ in events].count("done") == 1 and not any(kind == "error" for kind, _ in events)
+    assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
+    assert done["answer"].strip() == first_line
+
+
+async def test_late_advice_keeps_the_observation_already_sent(monkeypatch):
+    observation = "The table has production records for 2026-08-08."
+    context = "Product codes are available in the source."
+    advice = "We recommend checking those codes by 2026-08-08."
+    sends = []
+
+    async def tokens():
+        yield observation
+        yield " " + context
+        assert [text for kind, text in sends if kind == "chunk"] == [observation]
+        yield " " + advice
+        assert [text for kind, text in sends if kind == "chunk"] == [observation]
+
+    _, done, prompts, _ = await post(monkeypatch, "Describe the source records.", tokens(), "en-US", observe_event=sends.append)
+    assert len(prompts) == 1 and done["success"] and not done.get("incomplete")
+    assert "".join(text for kind, text in sends if kind == "chunk") == done["answer"]
+    assert done["answer"] == f"{observation} {context} We recommend checking those codes as scheduled by the factory."
+
+
 @pytest.mark.parametrize("complete", [False, True], ids=["provider-truncated", "wrong-language-tail"])
 async def test_unverified_tail_cannot_replace_verified_prefix(monkeypatch, complete):
     prefix = "The production records are available in the table."

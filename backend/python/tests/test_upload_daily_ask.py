@@ -210,3 +210,110 @@ async def test_outside_rollup_scope_preserves_existing_path(monkeypatch, questio
     )
     assert done.get("source") != "upload_daily_rollup" and prompts and planner
     assert done["answer"] == "The source observations are available."
+
+
+SHIPMENT_ROWS = [
+    {"日期": day, "Part ID": part, "Shipment Quantity": amount}
+    for day, part, amount in [
+        ("2026-11-03", "A", 7), ("2026-11-03", "B", 5),
+        ("2026-11-06", "A", 8), ("2026-11-06", "B", 4),
+        ("2026-11-09", "A", 6), ("2026-11-09", "B", 0),
+        ("2026-11-06", "Subtotal", 12), ("", "B", 10), (None, "Grand Total", 40),
+    ]
+]
+
+
+@pytest.mark.parametrize("locale,question", [
+    ("en-US", "What is the total «Shipment Quantity» for product B?"),
+    ("it-IT", "Qual è il totale di «Shipment Quantity» per il prodotto B?"),
+    ("en-US", "Sum Shipment Quantity for B."),
+    ("en-US", "Sum «Shipment Quantity» by «Part ID», shipped to Rome."),
+    ("en-US", "What was the highest daily «Shipment Quantity» for B?"),
+    ("zh-CN", "B 的「Shipment Quantity」合计是多少？"),
+    ("zh-CN", "按「Part ID」汇总「Shipment Quantity」，限冷链订单。"),
+    ("it-IT", "Somma «Shipment Quantity» per «Part ID» con consegna a Roma."),
+    ("en-US", "Sum «Shipment Quantity» for November 2026."),
+])
+async def test_scoped_questions_use_the_existing_plan(monkeypatch, locale, question):
+    rows = SHIPMENT_ROWS[:6]
+    plan = {"intent": "compute", "filters": [{"col": "Part ID", "op": "==", "value": "B"}],
+            "metrics": [{"name": "Shipment Quantity", "func": "sum", "col": "Shipment Quantity"}]}
+    answer = {"zh-CN": "筛选计划已计算对应记录。", "en-US": "The calculation uses the selected records.",
+              "it-IT": "Il calcolo usa le righe selezionate."}[locale]
+    events, done, prompts, planner = await post(monkeypatch, question, rows, locale=locale, answer=answer, plans=[plan])
+    assert done["success"] and not done.get("incomplete")
+    assert [kind for kind, _ in events].count("done") == 1 and not any(kind == "error" for kind, _ in events)
+    assert "".join(text for event, text in events if event == "chunk") == done["answer"]
+    assert done.get("source") != "upload_daily_rollup" and planner and prompts
+    assert "30.00" not in done["answer"] and "30,00" not in done["answer"]
+
+
+@pytest.mark.parametrize("locale,total_question,group_question", [
+    ("zh-CN", "「Shipment Quantity」所有明细行合计是多少？", "按「Part ID」汇总全部明细的「Shipment Quantity」，并给出占比。"),
+    ("en-US", "What is the total for «Shipment Quantity» across all detail rows?", "Sum «Shipment Quantity» by «Part ID» and report each share."),
+    ("it-IT", "Qual è il totale di «Shipment Quantity» per tutte le righe di dettaglio?", "Somma «Shipment Quantity» per «Part ID» e indica la percentuale."),
+])
+async def test_undated_detail_counts_in_total_and_product_share(monkeypatch, locale, total_question, group_question):
+    for question in (total_question, group_question):
+        events, done, prompts, planner = await post(monkeypatch, question, SHIPMENT_ROWS, locale=locale)
+        assert_complete(events, done)
+        assert done["source"] == "upload_daily_rollup" and not prompts and not planner
+        if question == total_question:
+            assert number(40, locale) in done["answer"] and not done["charts"]
+        else:
+            assert f"A: {number(21, locale)} ({number('52.50', locale)}%)" in done["answer"]
+            assert f"B: {number(19, locale)} ({number('47.50', locale)}%)" in done["answer"]
+            assert done["charts"][0]["option"]["series"][0]["data"] == [21, 19]
+
+
+@pytest.mark.parametrize("num,den", [
+    ("Passed Quantity", "Inspected Quantity"),
+    ("Passed Quantity (kg/hour)", "Inspected Quantity (kg/hour)"),
+])
+async def test_daily_ratio_resolves_whole_column_names(monkeypatch, num, den):
+    metric = f"Pass Rate({num}/{den})"
+    rows = [{"日期": day, num: n, den: d, metric: n / d} for day, n, d in [
+        ("2026-11-03", 1, 1), ("2026-11-03", 10, 100),
+        ("2026-11-06", 4, 10), ("2026-11-06", 16, 40),
+        ("2026-11-09", 5, 5), ("2026-11-09", 15, 45),
+    ]]
+    question = f"What is the average daily «{metric}»?"
+    events, done, prompts, planner = await post(monkeypatch, question, rows, locale="en-US")
+    assert_complete(events, done)
+    assert done["source"] == "upload_daily_rollup" and not prompts and not planner
+    assert "25.37%" in done["answer"]
+    assert done["charts"][0]["option"]["series"][0]["data"] == pytest.approx([100 * 11 / 101, 40, 40])
+
+
+async def test_unresolved_formula_uses_the_existing_plan(monkeypatch):
+    metric = "Pass Rate(Passed Quantity/Inspector Count)"
+    rows = [{"日期": "2026-11-03", "Passed Quantity": n, "Inspected Quantity": d, metric: n / d}
+            for n, d in [(1, 1), (10, 100)]]
+    plan = {"intent": "compute", "metrics": [
+        {"name": "Pass rate", "func": "ratio", "num": ["Passed Quantity"], "den": ["Inspected Quantity"]},
+    ]}
+    events, done, prompts, planner = await post(
+        monkeypatch, f"What is the average daily «{metric}»?", rows, locale="en-US", plans=[plan],
+        answer="The weighted pass rate is 10.89% from the summed numerator and denominator.",
+    )
+    assert_complete(events, done)
+    assert planner and prompts and done.get("source") != "upload_daily_rollup"
+    assert "10.89%" in done["answer"]
+
+
+@pytest.mark.parametrize("locale,question,header", [
+    ("en-US", "Sum «产量» by date.", "Totals for Production by date:"),
+    ("it-IT", "Somma «产量» per ogni giorno.", "Totali per Produzione raggruppati per data:"),
+    ("en-US", "Sum «产量» by «日期».", "Totals for Production by 日期:"),
+    ("en-US", "Sum «出货数量» by date.", "Totals for Shipment quantity by date:"),
+    ("it-IT", "Somma «出货数量» per ogni giorno.", "Totali per Quantità spedita raggruppati per data:"),
+])
+async def test_daily_group_label_uses_requested_language(monkeypatch, locale, question, header):
+    rows = [{"日期": item["日期"], "产量": item["Shipment Quantity"], "出货数量": item["Shipment Quantity"]}
+            for item in SHIPMENT_ROWS[:6]]
+    events, done, prompts, planner = await post(monkeypatch, question, rows, locale=locale)
+    assert_complete(events, done)
+    assert done["source"] == "upload_daily_rollup" and not prompts and not planner
+    assert done["answer"].splitlines()[0] == header
+    assert done["charts"][0]["title"] == header.rstrip(":")
+    assert done["charts"][0]["option"]["series"][0]["data"] == [12, 12, 6]
