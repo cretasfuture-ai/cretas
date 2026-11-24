@@ -11,6 +11,49 @@ from unittest.mock import patch
 from scripts.ci import check_no_sentence_rules as gate
 
 
+class WebCallbackBindingsTest(unittest.TestCase):
+    path = 'web-admin/src/aiQueryRoute.ts'
+
+    def findings(self, callback):
+        before = b'function looksLikeWriteAction(question: string) { return false; }'
+        after = f'''
+const clues = new Set(["库存", "入库"]);
+function looksLikeWriteAction(question: string) {{
+  return Array.from(clues).some({callback});
+}}
+'''.encode()
+        files = {self.path: {'looksLikeWriteAction': 'web_question'}}
+        return gate.compare_sources(files, lambda _: before, lambda _: after)
+
+    def assert_set_rules_blocked(self, callback):
+        findings = self.findings(callback)
+        self.assertEqual(len(findings), 2, findings)
+        for finding, word in zip(findings, ('库存', '入库')):
+            self.assertIn(f'added ["includes","{word}"]', finding)
+
+    def test_typed_arrow_and_parentheses(self):
+        callback = '(word: string) => question.includes(word)'
+        for form in (callback, f'(({callback}))'):
+            with self.subTest(form=form):
+                self.assert_set_rules_blocked(form)
+
+    def test_typed_async_arrow_with_default(self):
+        self.assert_set_rules_blocked('async (word: string = "") => question.includes(word)')
+
+    def test_destructuring_and_defaults(self):
+        for pattern in ('{word = ""} = {}', '{term: word = ""} = {}', '[word = ""] = []'):
+            with self.subTest(pattern=pattern):
+                self.assert_set_rules_blocked(f'({pattern}) => question.includes(word)')
+
+    def test_function_expression(self):
+        self.assert_set_rules_blocked('function matches(word: string) { return question.includes(word); }')
+
+    def test_keys_default_expressions_and_second_parameter_are_not_item_bindings(self):
+        for pattern in ('{word: term} = {}', '[term = word] = []', 'item, word'):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(self.findings(f'({pattern}) => question.includes(word)'), [])
+
+
 class SentenceRulesTest(unittest.TestCase):
     java = 'backend/java/IntentKnowledgeBase.java'
     business = 'backend/java/BusinessQueryPhrases.java'

@@ -12,7 +12,7 @@
 
 - 8 月 23 日基线已有 `IntentKnowledgeBase` 短语表，流式也已调用 `detectQuestionType`。11 月 14 日调整早期判型后的流式分支及业务问法护栏，11 月 17 日由 #1790 统一接线。
 - 11 月 20–24 日继续新增句式与短语路径，[#2006](https://github.com/cretasfuture-ai/cretas/pull/2006)、[#2012](https://github.com/cretasfuture-ai/cretas/pull/2012)、[#2089](https://github.com/cretasfuture-ai/cretas/pull/2089)、[#2104](https://github.com/cretasfuture-ai/cretas/pull/2104)、[#2130](https://github.com/cretasfuture-ai/cretas/pull/2130)。相关实现包括 `BusinessQueryPhrases`、`NamedReadPhrases`、流式入口和识别管线。
-- 面对误判，修选项说明、候选和金标。人工审核后可登记常用整句，程序做归一化后的全句相等匹配。不同措辞由决策层判断。
+- 确认的错例用于训练语料和独立考题，也可据此修订选项说明与候选意图。人工审核的精确表作为既有能力单独维护，按归一化后的整句相等匹配。不同措辞由决策层判断。
 
 ## 2026-11-18 Web 问数据
 
@@ -28,7 +28,7 @@
 
 ## 每周纠错闭环
 
-线上继续使用普通模型。按 `BASE-TEACHER-STUDENT` 与 `FLYWHEEL-LOOP-DESIGN` 的 11 月 24 日决定，每周用 Claude 或 Codex 套餐额度审计脱敏样本。确认错例按放行规则进入训练语料、考题、候选说明或答题核对，下周复验实际效果。
+线上继续使用普通模型。按 `BASE-TEACHER-STUDENT` 与 `FLYWHEEL-LOOP-DESIGN` 的 11 月 24 日决定，每周用 Claude 或 Codex 套餐额度审计脱敏样本。确认的错例按放行规则纳入训练语料或独立考题，下周复验实际效果。
 
 ## 文档盘点
 

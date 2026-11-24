@@ -120,6 +120,23 @@ def text(node):
     return node.text.decode('utf-8') if node is not None else ''
 
 
+def binds_web_name(node, name):
+    if node is None:
+        return False
+    if node.type in {'identifier', 'shorthand_property_identifier_pattern'}:
+        return text(node) == name
+    if node.type in {'object_pattern', 'array_pattern'}:
+        return any(binds_web_name(child, name) for child in named(node))
+    field = {
+        'required_parameter': 'pattern',
+        'optional_parameter': 'pattern',
+        'assignment_pattern': 'left',
+        'object_assignment_pattern': 'left',
+        'pair_pattern': 'value',
+    }.get(node.type)
+    return field is not None and binds_web_name(node.child_by_field_name(field), name)
+
+
 @lru_cache(maxsize=None)
 def parser(java):
     from tree_sitter import Language, Parser
@@ -199,18 +216,26 @@ def c_entries(path, source, specs):
 
     def callback_words(node, operand, scope):
         """Resolve the collection in collection.some(word => question.includes(word))."""
-        parent = node.parent
-        while parent is not None and parent.type != 'arrow_function':
-            if parent.type == declaration_type:
+        if operand is None or operand.type != 'identifier':
+            return []
+        callback = node.parent
+        while callback is not None and callback.type not in {'arrow_function', 'function_expression'}:
+            if callback.type == declaration_type:
                 return []
-            parent = parent.parent
-        if parent is None or parent.parent.type != 'arguments':
+            callback = callback.parent
+        if callback is None:
             return []
-        parameter = parent.child_by_field_name('parameter') or parent.child_by_field_name('parameters')
-        if text(parameter).strip('() ') != text(operand):
+        parameters = named(callback.child_by_field_name('parameters'))
+        item = parameters[0] if parameters else callback.child_by_field_name('parameter')
+        if not binds_web_name(item, text(operand)):
             return []
-        call = parent.parent.parent
-        member = call.child_by_field_name('function')
+        argument = callback
+        while argument.parent is not None and argument.parent.type == 'parenthesized_expression':
+            argument = argument.parent
+        args = argument.parent
+        if args is None or args.type != 'arguments' or named(args)[0] != argument:
+            return []
+        member = args.parent.child_by_field_name('function')
         if member is not None and text(member.child_by_field_name('property')) == 'some':
             return static(member.child_by_field_name('object'), scope)
         return []
