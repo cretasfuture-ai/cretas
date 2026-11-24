@@ -64,6 +64,13 @@ public class WorkflowBomSynchronizationService {
                         factoryId, mainOutputProductTypeId, BomRecipe.Status.ACTIVE)
                 .orElse(null);
         if (active == null) {
+            List<WorkflowBomSyncPreflightResponse.SyncIssue> draftIssues = requestedTarget == null ? List.of()
+                    : recipeRepository.findByFactoryIdAndProductTypeIdOrderByVersionDesc(
+                                    factoryId, mainOutputProductTypeId).stream()
+                            .filter(recipe -> recipe.getStatus() == BomRecipe.Status.DRAFT)
+                            .findFirst()
+                            .map(recipe -> recipeService.findRetainedCostIssues(factoryId, recipe, requestedTarget.getId()))
+                            .orElseGet(List::of);
             // 2026-08-07 阶段 3-3: 没有生效 BOM 不再拦发布 —— 同步时会从画布定义投影出一份
             // (见 BomRecipeServiceImpl#projectActiveBomFromRevision)。
             //
@@ -72,10 +79,13 @@ public class WorkflowBomSynchronizationService {
             //    canCompleteAutomatically=true 是关键: workflowPublishGate 只放行
             //    classification ∈ {READY, AUTO_MIGRATABLE} 且该标志为 true 的情况。
             return WorkflowBomSyncPreflightResponse.builder()
-                    .classification(WorkflowBomSyncPreflightResponse.Classification.AUTO_MIGRATABLE)
+                    .classification(draftIssues.isEmpty()
+                            ? WorkflowBomSyncPreflightResponse.Classification.AUTO_MIGRATABLE
+                            : WorkflowBomSyncPreflightResponse.Classification.USER_INPUT_REQUIRED)
                     .targetWorkflowRevisionId(
                             requestedTarget == null ? null : requestedTarget.getId())
-                    .canCompleteAutomatically(true)
+                    .missingItems(draftIssues)
+                    .canCompleteAutomatically(draftIssues.isEmpty())
                     .build();
         }
 
@@ -165,6 +175,15 @@ public class WorkflowBomSynchronizationService {
                 conflicts.add(removedOutput(member.getProductTypeId()));
             }
         }
+        if (conflicts.isEmpty()) {
+            for (var issue : recipeService.findRetainedCostIssues(factoryId, active, target.getId())) {
+                if (requiresSeasoningInput(issue)) {
+                    missing.add(issue);
+                } else {
+                    conflicts.add(issue);
+                }
+            }
+        }
         Map<String, String> targetTerminalByRecipeId = new LinkedHashMap<>();
         Map<String, BomWorkflowRevisionService.InputSlot> representativeSlots =
                 new LinkedHashMap<>();
@@ -236,7 +255,8 @@ public class WorkflowBomSynchronizationService {
                 continue;
             }
             List<BomRecipeItem> matches = items.stream()
-                    .filter(item -> !"PACKAGING".equals(item.getMaterialCategory()))
+                    .filter(item -> !"PACKAGING".equalsIgnoreCase(item.getMaterialCategory())
+                            || matchesSlot(item, slot))
                     .filter(item -> Objects.equals(item.getRecipeId(), profile.owner().getId()))
                     .filter(item -> Objects.equals(item.getMaterialTypeId(), slot.materialTypeId()))
                     .toList();
@@ -291,7 +311,8 @@ public class WorkflowBomSynchronizationService {
         // impossible even after the operator completed the new draft's BOM.
         if (conflicts.isEmpty()
                 && missing.stream().anyMatch(item -> "BOM_FAMILY_OUTPUTS_INCOMPLETE".equals(item.getCode())
-                        || "BOM_WORKFLOW_INPUT_ITEM_MISSING".equals(item.getCode()))) {
+                        || "BOM_WORKFLOW_INPUT_ITEM_MISSING".equals(item.getCode())
+                        || requiresSeasoningInput(item))) {
             List<String> adoptable = findAdoptableDraftFamilies(
                     factoryId, target, active.getProductTypeId(), targetOutputProductIds);
             if (adoptable.size() > 1) {
@@ -335,7 +356,18 @@ public class WorkflowBomSynchronizationService {
     private WorkflowBomSyncPreflightResponse.SyncIssue removedOutput(String productTypeId) {
         return issue("BOM_FAMILY_OUTPUT_REMOVED", null, productTypeId, null, "bomFamily",
                 "生效 BOM Family 中的产出 " + productTypeId + " 已从目标 Workflow 删除",
-                ErrorMessages.text("bom.reviewAndApplyWorkflowHint"));
+                ErrorMessages.text("bom.restoreRemovedOutputHint"));
+    }
+
+    private boolean matchesSlot(BomRecipeItem item, BomWorkflowRevisionService.InputSlot slot) {
+        return slot.materialNodeId().equals(item.getWorkflowMaterialNodeId())
+                && slot.inputPortId().equals(item.getWorkflowInputPortId())
+                && slot.edgeId().equals(item.getWorkflowEdgeId());
+    }
+
+    private boolean requiresSeasoningInput(WorkflowBomSyncPreflightResponse.SyncIssue issue) {
+        return "BOM_SEASONING_PROCESS_INVALID".equals(issue.getCode())
+                || "BOM_SUBSTITUTE_CYCLE".equals(issue.getCode());
     }
 
     private List<BomRecipe> familyRecipes(String factoryId, BomRecipe active) {
@@ -418,6 +450,10 @@ public class WorkflowBomSynchronizationService {
             String anchorId = family.stream()
                     .filter(d -> Objects.equals(d.getProductTypeId(), anchorProductTypeId))
                     .findFirst().orElse(family.getFirst()).getId();
+            BomRecipe anchor = family.stream().filter(member -> anchorId.equals(member.getId())).findFirst().orElseThrow();
+            if (!recipeService.findRetainedCostIssues(factoryId, anchor, target.getId()).isEmpty()) {
+                continue;
+            }
             try {
                 recipeService.validateDraftForPublish(factoryId, anchorId, target);
                 hits.add(anchorId);

@@ -113,6 +113,8 @@ public class BomSeasoningWorkspaceServiceImpl implements BomSeasoningWorkspaceSe
                 .collect(Collectors.groupingBy(BomSeasoningItem::getWorkflowProcessNodeId));
         Map<String, Long> masterOccurrences = workflow.stream().collect(Collectors.groupingBy(
                 ResolvedProcess::workProcessId, Collectors.counting()));
+        Map<String, String> catalogByNode = workflow.stream().collect(Collectors.toMap(
+                ResolvedProcess::processNodeId, ResolvedProcess::workProcessId));
         Map<String, List<BomSeasoningItem>> legacyByProcess = bindings.stream()
                 .filter(b -> b.getWorkflowProcessNodeId() == null && b.getWorkProcessId() != null)
                 .collect(Collectors.groupingBy(BomSeasoningItem::getWorkProcessId));
@@ -128,8 +130,9 @@ public class BomSeasoningWorkspaceServiceImpl implements BomSeasoningWorkspaceSe
 
         for (ResolvedProcess configured : workflow) {
             WorkProcess master = workProcesses.get(configured.workProcessId());
-            List<BomSeasoningItem> processBindings = new ArrayList<>(
-                    byNode.getOrDefault(configured.processNodeId(), List.of()));
+            List<BomSeasoningItem> processBindings = new ArrayList<>(byNode
+                    .getOrDefault(configured.processNodeId(), List.of()).stream()
+                    .filter(binding -> matchesProcessCatalog(binding, configured.workProcessId())).toList());
             if (masterOccurrences.getOrDefault(configured.workProcessId(), 0L) == 1L) {
                 processBindings.addAll(legacyByProcess.getOrDefault(configured.workProcessId(), List.of()));
             }
@@ -163,7 +166,7 @@ public class BomSeasoningWorkspaceServiceImpl implements BomSeasoningWorkspaceSe
 
         LinkedHashMap<String, List<BomSeasoningItem>> byMaterial = new LinkedHashMap<>();
         for (BomSeasoningItem binding : bindings) {
-            collectAnomalies(response, binding, processNames, validWorkProcessIds, masterOccurrences, materials);
+            collectAnomalies(response, binding, catalogByNode, validWorkProcessIds, masterOccurrences, materials);
             if (binding.getMaterialTypeId() != null) {
                 byMaterial.computeIfAbsent(binding.getMaterialTypeId(), ignored -> new ArrayList<>()).add(binding);
             }
@@ -175,7 +178,8 @@ public class BomSeasoningWorkspaceServiceImpl implements BomSeasoningWorkspaceSe
                     .map(binding -> new BomSeasoningWorkspaceResponse.ProcessUsage(
                             binding.getWorkflowProcessNodeId(),
                             binding.getWorkProcessId(),
-                            processNames.getOrDefault(binding.getWorkflowProcessNodeId(), binding.getWorkProcessId()),
+                            matchesProcessCatalog(binding, catalogByNode.get(binding.getWorkflowProcessNodeId()))
+                                    ? processNames.get(binding.getWorkflowProcessNodeId()) : binding.getWorkProcessId(),
                             binding.getDosagePerKgG(),
                             binding.getSubsequentPotRatio()))
                     .toList();
@@ -272,21 +276,43 @@ public class BomSeasoningWorkspaceServiceImpl implements BomSeasoningWorkspaceSe
     @Transactional
     public SeasoningBindingMutationResponse deleteBinding(String factoryId, String recipeId, Long bindingId,
                                                            Long expectedRevision) {
+        return deleteBinding(factoryId, recipeId, bindingId, expectedRevision, null, null);
+    }
+
+    @Override
+    @Transactional
+    public SeasoningBindingMutationResponse deleteBinding(String factoryId, String recipeId, Long bindingId,
+            Long expectedRevision, Long repairWorkflowRevisionId, String repairWorkflowRevisionHash) {
+        boolean repair = repairWorkflowRevisionId != null || repairWorkflowRevisionHash != null;
+        if (repair) {
+            bomWorkflowRevisionService.requireCurrentSeasoningRepairRevision(
+                    factoryId, repairWorkflowRevisionId, repairWorkflowRevisionHash);
+        }
         // 红线 3: 先按 id 升序锁整族配方头, 再读配方 / 调料行 / claimRevision —— 否则 claimRevision 的
         // UPDATE 会先单独锁住目标头, 之后 calculateCost 才按 id 升序锁整族, 与其它写族路径反向 (PG 判死锁);
         // 且加锁前无锁读到的配方是旧值。
         BomRecipeHeadLocks.lockWithFamily(entityManager, recipeRepository, factoryId, recipeId);
         BomRecipe recipe = editableRecipe(factoryId, recipeId);
         BomSeasoningItem binding = loadBindingForWorkspace(recipe, bindingId);
-        BindingTarget target = resolveBindingTarget(
-                factoryId, recipe, binding.getWorkflowProcessNodeId());
-        assertBindingTarget(binding, target);
-        claimRevision(target.recipe(), factoryId, expectedRevision);
+        BomRecipe owner = editableRecipe(factoryId, binding.getRecipeId());
+        if (!repair) {
+            BindingTarget target = resolveBindingTarget(factoryId, recipe, binding.getWorkflowProcessNodeId());
+            assertBindingTarget(binding, target);
+        } else if (!recipeId.equals(owner.getId())
+                || !repairWorkflowRevisionId.equals(owner.getWorkflowRevisionId())
+                || !repairWorkflowRevisionHash.equals(owner.getWorkflowRevisionHash())
+                || binding.getWorkflowProcessNodeId() == null
+                || resolveProcesses(factoryId, owner).stream()
+                        .anyMatch(process -> process.processNodeId().equals(binding.getWorkflowProcessNodeId())
+                                && matchesProcessCatalog(binding, process.workProcessId()))) {
+            throw BomWorkflowRevisionService.staleSeasoningRepair();
+        }
+        claimRevision(owner, factoryId, expectedRevision);
         substituteService.replaceForSeasoningItem(
-                factoryId, target.recipe().getId(), bindingId, List.of());
+                factoryId, owner.getId(), bindingId, List.of());
         binding.softDelete();
         seasoningItemRepository.save(binding);
-        bomRecipeService.calculateCost(factoryId, target.recipe().getId());
+        bomRecipeService.calculateCost(factoryId, owner.getId());
         return new SeasoningBindingMutationResponse(expectedRevision + 1, null);
     }
 
@@ -728,14 +754,21 @@ public class BomSeasoningWorkspaceServiceImpl implements BomSeasoningWorkspaceSe
                 .withHint("请定位并编辑现有调料行");
     }
 
+    private boolean matchesProcessCatalog(BomSeasoningItem binding, String catalogId) {
+        return catalogId != null && (binding.getWorkProcessId() == null || binding.getWorkProcessId().isBlank()
+                || catalogId.equals(binding.getWorkProcessId()));
+    }
+
     private void collectAnomalies(BomSeasoningWorkspaceResponse response, BomSeasoningItem binding,
-                                  Map<String, String> processNames, Set<String> validWorkProcessIds,
+                                  Map<String, String> catalogByNode, Set<String> validWorkProcessIds,
                                   Map<String, Long> masterOccurrences,
                                   Map<String, RawMaterialType> materials) {
         if (binding.getWorkflowProcessNodeId() != null
-                && !processNames.containsKey(binding.getWorkflowProcessNodeId())) {
+                && !matchesProcessCatalog(binding, catalogByNode.get(binding.getWorkflowProcessNodeId()))) {
             response.getAnomalies().add(new BomSeasoningWorkspaceResponse.Anomaly(
-                    "INVALID_PROCESS", "调料尚未绑定当前 workflow 的有效工序", binding.getId()));
+                    "INVALID_PROCESS", "调料尚未绑定当前 workflow 的有效工序", binding.getId(),
+                    binding.getRecipeId(), binding.getMaterialTypeId(), binding.getName(),
+                    binding.getWorkflowProcessNodeId()));
         } else if (binding.getWorkflowProcessNodeId() == null
                 && (binding.getWorkProcessId() == null || !validWorkProcessIds.contains(binding.getWorkProcessId()))) {
             response.getAnomalies().add(new BomSeasoningWorkspaceResponse.Anomaly(

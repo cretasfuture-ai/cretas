@@ -13,6 +13,7 @@ import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.repository.ProductProcessWorkflowActivationRepository;
 import com.cretas.aims.repository.ProductProcessWorkflowRepository;
 import com.cretas.aims.repository.ProductProcessWorkflowRevisionRepository;
+import com.cretas.aims.repository.ProductTypeRepository;
 import com.cretas.aims.repository.bom.BomRecipeRepository;
 import com.cretas.aims.service.validation.ProductProcessWorkflowCatalogValidator;
 import com.cretas.aims.service.validation.ProductProcessWorkflowValidator;
@@ -23,6 +24,11 @@ import com.cretas.aims.service.workflow.WorkflowByproductNodes;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
+import jakarta.persistence.LockTimeoutException;
+import jakarta.persistence.PersistenceContext;
+import jakarta.persistence.PessimisticLockException;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -61,6 +67,10 @@ public class BomWorkflowRevisionService {
     private final ProductProcessWorkflowCatalogValidator catalogValidator;
     private final WorkflowRevisionSnapshotService revisionSnapshotService;
     private final ObjectMapper objectMapper;
+    private final ProductTypeRepository productTypeRepository;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     /**
      * The BOM recipe version that was pinned to the revisions of one Workflow row, i.e. the recipe a
@@ -327,6 +337,50 @@ public class BomWorkflowRevisionService {
         return binding(revision, recipe.getProductTypeId());
     }
 
+    @Transactional
+    public void requireCurrentSeasoningRepairRevision(String factoryId, Long revisionId, String revisionHash) {
+        if (revisionId == null || revisionHash == null || revisionHash.isBlank()) {
+            throw staleSeasoningRepair();
+        }
+        ProductProcessWorkflowRevision requested = revisionRepository.findByIdAndFactoryId(revisionId, factoryId)
+                .orElseThrow(BomWorkflowRevisionService::staleSeasoningRepair);
+        String ownerProduct = requested.getProductTypeId();
+        // Workflow writes lock the canvas owner first, while BOM writes may lock multiple
+        // SKUs in ID order. Fail immediately on a busy product to avoid waiting across those orders.
+        Set<String> productIds = new java.util.TreeSet<>();
+        productIds.add(ownerProduct);
+        resolveTerminalOutputsForRevision(factoryId, requested).stream()
+                .map(TerminalOutput::productTypeId).forEach(productIds::add);
+        for (String productId : List.copyOf(productIds)) {
+            for (BomRecipe.Status status : List.of(BomRecipe.Status.DRAFT, BomRecipe.Status.ACTIVE)) {
+                recipeRepository.findIdsByFactoryIdAndProductTypeIdAndStatus(factoryId, productId, status).stream()
+                        .flatMap(recipeId -> recipeRepository.findFamilyProductTypeIds(factoryId, recipeId).stream())
+                        .filter(Objects::nonNull)
+                        .forEach(productIds::add);
+            }
+        }
+        try {
+            for (String productId : productIds) {
+                var product = productTypeRepository.findByIdAndFactoryId(productId, factoryId)
+                        .orElseThrow(BomWorkflowRevisionService::staleSeasoningRepair);
+                entityManager.refresh(product, LockModeType.PESSIMISTIC_WRITE, Map.of("jakarta.persistence.lock.timeout", 0));
+            }
+        } catch (PessimisticLockException | LockTimeoutException busy) {
+            throw staleSeasoningRepair();
+        }
+        workflowRepository.findFirstByFactoryIdAndProductTypeIdAndStatusOrderByDefinitionVersionDesc(
+                        factoryId, ownerProduct, ProductProcessWorkflow.Status.DRAFT)
+                .filter(workflow -> revisionId.equals(workflow.getCurrentRevisionId())
+                        && revisionHash.equals(workflow.getCurrentRevisionHash()))
+                .orElseThrow(BomWorkflowRevisionService::staleSeasoningRepair);
+    }
+
+    public static BusinessException staleSeasoningRepair() {
+        return new BusinessException(409, ErrorMessages.text("bom.seasoningRepairStale"))
+                .withCode("BOM_SEASONING_REPAIR_STALE")
+                .withHint(ErrorMessages.text("bom.seasoningRepairStaleHint"));
+    }
+
     @Transactional(readOnly = true)
     public Optional<ProductProcessWorkflowRevision> findNewerCompatibleDraft(
             String factoryId, BomRecipe recipe) {
@@ -420,10 +474,21 @@ public class BomWorkflowRevisionService {
     public Map<String, CostScopeProfile> resolveProcessCostProfiles(String factoryId, BomRecipe recipe) {
         PinnedWorkflowGraph targetGraph = resolvePinnedGraph(factoryId, recipe);
         ProductProcessWorkflowDTO definition = definitionFromRecipe(recipe);
-        List<TerminalOutput> outputs = resolveTerminalOutputs(definition);
+        Map<String, CostScopeProfile> profiles = processCostProfiles(
+                recipe.getWorkflowRevisionId(), definition, resolveTerminalOutputs(definition));
+        return targetGraph.processes().stream().collect(Collectors.toUnmodifiableMap(
+                PinnedWorkflowGraph.ProcessStep::processNodeId, process -> profiles.get(process.processNodeId())));
+    }
+
+    public Map<String, CostScopeProfile> resolveProcessCostProfiles(WorkflowBinding binding) {
+        return processCostProfiles(binding.revision().getId(), binding.definition(), binding.terminalOutputs());
+    }
+
+    private Map<String, CostScopeProfile> processCostProfiles(
+            Long revisionId, ProductProcessWorkflowDTO definition, List<TerminalOutput> outputs) {
         Map<String, LinkedHashSet<TerminalOutput>> memberships = new HashMap<>();
         for (TerminalOutput output : outputs) {
-            resolveTargetGraph(recipe.getWorkflowRevisionId(), definition, output.productTypeId())
+            resolveTargetGraph(revisionId, definition, output.productTypeId())
                     .processes().stream()
                     .map(PinnedWorkflowGraph.ProcessStep::processNodeId)
                     .distinct()
@@ -432,15 +497,14 @@ public class BomWorkflowRevisionService {
                             .add(output));
         }
         LinkedHashMap<String, CostScopeProfile> profiles = new LinkedHashMap<>();
-        for (PinnedWorkflowGraph.ProcessStep process : targetGraph.processes()) {
-            List<TerminalOutput> members = memberships
-                    .getOrDefault(process.processNodeId(), new LinkedHashSet<>()).stream()
+        for (var entry : memberships.entrySet()) {
+            List<TerminalOutput> members = entry.getValue().stream()
                     .sorted(Comparator.comparing(TerminalOutput::terminalNodeId))
                     .toList();
             String scope = members.size() == outputs.size()
                     ? "SHARED"
                     : members.size() == 1 ? "OUTPUT_EXCLUSIVE" : "OUTPUT_GROUP";
-            profiles.put(process.processNodeId(), new CostScopeProfile(
+            profiles.put(entry.getKey(), new CostScopeProfile(
                     scope,
                     members.stream().map(TerminalOutput::terminalNodeId).toList(),
                     members.stream().map(TerminalOutput::productTypeId).toList()));

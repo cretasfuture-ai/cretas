@@ -68,7 +68,7 @@ class BomWorkflowRevisionServiceTest {
         snapshotService = new WorkflowRevisionSnapshotService(
                 revisionRepository, recipeRepository, validator, objectMapper);
         service = new BomWorkflowRevisionService(recipeRepository, workflowRepository, revisionRepository,
-                activationRepository, validator, catalogValidator, snapshotService, objectMapper);
+                activationRepository, validator, catalogValidator, snapshotService, objectMapper, null);
     }
 
     @Test
