@@ -387,7 +387,7 @@ public class SseStreamingService {
             // Stateless platform execution still requires a server-resolved principal ID.
             // A missing principal must not be forwarded to a model/provider selector.
             if (userId == null) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             if (com.cretas.aims.util.RetiredAnalysisContext.isRetiredIdentity(factoryId, userRole)
@@ -416,8 +416,13 @@ public class SseStreamingService {
             boolean trustedFactoryActor = hasBoundFactoryActor(factoryId, userId);
             boolean requestNamesSession = request != null && request.getSessionId() != null
                     && !request.getSessionId().isBlank();
+            if (request != null && request.getPageAction() != null && !requestNamesSession) {
+                streamTerminalResponse(emitter, ReadPaginationSupport.refusal(isPreviousPaginationRequest(request),
+                        "当前会话没有可继续的成功列表查询。"), startTime);
+                return;
+            }
             if (requestNamesSession && !trustedFactoryActor) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             // Platform/stateless callers may still use unrelated no-session routes. They must
@@ -434,7 +439,7 @@ public class SseStreamingService {
                     || !java.util.Objects.equals(factoryId, sessionContext.getFactoryId())
                     || !java.util.Objects.equals(userId, sessionContext.getUserId())
                     || sessionContext.getSessionId() == null || sessionContext.getSessionId().isBlank())) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             // 识别用最近对话: 与普通入口同一个解析器 (App 的 recentTurns 优先, 否则本人会话记忆里的用户话)
@@ -453,6 +458,11 @@ public class SseStreamingService {
 
             String userInput = request.getUserInput();
 
+            if (isPaginationRequest(request)) {
+                executePaginationRequest(emitter, factoryId, request, userId, userRole, startTime);
+                return;
+            }
+
             FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute =
                     evaluateFactoryPackRoute(factoryId, request, userRole);
             if (factoryPackRoute.shouldBlock()) {
@@ -463,12 +473,6 @@ public class SseStreamingService {
                 return;
             }
             boolean factoryPackConstrained = factoryPackRoute.isConstrained();
-
-            if (isPaginationRequest(request)) {
-                executePaginationRequest(emitter, factoryId, request, userId, userRole,
-                        startTime, factoryPackRoute);
-                return;
-            }
 
             // The stream historically ignored explicit intent codes. A constrained Factory Pack
             // must converge explicit and recognized intents before any Restaurant/general/skill
@@ -710,6 +714,15 @@ public class SseStreamingService {
                             : "intent-not-allowed";
                     streamTerminalResponse(
                             emitter, buildFactoryPackNoMatch(factoryPackRoute, reason), startTime);
+                } else if (matchResult.getTimingMs() != null
+                        && Long.valueOf(1L).equals(matchResult.getTimingMs().get("purposeConfirmationOnly"))) {
+                    IntentExecuteResponse clarification = buildClarificationResponseForStream(
+                            matchResult, factoryId, userId, userRole, request.getMode());
+                    if (trustedFactoryActor) {
+                        clarification = ClarificationCandidateService.attachChoiceSession(
+                                conversationService, clarification, factoryId, userId, userInput);
+                    }
+                    streamTerminalResponse(emitter, clarification, startTime);
                 } else if (IntentTurnSharedSteps.answersGeneralQuestionDirectly(matchResult, userInput)) {
                     // 识别不出 + 通用咨询/闲聊 + 非业务问法 → 直答, 与普通入口 2b 同一个判定 (「怎么降低成本？」)
                     log.info("Stream: 识别后判为{}且无匹配，使用流式 LLM 回复", matchResult.getQuestionType());
@@ -1145,7 +1158,13 @@ public class SseStreamingService {
     }
 
     private IntentExecuteResponse sessionOwnershipFailureResponse() {
-        String message = "当前 AI 会话身份已失效或不属于当前工厂，未执行查询。请重新发起会话。";
+        return sessionOwnershipFailureResponse(null);
+    }
+
+    private IntentExecuteResponse sessionOwnershipFailureResponse(IntentExecuteRequest request) {
+        String message = isPaginationRequest(request)
+                ? ReadPaginationSupport.publicRefusalMessage("翻页会话身份核验失败")
+                : "当前 AI 会话身份已失效或不属于当前工厂，未执行查询。请重新发起会话。";
         return IntentExecuteResponse.builder()
                 .intentRecognized(false)
                 .status("SESSION_OWNERSHIP_DENIED")
@@ -1157,6 +1176,7 @@ public class SseStreamingService {
 
     private boolean isPaginationRequest(IntentExecuteRequest request) {
         if (request == null) return false;
+        if (request.getPageAction() != null) return true;
         if ("PAGINATION_NEXT".equalsIgnoreCase(request.getIntentCode())
                 || "NAVIGATION_NEXT_PAGE".equalsIgnoreCase(request.getIntentCode())) return true;
         if ("PAGINATION_PREVIOUS".equalsIgnoreCase(request.getIntentCode())
@@ -1167,8 +1187,7 @@ public class SseStreamingService {
 
     private void executePaginationRequest(SseEmitter emitter, String factoryId,
                                           IntentExecuteRequest request, Long userId, String userRole,
-                                          long startTime,
-                                          FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute)
+                                          long startTime)
             throws IOException {
         boolean previous = isPreviousPaginationRequest(request);
         // 页码与条件的唯一一份规则, 普通入口用同一个 (INTENT-DISTILL D1)
@@ -1177,6 +1196,13 @@ public class SseStreamingService {
                 factoryId, userId, request);
         if (plan.refused()) {
             streamTerminalResponse(emitter, plan.refusal(), startTime);
+            return;
+        }
+        // Reauthorize the stored query using the current role and tenant. The button label is presentation text.
+        FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute =
+                evaluateFactoryPackRoute(factoryId, plan.replay(), userRole);
+        if (factoryPackRoute.shouldBlock()) {
+            streamTerminalResponse(emitter, buildFactoryPackNoMatch(factoryPackRoute, factoryPackRoute.reason()), startTime);
             return;
         }
         AIIntentConfig intent = plan.intent();
@@ -1206,6 +1232,9 @@ public class SseStreamingService {
 
     private boolean isPreviousPaginationRequest(IntentExecuteRequest request) {
         if (request == null) return false;
+        if (request.getPageAction() != null) {
+            return request.getPageAction() == IntentExecuteRequest.PageAction.PREVIOUS;
+        }
         if ("PAGINATION_PREVIOUS".equalsIgnoreCase(request.getIntentCode())
                 || "NAVIGATION_PREVIOUS_PAGE".equalsIgnoreCase(request.getIntentCode())) return true;
         String input = request.getUserInput() == null ? "" : request.getUserInput().trim();
@@ -1366,6 +1395,9 @@ public class SseStreamingService {
         response = enrichNeedMoreInfo(response, request, intent, factoryId, userId);
 
         // 遮价 → 格式化 → 文字兜底 (含内部推理消毒、workdesk 摘要) → aiMode
+        if (turnSteps != null) {
+            turnSteps.captureReadMemory(request, response, intent);
+        }
         applySharedResultSteps(response, intent, toolName, factoryId, userId);
 
         if (request.getSessionId() != null && !request.getSessionId().isBlank()) {
@@ -2502,7 +2534,7 @@ public class SseStreamingService {
             IntentExecuteResponse streamed = lastStreamedResult.get(emitter);
             String completeStatus = streamedCompleteStatus.get(emitter);
             String resolvedIntent = streamedIntentCode.get(emitter);
-            // 只抄记录要的四个字段 (状态 / 意图 / 会话 / 确认卡), 不改推出去的那个对象
+            // 保存结论及实际展示的选项，飞轮据此区分文字澄清与按钮。
             String status = streamed == null ? (completeStatus == null ? "UNKNOWN" : completeStatus) : streamed.getStatus();
             if ("NO_MATCH".equals(completeStatus) && streamed != null && "NEED_CLARIFICATION".equals(streamed.getStatus())) {
                 status = "NO_MATCH";
@@ -2512,6 +2544,7 @@ public class SseStreamingService {
                     .intentCode(streamed != null && streamed.getIntentCode() != null ? streamed.getIntentCode() : resolvedIntent)
                     .sessionId(streamed == null ? null : streamed.getSessionId())
                     .confirmableAction(streamed == null ? null : streamed.getConfirmableAction())
+                    .suggestedActions(streamed == null ? null : streamed.getSuggestedActions())
                     .build();
             flywheelRecorder.recordTurn(com.cretas.aims.entity.intent.IntentFlywheelTurn.Entry.STREAM, factoryId, userId,
                     request, recorded, turn, (System.nanoTime() - startedNanos) / 1_000_000L);
@@ -2598,10 +2631,10 @@ public class SseStreamingService {
         List<IntentExecuteResponse.SuggestedAction> candidateActions = clarification.actions();
         String clarificationMessage = clarification.message();
         return IntentExecuteResponse.builder()
-                .intentRecognized(true)
-                .intentCode(matchedIntent.getIntentCode())
-                .intentName(matchedIntent.getIntentName())
-                .intentCategory(matchedIntent.getIntentCategory())
+                .intentRecognized(matchedIntent != null)
+                .intentCode(matchedIntent == null ? null : matchedIntent.getIntentCode())
+                .intentName(matchedIntent == null ? null : matchedIntent.getIntentName())
+                .intentCategory(matchedIntent == null ? null : matchedIntent.getIntentCategory())
                 .status(clarification.status())
                 .message(clarificationMessage)
                 .formattedText(clarificationMessage)

@@ -16,8 +16,10 @@ import com.cretas.aims.entity.lineage.BatchLineageEdge;
 import com.cretas.aims.entity.sales.SalesDeliveryItemBatchAllocation;
 import com.cretas.aims.integration.DisposablePostgresTargetGuard;
 import com.cretas.aims.repository.ProductionBatchRepository;
+import com.cretas.aims.security.PriceFieldResponseAdvice;
 import com.cretas.aims.service.LinkArrayService;
 import com.cretas.aims.service.TraceabilityService;
+import com.cretas.aims.service.foodsafety.RegulatoryReportAttachment;
 import com.cretas.aims.service.inventory.ReturnOrderService;
 import com.cretas.aims.service.unit.UnitContractService;
 import com.cretas.aims.service.unit.impl.UnitContractServiceImpl;
@@ -78,7 +80,7 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
     @EntityScan("com.cretas.aims.entity")
     @EnableJpaRepositories("com.cretas.aims.repository")
     @Import({FactoryRecallController.class, FactoryRecallService.class, FactoryRecallTraceReader.class,
-            FactoryRecallTransferReader.class})
+            FactoryRecallTransferReader.class, FinishedGoodsRecallGuard.class})
     static class Runtime { }
 
     @MockBean private LinkArrayService links;
@@ -86,6 +88,8 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
     @MockBean private ReturnOrderService returns;
     @MockBean private UnitContractService units;
     @MockBean private FactoryRecallFollowUpService followUp;
+    @MockBean private RegulatoryReportAttachment reportAttachment;
+    @MockBean private PriceFieldResponseAdvice priceAccess;
     @Autowired private FactoryRecallController controller;
     @Autowired private EntityManager em;
     @Autowired private JdbcTemplate jdbc;
