@@ -8,7 +8,7 @@ import pandas as pd
 
 from .plan import Plan
 from .plan_validate import PlanError, date_field, filter_values, validate
-from .schema_card import dates, detail_rows, numeric
+from .schema_card import dates, detail_rows, numeric, present
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ def _numeric(series):
         if str(raw).strip():
             value = numeric(raw)
             if value is None:
-                raise PlanError(f"invalid numeric cell: {series.name}")
+                raise PlanError("invalid numeric cell")
             values.append(value)
     return values
 
@@ -74,7 +74,7 @@ def _aggregate(frame, m, days):
         buckets = {}
         for period, group in frame.loc[dated.index].groupby(dated.map(lambda day: _bucket(day, m.per))):
             if m.agg in {"count", "nunique"}:
-                values = group[m.col].dropna()
+                values = group.loc[present(group[m.col]), m.col]
                 buckets[period] = len(values) if m.agg == "count" else values.nunique()
             else:
                 vals = _numeric(group[m.col])
@@ -82,7 +82,7 @@ def _aggregate(frame, m, days):
                     buckets[period] = sum(vals)
         values = list(buckets.values())
     elif m.agg in {"count", "nunique"}:
-        values = frame[m.col].dropna()
+        values = frame.loc[present(frame[m.col]), m.col]
         return Cell(len(values) if m.agg == "count" else values.nunique())
     else:
         values = _numeric(frame[m.col])
@@ -108,13 +108,12 @@ def _select(frame, plan, fields, evidence, days):
         s = frame[f.col]
         args = filter_values(f, evidence)
         if f.op in {"is_null", "not_null"}:
-            missing = s.isna() | s.astype("string").str.strip().eq("").fillna(False)
+            missing = ~present(s)
             mask = missing if f.op == "is_null" else ~missing
         elif f.op in {"eq", "ne", "in", "not_in"}:
             column = fields[f.col]
             hit = s.map(column.compare).isin([column.compare(v) for v in args])
-            present = s.notna() & s.astype("string").str.strip().ne("").fillna(False)
-            mask = present & (~hit if f.op in {"ne", "not_in"} else hit)
+            mask = present(s) & (~hit if f.op in {"ne", "not_in"} else hit)
         else:
             values = s.map(numeric)
             threshold = args[0]
@@ -134,35 +133,44 @@ def _rank(rows, index, order):
     return ranked[:order.limit] + [r for r in ranked[order.limit:] if r.cells[index].value == cutoff]
 
 
+def _share_denominator(frame, measure, days):
+    if measure.agg == "sum" and not present(frame[measure.col]).all():
+        return None
+    return _aggregate(frame, measure, days).value
+
+
 def execute(frame, card, plan, entities=(), *, question=None):
     validate(plan, card, entities, question=question)
     if tuple(frame.columns) != tuple(card.fields):
         raise PlanError("schema and source columns differ")
     fields = card.fields
-    data = detail_rows(frame).reset_index(drop=True)
     evidence = {e.id: e for e in entities}
     needs_date = plan.time or any(m.per != "row" for m in plan.measures) or any(g.grain for g in plan.group_by)
+    explicit_keys = [g.col or date_field(plan, card) for g in plan.group_by]
+    keys = tuple(dict.fromkeys((*explicit_keys, *(c.name for c in card.columns if c.group_key))))
+    additive = tuple(c.name for c in card.columns if c.additive)
+    data = detail_rows(frame.reset_index(drop=True), keys, additive)
     days = dates(data[date_field(plan, card)]) if needs_date else None
     matched = _select(data, plan, fields, evidence, days)
     if matched.empty:
-        raise PlanError("no matching detail rows")
+        raise PlanError("no matching detail rows", code="no_rows")
     key_columns = []
     overall_share = None
     for g in plan.group_by:
         if g.grain:
             key_columns.append(days.loc[matched.index].map(lambda day: _bucket(day, g.grain) if pd.notna(day) else None))
         else:
-            key_columns.append(matched[g.col].map(lambda v: fields[g.col].literal(v) if pd.notna(v) else None))
+            key_columns.append(matched[g.col].where(present(matched[g.col])).map(
+                lambda v: fields[g.col].literal(v) if pd.notna(v) else None))
 
     if plan.kind == "detail":
-        rows = [ResultRow((), tuple(Cell(v if pd.notna(v) else None) for v in record))
+        rows = [ResultRow((), tuple(Cell(v if pd.notna(v) and str(v).strip() else None) for v in record))
                 for record in matched[[m.col for m in plan.measures]].itertuples(index=False, name=None)]
     else:
         groups = defaultdict(list)
         for i in matched.index:
             key = tuple(col.at[i] for col in key_columns)
-            if None not in key:
-                groups[key].append(i)
+            groups[key].append(i)
         rows = []
         measures = {m.id: m for m in plan.measures}
         den_cache = {}
@@ -170,10 +178,10 @@ def execute(frame, card, plan, entities=(), *, question=None):
             numerator = measures[plan.share.of]
             base = numerator.model_copy(update={"col": plan.share.base_col, "agg": "sum"}) if plan.share.base_col else numerator
             pool = data if plan.share.denominator == "all_rows" else matched
-            total_den = _aggregate(pool, base, days).value
+            total_den = _share_denominator(pool, base, days)
             total_num = _aggregate(matched, numerator, days).value
             overall_share = Cell(total_num / Decimal(total_den) if total_den and total_num is not None else None, total_den)
-        for key, indices in sorted(groups.items()):
+        for key, indices in sorted(groups.items(), key=lambda entry: tuple((x is None, x or "") for x in entry[0])):
             group = matched.loc[indices]
             cells = tuple(_aggregate(group, m, days) for m in plan.measures)
             share = None
@@ -190,7 +198,7 @@ def execute(frame, card, plan, entities=(), *, question=None):
                         pool = group
                     else:
                         pool = data if plan.share.denominator == "all_rows" else matched
-                    den_cache[parent] = _aggregate(pool, base, days).value
+                    den_cache[parent] = _share_denominator(pool, base, days)
                 den = den_cache[parent]
                 val = cells[list(measures).index(m.id)].value
                 share = Cell(val / Decimal(den) if den and val is not None else None, den)
@@ -198,7 +206,7 @@ def execute(frame, card, plan, entities=(), *, question=None):
         if plan.order:
             rows = _rank(rows, list(measures).index(plan.order.by), plan.order)
     if not rows:
-        raise PlanError("no eligible result rows")
+        raise PlanError("no eligible result rows", code="no_rows")
     units = tuple("" if m.agg in {"count", "nunique"} and plan.kind != "detail" else fields[m.col].unit
                   for m in plan.measures)
     scope = tuple(e.quote for e in entities if any(e.id in n.ent for n in (*plan.filters, *((plan.time,) if plan.time else ()))))

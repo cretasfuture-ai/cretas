@@ -4,14 +4,13 @@ from numbers import Number
 
 from smartbi.services.answer_blocks import MAX_TABLE_ROWS, AnswerBlocks, _display_label, conclusion
 
-from .resources import WORDS
+from .resources import NUMBER_SEPARATORS, OUTCOMES, WORDS
 
 
 def _number(value, locale, *, fraction=False):
     scaled = Decimal(str(value)) * (100 if fraction else 1)
     display = f"{scaled:,.2f}"
-    if locale == "it-IT":
-        display = display.translate(str.maketrans(",.", ".,"))
+    display = display.translate(str.maketrans(",.", "".join(NUMBER_SEPARATORS[locale])))
     return {"value": float(scaled), "display": display}
 
 
@@ -30,7 +29,8 @@ def render(result, locale):
         columns.extend([AnswerBlocks.column(w["share"], "percent", "%"), AnswerBlocks.column(w["den"], "number")])
     table_rows, lines, x = [], [], []
     for row in result.rows:
-        table = list(row.keys)
+        table = [OUTCOMES[locale]["unknown_group"] if key is None else key for key in row.keys]
+        axis_label = " / ".join(map(str, table))
         parts = []
         for cell, label, unit, m in zip(row.cells, series_names, result.units, plan.measures):
             if isinstance(cell.value, (Number, Decimal)):
@@ -51,7 +51,6 @@ def render(result, locale):
             display = share["display"] + "%" if isinstance(share, dict) else share
             denominator = den["display"] if isinstance(den, dict) else den
             parts.append(f"{w['share']}: {display} ({w['den']}: {denominator})")
-        axis_label = " / ".join(map(str, row.keys))
         x.append(axis_label)
         lines.append((axis_label + " — " if axis_label else "") + ", ".join(parts))
         table_rows.append(table)

@@ -9,6 +9,7 @@ import pytest
 from smartbi.services.upload_ask import answer_upload
 from smartbi.services.upload_ask.capability import Factory, Upload
 from smartbi.services.upload_ask.decide import Ambiguous, Decisions, Gates, Unavailable, options
+from smartbi.services.upload_ask.egress import Mask, WireText
 from smartbi.services.upload_ask.entity_scan import scan
 from smartbi.services.upload_ask.schema_card import SchemaCache, build_card
 
@@ -86,9 +87,9 @@ async def test_egress_and_roundtrip(confidential, backend):
     assert any(candidate in label for _, label in request.choices)
 
 
-async def test_invalid_mask_sends_neither_transport():
+async def test_invalid_mask_sends_neither_transport(monkeypatch):
     source = sample()
-    source.frame.loc[0, COLUMN] = "⟦1⟧"
+    monkeypatch.setattr(Mask, "apply", lambda self, text, **_: WireText(text))
     sent = []
 
     async def transport(req):
@@ -111,11 +112,11 @@ async def test_configured_transport_and_upper_level_scope(monkeypatch):
     source = sample()
     factory = Factory("factory", True, GATES)
     out = await answer_upload(factory, [source], f"问{TITLE}", (), "zh-CN")
-    assert out.status == "refuse" and out.reason == "no matching upload"
+    assert out.status == "refuse" and out.reason == "no_upload"
     [request] = sent
     assert TITLE not in str(request) and METRIC not in str(request)
     out = await answer_upload(Factory("other", True, GATES), [source], "问数据", (), "zh-CN")
-    assert out.reason == "invalid candidate uploads" and len(sent) == 1
+    assert out.reason == "invalid_uploads" and len(sent) == 1
 
 
 @pytest.mark.parametrize("question", [

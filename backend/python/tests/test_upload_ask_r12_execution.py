@@ -174,6 +174,49 @@ def test_threshold_comparison_uses_scanned_number():
     assert result.matched_rows == result.rows[0].cells[0].value == 3
 
 
+@pytest.mark.parametrize("mixed", ["产量", "抽检件数"])
+def test_ratio_rejects_any_mixed_operand(mixed):
+    rate = "合格率(产量/抽检件数)"
+    frame, card = source([{"单位": "kg", "产量": 3, "抽检件数": 10, rate: .3},
+                          {"单位": "箱", "产量": 4, "抽检件数": 8, rate: .5}],
+                         产量={"uses_row_unit": mixed == "产量"}, 抽检件数={"uses_row_unit": mixed == "抽检件数"})
+    plan = Plan(measures=[metric(rate, "ratio", num=("产量",), den=("抽检件数",))])
+    assert {col.name for col in card.columns if col.mixed_units} == {mixed}
+    with pytest.raises(PlanError, match="incompatible ratio units") as error:
+        execute(frame, card, plan)
+    assert error.value.code == "mixed_units"
+
+
+def test_subtotal_uses_group_structure_and_equal_totals():
+    frame, card = source([{"产品": n, "产量": v, "备注": note} for n, v, note in [
+        ("A", 3, "小计"), ("B", 5, ""), ("小计", 8, ""), ("C", 1, ""), ("C", 2, ""), ("C", 3, ""),
+        ("D", 4, ""), ("D", 4, ""),
+    ]])
+    plan = Plan(measures=[metric("产量")], group_by=[Group(col="产品")])
+    result = execute(frame, card, plan)
+    assert result.matched_rows == 6
+    assert {r.keys[0]: r.cells[0].value for r in result.rows} == {"A": 3, "B": 5, "C": 3, "D": 8}
+
+
+@pytest.mark.parametrize("locale", ["zh-CN", "en-US", "it-IT"])
+def test_missing_groups_are_visible_and_blank_counts_and_denominators_are_consistent(locale):
+    frame, card = source([{"产品": n, "产量": qty, "抽检件数": den, "批号": batch} for n, qty, den, batch in [
+        ("A", 10, 4, "  "), ("A", 5, None, None), ("  ", 90, 50, 5), (None, 1, 1, ""),
+    ]])
+    plan = Plan(measures=[metric("产量"), metric("批号", "count", id="m2")], group_by=[Group(col="产品")],
+                share=Share(of="m1", denominator="same_filters", base_col="抽检件数"))
+    result = execute(frame, card, plan)
+    assert result.matched_rows == 4 and result.overall[0].value == 106
+    assert [r.keys for r in result.rows] == [("A",), (None,)]
+    assert [r.cells[1].value for r in result.rows] == [0, 1]
+    assert result.overall_share.value is result.rows[0].share.value is None
+    assert result.rows[1].share.denominator == 51
+    view = render(result, locale)
+    missing = {"zh-CN": "未填写", "en-US": "Unspecified", "it-IT": "Non specificato"}[locale]
+    assert view["blocks"]["items"][0]["rows"][1][0] == missing
+    assert series(view)["产量"][0] == ["A", missing] and missing in view["answer"]
+
+
 @pytest.mark.parametrize("missing", [None, 0])
 def test_invalid_ratio_denominator_excluded_from_rank(missing):
     name = "合格率(良品数/抽检件数)"
@@ -212,8 +255,9 @@ def test_entity_must_be_placed():
 def test_column_enum_rejects_unknown_field():
     _, card = source([{"产量": 2}])
     # A measure lookup that happens to exist in a stale card must not be executed.
-    with pytest.raises(PlanError, match="unknown column: 停机时间"):
+    with pytest.raises(PlanError, match="unknown column") as exc:
         validate(Plan(measures=[metric("停机时间")]), card, ())
+    assert exc.value.code == "unknown_column" and "停机时间" not in str(exc.value)
 
 
 def test_period_extrema_keep_every_tied_date(frozen_source_rows):  # noqa: F811

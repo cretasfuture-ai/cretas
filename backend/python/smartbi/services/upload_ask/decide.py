@@ -3,13 +3,16 @@ import json
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, get_args
 
-from .entity_scan import _width_normalized, literal_matches
-from .plan import Agg, Denominator, Per
+from .egress import Mask, Position, RedactionError, WireText, compose, fixed
+from .normalization import canonical
+from .plan import Agg, Denominator, Per, Plan
 from .plan_validate import PlanError
+from .schema_card import physical_unit
 
 
 class Unavailable(PlanError):
-    pass
+    def __init__(self, message="decision provider unavailable"):
+        super().__init__(message, code="decision_unavailable")
 
 
 class Ambiguous(PlanError):
@@ -34,6 +37,13 @@ class Gates:
 class Option:
     value: tuple
     label: str
+    template: str | None = None
+    private_parts: tuple[str, ...] = ()
+    public: bool = False
+
+    @classmethod
+    def described(cls, value, template, *parts):
+        return cls(value, template.format(*parts), template, parts)
 
 
 @dataclass(frozen=True)
@@ -55,6 +65,7 @@ class TableOption:
     id: str
     name: str
     card: object
+    protected: tuple[str, ...] = field(default=(), repr=False)
 
 
 # A JSON transport returns one offered option ID or a boolean, never a generated column/value.
@@ -70,47 +81,32 @@ async def _configured_decision(req):
     return await call_decision_choice([{"role": "user", "content": req.prompt}], list(req.choices), name="slot")
 
 
-class _Mask:
-    def __init__(self, secrets):
-        self.names = {}
-        for name in secrets:
-            if not name:
-                continue
-            folded = name.casefold()
-            if folded not in self.names:
-                self.names[folded] = (name, f"⟦{len(self.names)+1}⟧")
-        if any("⟦" in n or "⟧" in n for n in self.names):
-            raise Unavailable("placeholder collision")
+async def _try_transport(transport, request):
+    try:
+        return await transport(request)
+    except Exception:
+        # A transport exception can encapsulate a request body. Do not attach it
+        # to an error object exported by the capability.
+        return None
 
-    def apply(self, text):
-        if not self.names:
-            return text
-        hits = []
-        normalized = _width_normalized(text)
-        for name, token in self.names.values():
-            hits.extend((m.start(), m.end(), token)
-                        for m in literal_matches(normalized, _width_normalized(name)))
-        parts, pos = [], 0
-        for a, b, token in sorted(hits, key=lambda h: (h[0], -h[1])):
-            if a >= pos:
-                parts.extend((text[pos:a], token))
-            elif b > pos:
-                parts.append(token)
-            pos = max(pos, b)
-        return "".join([*parts, text[pos:]])
 
-    def verify(self, text):
-        if any(next(literal_matches(text, n), None) for n, _ in self.names.values()):
-            raise Unavailable("could not remove protected literals")
-
-    def payload(self, value):
-        if isinstance(value, str):
-            return self.apply(value)
-        if isinstance(value, (list, tuple)):
-            return [self.payload(item) for item in value]
-        if isinstance(value, dict):
-            return {key: self.payload(item) for key, item in value.items()}
-        return value
+def _plan_context(plan, wire, *, history=False):
+    return {
+        "kind": fixed(plan.kind),
+        "measures": [[wire(m.col, exact=True), fixed(m.agg), fixed(m.per),
+                      [wire(c, exact=True) for c in m.num], [wire(c, exact=True) for c in m.den]]
+                     for m in plan.measures],
+        "group_by": [[wire(g.col, exact=True) if g.col else None, fixed(g.grain) if g.grain else None]
+                     for g in plan.group_by],
+        "time": [wire(plan.time.col, exact=True), [] if history else list(map(fixed, plan.time.ent))]
+                if plan.time else None,
+        "filters": [[wire(f.col, exact=True), fixed(f.op), wire(f.candidate, exact=True) if f.candidate else None,
+                     None if history else wire(f.quote), [] if history else list(map(fixed, f.ent))] for f in plan.filters],
+        "share": [fixed(plan.share.denominator), wire(plan.share.base_col, exact=True) if plan.share.base_col else None]
+                 if plan.share else None,
+        "rejected": [] if history else [[wire(r.quote), fixed(r.why), list(map(fixed, r.ent))] for r in plan.rejected],
+        "claims": [] if history else [[wire(c.col, exact=True), fixed(c.kind), list(map(fixed, c.ent))] for c in plan.claims],
+    }
 
 
 RULES = {
@@ -138,24 +134,30 @@ DENOMS = {"none": "不求占比", **dict(zip(get_args(Denominator), ("全表", "
 
 
 def _enum(mapping):
-    return tuple(Option((key,), label) for key, label in mapping.items())
+    return tuple(Option((key,), label, public=True) for key, label in mapping.items())
+
+
+def named(value, *parts, template="{}"):
+    return Option.described(value, template, *parts)
 
 
 def options(slot, card, *, entity=None, tables=(), detail=False):
     dims = [c.name for c in card.columns if c.role == "dimension"]
     measures = [c.name for c in card.columns if c.role in {"measure", "rate"}]
     if slot == "table":
-        return tuple(Option((t.id,), f"{t.name} ({', '.join(t.card.fields)})") for t in tables) + _enum({"none": "都不是", "ask": "需要问"})
+        return tuple(named((t.id,), t.name, *t.card.fields,
+                           template="{} (" + ", ".join("{}" for _ in t.card.fields) + ")")
+                     for t in tables) + _enum({"none": "都不是", "ask": "需要问"})
     if slot == "kind":
         return _enum(KINDS)
     if slot == "measure":
-        return tuple(Option(("col", n), n) for n in (card.fields if detail else measures)) + _enum({"missing": "表里没有", "ambiguous": "两个都说得通"})
+        return tuple(named(("col", n), n) for n in (card.fields if detail else measures)) + _enum({"missing": "表里没有", "ambiguous": "两个都说得通"})
     if slot == "agg":
         return _enum(AGGS)
     if slot == "per":
         return _enum({g: GRAINS[g] for g in get_args(Per)})
     if slot == "group":
-        return (_enum({"none": "不分组"}) + tuple(Option(("col", n), n) for n in dims) +
+        return (_enum({"none": "不分组"}) + tuple(named(("col", n), n) for n in dims) +
                 tuple(Option(("grain", g), GRAINS[g]) for g in ("day", "week", "month")))
     if slot == "share":
         return _enum(DENOMS)
@@ -163,14 +165,14 @@ def options(slot, card, *, entity=None, tables=(), detail=False):
         return _enum({"asc": "最低", "desc": "最高"})
     if slot == "fuzzy":
         def preference(v):
-            if str(entity.value).casefold() == v.casefold():
+            if canonical(entity.value) == canonical(v):
                 return 0, "档案完全一致"
-            if v.casefold().startswith(str(entity.value).casefold()):
+            if canonical(v).startswith(canonical(entity.value)):
                 return 1, "可能的简称"
             return 2, "部分重叠"
 
         ordered = sorted(entity.candidates, key=lambda pair: preference(pair[1])[0])
-        return tuple(Option(("value", c, v), f"{c} = {v} ({preference(v)[1]})") for c, v in ordered) + _enum(
+        return tuple(named(("value", c, v), c, v, template="{} = {} (" + preference(v)[1] + ")") for c, v in ordered) + _enum(
             {"none": "都不是", "absent": "档案或表里没有这个名字"})
     if slot != "entity" or entity is None:
         raise ValueError("invalid slot")
@@ -178,17 +180,17 @@ def options(slot, card, *, entity=None, tables=(), detail=False):
     if entity.candidates or entity.kind in {"code", "literal", "value", "partial"}:
         result.extend(_enum({"not_candidate": "都不是，这段不是独立条件", "absent": "档案或表里没有这个名字"}))
     if entity.kind == "column":
-        result.append(Option(("field", entity.value), "指代计划中的列 " + entity.value))
+        result.append(named(("field", entity.value), entity.value, template="指代计划中的列 {}"))
     if entity.kind == "date":
-        result.extend(Option(("time", c.name), c.name + " 时间范围") for c in card.columns if c.role == "time")
+        result.extend(named(("time", c.name), c.name, template="{} 时间范围") for c in card.columns if c.role == "time")
     elif entity.kind == "number":
         for n in measures:
             for op, label in {"gt": ">", "ge": "≥", "lt": "<", "le": "≤", "claim": "判断阈值"}.items():
-                result.append(Option((op, n), f"{n} {label}"))
+                result.append(named((op, n), n, template="{} " + label))
     elif entity.kind != "column" or entity.candidates:
         columns = list(dict.fromkeys(c for c, _ in entity.candidates)) or dims
         for n in columns:
-            result.extend((Option(("eq", n), n + " 筛选等于"), Option(("ne", n), n + " 筛选排除")))
+            result.extend((named(("eq", n), n, template="{} 筛选等于"), named(("ne", n), n, template="{} 筛选排除")))
     return tuple(result)
 
 
@@ -202,33 +204,89 @@ class Decisions:
     tables: tuple[TableOption, ...] = field(default=(), repr=False)
     json_slots: frozenset[str] = frozenset()
     json_transport: JsonTransport | None = field(default=None, repr=False)
-    history: tuple[str, ...] = field(default=(), repr=False)
+    history: tuple[str | Plan, ...] = field(default=(), repr=False)
     decision_transport: DecisionTransport = field(default=_configured_decision, repr=False)
+    locale: str = "en-US"
+    protected_entities: tuple = field(default=(), repr=False)
 
     def __post_init__(self):
         if type(self.confidential) is not bool:
             raise Unavailable("factory privacy policy required")
-        secrets = []
-        if self.confidential:
-            for card in (self.card, *(t.card for t in self.tables)):
-                for c in card.columns:
-                    secrets.extend((c.name, *c.values))
-            secrets.extend(t.name for t in self.tables)
-            secrets.extend(str(e.value) for e in self.entities if e.kind in {"partial", "literal", "code"})
-        self._mask = _Mask(secrets)
 
     def request(self, slot, choices, context):
-        wire = self._mask.apply
-        columns = [[wire(c.name), c.role, wire(c.unit), c.additive,
-                    list(map(wire, c.num)), list(map(wire, c.den))] for c in self.card.columns]
-        entities = [[e.id, e.kind, e.start, e.end, wire(e.quote),
-                     [[wire(col), wire(val)] for col, val in e.candidates]] for e in self.entities]
-        payload = {"history": list(map(wire, self.history)), "question": wire(self.question),
-                   "columns": columns, "entities": entities, "context": self._mask.payload(context)}
-        prompt = RULES[slot] + "\n" + json.dumps(payload, ensure_ascii=False)
-        offered = tuple((f"o{i}", wire(o.label)) for i, o in enumerate(choices))
-        self._mask.verify(json.dumps([prompt, offered], ensure_ascii=False))
-        return WireRequest(prompt, offered, not choices, slot)
+        mask = None
+        previous = self.history[-1] if self.history else None
+        if self.confidential:
+            secrets = [value for card in (self.card, *(t.card for t in self.tables))
+                       for c in card.columns for value in (c.name, *c.values)]
+            for table in self.tables:
+                secrets.extend((table.name, *table.protected))
+            for e in (*self.protected_entities, *self.entities):
+                if e.kind in {"partial", "literal", "code"}:
+                    secrets.append(str(e.value))
+                elif e.kind == "date":
+                    if e.value and e.value[0] == e.value[1]:
+                        secrets.append(e.value[0].isoformat())
+                    else:
+                        secrets.append(e.quote)
+                elif e.kind == "number" and e.value is not None:
+                    secrets.append(str(e.value))
+            if isinstance(previous, Plan):
+                _plan_context(previous, lambda value, **_: secrets.append(value), history=True)
+            mask = Mask(secrets, self.locale)
+
+        def wire(value, *, exact=False):
+            return mask.apply(value, exact=exact) if mask else WireText(value)
+
+        def context_value(value):
+            if isinstance(value, Plan):
+                return _plan_context(value, wire)
+            if isinstance(value, dict):
+                return [[wire(str(key)), context_value(item)] for key, item in value.items()]
+            if isinstance(value, (tuple, list)):
+                return [context_value(item) for item in value]
+            if value is None or type(value) is bool:
+                return value
+            return wire(str(value))
+
+        history = ([_plan_context(previous, wire, history=True)] if isinstance(previous, Plan) else [])
+        if not self.confidential:
+            history = [wire(h) if isinstance(h, str) else _plan_context(h, wire, history=True)
+                       for h in self.history if isinstance(h, (str, Plan))]
+        boundaries = {p for e in (*self.protected_entities, *self.entities) for p in (e.start, e.end)}
+        question = mask.apply(self.question, boundaries=boundaries) if mask else wire(self.question)
+        columns = [[wire(c.name, exact=True), fixed(c.role),
+                    fixed(c.unit) if physical_unit(c.unit) else wire(c.unit, exact=True), c.additive,
+                    [wire(cn, exact=True) for cn in c.num], [wire(cn, exact=True) for cn in c.den]]
+                   for c in self.card.columns]
+        entities = []
+        for e in self.entities:
+            start, end = question.span(e.start, e.end)
+            entities.append([fixed(e.id), fixed(e.kind), Position(start), Position(end), question.slice(start, end),
+                             [[wire(col, exact=True), wire(val, exact=True)] for col, val in e.candidates]])
+        context_wire = fixed(context) if slot in {"entity", "fuzzy"} and any(
+            context == e.id for e in self.entities) else context_value(context)
+        payload = {"history": history, "question": question, "columns": columns,
+                   "entities": entities, "context": context_wire}
+        offered = []
+        for i, option in enumerate(choices):
+            if option.template:
+                label = compose(option.template, [wire(p, exact=True) for p in option.private_parts])
+            else:
+                label = fixed(option.label) if option.public else wire(option.label, exact=True)
+            offered.append((fixed(f"o{i}"), label))
+        # Verify the serialized prompt and all option descriptions together at
+        # the boundary shared by native and JSON transports.
+        serialized = None
+        try:
+            serialized = (mask or Mask((), self.locale)).encode([payload, offered])
+        except RedactionError:
+            pass
+        if serialized is None:
+            raise Unavailable("protected values remain")
+        clean, clean_offered = json.loads(serialized)
+        prompt = RULES[slot] + "\n" + json.dumps(clean, ensure_ascii=False)
+        return WireRequest(prompt, tuple(tuple(pair) for pair in clean_offered), not choices, slot)
 
     async def select(self, slot, choices=None, *, context=""):
         predicate = slot in {"include", "ask", "revised", "complete"}
@@ -240,7 +298,7 @@ class Decisions:
         ids = {k: o for (k, _), o in zip(req.choices, choices)}
         if slot not in self.json_slots:
             try:
-                answer = await self.decision_transport(req)
+                answer = await _try_transport(self.decision_transport, req)
                 if predicate:
                     p = answer
                     if type(p) not in {int, float} or not 0 <= p <= 1:
@@ -264,15 +322,13 @@ class Decisions:
                 return Pick(ids[first].value, probs[first])
             except Ambiguous:
                 raise
-            except Exception:
-                if self.json_transport is None:
-                    raise Unavailable("decision provider unavailable") from None
+            except Unavailable:
+                pass
         if self.json_transport is None:
             raise Unavailable("JSON provider unavailable")
-        try:
-            value = await self.json_transport(req)
-        except Exception:
-            raise Unavailable("JSON provider unavailable") from None
+        if slot not in self.json_slots and self.confidential:
+            req = self.request(slot, choices, context)
+        value = await _try_transport(self.json_transport, req)
         if predicate and type(value) is bool:
             return Pick(value, None)
         if not predicate and isinstance(value, str) and value in ids:

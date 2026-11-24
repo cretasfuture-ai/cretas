@@ -1,11 +1,14 @@
 """Structural and grounding gates. No question interpretation takes place here."""
 from collections import Counter
 
+from .normalization import canonical
 from .plan import Plan
 
 
 class PlanError(ValueError):
-    pass
+    def __init__(self, message, *, code="invalid_plan"):
+        self.code = code
+        super().__init__(message)
 
 
 def _require(condition, message):
@@ -27,7 +30,7 @@ def filter_values(f, entities):
         _require(len(args) == 1 and (f.col, f.candidate) in args[0].candidates, "unknown value candidate")
         return [f.candidate]
     _require(not any(e.kind == "partial" for e in args), "partial name requires an enumerated choice")
-    return [next((v for col, v in e.candidates if col == f.col and v.casefold() == str(e.value).casefold()), e.value)
+    return [next((v for col, v in e.candidates if col == f.col and canonical(v) == canonical(e.value)), e.value)
             for e in args]
 
 
@@ -37,15 +40,16 @@ def validate(plan: Plan, card, entities, *, question=None):
     used = Counter()
 
     def field(name):
-        _require(name in fields, f"unknown column: {name}")
+        if name not in fields:
+            raise PlanError("unknown column", code="unknown_column")
         return fields[name]
 
     def evidence(node, kinds, columns=()):
         result = []
         for eid in node.ent:
-            _require(eid in found, f"unknown entity: {eid}")
+            _require(eid in found, "unknown entity")
             e = found[eid]
-            _require(e.kind in kinds and (e.kind != "column" or e.value in columns), f"invalid binding: {e.quote}")
+            _require(e.kind in kinds and (e.kind != "column" or e.value in columns), "invalid entity binding")
             used[eid] += 1
             result.append(e)
         return result
@@ -55,7 +59,8 @@ def validate(plan: Plan, card, entities, *, question=None):
     for m in plan.measures:
         c = field(m.col)
         evidence(m, {"column"}, [c.name])
-        _require(not c.mixed_units, f"incompatible units: {m.col}")
+        if c.mixed_units:
+            raise PlanError("incompatible units", code="mixed_units")
         if plan.kind == "detail":
             _require(m.per == "row" and not m.num and not m.den, "detail only supports row values")
             continue
@@ -63,11 +68,13 @@ def validate(plan: Plan, card, entities, *, question=None):
         if m.agg == "ratio":
             _require(c.num and c.den and (m.num, m.den) == (c.num, c.den), "invalid ratio operands")
             _require(all(field(n).role == "measure" for n in (*m.num, *m.den)), "invalid ratio column")
+            if any(field(n).mixed_units for n in (*m.num, *m.den)):
+                raise PlanError("incompatible ratio units", code="mixed_units")
         else:
             _require(not m.num and not m.den, "unexpected ratio operands")
             _require(c.role == "measure" or m.agg in {"count", "nunique"}, "not a measure")
             if m.agg == "sum" or (m.per != "row" and m.agg not in {"count", "nunique"}):
-                _require(c.additive, f"not additive: {m.col}")
+                _require(c.additive, "not additive")
         if m.per != "row":
             date_field(plan, card)
 
@@ -96,13 +103,13 @@ def validate(plan: Plan, card, entities, *, question=None):
         args = [e for e in parts if e.kind != "column"]
         values = filter_values(f, found)
         if f.op in {"eq", "ne", "in", "not_in"}:
-            _require(c.role == "dimension" and values and all(v in c.values for v in values),
-                     f"value absent from {f.col}: {values}")
+            if c.role != "dimension" or not values or not all(v in c.values for v in values):
+                raise PlanError("value absent", code="value_absent")
             _require(f.op in {"in", "not_in"} or len(values) == 1, "expected one value")
         elif f.op in {"gt", "ge", "lt", "le"}:
             _require(c.role in {"rate", "measure"} and len(args) == 1 and args[0].kind == "number",
                      "numeric filter requires threshold")
-            _require(not args[0].unit or args[0].unit.casefold() == c.unit.casefold(), "threshold unit mismatch")
+            _require(not args[0].unit or canonical(args[0].unit) == canonical(c.unit), "threshold unit mismatch")
         else:
             _require(not args and f.quote and question is not None and f.quote in question, "ungrounded null filter")
         if f.quote:
@@ -132,7 +139,8 @@ def validate(plan: Plan, card, entities, *, question=None):
                  "claim is not about a planned measure")
         parts = evidence(claim, {"number"} if claim.kind == "threshold" else {"date"})
         _require(parts and all(e.value is not None for e in parts), "claim lacks evidence")
-        _require(all(not e.unit or e.unit == fields[claim.col].unit for e in parts), "claim unit mismatch")
+        _require(all(not e.unit or canonical(e.unit) == canonical(fields[claim.col].unit) for e in parts),
+                 "claim unit mismatch")
     for e in entities:
-        _require(used[e.id] == 1, f"entity must be bound exactly once: {e.quote}")
+        _require(used[e.id] == 1, "entity must be bound exactly once")
     return plan

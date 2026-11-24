@@ -2,7 +2,6 @@
 import hashlib
 import json
 import re
-from unicodedata import normalize
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -12,6 +11,8 @@ from smartbi.services.materialized_analytics.compute.polars_backend import _META
 from smartbi.services.question_chart import is_rate_column
 from smartbi.services.row_level_qa import _date_column, _has_date_role, hash_escaped_column, is_code_column
 
+from .normalization import canonical
+
 # Entity: additive measure header.
 ADDITIVE = re.compile(r"产量|数量|销量|出货量|入库量|出库量|件数|良品数|废品数|趟次|批数|重量|金额|营业额|收入|支出|用量|工时|\b(?:production|output|quantity|units|weight|count|volume|revenue|sales amount|consumption|produzione|quantità|pezzi|peso|ricavi|consumo)\b", re.I)
 # Entity: non-additive measure header.
@@ -20,7 +21,9 @@ INTENSIVE = re.compile(r"单价|均价|平均|单位成本|单耗|温度|湿度|
 UNIT = re.compile(r"(?:[(（]\s*(kg|g|t|pcs|min|minutes?|°C|℃|%|kg/h|USD|CNY|元|公斤|分钟|件|箱)\s*[)）]|(?<![a-z])(kg|°C|℃|%))$", re.I)
 # Entity: grouped numeric cell literal.
 GROUPED = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
-SUMMARY = {s.casefold() for s in _META_LABELS} | {"subtotal", "grand total", "totale", "subtotale", "小计"}
+SUMMARY = {canonical(s) for s in _META_LABELS} | {"subtotal", "grand total", "totale", "subtotale", "小计"}
+GROUP_HEADERS = {"产品", "产品名称", "机台", "车间", "product", "product name", "machine", "workshop",
+                 "prodotto", "nome prodotto", "macchina", "reparto"}
 
 
 def numeric(value):
@@ -34,11 +37,55 @@ def numeric(value):
     return number if number.is_finite() else None
 
 
-def detail_rows(frame):
-    mask = pd.Series(True, index=frame.index)
-    for name in frame.select_dtypes(exclude="number"):
-        mask &= ~frame[name].astype("string").str.strip().str.casefold().isin(SUMMARY)
-    return frame.loc[mask]
+def present(series):
+    return series.notna() & series.astype("string").str.strip().ne("").fillna(False)
+
+
+def physical_unit(value):
+    return not value or bool(UNIT.fullmatch(f"({value})") or UNIT.fullmatch(value))
+
+
+def detail_rows(frame, keys, additive=()):
+    if not keys:
+        return frame
+    labels = frame[list(keys)].apply(lambda s: s.astype("string").str.strip().map(
+        lambda v: canonical(v) if pd.notna(v) else ""))
+    detail = frame.loc[~labels.isin(SUMMARY).any(axis=1)]
+    if not additive:
+        return detail
+    # A computed subtotal has a populated group prefix and a blank lower
+    # grouping level. Fully keyed equal rows remain independent detail rows.
+    keys_present = labels.loc[detail.index].ne("")
+    complete = detail.loc[keys_present.all(axis=1)]
+    candidates = detail.loc[~keys_present.all(axis=1)]
+    excluded = []
+    for index, row in candidates.iterrows():
+        prefix = [key for key in keys if keys_present.at[index, key]]
+        if not prefix or prefix != list(keys[:len(prefix)]):
+            continue
+        peers = complete.loc[labels.loc[complete.index, prefix].eq(labels.loc[index, prefix]).all(axis=1)]
+        if len(peers) < 2:
+            continue
+        expected = [numeric(row[col]) for col in additive]
+        operands = [peers[col].map(numeric).tolist() for col in additive]
+        if all(total is not None and None not in vals and total == sum(vals)
+               for total, vals in zip(expected, operands)):
+            excluded.append(index)
+    # A fully keyed subtotal must uniquely equal the vector sum of at least
+    # two other rows in its group. Repeated detail vectors are left intact.
+    for _, group in complete.groupby([labels.loc[complete.index, key] for key in keys], sort=False):
+        if len(group) < 3:
+            continue
+        vectors = [tuple(numeric(value) for value in row)
+                   for row in group[list(additive)].itertuples(index=False, name=None)]
+        if any(None in vector for vector in vectors):
+            continue
+        totals = tuple(map(sum, zip(*vectors)))
+        candidates = [index for index, vector in zip(group.index, vectors)
+                      if any(vector) and all(value * 2 == total for value, total in zip(vector, totals))]
+        if len(candidates) == 1:
+            excluded.extend(candidates)
+    return detail.drop(index=excluded)
 
 
 def dates(series):
@@ -60,6 +107,7 @@ class Column:
     date_range: tuple[str, ...] = ()
     escaped_codes: bool = False
     mixed_units: bool = False
+    group_key: bool = False
 
     def literal(self, value):
         raw = str(value).strip()
@@ -67,7 +115,7 @@ class Column:
 
     def compare(self, value):
         text = self.literal(value)
-        return normalize("NFKC", text).casefold() if self.escaped_codes else text
+        return canonical(text) if self.escaped_codes else text
 
 
 @dataclass(frozen=True)
@@ -114,7 +162,7 @@ def build_card(frame, field_meta=(), *, version, grain="row"):
     if not frame.columns.is_unique or not all(isinstance(n, str) and n for n in frame):
         raise ValueError("columns must have distinct nonempty names")
     meta = {f["original_name"]: f for f in field_meta or ()}
-    source = detail_rows(frame)
+    source = frame
     unit_fields = [n for n in source if n.casefold() in {"单位", "计量单位", "unit", "uom", "unità"}]
     columns = []
     for name, series in source.items():
@@ -122,7 +170,7 @@ def build_card(frame, field_meta=(), *, version, grain="row"):
         if _has_date_role(series, f):
             valid = dates(series).dropna()
             bounds = (valid.min().isoformat(), valid.max().isoformat()) if len(valid) else ()
-            columns.append(Column(name, "time", date_range=bounds))
+            columns.append(Column(name, "time", date_range=bounds, group_key=True))
             continue
         num, den = _formula(name, source.columns)
         rate = bool(num or f.get("is_ratio", is_rate_column(name) and not INTENSIVE.search(name)))
@@ -133,7 +181,9 @@ def build_card(frame, field_meta=(), *, version, grain="row"):
             values = {str(v).strip() for v in series.dropna() if str(v).strip()}
             if escaped:
                 values = {v.removeprefix("#") for v in values}
-            columns.append(Column(name, "dimension", values=tuple(sorted(values)), escaped_codes=escaped))
+            group_key = bool(f.get("is_group_key") or is_code_column(name) or canonical(name) in GROUP_HEADERS)
+            columns.append(Column(name, "dimension", values=tuple(sorted(values)), escaped_codes=escaped,
+                                  group_key=group_key))
             continue
         match = UNIT.search(name)
         unit = f.get("unit") or ("%" if rate else "") or (match and (match[1] or match[2])) or ""
@@ -141,7 +191,7 @@ def build_card(frame, field_meta=(), *, version, grain="row"):
             unit = "min"
         additive = bool(f.get("additive", ADDITIVE.search(name) or name.endswith("分钟"))) and not (rate or INTENSIVE.search(name))
         mixed = False
-        if unit_fields and (f.get("uses_row_unit") or name.casefold() in {"产量", "数量", "production", "quantity", "produzione"}):
+        if unit_fields and f.get("uses_row_unit", canonical(name) in {"产量", "数量", "production", "quantity", "produzione"}):
             units = {str(v).strip() for col in unit_fields for v in source[col].dropna() if str(v).strip()}
             aliases = {"千克": "kg", "公斤": "kg"}
             units = {aliases.get(v, v) for v in units}

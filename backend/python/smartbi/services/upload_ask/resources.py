@@ -1,4 +1,46 @@
 """User-facing copy for deterministic projections, keyed by plan vocabulary."""
+MONTHS = {
+    "en-US": "january february march april may june july august september october november december".split(),
+    "it-IT": "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre".split(),
+    "zh-CN": (),
+}
+DATE_JOINERS = ("至", "到", "–", "—", "-", "to", "through", "until", "al", "a", "and")
+ELIDED_DATE_JOINERS = ("al", "to", "–", "—", "至", "到")
+NUMBER_SEPARATORS = {"zh-CN": (",", "."), "en-US": (",", "."), "it-IT": (".", ",")}
+
+OUTCOMES = {
+    "zh-CN": {
+        "refuse": "无法按当前口径计算，请确认上传表和筛选条件。", "clarify": "请补充需要的指标、分组或筛选条件。",
+        "decision_unavailable": "暂时无法完成问数，请稍后重试。", "no_rows": "筛选范围内没有明细。",
+        "mixed_units": "参与计算的数据含混用单位，请按单位分组后重试。",
+        "value_absent": "所选列里没有这个值。", "unknown_column": "上传表里没有这个字段。",
+        "table": "请指定要查询的上传表。", "group": "请确认用哪个字段分组。", "fuzzy": "请确认要查的完整名称。",
+        "unknown_group": "未填写",
+    },
+    "en-US": {
+        "refuse": "The calculation could not be verified. Check the upload and filters.",
+        "clarify": "Please specify the measure, grouping, or filters.",
+        "decision_unavailable": "The question could not be processed. Please try again.",
+        "no_rows": "No detail rows match these filters.", "mixed_units": "The calculation combines different units. Specify a unit.",
+        "value_absent": "The selected column does not contain that value.", "unknown_column": "The upload does not contain that column.",
+        "table": "Which upload should be queried?", "group": "Which column should be used for grouping?",
+        "fuzzy": "Please confirm the full name.", "unknown_group": "Unspecified",
+    },
+    "it-IT": {
+        "refuse": "Impossibile verificare il calcolo. Controlla il file e i filtri.",
+        "clarify": "Specifica l’indicatore, il raggruppamento o i filtri.",
+        "decision_unavailable": "Impossibile elaborare la domanda. Riprova più tardi.",
+        "no_rows": "Nessuna riga corrisponde ai filtri.", "mixed_units": "Le unità sono diverse. Specifica un’unità.",
+        "value_absent": "Il valore non è presente nella colonna selezionata.", "unknown_column": "La colonna non è presente nel file.",
+        "table": "Quale file vuoi interrogare?", "group": "Quale colonna vuoi usare per il raggruppamento?",
+        "fuzzy": "Conferma il nome completo.", "unknown_group": "Non specificato",
+    },
+}
+
+
+def outcome_message(locale, status, code):
+    words = OUTCOMES.get(locale, OUTCOMES["en-US"])
+    return words.get(code, words[status])
 WORDS = {
     "en-US": {
         "sum": "Total", "mean": "Average", "max": "Maximum", "min": "Minimum", "count": "Count",

@@ -1,7 +1,7 @@
 """Bind closed slot choices to local schema names and entity IDs."""
 from dataclasses import dataclass
 
-from .decide import Ambiguous, Decisions, Option, Pick, options
+from .decide import Ambiguous, Decisions, Option, Pick, named, options
 from .plan import Claim, Confidence, Filter, Group, Measure, Order, Plan, Rejected, Share, Time
 from .plan_validate import PlanError, validate
 
@@ -21,7 +21,7 @@ def assemble(card, question, entities, *, kind, metrics, groups=(), roles, fuzzy
     for i, m in enumerate(metrics, 1):
         col = card.fields.get(m.name)
         if col is None:
-            raise PlanError(f"unknown column: {m.name}")
+            raise PlanError("unknown column", code="unknown_column")
         measures.append(Measure(id=f"m{i}", col=m.name, agg=m.agg, per=m.per, p=m.p,
                                 num=col.num if m.agg == "ratio" else (), den=col.den if m.agg == "ratio" else ()))
     filters, claims, excluded = [], [], list(rejected)
@@ -30,7 +30,7 @@ def assemble(card, question, entities, *, kind, metrics, groups=(), roles, fuzzy
     time = None
     for entity in entities:
         if entity.id not in roles:
-            raise PlanError(f"missing decision: {entity.quote}")
+            raise PlanError("missing entity decision")
         decision = roles[entity.id]
         action, *args = decision.value
         if action in {"negated_alternative", "table_reference", "not_candidate"}:
@@ -69,7 +69,7 @@ def assemble(card, question, entities, *, kind, metrics, groups=(), roles, fuzzy
                                                                or any(m.per != "row" for m in measures)):
                 time = Time(col=entity.value, ent=(entity.id,))
             else:
-                raise PlanError(f"no plan element uses {entity.quote}")
+                raise PlanError("unused column reference")
     if revised and not any(r.why == "negated_alternative" for r in excluded):
         raise Ambiguous("revised", ())
     plan = Plan(kind=kind, measures=measures, group_by=grouping, filters=filters, time=time, claims=claims,
@@ -85,7 +85,7 @@ async def decide_plan(d: Decisions, *, kind=None, rejected=()):
     if kind is None:
         kind, = (await d.select("kind")).value
     if kind == "unrelated":
-        raise PlanError("question is unrelated to this upload")
+        raise PlanError("question is unrelated to this upload", code="unrelated")
     detail = kind == "detail"
     chosen = await d.select("measure", options("measure", d.card, detail=detail))
     if chosen.value[0] != "col":
@@ -111,11 +111,11 @@ async def decide_plan(d: Decisions, *, kind=None, rejected=()):
         pick = await d.select("entity", options("entity", d.card, entity=e), context=e.id)
         roles[e.id] = pick
         if pick.value == ("absent",):
-            raise PlanError(f"value absent: {e.quote}")
+            raise PlanError("value absent", code="value_absent")
         if pick.value[0] in {"eq", "ne"} and e.candidates:
             selected = await d.select("fuzzy", options("fuzzy", d.card, entity=e), context=e.id)
             if selected.value == ("absent",):
-                raise PlanError(f"value absent: {e.quote}")
+                raise PlanError("value absent", code="value_absent")
             if selected.value[0] != "value" or selected.value[1] != pick.value[1]:
                 raise Ambiguous("fuzzy", selected.value)
             fuzzy[e.id] = selected.value[2]
@@ -124,14 +124,14 @@ async def decide_plan(d: Decisions, *, kind=None, rejected=()):
     async def target():
         if len(metrics) == 1:
             return "m1"
-        offered = tuple(Option((f"m{i}",), m.name) for i, m in enumerate(metrics, 1))
+        offered = tuple(named((f"m{i}",), m.name) for i, m in enumerate(metrics, 1))
         return (await d.select("measure", offered)).value[0]
 
     if not detail:
         denom = await d.select("share")
         if denom.value != ("none",):
-            base_choices = (Option(("same",), "同一指标"), *(
-                Option(("col", c.name), c.name) for c in d.card.columns if c.additive))
+            base_choices = (Option(("same",), "同一指标", public=True), *(
+                named(("col", c.name), c.name) for c in d.card.columns if c.additive))
             base = (await d.select("share_base", base_choices)).value
             share = Share(of=await target(), denominator=denom.value[0], p=denom.p,
                           base_col=base[1] if base[0] == "col" else None)
@@ -140,7 +140,7 @@ async def decide_plan(d: Decisions, *, kind=None, rejected=()):
     revised = await d.select("revised")
     plan = assemble(d.card, d.question, d.entities, kind=kind, metrics=metrics, groups=groups,
                     roles=roles, fuzzy=fuzzy, share=share, order=order, revised=revised.value, rejected=rejected, ask=ask.p)
-    complete = await d.select("complete", context=plan.model_dump(mode="json", exclude_none=True))
+    complete = await d.select("complete", context=plan)
     if not complete.value:
         raise Ambiguous("complete", ())
     return plan.model_copy(update={"complete": Confidence(p=complete.p)})
