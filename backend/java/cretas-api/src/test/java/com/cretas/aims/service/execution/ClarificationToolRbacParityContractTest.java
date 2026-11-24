@@ -335,8 +335,9 @@ class ClarificationToolRbacParityContractTest {
         try (var ignored = com.cretas.aims.security.AuthenticatedActor.trustedAsyncScope(
                 new com.cretas.aims.security.AuthenticatedActor(
                         com.cretas.aims.security.AuthenticatedActorType.PLATFORM_ADMIN, uid, null, "super_admin"))) {
+            assertThat(executionAllows(role, toolByIntent.get(CUSTOMERS))).isFalse();
             assertThat(offered(role, SupplierComparisonReadIntent.CODE, CUSTOMERS))
-                    .as("平台管理员替本厂对话").containsExactly(CUSTOMERS);
+                    .as("平台主体不能借用同号厂长的客户列表权限").isEmpty();
         }
         try (var ignored = com.cretas.aims.security.AuthenticatedActor.trustedAsyncScope(
                 new com.cretas.aims.security.AuthenticatedActor(

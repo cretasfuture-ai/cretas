@@ -387,7 +387,7 @@ class FinanceStatementChatRowScopePostgresContractTest {
     }
 
     @Test
-    @DisplayName("平台账号与本厂用户同号: 无跨厂权限的借不到厂长的权限; 平台超管不受受限财务的范围影响")
+    @DisplayName("平台账号与本厂用户同号时，期间执行和预览均拒绝")
     void collidingPlatformAccountIsJudgedAsPlatform() throws Exception {
         PeriodFixture f = new PeriodFixture();
         AuthenticatedActor auditor = new AuthenticatedActor(AuthenticatedActorType.PLATFORM_ADMIN, boss, null, "auditor");
@@ -395,11 +395,12 @@ class FinanceStatementChatRowScopePostgresContractTest {
             f.assertRefused(as(worker, auditor, () -> f.preview(f.requestClose, boss, "auditor")));
             f.assertRefused(as(worker, auditor, () -> f.replay(f.confirmClose, boss, "auditor")));
         }
-        verifyNoInteractions(f.periods);
-
         AuthenticatedActor admin = new AuthenticatedActor(AuthenticatedActorType.PLATFORM_ADMIN, clerkA, null, "super_admin");
-        as(false, admin, () -> f.preview(f.requestClose, clerkA, "super_admin"));
-        verify(f.periods, org.mockito.Mockito.atLeastOnce()).getStatus(FACTORY, TODAY.getYear(), TODAY.getMonthValue());
+        for (boolean worker : new boolean[]{false, true}) {
+            f.assertRefused(as(worker, admin, () -> f.preview(f.requestClose, clerkA, "super_admin")));
+            f.assertRefused(as(worker, admin, () -> f.replay(f.confirmClose, clerkA, "super_admin")));
+        }
+        verifyNoInteractions(f.periods);
     }
 
     @Test

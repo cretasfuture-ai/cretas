@@ -10,8 +10,8 @@ import com.cretas.aims.service.PermissionService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
+import org.springframework.web.context.request.RequestContextHolder;
 
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -27,8 +27,8 @@ import java.util.Optional;
  *
  * <p>本守卫把 controller 用的同一套权限判定 ({@link PermissionService#hasAnyPermission}) 搬进
  * tool 执行链: 先认出类型化主体 ({@link #subjectOf}: 平台 / 工厂 + 厂号)。工厂用户加载本厂的 {@link User},
- * 用真实角色+工厂级 (L2/L1/矩阵) 权限矩阵判定; 平台主体按 {@link AuthenticatedActor#hasFactoryBypass()} 判,
- * 不读 users 表。与 {@link com.cretas.aims.config.PermissionInterceptor} 同一口径。
+ * 用实际工厂角色和工厂级 (L2/L1/矩阵) 权限矩阵判定。平台主体不查询 users 表，
+ * 保持 AI 工具对工厂权限码及工厂角色的准入口径。
  *
  * <p><b>fail-closed</b>: 缺主体 / 主体与上下文对不上 / user 不存在或不在本厂 / 加载失败 → 拒绝。
  */
@@ -60,7 +60,7 @@ public class ToolRbacGuard {
                 return false;
             }
             if (subject.actor().isPlatformAdmin()) {
-                return permissionCodes != null && permissionCodes.length > 0 && subject.actor().hasFactoryBypass();
+                return false;
             }
             User user = loadUser(subject);
             if (user == null) {
@@ -99,17 +99,14 @@ public class ToolRbacGuard {
             if (subject == null) {
                 return null;
             }
-            java.util.Set<String> granted = new java.util.LinkedHashSet<>();
             if (subject.actor().isPlatformAdmin()) {
-                if (subject.actor().hasFactoryBypass()) {
-                    codes.stream().filter(code -> code != null && !code.isBlank()).forEach(granted::add);
-                }
-                return granted;
+                return java.util.Set.of();
             }
             User user = loadUser(subject);
             if (user == null) {
                 return null;
             }
+            java.util.Set<String> granted = new java.util.LinkedHashSet<>();
             for (String code : codes) {
                 if (code != null && !code.isBlank() && permissionService.hasAnyPermission(user, code)) {
                     granted.add(code);
@@ -123,8 +120,7 @@ public class ToolRbacGuard {
     }
 
     /**
-     * 调用者的角色码: 工厂用户取库里的 (不信 context 里自带的 userRole); 平台主体取已认证的平台角色,
-     * 没有跨厂权限的平台角色按无法解析处理。
+     * 调用者的工厂角色码取自工厂用户记录。已认证的平台主体没有工厂角色。
      *
      * @return 角色码; null = 无法解析 (调用方按拒绝处理)
      */
@@ -135,7 +131,7 @@ public class ToolRbacGuard {
                 return null;
             }
             if (subject.actor().isPlatformAdmin()) {
-                return subject.actor().hasFactoryBypass() ? subject.actor().role().toLowerCase(Locale.ROOT) : null;
+                return null;
             }
             User user = loadUser(subject);
             return user == null ? null : user.getRoleCode();
@@ -240,6 +236,9 @@ public class ToolRbacGuard {
         Optional<AuthenticatedActor> current = AuthenticatedActor.fromCurrentExecution();
         if (current.isPresent()) {
             return matches(current.get(), userId, factoryId) ? new Subject(current.get(), null) : null;
+        }
+        if (RequestContextHolder.getRequestAttributes() != null) {
+            return null;
         }
         String role = text(context.get("userRole"));
         if (factoryId == null || role == null || userId <= 0) {

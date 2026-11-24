@@ -1,6 +1,7 @@
 package com.cretas.aims.ai.tool;
 
 import com.cretas.aims.ai.dto.ToolCall;
+import com.cretas.aims.ai.tool.impl.finance.VoucherBatchGenerateTool;
 import com.cretas.aims.ai.tool.impl.workdesk.PeriodConfirmCloseTool;
 import com.cretas.aims.ai.tool.impl.workdesk.PeriodReopenTool;
 import com.cretas.aims.ai.tool.impl.workdesk.PeriodRequestCloseTool;
@@ -48,7 +49,8 @@ class FactoryWideWriteAdmissionContractTest {
     private static final Map<String, Object> CTX = TrustedExecutionContext.principal(FACTORY, ID, ROLE);
 
     private final List<ToolExecutor> factoryWide =
-            List.of(new PeriodRequestCloseTool(), new PeriodConfirmCloseTool(), new PeriodReopenTool());
+            List.of(new PeriodRequestCloseTool(), new PeriodConfirmCloseTool(), new PeriodReopenTool(),
+                    new VoucherBatchGenerateTool());
     private BusinessRowScope scope;
     private PermissionService permissions;
     private ToolRbacEnforcer enforcer;
@@ -140,17 +142,16 @@ class FactoryWideWriteAdmissionContractTest {
     }
 
     @Test
-    @DisplayName("平台超管替工厂操作: 主体是平台身份, 不按同号工厂用户的范围判")
+    @DisplayName("平台超管不具有 AI 工具的工厂权限，全厂写执行和预览均拒绝")
     void platformAdminIsJudgedAsPlatform() {
         AuthenticatedActor platform =
                 new AuthenticatedActor(AuthenticatedActorType.PLATFORM_ADMIN, ID, null, "super_admin");
         when(scope.creatorIdsForSubject(FACTORY, CLERK)).thenReturn(List.of(ID));
-        when(scope.creatorIdsForSubject(FACTORY, platform)).thenReturn(null);
         Map<String, Object> ctx = TrustedExecutionContext.principal(FACTORY, ID, "super_admin");
         try (var ignored = AuthenticatedActor.trustedAsyncScope(platform)) {
             for (ToolExecutor tool : factoryWide) {
-                assertThat(enforcer.check(tool, ctx).isAllowed()).as(tool.getToolName()).isTrue();
-                assertThat(enforcer.checkFactoryWideWrite(tool, ctx).isAllowed()).as(tool.getToolName()).isTrue();
+                assertThat(enforcer.check(tool, ctx).isAllowed()).as(tool.getToolName()).isFalse();
+                assertThat(enforcer.checkFactoryWideWrite(tool, ctx).isAllowed()).as(tool.getToolName()).isFalse();
             }
         }
         factoryWide.forEach(this::assertRefused);
@@ -158,7 +159,7 @@ class FactoryWideWriteAdmissionContractTest {
 
     /** 源码清单: 新增声明要在这里登记, 误删声明当场红。 */
     @Test
-    @DisplayName("声明为全厂写的工具恰好是期间关账三个")
+    @DisplayName("全厂写清单包含期间状态变更和批量生成凭证")
     void declaredFactoryWideWriteTools() throws Exception {
         var scanner = new ClassPathScanningCandidateComponentProvider(false);
         scanner.addIncludeFilter(new AssignableTypeFilter(ToolExecutor.class));
@@ -172,7 +173,8 @@ class FactoryWideWriteAdmissionContractTest {
             }
         }
         assertThat(scanned).as("阳性对照: 真的扫到了工具").isGreaterThan(100);
-        assertThat(declared).containsExactly("PeriodConfirmCloseTool", "PeriodReopenTool", "PeriodRequestCloseTool");
+        assertThat(declared).containsExactly("PeriodConfirmCloseTool", "PeriodReopenTool", "PeriodRequestCloseTool",
+                "VoucherBatchGenerateTool");
         assertThat(factoryWide).allMatch(ToolExecutor::isFactoryWideWrite);
     }
 

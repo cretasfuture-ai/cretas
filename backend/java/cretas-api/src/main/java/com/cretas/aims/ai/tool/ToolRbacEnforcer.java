@@ -269,8 +269,8 @@ public class ToolRbacEnforcer {
 
     /**
      * 「全厂写」工具 ({@link ToolExecutor#isFactoryWideWrite()}) 须全工厂数据范围, 与 Web 端
-     * {@code DataScopeRouteInterceptor} 的期间 / 月结判定同一口径 ({@link BusinessRowScope})。
-     * 主体缺失、范围读不出来都拒绝。其余工具恒放行。预览不过权限矩阵, 但要过这一道。
+     * 期间、月结和批量生成凭证等 Web 操作使用同一范围判定 ({@link BusinessRowScope})。
+     * 全厂写须由可解析的工厂主体发起。范围读不出来时拒绝。预览与执行都检查此范围。
      */
     public Decision checkFactoryWideWrite(ToolExecutor tool, Map<String, Object> context) {
         if (tool == null || !tool.isFactoryWideWrite()) {
@@ -280,7 +280,7 @@ public class ToolRbacEnforcer {
         boolean wholeFactory = false;
         try {
             AuthenticatedActor subject = rbacGuard.subjectOf(context).orElse(null);
-            wholeFactory = businessRowScope != null && subject != null && factory != null
+            wholeFactory = businessRowScope != null && subject != null && !subject.isPlatformAdmin() && factory != null
                     && businessRowScope.creatorIdsForSubject(factory.toString(), subject) == null;
         } catch (RuntimeException e) {
             log.warn("AI-RBAC 全厂数据范围判定失败, fail-closed 拒绝: tool={}, error={}",

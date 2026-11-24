@@ -2,17 +2,24 @@ package com.cretas.aims.ai.tool;
 
 import com.cretas.aims.ai.dto.ToolCall;
 import com.cretas.aims.entity.User;
+import com.cretas.aims.repository.ToolEmbeddingRepository;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.service.PermissionService;
+import com.cretas.aims.service.ToolRouterService.SelectedTools;
+import com.cretas.aims.service.execution.ToolPermissionChain;
 import com.cretas.aims.service.execution.TrustedExecutionContext;
+import com.cretas.aims.service.impl.ToolRouterServiceImpl;
+import com.cretas.aims.service.intent.FrontlineAiWriteGrantService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.context.request.RequestContextHolder;
@@ -26,6 +33,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -99,14 +107,74 @@ class ToolTypedSubjectContractTest {
 
     @ParameterizedTest
     @EnumSource(Entry.class)
-    @DisplayName("平台超管撞号: 各入口按平台身份放行, 不受同号工厂用户的权限影响 (那人没有权限也一样)")
-    void platformAdminKeepsItsOwnAuthority(Entry entry) throws Exception {
-        when(permissions.hasAnyPermission(any(User.class), any(String[].class))).thenReturn(false);
-        assertThat(allowed(entry, platform("super_admin"), FACTORY, "super_admin")).isTrue();
+    @DisplayName("平台主体与有权限的工厂用户同号时，带权限码的工具仍拒绝")
+    void collidingPlatformRolesAreDenied(Entry entry) throws Exception {
+        for (String role : List.of("super_admin", "platform_admin", "developer")) {
+            assertThat(allowed(entry, platform(role), FACTORY, role)).as(role).isFalse();
+        }
         verify(users, never()).findById(anyLong());
-        // 阳性对照: 同一个号的工厂用户此刻确实没有权限
-        assertThat(allowed(entry, factoryUser(FACTORY), FACTORY, ROLE)).isFalse();
+        assertThat(allowed(entry, factoryUser(FACTORY), FACTORY, ROLE)).isTrue();
         verify(users).findById(ID);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"super_admin", "platform_admin", "developer"})
+    void platformWithoutMatchingFactoryUserStillUsesToolsWithoutPermissions(String role) {
+        long platformId = ID + 1;
+        Map<String, Object> context = TrustedExecutionContext.principal(FACTORY, platformId, role);
+        AuthenticatedActor actor = new AuthenticatedActor(AuthenticatedActorType.PLATFORM_ADMIN,
+                platformId, "PLATFORM", role);
+        ToolExecutor open = new ToolExecutor() {
+            @Override public String getToolName() { return "ungated_subject_probe"; }
+            @Override public String getDescription() { return "probe"; }
+            @Override public Map<String, Object> getParametersSchema() { return Map.of(); }
+            @Override public String execute(ToolCall call, Map<String, Object> ctx) { return "{}"; }
+        };
+        try (var ignored = AuthenticatedActor.trustedAsyncScope(actor)) {
+            assertThat(enforcer.check(GATED, context).isAllowed()).isFalse();
+            assertThat(enforcer.check(open, context).isAllowed()).isTrue();
+        }
+        verify(users, never()).findById(anyLong());
+    }
+
+    @Test
+    void parallelToolRouterBindsTheAuthenticatedFactoryActorOnItsWorker() throws Exception {
+        AuthenticatedActor actor = factoryUser(FACTORY);
+        Thread caller = Thread.currentThread();
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        AtomicReference<AuthenticatedActor> workerActor = new AtomicReference<>();
+        ToolExecutor tool = mock(ToolExecutor.class);
+        String toolName = "parallel_subject_probe";
+        when(tool.getToolName()).thenReturn(toolName);
+        when(tool.getAccessMode()).thenReturn(ToolExecutor.AccessMode.READ);
+        when(tool.getRequiredPermissions()).thenReturn(Set.of(CODE));
+        when(tool.execute(any(), any())).thenAnswer(call -> {
+            worker.set(Thread.currentThread());
+            workerActor.set(AuthenticatedActor.fromCurrentExecution().orElse(null));
+            return "{\"success\":true}";
+        });
+        ToolRegistry registry = mock(ToolRegistry.class);
+        when(registry.getExecutor(toolName)).thenReturn(Optional.of(tool));
+        ToolRouterServiceImpl router = new ToolRouterServiceImpl();
+        ReflectionTestUtils.setField(router, "toolRegistry", registry);
+        ReflectionTestUtils.setField(router, "toolEmbeddingRepository", mock(ToolEmbeddingRepository.class));
+        ReflectionTestUtils.setField(router, "objectMapper", new ObjectMapper());
+        ReflectionTestUtils.setField(router, "writeGuardService", new WriteGuardService());
+        ReflectionTestUtils.setField(router, "toolPermissionChain",
+                new ToolPermissionChain(enforcer, mock(FrontlineAiWriteGrantService.class)));
+        SelectedTools plan = SelectedTools.builder().executionOrder(SelectedTools.ExecutionOrder.PARALLEL)
+                .tools(List.of(SelectedTools.SelectedTool.builder().toolName(toolName).build())).build();
+        ExecutorService routerPool = (ExecutorService) ReflectionTestUtils.getField(router, "executorService");
+        try {
+            onRequest(actor, () -> {
+                router.executeToolChain(plan, TrustedExecutionContext.principal(FACTORY, ID, ROLE));
+                return true;
+            });
+            assertThat(worker.get()).isNotNull().isNotSameAs(caller);
+            assertThat(workerActor.get()).isEqualTo(actor);
+        } finally {
+            routerPool.shutdownNow();
+        }
     }
 
     @ParameterizedTest
@@ -144,9 +212,10 @@ class ToolTypedSubjectContractTest {
     @DisplayName("有请求但请求没有认证主体时, 不落到工作线程留下的主体上")
     void requestWithoutActorDoesNotReuseTheAsyncActor() {
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(new MockHttpServletRequest()));
-        try (var ignored = AuthenticatedActor.trustedAsyncScope(platform("super_admin"))) {
-            assertThat(check(TrustedExecutionContext.principal(FACTORY, ID, "super_admin"))).isFalse();
+        try (var ignored = AuthenticatedActor.trustedAsyncScope(factoryUser(FACTORY))) {
+            assertThat(check(TrustedExecutionContext.principal(FACTORY, ID, ROLE))).isFalse();
         }
+        verify(users, never()).findById(anyLong());
     }
 
     @Test
@@ -187,8 +256,8 @@ class ToolTypedSubjectContractTest {
             assertThat(guard.grantedAmong(ctx, List.of(CODE))).isEmpty();
         }
         try (var ignored = AuthenticatedActor.trustedAsyncScope(platform("SUPER_ADMIN"))) {
-            assertThat(guard.roleOf(ctx)).isEqualTo("super_admin");
-            assertThat(guard.grantedAmong(ctx, List.of(CODE))).containsExactly(CODE);
+            assertThat(guard.roleOf(ctx)).isNull();
+            assertThat(guard.grantedAmong(ctx, List.of(CODE))).isEmpty();
         }
         try (var ignored = AuthenticatedActor.trustedAsyncScope(factoryUser(FACTORY))) {
             assertThat(guard.roleOf(ctx)).isEqualTo(ROLE);
