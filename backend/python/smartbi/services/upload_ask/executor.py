@@ -7,7 +7,7 @@ from decimal import Decimal
 import pandas as pd
 
 from .plan import Plan
-from .plan_validate import PlanError, date_field, filter_values, validate
+from .plan_validate import PlanError, date_field, filter_values, require_consumption, validate
 from .schema_card import dates, has_suspected_subtotal, numeric, present
 
 
@@ -36,6 +36,7 @@ class Result:
     overall: tuple[Cell, ...]
     excluded_subtotals: int = 0
     suspected_subtotals: bool = False
+    consumed_entities: tuple[str, ...] = ()
 
 
 def _bucket(day, grain):
@@ -101,11 +102,16 @@ def _aggregate(frame, m, days):
 
 def _select(frame, plan, fields, evidence, days, locale):
     selected = pd.Series(True, index=frame.index)
-    if plan.time:
-        for eid in plan.time.ent:
+    consumed = []
+    periods = [(plan.time, days)] if plan.time else []
+    periods.extend((g, dates(frame[g.col]) if g.col else days) for g in plan.group_by
+                   if any(evidence[eid].kind == "date" for eid in g.ent))
+    for node, calendar_days in periods:
+        for eid in node.ent:
             if evidence[eid].kind == "date":
                 start, end = evidence[eid].value
-                selected &= days.map(lambda d: pd.notna(d) and start <= d <= end)
+                selected &= calendar_days.map(lambda d: pd.notna(d) and start <= d <= end)
+                consumed.append(eid)
     for f in plan.filters:
         s = frame[f.col]
         args = filter_values(f, evidence, locale)
@@ -119,11 +125,10 @@ def _select(frame, plan, fields, evidence, days, locale):
         else:
             values = s.map(numeric)
             threshold = args[0]
-            if fields[f.col].role == "rate" and evidence[next(e for e in f.ent if evidence[e].kind == "number")].unit == "%":
-                threshold /= 100
             mask = getattr(values, f.op)(threshold) & values.notna()
+            consumed.extend(e for e in f.ent if evidence[e].kind == "number")
         selected &= mask
-    return frame.loc[selected]
+    return frame.loc[selected], tuple(consumed)
 
 
 def _rank(rows, index, order):
@@ -148,14 +153,14 @@ def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
     fields = card.fields
     evidence = {e.id: e for e in entities}
     needs_date = plan.time or any(m.per != "row" for m in plan.measures) or any(g.grain for g in plan.group_by)
-    keys = tuple(dict.fromkeys(g.col or date_field(plan, card) for g in plan.group_by))
     additive = tuple(dict.fromkeys(m.col for m in plan.measures if fields[m.col].additive))
     data = frame.reset_index(drop=True).drop(index=list(card.subtotal_positions))
     days = dates(data[date_field(plan, card)]) if needs_date else None
-    matched = _select(data, plan, fields, evidence, days, locale)
+    matched, consumed = _select(data, plan, fields, evidence, days, locale)
+    require_consumption(entities, consumed)
     if matched.empty:
         raise PlanError("no matching detail rows", code="no_rows")
-    suspected = has_suspected_subtotal(matched, keys, additive)
+    suspected = has_suspected_subtotal(matched, additive)
     key_columns = []
     overall_share = None
     for g in plan.group_by:
@@ -173,6 +178,8 @@ def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
         for i in matched.index:
             key = tuple(col.at[i] for col in key_columns)
             groups[key].append(i)
+        # The overall total and each final group are distinct rendered scopes.
+        suspected |= any(has_suspected_subtotal(matched.loc[i], additive) for i in groups.values())
         rows = []
         measures = {m.id: m for m in plan.measures}
         den_cache = {}
@@ -212,7 +219,8 @@ def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
     units = tuple("" if m.agg in {"count", "nunique"} and plan.kind != "detail" else fields[m.col].unit
                   for m in plan.measures)
     scope = tuple(e.quote for e in entities if any(e.id in n.ent for n in (*plan.filters, *((plan.time,) if plan.time else ()))))
+    scope += tuple(e.quote for e in entities if e.kind == "date" and any(e.id in g.ent for g in plan.group_by))
     scope += tuple(f.quote for f in plan.filters if not f.ent and f.quote)
     overall = tuple(_aggregate(matched, m, days) for m in plan.measures) if plan.group_by else ()
     return Result(plan, units, tuple(rows), len(matched), scope, overall_share, overall,
-                  len(card.subtotal_positions), suspected)
+                  len(card.subtotal_positions), suspected, consumed)

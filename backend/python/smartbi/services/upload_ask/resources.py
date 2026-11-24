@@ -12,6 +12,7 @@ OUTCOMES = {
     "zh-CN": {
         "confidential_unsupported": "当前版本暂不支持保密工厂的上传表问数。",
         "numeric_span": "请用无歧义的格式重写完整数字，并明确它用于哪个条件。",
+        "date_span": "请明确日期范围要用于哪个筛选条件或分组期间。",
         "suspected_subtotals": "数据中疑似含小计。请确认这些行是否应计入。",
         "refuse": "无法按当前口径计算，请确认上传表和筛选条件。", "clarify": "请补充需要的指标、分组或筛选条件。",
         "decision_unavailable": "暂时无法完成问数，请稍后重试。", "no_rows": "筛选范围内没有明细。",
@@ -23,6 +24,7 @@ OUTCOMES = {
     "en-US": {
         "confidential_unsupported": "This version does not support uploaded-table queries for confidential factories.",
         "numeric_span": "Please restate the full number in an unambiguous format and specify how it should be used.",
+        "date_span": "Please specify which filter or grouping period uses the date range.",
         "suspected_subtotals": "The data may include subtotals. Should those rows count?",
         "refuse": "The calculation could not be verified. Check the upload and filters.",
         "clarify": "Please specify the measure, grouping, or filters.",
@@ -35,6 +37,7 @@ OUTCOMES = {
     "it-IT": {
         "confidential_unsupported": "Questa versione non supporta le domande sui file delle fabbriche riservate.",
         "numeric_span": "Riscrivi il numero completo in un formato non ambiguo e indica come usarlo.",
+        "date_span": "Indica il filtro o il periodo di raggruppamento a cui si applica la data.",
         "suspected_subtotals": "I dati potrebbero contenere subtotali. Queste righe vanno incluse?",
         "refuse": "Impossibile verificare il calcolo. Controlla il file e i filtri.",
         "clarify": "Specifica l’indicatore, il raggruppamento o i filtri.",

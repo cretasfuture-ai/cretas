@@ -167,7 +167,7 @@ def test_share_scope_respects_filter_and_parent(scope, total):
 def test_threshold_comparison_uses_selected_spans():
     frame, card = source([{"温度℃": 3}, {"温度℃": 4}, {"温度℃": 5}, {"温度℃": 6}])
     entities = scan("3到5度", card)
-    assert [(e.quote, e.value) for e in entities] == [("3", None), ("5", None)]
+    assert [(e.quote, e.value) for e in entities] == [("3", None), ("5度", None)]
     plan = Plan(measures=[metric("温度℃", "count")], filters=[
         Filter(col="温度℃", op="ge", ent=["E1"]), Filter(col="温度℃", op="le", ent=["E2"])])
     result = execute(frame, card, plan, entities)

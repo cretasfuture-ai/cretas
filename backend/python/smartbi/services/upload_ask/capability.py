@@ -100,4 +100,4 @@ async def answer_upload(factory, sources, question, history, locale, *, selected
     except Ambiguous as exc:
         return stop("clarify", exc.slot)
     except PlanError as exc:
-        return stop("refuse", exc.code)
+        return stop("clarify" if exc.code in {"numeric_span", "date_span"} else "refuse", exc.code)

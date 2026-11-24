@@ -2,7 +2,7 @@
 from collections import Counter
 
 from .normalization import canonical
-from .numeric_literal import parse_literal
+from .numeric_literal import parse_literal, unit_key
 from .plan import Plan
 
 
@@ -15,6 +15,15 @@ class PlanError(ValueError):
 def _require(condition, message):
     if not condition:
         raise PlanError(message)
+
+
+def require_consumption(entities, consumed):
+    required = Counter({e.id: 1 for e in entities if e.kind in {"number", "date"}})
+    actual = Counter(consumed)
+    if actual != required:
+        missing = {e.kind for e in entities if e.id in required and actual[e.id] != 1}
+        raise PlanError("numeric or calendar span was not consumed",
+                        code="numeric_span" if "number" in missing else "date_span")
 
 
 def date_field(plan, card):
@@ -106,7 +115,8 @@ def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
         _require(bool(g.grain) != bool(g.col), "specify one grouping key")
         name = g.col or date_field(plan, card)
         _require(field(name).role in {"time", "dimension"}, "not a grouping column")
-        evidence(g, {"column"}, [name])
+        periods = evidence(g, {"column", "date"} if field(name).role == "time" else {"column"}, [name])
+        _require(all(e.value is not None for e in periods), "unresolved grouping period")
         _require((name, g.grain) not in keys, "repeated grouping key")
         keys.add((name, g.grain))
     for f in plan.filters:
@@ -121,7 +131,7 @@ def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
         elif f.op in {"gt", "ge", "lt", "le"}:
             _require(c.role in {"rate", "measure"} and len(args) == 1 and args[0].kind == "number",
                      "numeric filter requires threshold")
-            _require(not args[0].unit or canonical(args[0].unit) == canonical(c.unit), "threshold unit mismatch")
+            _require(not args[0].unit or not c.unit or unit_key(args[0].unit) == unit_key(c.unit), "threshold unit mismatch")
         else:
             _require(not args and f.quote and question is not None and f.quote in question, "ungrounded null filter")
         if f.quote:
@@ -142,8 +152,9 @@ def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
         _require(r.quote and question is not None and r.quote in question, "unverified rejected phrase")
         for eid in r.ent:
             _require(eid in found and found[eid].quote == r.quote, "rejected quote mismatch")
-            if found[eid].kind == "number":
-                raise PlanError("numeric span needs clarification", code="numeric_span")
+            if found[eid].kind in {"number", "date"}:
+                raise PlanError("numeric or calendar span needs clarification",
+                                code="numeric_span" if found[eid].kind == "number" else "date_span")
             if r.why == "not_candidate":
                 _require(found[eid].kind in {"column", "partial", "literal", "code", "value"},
                          "not an optional name candidate")
@@ -151,17 +162,22 @@ def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
     for claim in plan.claims:
         _require(field(claim.col).role in {"measure", "rate"} and any(m.col == claim.col for m in plan.measures),
                  "claim is not about a planned measure")
-        parts = evidence(claim, {"number"} if claim.kind == "threshold" else {"date"})
+        # Analysis claims are descriptive. They cannot stand in for a
+        # comparison or range operated on by the current executor.
+        parts = [found[eid] for eid in claim.ent if eid in found]
         _require(parts, "claim lacks evidence")
+        _require(len(parts) == len(claim.ent) and all(
+            e.kind == ("number" if claim.kind == "threshold" else "date") for e in parts), "invalid claim evidence")
         if claim.kind == "threshold":
             for part in parts:
                 selected_number(part, "", locale)
         else:
             _require(all(e.value is not None for e in parts), "claim lacks evidence")
-        _require(all(not e.unit or canonical(e.unit) == canonical(fields[claim.col].unit) for e in parts),
+        _require(all(not e.unit or unit_key(e.unit) == unit_key(fields[claim.col].unit) for e in parts),
                  "claim unit mismatch")
     for e in entities:
-        if e.kind == "number" and used[e.id] != 1:
-            raise PlanError("numeric span needs clarification", code="numeric_span")
+        if e.kind in {"number", "date"} and used[e.id] != 1:
+            raise PlanError("numeric or calendar span needs clarification",
+                            code="numeric_span" if e.kind == "number" else "date_span")
         _require(used[e.id] == 1, "entity must be bound exactly once")
     return plan

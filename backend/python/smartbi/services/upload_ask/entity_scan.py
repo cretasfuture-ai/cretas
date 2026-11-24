@@ -6,13 +6,20 @@ from datetime import date
 from difflib import SequenceMatcher
 
 from .normalization import canonical, latin_name_boundary, with_offsets
+from .numeric_literal import NUMERAL_CHARS, UNIT_NAMES, parse_literal, split_unit
 from .resources import DATE_JOINERS, ELIDED_DATE_JOINERS, MONTHS
 
 MONTH_NUMBERS = {name: month for names in MONTHS.values() for month, name in enumerate(names, 1)}
+NON_QUANTITY_WORDS = (
+    "一共", "一个", "一下", "万一", "十分", "一起", "一般", "一览", "一直", "一并", "一眼",
+    "一向", "唯一", "统一", "一定", "一连", "一律", "一贯", "半成品", "万全",
+)
 # Entity: ISO/Chinese/English/Italian calendar date or calendar month.
 CALENDAR = re.compile(
     r"(?<![\d-])(?P<iso>\d{4})[-/](?P<m>\d{1,2})(?:[-/](?P<d>\d{1,2}))?(?!\d)"
-    r"|(?:(?P<zh>\d{4})\s*年\s*)?(?P<zm>\d{1,2})\s*月(?:\s*(?P<zd>\d{1,2})\s*[日号])?"
+    r"|(?:(?P<zh>[0-9零〇一二三四五六七八九]{4})\s*年\s*)?"
+    r"(?P<zm>[0-9零〇一二三四五六七八九十两]{1,3})\s*月"
+    r"(?:\s*(?P<zd>[0-9零〇一二三四五六七八九十两]{1,3})\s*[日号])?"
     r"|\b(?:(?P<id>\d{1,2})\s+)?(?P<month>" + "|".join(MONTH_NUMBERS) +
     r")\b(?:\s+(?P<ed>\d{1,2})(?:st|nd|rd|th)?\b)?(?:,?\s+(?P<year>\d{4})\b)?", re.I,
 )
@@ -26,8 +33,14 @@ QUOTED = re.compile(r"""「([^」]+)」|『([^』]+)』|«([^»]+)»|“([^”]+
 CODE = re.compile(r"(?<![A-Za-z0-9])#?(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*(?![A-Za-z0-9])")
 # Entity: complete numeric calendar date in day/month/year or month/day/year presentation.
 LOCAL_DATE = re.compile(r"(?<![\d/-])(?P<first>\d{1,2})[./-](?P<second>\d{1,2})[./-](?P<year>\d{4})(?![\d/-])")
-# Entity: a whole numeric-looking span. No value or operator is inferred here.
-NUMBER = re.compile(r"[+\-−]*(?:[.,](?=\d))?\d+(?:(?:[.,'’]\s*|\s(?=\d{3}(?!\d)))\d+)*(?:e[+-]?\d+)?", re.I)
+NUMERAL = rf"[0-9{NUMERAL_CHARS}]"
+NUMBER_CORE = rf"(?:[.,点點](?={NUMERAL}))?{NUMERAL}+(?:(?:[.,'’点點]\s*|\s(?=\d{{3}}(?!\d))){NUMERAL}+)*"
+QUANTITY_UNIT = "|".join(map(re.escape, sorted(set(map(canonical, UNIT_NAMES)), key=len, reverse=True)))
+# Entity: full signed numeral, including magnitude, ratio and attached measure word.
+NUMBER = re.compile(
+    rf"[+\-−负負正±]*{NUMBER_CORE}(?:e[+-]?\d+)?(?:分之(?:[+\-−负負正]*{NUMBER_CORE})?)?"
+    rf"(?:[%‰成折]+{NUMERAL}*)?(?:(?:{QUANTITY_UNIT})(?![a-z]))?", re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -49,11 +62,16 @@ def literal_matches(text, literal):
 
 def _period(match, years):
     year = match["iso"] or match["zh"] or match["year"]
-    month = int(match["m"] or match["zm"] or MONTH_NUMBERS[match["month"].casefold()])
+    month = parse_literal(match["m"] or match["zm"], "zh-CN") if match["m"] or match["zm"] else MONTH_NUMBERS[
+        match["month"].casefold()]
     day = match["d"] or match["zd"] or match["id"] or match["ed"]
     if year is None and len(years) != 1:
         return None
-    year = int(year or next(iter(years)))
+    year = parse_literal(year, "zh-CN") if year else next(iter(years))
+    day = parse_literal(day, "zh-CN") if day else None
+    if year is None or month is None or (day is None and any(match[k] for k in ("d", "zd", "id", "ed"))):
+        return None
+    year, month = int(year), int(month)
     try:
         first = date(year, month, int(day or 1))
         return first, date(year, month, int(day or calendar.monthrange(year, month)[1]))
@@ -97,12 +115,12 @@ def scan(question, card, *, locale="en-US"):
                 lo = (lo[0].replace(day=int(first[1])), lo[1])
             except ValueError:
                 lo = None
-        add(*normalized.original(start, b.end()), 2, "date", (lo[0], hi[1]) if lo and hi and lo[0] <= hi[1] else None)
+        add(*normalized.original(start, b.end()), -1, "date", (lo[0], hi[1]) if lo and hi and lo[0] <= hi[1] else None)
         i += 1
     calendar_spans = [(a, b) for a, b, _, kind, *_ in hits if kind == "date"]
     for a, b, value in _local_dates(normalized, locale):
         if not any(a < y and x < b for x, y in calendar_spans):
-            add(a, b, 2, "date", (value, value))
+            add(a, b, -1, "date", (value, value))
             calendar_spans.append((a, b))
 
     fields = card.fields
@@ -165,11 +183,15 @@ def scan(question, card, *, locale="en-US"):
 
     # Numeric text already belonging to a date, code, column or known name is
     # grounded through that entity. Every other span needs its own binding.
+    ordinary_words = [m.span() for word in NON_QUANTITY_WORDS for m in literal_matches(key_question, word)]
     for match in NUMBER.finditer(key_question):
+        if any(start <= match.start() and match.end() <= end for start, end in ordinary_words):
+            continue
         a, b = normalized.original(*match.span())
-        if not any(x <= a and b <= y and kind in {"date", "code", "column", "value"}
+        if not any(x <= a and b <= y and (kind in {"date", "code", "column"} or (kind == "value" and (x, y) != (a, b)))
                    for x, y, _, kind, *_ in hits):
-            add(a, b, 2, "number", None)
+            _, unit = split_unit(match[0])
+            add(a, b, 0, "number", None, unit=unit)
 
     # Retain partial value candidates without interpreting the surrounding sentence.
     partials = {}

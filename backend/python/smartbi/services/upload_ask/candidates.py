@@ -167,7 +167,8 @@ async def pick_plan(decisions, cards, producer, config, kind):
             first = (tid, plan)
         append(tid, plan)
 
-    if first and (candidates or "numeric_span" not in invalid_codes):
+    grounded_errors = {"numeric_span", "date_span"}
+    if first and (candidates or not grounded_errors & invalid_codes):
         tid, plan = first
         d, _ = cards[tid]
         for slot in ("per", "group", "measure", "share", "agg"):
@@ -183,6 +184,8 @@ async def pick_plan(decisions, cards, producer, config, kind):
     if not candidates:
         if "numeric_span" in invalid_codes:
             raise Ambiguous("numeric_span", ())
+        if "date_span" in invalid_codes:
+            raise Ambiguous("date_span", ())
         # Preserve the safe structural reason when every grounded proposal failed alike.
         if len(invalid_codes) == 1 and next(iter(invalid_codes)) in {"mixed_units", "unknown_column", "value_absent"}:
             raise PlanError("no valid proposal", code=next(iter(invalid_codes)))

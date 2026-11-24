@@ -60,23 +60,17 @@ def _subtotal_positions(frame, columns, metadata):
     return tuple(i for i, is_total in enumerate(marked) if is_total)
 
 
-def has_suspected_subtotal(frame, keys, measures):
-    """Expose arithmetic coincidences for confirmation without dropping rows."""
+def has_suspected_subtotal(frame, measures):
+    """Flag arithmetic coincidences in one output scope without dropping rows."""
     if not measures or len(frame) < 3:
         return False
-    groups = frame.groupby(list(keys), sort=False, dropna=False) if keys else [(None, frame)]
-    for _, group in groups:
-        if len(group) < 3:
-            continue
-        vectors = [tuple(numeric(value) for value in row)
-                   for row in group[list(measures)].itertuples(index=False, name=None)]
-        if any(None in vector for vector in vectors):
-            continue
-        total = tuple(map(sum, zip(*vectors)))
-        if any(any(vector) and all(value * 2 == full for value, full in zip(vector, total))
-               for vector in vectors):
-            return True
-    return False
+    vectors = [tuple(numeric(value) for value in row)
+               for row in frame[list(measures)].itertuples(index=False, name=None)]
+    if any(None in vector for vector in vectors):
+        return False
+    total = tuple(map(sum, zip(*vectors)))
+    return any(any(vector) and all(value * 2 == full for value, full in zip(vector, total))
+               for vector in vectors)
 
 
 def dates(series):
