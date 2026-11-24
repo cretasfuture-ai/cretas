@@ -14,7 +14,7 @@ Part of SmartBI Phase 6: AI Chat Deep Integration.
 """
 import asyncio
 import hashlib
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 import json as _json
 import logging
 import math
@@ -59,6 +59,7 @@ from smartbi.services.insights.answer_language import (
 )
 from common.ai_output_language import DEFAULT_AI_LOCALE, output_prompt, request_ai_locale, valid_output
 from common.locale import CONTENT_LANGUAGE
+from common.middleware.correlation import get_correlation_id
 from common.smartbi_analysis_cache import analysis_result, cached_response, fingerprint, request_scope, result_key
 from common.llm_router import is_complete_finish_reason, text_with_finish_reason
 
@@ -1857,6 +1858,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
     # Run security checks before constructing StreamingResponse so failures are
     # real HTTP 403/404 responses, never HTTP 200 followed by an SSE error.
+    request_id = get_correlation_id()
     trusted_factory_id = _require_trusted_factory_id(http_request)
     trusted_role, _, trusted_session_user_id = _trusted_chat_identity(http_request)
     no_capture = _no_capture_requested(http_request)
@@ -1864,10 +1866,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
     cache_scope = None if no_capture else request_scope(http_request)
     use_legacy_cache = (locale == DEFAULT_AI_LOCALE and not no_capture
                         and not getattr(http_request.state, "auth_method", None))
+    selection_started = time.perf_counter()
     validated_upload_id = await _require_owned_upload_id(
         request.sheet_id,
         trusted_factory_id,
     )
+    ownership_seconds = time.perf_counter() - selection_started
 
     from smartbi.agent.synthesis_production import is_factory_synthesis, require_factory_analytics
     from smartbi.agent.synthesis_router import match_factory_synthesis
@@ -1924,6 +1928,24 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
     async def analysis_events(leases: AsyncExitStack) -> AsyncGenerator[str, None]:
         start_time = time.time()
+        stage_seconds = dict.fromkeys(("selection", "planning", "execution", "generation", "verification"), 0.0)
+
+        @contextmanager
+        def measure(stage: str):
+            started = time.perf_counter()
+            try:
+                yield
+            finally:
+                stage_seconds[stage] += time.perf_counter() - started
+
+        def incomplete_fields(reason: str) -> dict:
+            logger.info(
+                "[ask] incomplete request_id=%s reason=%s select_ms=%.1f plan_ms=%.1f execute_ms=%.1f "
+                "write_answer_ms=%.1f verify_ms=%.1f",
+                request_id, reason, *(stage_seconds[stage] * 1000 for stage in stage_seconds),
+            )
+            return {"incomplete": True, "incompleteReason": reason}
+
         # Apr 24 2026 — C-quality.md C-rec 12 + Direction 1: extract N /
         # frequency / role intent signals once per request, log for
         # observability, and pass to format_cached_as_sse so cached
@@ -2480,6 +2502,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             yield _sse_event("status", "📊 加载你的数据中...")
 
             # ── Data loading (same as general_analysis) ──
+            selection_started = time.perf_counter()
             data = request.data
             # 问题 51: 下面从库里读的只是前 200 行样本; 按问题出图要对整份上传汇总。
             _question_chart_upload_id: Optional[int] = None
@@ -2939,6 +2962,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 except Exception as e:
                     logger.warning(f"[stream] Failed to load upload data: {e}")
 
+            stage_seconds["selection"] = ownership_seconds + time.perf_counter() - selection_started
             if not data:
                 # No data — try direct LLM text analysis.
                 # 死胡同修复 (May 31 2026): relax old `len > 20` gate (which
@@ -2951,14 +2975,17 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         yield _sse_event("status", "正在分析...")
                         full_text = ""
                         cache_fields = {}
-                        async for chunk in _stream_llm_response(
-                            None, query, max_tokens=1500, temperature=0.2,
-                            scope=cache_scope, cache_fields=cache_fields,
-                            data_version=validated_upload_id,
-                            locale=locale,
-                        ):
-                            full_text += chunk
-                            yield _sse_event("chunk", chunk)
+                        with measure("generation"):
+                            async for chunk in _stream_llm_response(
+                                None, query, max_tokens=1500, temperature=0.2,
+                                scope=cache_scope, cache_fields=cache_fields,
+                                data_version=validated_upload_id,
+                                locale=locale,
+                            ):
+                                full_text += chunk
+                                yield _sse_event("chunk", chunk)
+                        if cache_fields.get("incomplete"):
+                            cache_fields.update(incomplete_fields("provider_incomplete"))
                         yield _sse_event("done", {
                             "success": True,
                             "answer": full_text,
@@ -3284,6 +3311,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _rl_answer_blocks = None
             _upload_aggregate_answer = False
             _rl_result = None  # 已执行的精确计算，供最终正文核对。
+            _rl_plan = None
+            no_usable_plan = False
             _rl_df = df
             _rl_fm = field_meta if 'field_meta' in locals() else None
             full_source = False
@@ -3313,9 +3342,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         from smartbi.config import get_pg_pool as _rl_get_pool
                         _rl_pool = await _rl_get_pool()
                         async with _rl_pool.acquire() as _rl_conn:
-                            _rl_df = await _rl_load(
-                                _rl_conn, row_upload_id, trusted_factory_id
-                            )
+                            with measure("selection"):
+                                _rl_df = await _rl_load(_rl_conn, row_upload_id, trusted_factory_id)
                             full_source = True
                     if upload_grounding and full_source:
                         if daily_request(request.effective_query) and not single_row_day_lookup(
@@ -3349,20 +3377,27 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         not chat_session_parent or explicit_grouped_total or selected_rollup
                         or daily_question == request.effective_query
                     ):
-                        _rl_out, direct_cache_fields = await cached_upload_aggregate(
-                            grouped_query, _rl_df, _rl_fm, locale, cache_scope, row_upload_id, row_data_version,
-                        )
+                        with measure("execution"):
+                            _rl_out, direct_cache_fields = await cached_upload_aggregate(
+                                grouped_query, _rl_df, _rl_fm, locale, cache_scope, row_upload_id, row_data_version,
+                            )
                         _upload_aggregate_answer = _rl_out is not None
                         if _upload_aggregate_answer:
                             row_cache_fields.update(direct_cache_fields)
                     if _rl_out is None and daily_question != "":
-                        _rl_out = await _rl_answer(
-                            daily_question or request.effective_query, _rl_df, _rl_names(_rl_fm, _rl_df), _rl_llm,
-                            field_meta=_rl_fm,
-                            upload_key=(trusted_factory_id, _question_chart_upload_id)
-                            if use_legacy_cache and _question_chart_upload_id is not None else None,
-                            daily_locale=locale if daily_question is not None else None,
-                        )
+                        execution_before = stage_seconds["execution"]
+                        try:
+                            with measure("planning"):
+                                _rl_out = await _rl_answer(
+                                    daily_question or request.effective_query, _rl_df, _rl_names(_rl_fm, _rl_df), _rl_llm,
+                                    field_meta=_rl_fm,
+                                    upload_key=(trusted_factory_id, _question_chart_upload_id)
+                                    if use_legacy_cache and _question_chart_upload_id is not None else None,
+                                    daily_locale=locale if daily_question is not None else None,
+                                    execution_timer=lambda: measure("execution"),
+                                )
+                        finally:
+                            stage_seconds["planning"] -= stage_seconds["execution"] - execution_before
                     if daily_question is not None:
                         if _rl_out is None or not (_rl_out.answer or _rl_out.blocks or _rl_out.kind in ("text_listing", "refuse")):
                             _rl_out = daily_refusal(daily_question or request.effective_query, locale)
@@ -3392,6 +3427,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         _rl_block = "\n" + _rl_out.text
                         _rl_active = True
                         _rl_result = _rl_out.result
+                        _rl_plan = _rl_out.plan
+                        no_usable_plan = _rl_out.kind == "uncomputed"
                 except _RlTooMany as _rl_big:
                     _rl_block = (
                         "\n## 行级计算未完成\n数据量超过行级计算上限 (" + str(_rl_big) + ")。"
@@ -3399,13 +3436,15 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         "并明说本次未能逐行计算。\n"
                     )
                     _rl_active = True
+                    no_usable_plan = True
                 except Exception as _rl_err:
-                    logger.warning(f"[stream] row-level qa failed: {_rl_err}")
+                    logger.warning("[stream] row-level qa failed (%s)", type(_rl_err).__name__)
                     _rl_block = (
                         "\n## 行级计算未完成\n本次逐行计算失败。回答规则: 不得指出具体是哪一天/"
                         "哪一行/哪个产品, 不得对比率求平均, 并明说本次未能逐行计算。\n"
                     )
                     _rl_active = True
+                    no_usable_plan = True
 
             if selected_rollup and upload_grounding and not full_source and _rl_text_answer is None:
                 _rl_text_answer = upload_rollup_refusal(request.effective_query, locale).text
@@ -3613,15 +3652,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     yield _sse_event("verified-upload-answer", ready_payload)
                 return
 
-            # ── Stream LLM response ──
-            # v5 fix (Apr 26 2026): rollback P1-enhanced wait_for(__anext__())
-            # pattern which broke stream consumption (v5 verification: 86%
-            # empty answers — wait_for somehow consumes chunks but they don't
-            # propagate). Back to traditional `async for chunk in stream`.
-            # Soft 25s cut-off uses elapsed check between chunks (only fires
-            # when LLM produces something then stalls). Pure silent (0-chunk)
-            # case is caught by post-loop safety net below.
-            key = result_key(cache_scope, "chat-general-sse",
+            # A legacy cached narrative cannot make an unusable upload plan complete.
+            key = result_key(None if upload_grounding and no_usable_plan else cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
                               *(("upload-grounding-v8",) if upload_grounding else ()),
                               trusted_session_user_id if chat_session_parent else None,
@@ -3651,12 +3683,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 return
 
             full_text = ""
-            _llm_start = time.time()
+            _llm_start = time.perf_counter()
             soft_timeout = _UPLOAD_LLM_SOFT_TIMEOUT_S if upload_grounding else 25.0
             upload_deadline = asyncio.get_running_loop().time() + soft_timeout if upload_grounding else None
             _llm_truncated = False
             completion = StreamCompletion()
-            _silent_timeout = False
+            _silent_provider_failure = False
             answer_names = business_names(data) if locale != DEFAULT_AI_LOCALE else set()
             foreign_upload = upload_grounding and locale != DEFAULT_AI_LOCALE
             # Chart reconciliation can replace the entire answer, and total
@@ -3672,26 +3704,50 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             if locale != DEFAULT_AI_LOCALE:
                 system_role = output_prompt(system_role, locale)
 
-            def verified_upload_fallback():
-                if locale == DEFAULT_AI_LOCALE or not upload_grounding or not full_source:
-                    raise AnswerLanguageError
-                requested = explicitly_requested_metrics(query, _rl_df.columns)
-                named = {field for field in _rl_df.columns if str(field).casefold() in query.casefold()}
-                available = [field["original_name"] for field in _rl_fm or []
-                             if field.get("is_measure") and field["original_name"] in df
-                             and field["original_name"] in _rl_df]
-                fields = [field for field in available if field in (requested | named)]
-                if not fields and len(available) == 1:
-                    fields = available
-                summary = verified_source_summary(locale, _rl_df, fields[:4])
-                return _sse_event("verified-upload-answer", {
-                    "success": True, "answer": f"{streamed}\n\n{summary}" if streamed else summary,
-                    "incomplete": True, "charts": [], "source": "verified_upload_summary",
+            def upload_fallback(reason: str):
+                source = None
+                with measure("verification"):
+                    if reason == "language_mismatch" and full_source and _rl_result is not None and _rl_plan:
+                        from smartbi.services.row_level_qa import render_verified_calculation
+
+                        text = render_verified_calculation(_rl_result, _rl_plan, locale)
+                        source = "verified_upload_calculation"
+                    elif full_source and (foreign_upload or reason in ("language_mismatch", "no_usable_plan")):
+                        requested = explicitly_requested_metrics(query, _rl_df.columns)
+                        named = {field for field in _rl_df.columns if str(field).casefold() in query.casefold()}
+                        available = [field["original_name"] for field in _rl_fm or []
+                                     if field.get("is_measure") and field["original_name"] in df
+                                     and field["original_name"] in _rl_df]
+                        fields = [field for field in available if field in (requested | named)]
+                        if not fields and len(available) == 1:
+                            fields = available
+                        text = verified_source_summary(locale, _rl_df, fields[:4])
+                        source = "verified_upload_summary"
+                    elif foreign_upload:
+                        text = MESSAGES[locale]["unavailable"]
+                    elif reason in ("deadline_exceeded", "provider_incomplete"):
+                        text = "本次未能生成完整答复。请缩小日期范围或明确要核对的指标后重试。"
+                    else:
+                        text = "未能核实完整答复。请缩小日期范围或明确要核对的指标后重试。"
+                remainder = f"\n\n{text}" if streamed else text
+                payload = {
+                    **_upload_grounding_fallback(streamed + remainder),
+                    **incomplete_fields(reason),
+                    **({"source": source} if source else {}),
                     "processingTimeMs": int((time.time() - start_time) * 1000),
-                })
+                }
+                if foreign_upload:
+                    yield _sse_event("verified-upload-answer", payload)
+                else:
+                    yield _sse_event("chunk", remainder)
+                    yield _sse_event("done", payload)
 
             if upload_grounding:
                 yield _sse_event("status", _UPLOAD_VERIFICATION_PROGRESS[locale])
+                if no_usable_plan:
+                    for event in upload_fallback("no_usable_plan"):
+                        yield event
+                    return
 
             # Apr 28 2026: max_tokens 400 → 380. Initial reduction to 320
             # truncated real answers mid-sentence (verified prod test cut
@@ -3705,23 +3761,28 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             )
             if upload_grounding:
                 leases.push_async_callback(model_chunks.aclose)
+            verification_before = stage_seconds["verification"]
             while True:
+                deadline = None
                 try:
                     if upload_deadline is None:
                         chunk = await anext(model_chunks)
                     else:
-                        async with asyncio.timeout_at(upload_deadline):
+                        deadline = asyncio.timeout_at(upload_deadline)
+                        async with deadline:
                             chunk = await anext(model_chunks)
                 except StopAsyncIteration:
                     break
                 except TimeoutError:
-                    if upload_deadline is None:
+                    if deadline is None:
                         raise
+                    if not deadline.expired():
+                        break
                     chunk = None
                 if await http_request.is_disconnected():
                     logger.info("[stream] Client disconnected, stopping")
                     return
-                _elapsed = time.time() - _llm_start
+                _elapsed = time.perf_counter() - _llm_start
                 if chunk is None or (_elapsed > soft_timeout and (upload_grounding or full_text)):
                     _llm_truncated = True
                     try:
@@ -3762,6 +3823,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     # Tables and grouped claims share an audit across their rows.
                     if group_claim_present(prefix) or re.search(r"(?m)^[ \t]*\|", prefix):
                         continue
+                    check_started = time.perf_counter()
                     try:
                         from smartbi.services.row_level_qa import strip_code_separators
 
@@ -3792,39 +3854,41 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         # short or cannot be classified in isolation.
                         pass
                     except Exception:
-                        logger.warning("[general-analysis-stream] deferred upload sentence verification", exc_info=True)
+                        logger.warning("[general-analysis-stream] deferred upload sentence verification")
                         live_sentences = False
+                    finally:
+                        stage_seconds["verification"] += time.perf_counter() - check_started
 
-            if locale != DEFAULT_AI_LOCALE:
-                try:
-                    if _llm_truncated or not completion.completed:
-                        raise AnswerLanguageError
-                    preview = plain_model_answer(full_text) if upload_grounding else full_text
-                    require_language(preview, locale, names=answer_names)
-                except AnswerLanguageError:
-                    yield verified_upload_fallback()
+            stage_seconds["generation"] = (
+                time.perf_counter() - _llm_start - (stage_seconds["verification"] - verification_before)
+            )
+            incomplete_reason = None
+            if _llm_truncated:
+                incomplete_reason = "deadline_exceeded"
+            elif not completion.completed or not full_text.strip():
+                incomplete_reason = "provider_incomplete"
+            if upload_grounding:
+                if incomplete_reason is None:
+                    with measure("verification"):
+                        preview = plain_model_answer(full_text)
+                        if not valid_output(preview, locale, names=answer_names):
+                            incomplete_reason = "language_mismatch"
+                if incomplete_reason:
+                    for event in upload_fallback(incomplete_reason):
+                        yield event
                     return
-            elif upload_grounding and (_llm_truncated or not completion.completed or not full_text.strip()):
-                notice = ("\n\n" if streamed else "") + "本次未能生成完整答复。请缩小日期范围或明确要核对的指标后重试。"
-                yield _sse_event("chunk", notice)
-                yield _sse_event("done", _upload_grounding_fallback(streamed + notice, incomplete=True))
-                return
+            elif locale != DEFAULT_AI_LOCALE:
+                if incomplete_reason:
+                    raise AnswerLanguageError
+                require_language(full_text, locale, names=answer_names)
 
-            # v5 safety net (Apr 26 2026): detect silent 0-chunk LLM completion
-            # — happens when call_chain_stream silently returns due to all
-            # providers exhausting their CB threshold mid-iteration without
-            # raising. v5 verification showed 230+ queries hitting this path.
-            # Force truncated state so cache fallback / silent-msg branch fires.
-            if not _llm_truncated and not full_text:
+            # Empty provider output can reuse the legacy answer cache, with its own notice.
+            if incomplete_reason == "provider_incomplete" and not full_text.strip():
                 _llm_truncated = True
-                _silent_timeout = True
-                logger.warning(
-                    f"[stream] LLM produced 0 chunks without truncation "
-                    f"(elapsed={time.time()-_llm_start:.1f}s) — provider may "
-                    f"have silently exhausted. Treating as silent timeout."
-                )
+                _silent_provider_failure = True
+                logger.warning("[stream] LLM produced no answer")
 
-            provider_incomplete = not completion.completed and not _llm_truncated
+            provider_incomplete = incomplete_reason == "provider_incomplete" and not _silent_provider_failure
             if provider_incomplete:
                 _llm_truncated = True
                 note = "\n\n" + _INCOMPLETE_ANALYSIS_NOTICE
@@ -3858,6 +3922,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     # Use cached answer instead of timeout message.
                     _fb_text = clean_answer(_cache_fallback["answer_text"])
                     _fb_note = (
+                        "\n\n*(本次 AI 未生成答复，已显示 24 小时内对相同问题的历史回答。请重试。)*"
+                        if _silent_provider_failure else
                         "\n\n*(本次 AI 思考超时, 已显示 24 小时内对相同问题的历史回答. "
                         "如需最新分析请稍后重试或换种问法.)*"
                     )
@@ -3867,11 +3933,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     yield _sse_event("chunk", "\n\n---\n\n")  # visual separator
                     yield _sse_event("chunk", _fb_text)
                     yield _sse_event("chunk", _fb_note)
-                    logger.info(
-                        f"[stream] truncated LLM → cache fallback served "
-                        f"(query='{request.effective_query[:30]}', "
-                        f"cached_hits={_cache_fallback['hit_count']})"
-                    )
+                    logger.info("[stream] incomplete LLM answer served from cache")
                     if _cache_fallback.get("charts"):
                         charts_to_inject = _cache_fallback["charts"]
                     else:
@@ -3880,12 +3942,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     if charts_to_inject:
                         # Stash for use after chart-build block.
                         _cached_charts_override = charts_to_inject
-                elif _silent_timeout:
+                elif _silent_provider_failure:
                     # LLM produced 0 chars and no cache fallback — actionable msg.
-                    _silent_msg = (
-                        "💡 AI 思考超时(>25 秒), 可能问题过于复杂或当前模型负载高.\n\n"
-                        "**建议**: 精简问题或换种问法 (例如用具体数字/时间范围限定) 后重试."
-                    )
+                    _silent_msg = _INCOMPLETE_ANALYSIS_NOTICE
                     full_text = _silent_msg
                     yield _sse_event("chunk", _silent_msg)
                 else:
@@ -3973,7 +4032,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # 问题 51: 问题点名了维度/指标时, 用全量数据现算那一张图, 换掉
             # 「Top 5 省份」/前 50 行抽样饼图这类和问题对不上的图。
             full_text = clean_answer(full_text)
-            original_answer = full_text
+            check_started = time.perf_counter()
             missing_chart = grounding_failed = False
             try:
                 if explicit_grouped_total:
@@ -3990,7 +4049,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 if upload_grounding:
                     charts, missing_chart = guard_requested_chart_metrics(query, charts)
             except Exception:
-                logger.warning("[general-analysis-stream] upload chart verification failed", exc_info=True)
+                logger.warning("[general-analysis-stream] upload chart verification failed")
                 charts, grounding_failed = [], True
 
             # 问题 51: 文字结论必须和图同源。图表口径可能改写结论，因此这类问题先完成核对。
@@ -4010,8 +4069,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     _answer_corrected = True
                     if locale != DEFAULT_AI_LOCALE:
                         answer_names.update(_rl_result.totals)
-            except Exception as _tot_err:
-                logger.warning(f"[row-level-qa] total reconcile failed (keep answer): {_tot_err}")
+            except Exception:
+                logger.warning("[row-level-qa] total reconcile failed")
+                grounding_failed = grounding_failed or upload_grounding
 
             # 味美 11-19 复测: 产品编码被写成 22,002 / 260,403。编码/批号是标识不是数量, 回答里改回原样。
             try:
@@ -4019,8 +4079,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 full_text, _code_fixed = strip_code_separators(full_text, _rl_result)
                 if _code_fixed:
                     _answer_corrected = True
-            except Exception as _code_err:
-                logger.warning(f"[row-level-qa] code separator strip failed (keep answer): {_code_err}")
+            except Exception:
+                logger.warning("[row-level-qa] code separator strip failed")
+                grounding_failed = grounding_failed or upload_grounding
 
             if upload_grounding and not grounding_failed:
                 try:
@@ -4030,21 +4091,17 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     )
                     _answer_corrected = _answer_corrected or grounded
                 except Exception:
-                    logger.warning("[general-analysis-stream] upload answer verification failed; keeping original",
-                                   exc_info=True)
+                    logger.warning("[general-analysis-stream] upload answer verification failed")
                     charts, grounding_failed = [], True
+            stage_seconds["verification"] += time.perf_counter() - check_started
             if grounding_failed:
-                if locale != DEFAULT_AI_LOCALE and upload_grounding:
-                    yield verified_upload_fallback()
+                if upload_grounding:
+                    for event in upload_fallback("verification_failed"):
+                        yield event
                     return
-                if streamed:
-                    notice = "\n\n未能核实完整答复。请缩小日期范围或明确要核对的指标后重试。"
-                    yield _sse_event("chunk", notice)
-                    original_answer = streamed + notice
-                elif upload_grounding:
-                    yield _sse_event("chunk", original_answer)
                 yield _sse_event("done", {
-                    **_upload_grounding_fallback(original_answer, _llm_truncated or bool(streamed)),
+                    **_upload_grounding_fallback(full_text),
+                    **(incomplete_fields(incomplete_reason) if incomplete_reason else {}),
                     **cached.response_fields,
                     "processingTimeMs": int((time.time() - start_time) * 1000),
                 })
@@ -4053,73 +4110,22 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             if charts and not upload_grounding:
                 yield _sse_event("charts", charts)
 
-            # Phase 1 (Apr 23 2026): fire-and-forget log of this LLM fallback.
-            # Captured agg_meta mirrors what went into the LLM prompt so Phase 2
-            # clustering can re-run the same slice later. Logging must not block
-            # the user's answer — 2s soft timeout, exception swallowed.
-            _log_id = None
-            try:
-                from smartbi.services.llm_fallback_logger import (
-                    LlmFallbackLogPayload, log_fallback,
-                )
-                from smartbi.config import get_pg_pool as _get_pg_pool_log
-
-                _log_pool = await _get_pg_pool_log()
-                _history = None
-                if request.context and isinstance(request.context, dict):
-                    _h = request.context.get("history")
-                    if isinstance(_h, list):
-                        _history = _h
-                _factory_for_log = trusted_factory_id
-                _upload_for_log = None
-                try:
-                    if request.sheet_id:
-                        _upload_for_log = int(request.sheet_id)
-                except (ValueError, TypeError):
-                    pass
-                _log_payload = LlmFallbackLogPayload(
-                    query=request.effective_query,
-                    factory_id=_factory_for_log,
-                    upload_id=_upload_for_log,
-                    answer=full_text,
-                    agg_meta={
-                        "agg_lines_count": len(agg_lines) if "agg_lines" in locals() else 0,
-                        "primary_measure": primary_measure if "primary_measure" in locals() else None,
-                        "has_history": bool(_history),
-                    },
-                    history=_history,
-                    total_wall_ms=int((time.time() - start_time) * 1000),
-                    llm_wall_ms=int((time.time() - start_time) * 1000),
-                )
-                # Anchor task in materialized_analytics._PENDING_BG_TASKS to
-                # survive function return. Python's event loop only keeps weak
-                # refs to tasks — without this, the task can be GC'd mid-write
-                # after the 2s wait_for timeout. Same bug class as Apr 23 2026
-                # reclassify warm.
-                from smartbi.api.materialized_analytics import _spawn_bg
-                _log_task = _spawn_bg(log_fallback(_log_pool, _log_payload))
-                try:
-                    _log_id = await asyncio.wait_for(asyncio.shield(_log_task), timeout=2.0)
-                except Exception:
-                    _log_id = None
-            except Exception as log_err:
-                # WARNING (not DEBUG) because this fires when DashScope or DB
-                # is down — we want these in monitoring, not silent.
-                logger.warning(f"[stream] fallback log skipped: {log_err}")
-
             # P2 guardrail: flag numeric hallucinations that slipped past the
             # prompt constraint. E.g., qhj_prod upload 4169 previously got
             # "Top 5 合计 3.4 亿元" on a 36M dataset. We can't unspeak the
             # streamed text, but we can carry a warning in the done payload
             # so FE can surface it and ops sees it in the log.
+            check_started = time.perf_counter()
             _guard_warning = None
+            final_guard_failed = False
             try:
                 _guard_warning = detect_numeric_hallucination(full_text, aggregates_for_guard)
-                if _guard_warning:
+                if _guard_warning and not upload_grounding:
                     logger.warning(f"[stream] {_guard_warning}")
             except Exception as guard_err:
-                logger.warning(f"[stream] numeric guard check failed: {guard_err}")
-                if locale != DEFAULT_AI_LOCALE:
+                logger.warning("[stream] numeric guard check failed")
+                final_guard_failed = True
+                if locale != DEFAULT_AI_LOCALE and not upload_grounding:
                     raise AnswerLanguageError from guard_err
 
             # A9: 建议里的金额必须在 LLM 拿到的数据里找得到, 否则改写 (答案已流出, 靠 done 覆盖)。
@@ -4131,37 +4137,92 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     full_text = _clean_text
                     _answer_replaced = True
             except Exception as _mc_err:
-                logger.warning(f"[stream] money-claim check failed (non-fatal): {_mc_err}")
-                if locale != DEFAULT_AI_LOCALE:
+                logger.warning("[stream] money-claim check failed")
+                final_guard_failed = True
+                if locale != DEFAULT_AI_LOCALE and not upload_grounding:
                     raise AnswerLanguageError from _mc_err
+            stage_seconds["verification"] += time.perf_counter() - check_started
 
             # A translated stream only publishes verified text, including to the
             # conversation history and training-sample sink.
-            if locale != DEFAULT_AI_LOCALE and upload_grounding:
+            if upload_grounding and (final_guard_failed or (foreign_upload and _guard_warning)):
+                for event in upload_fallback("verification_failed"):
+                    yield event
+                return
+            if foreign_upload:
                 try:
-                    if _guard_warning:
-                        raise AnswerLanguageError
-                    if full_text != formatted_share:
-                        full_text = await localize_answer(
-                            plain_model_answer(full_text), locale, cache_scope, insight_gen._call_llm_stream_text,
-                            names=answer_names,
-                        )
+                    with measure("verification"):
+                        if full_text != formatted_share:
+                            full_text = await localize_answer(
+                                plain_model_answer(full_text), locale, cache_scope, insight_gen._call_llm_stream_text,
+                                names=answer_names,
+                            )
+                        require_language(full_text, locale, names=answer_names)
                 except AnswerLanguageError:
-                    yield verified_upload_fallback()
+                    for event in upload_fallback("verification_failed"):
+                        yield event
                     return
-            if locale != DEFAULT_AI_LOCALE:
+            elif locale != DEFAULT_AI_LOCALE:
                 if _guard_warning:
                     raise AnswerLanguageError
                 require_language(full_text, locale, names=answer_names)
 
             if upload_grounding and not full_text.startswith(streamed):
-                if foreign_upload:
-                    yield verified_upload_fallback()
-                    return
-                notice = "\n\n未能核实完整答复。请缩小日期范围或明确要核对的指标后重试。"
-                yield _sse_event("chunk", notice)
-                yield _sse_event("done", _upload_grounding_fallback(streamed + notice, incomplete=True))
+                for event in upload_fallback("verification_failed"):
+                    yield event
                 return
+
+            # Capture feedback targets only after the final verification gate.
+            _log_id = None
+            if not incomplete_reason:
+                try:
+                    from smartbi.services.llm_fallback_logger import (
+                        LlmFallbackLogPayload, log_fallback,
+                    )
+                    from smartbi.config import get_pg_pool as _get_pg_pool_log
+
+                    _log_pool = await _get_pg_pool_log()
+                    _history = None
+                    if request.context and isinstance(request.context, dict):
+                        _h = request.context.get("history")
+                        if isinstance(_h, list):
+                            _history = _h
+                    _factory_for_log = trusted_factory_id
+                    _upload_for_log = None
+                    try:
+                        if request.sheet_id:
+                            _upload_for_log = int(request.sheet_id)
+                    except (ValueError, TypeError):
+                        pass
+                    _log_payload = LlmFallbackLogPayload(
+                        query=request.effective_query,
+                        factory_id=_factory_for_log,
+                        upload_id=_upload_for_log,
+                        answer=full_text,
+                        agg_meta={
+                            "agg_lines_count": len(agg_lines) if "agg_lines" in locals() else 0,
+                            "primary_measure": primary_measure if "primary_measure" in locals() else None,
+                            "has_history": bool(_history),
+                        },
+                        history=_history,
+                        total_wall_ms=int((time.time() - start_time) * 1000),
+                        llm_wall_ms=int(stage_seconds["generation"] * 1000),
+                    )
+                    # Anchor task in materialized_analytics._PENDING_BG_TASKS to
+                    # survive function return. Python's event loop only keeps weak
+                    # refs to tasks — without this, the task can be GC'd mid-write
+                    # after the 2s wait_for timeout. Same bug class as Apr 23 2026
+                    # reclassify warm.
+                    from smartbi.api.materialized_analytics import _spawn_bg
+                    _log_task = _spawn_bg(log_fallback(_log_pool, _log_payload))
+                    try:
+                        _log_id = await asyncio.wait_for(asyncio.shield(_log_task), timeout=2.0)
+                    except Exception:
+                        _log_id = None
+                except Exception:
+                    # WARNING (not DEBUG) because this fires when DashScope or DB
+                    # is down — we want these in monitoring, not silent.
+                    logger.warning("[stream] fallback log skipped")
 
             if upload_grounding:
                 for sentence in _upload_answer_sentences(full_text[len(streamed):]):
@@ -4255,7 +4316,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 "log_id": _log_id,
                 "warning": _guard_warning,
                 "answer_replaced": _answer_replaced,
-                **({"incomplete": True} if _llm_truncated else {}),
+                **(incomplete_fields(incomplete_reason) if incomplete_reason else {}),
             }
             if full_text.strip() and completion.completed and not _llm_truncated and not _guard_warning:
                 await cached.store({key: value for key, value in final.items() if key != "log_id"})
@@ -4288,7 +4349,7 @@ def _analysis_stream_response(http_request, events, names=(), *, prelocalized=Fa
     )
 
 
-def _upload_grounding_fallback(answer: str, incomplete: bool) -> dict:
+def _upload_grounding_fallback(answer: str) -> dict:
     return {
         "success": True,
         "answer": answer,
@@ -4297,7 +4358,6 @@ def _upload_grounding_fallback(answer: str, incomplete: bool) -> dict:
         "answer_replaced": False,
         "warning": None,
         "log_id": None,
-        **({"incomplete": True} if incomplete else {}),
     }
 
 

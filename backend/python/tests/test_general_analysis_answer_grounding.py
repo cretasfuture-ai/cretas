@@ -290,7 +290,7 @@ def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False, aut
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize("failure_point", ["general_analysis_grounding.reconcile_free_answer",
                                            "question_chart.guard_requested_chart_metrics"])
-async def test_review_postprocessor_failure_returns_original(monkeypatch, caplog, stream, failure_point):
+async def test_review_postprocessor_failure_reports_unverified_stream(monkeypatch, caplog, stream, failure_point):
     def fail(*args, **kwargs):
         raise ValueError("review injected failure")
 
@@ -299,7 +299,12 @@ async def test_review_postprocessor_failure_returns_original(monkeypatch, caplog
     answer = "温度为 43℃，无异常。"
     result = (await run(monkeypatch, "温度是否正常？", rows, answer))[0] if stream else post_upload(
         monkeypatch, "温度是否正常？", rows, answer)
-    assert result["answer"] == answer and "review injected failure" in caplog.text
+    if stream:
+        assert result["incomplete"] and result["incompleteReason"] == "verification_failed"
+        assert "未能核实完整答复" in result["answer"] and answer not in result["answer"]
+        assert "verification failed" in caplog.text and "review injected failure" not in caplog.text
+    else:
+        assert result["answer"] == answer and "review injected failure" in caplog.text
 
 
 @pytest.mark.parametrize("stream", [True, False])
@@ -503,7 +508,7 @@ async def test_r2_explicit_non_count_units_in_list_and_table_are_left_alone(monk
 
 
 @pytest.mark.parametrize("stream", [True, False])
-async def test_r2_generated_question_chart_guard_failure_returns_answer(monkeypatch, caplog, stream):
+async def test_r2_generated_question_chart_guard_failure_suppresses_chart(monkeypatch, caplog, stream):
     import httpx
     from smartbi.api import chat
     from smartbi.services import question_chart
@@ -556,9 +561,15 @@ async def test_r2_generated_question_chart_guard_failure_returns_answer(monkeypa
         result = (await run(monkeypatch, query, rows, answer))[0]
     else:
         result = post_upload(monkeypatch, query, rows, answer)
-    assert len(seen) == 1 and result["answer"] == answer and result["charts"] == []
+    assert len(seen) == 1 and result["charts"] == []
+    if stream:
+        assert result["incomplete"] and result["incompleteReason"] == "verification_failed"
+        assert answer not in result["answer"] and "未能核实完整答复" in result["answer"]
+        assert "upload chart verification failed" in caplog.text
+        assert "generated question chart guard failed" not in caplog.text
+    else:
+        assert result["answer"] == answer and "generated question chart guard failed" in caplog.text
     assert later_guards == []
-    assert "generated question chart guard failed" in caplog.text
 
 
 def test_r2_http_cached_narrative_still_goes_through_postprocessing(monkeypatch):

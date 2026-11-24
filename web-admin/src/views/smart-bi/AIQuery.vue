@@ -187,7 +187,7 @@ interface ChatMessage {
   autoSourceUploadId?: number;
   // D1 (Apr 26 2026): set when backend response contains 25s timeout marker.
   // FE shows a "重试" button so user doesn't need to retype.
-  truncated?: boolean;
+  incompleteReason?: AnalysisResult['incompleteReason'] | 'unknown';
   // Original query for retry button to re-send.
   origQuery?: string;
   // AI Chat Unification (2026-05-13): Tool produced a downloadable file.
@@ -920,7 +920,7 @@ function triggerRelatedFollowup(query: string, ownerActionScenario?: string) {
 }
 
 function isCompleteAnswer(msg: ChatMessage): boolean {
-  return msg.role === 'assistant' && !msg.loading && !msg.streaming && !msg.truncated
+  return msg.role === 'assistant' && !msg.loading && !msg.streaming && !msg.incompleteReason
     && !msg.operationResponse && !msg.clarifyActions?.length && !msg.incompleteAnswer;
 }
 
@@ -1010,13 +1010,24 @@ function handleSseRetry() {
   handleSendMessage();
 }
 
-// D1 (Apr 26 2026): re-send the same query when answer was truncated by 25s
-// soft timeout. Uses the original query stored on the message so user doesn't
-// need to retype.
-function handleTruncatedRetry(message: ChatMessage) {
+function handleIncompleteRetry(message: ChatMessage) {
   if (!message.origQuery) return;
   inputQuery.value = message.origQuery;
   handleSendMessage();
+}
+
+const incompleteMessages = {
+  deadline_exceeded: 'common.ask.incomplete.deadline',
+  provider_incomplete: 'common.ask.incomplete.provider',
+  language_mismatch: 'common.ask.incomplete.language',
+  verification_failed: 'common.ask.incomplete.verification',
+  no_usable_plan: 'common.ask.incomplete.plan',
+  unknown: 'common.ask.incomplete.unknown',
+} as const;
+
+function incompleteMessage(reason: NonNullable<ChatMessage['incompleteReason']>) {
+  const key = Object.hasOwn(incompleteMessages, reason) ? incompleteMessages[reason] : incompleteMessages.unknown;
+  return withNoWriteNote(t(key));
 }
 
 // 图表实例缓存
@@ -1937,10 +1948,7 @@ async function sendMessage(displayLabel?: string) {
         msg.cacheToken = result.cacheToken;
         msg.incompleteAnswer = !result.success;
         msg.warning = (result as { warning?: string | null }).warning ?? null;
-        // D1 (Apr 26 2026): detect 25s soft-timeout truncation marker
-        // (chat.py emits one of "*分析超过 25 秒已截断*" or
-        // "*本次 AI 思考超时, 已显示 24 小时内对相同问题的历史回答*")
-        msg.truncated = result.incomplete === true || /分析超过 25 秒已截断|本次 AI 思考超时.*历史回答|AI 思考超时\(>25 秒\)/.test(finalContent);
+        msg.incompleteReason = result.incomplete === true ? result.incompleteReason || 'unknown' : undefined;
         msg.origQuery = query;
         msg.loading = false;
         msg.streaming = false;
@@ -2759,15 +2767,15 @@ function handleKeydown(event: KeyboardEvent) {
                   >{{ t('common.ask.downloadExcel') }}</el-button>
                 </div>
 
-                <!-- D1 (Apr 26 2026): retry button when answer was truncated by 25s soft timeout -->
-                <div v-if="message.role === 'assistant' && !message.streaming && message.truncated" class="truncated-retry-bar">
+                <div v-if="message.role === 'assistant' && !message.streaming && message.incompleteReason" class="truncated-retry-bar">
+                  <p role="status">{{ incompleteMessage(message.incompleteReason) }}</p>
                   <el-button
                     type="primary"
                     :size="uiBtnSize"
                     :icon="Refresh"
                     plain
-                    @click="handleTruncatedRetry(message)"
-                  >{{ t('common.ask.retryFull') }}</el-button>
+                    @click="handleIncompleteRetry(message)"
+                  >{{ t('common.ask.retry') }}</el-button>
                 </div>
 
                 <!-- P2 guardrail: warn when backend detected numeric hallucination -->
@@ -3142,6 +3150,16 @@ function handleKeydown(event: KeyboardEvent) {
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+
+.truncated-retry-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+
+  p { margin: 0; }
 }
 
 .ai-query-page :deep(:is(.el-button, .el-switch, .el-select__wrapper, .el-segmented__item)),
