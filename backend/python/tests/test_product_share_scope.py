@@ -16,7 +16,7 @@ from common.smartbi_analysis_cache import AnalysisScope
 from smartbi.api import chat
 from smartbi.services import question_chart
 from smartbi.services.insights import chart_insight_service as insight
-from smartbi.services.llm_answer_cache import compute_cache_key
+from smartbi.services.llm_answer_cache import ANSWER_CACHE_VERSION, compute_cache_key
 from smartbi.services.query_normalizer import normalize_for_match
 from tests import test_weimei_retest_r4 as fixture
 from tests.analysis_cache_fixtures import MemoryCache
@@ -111,7 +111,9 @@ async def test_compound_share_preserves_main_bytes(monkeypatch, case, locale, qu
     else:
         snapshot = Path(__file__).with_name("fixtures") / "product_share_scope_main.json"
         expected = json.loads(snapshot.read_text(encoding="utf-8"))
-        assert evidence == expected[identity]
+        assert evidence["payload_sha256"] == expected[identity]["payload_sha256"]
+        assert evidence["sse"] != expected[identity]["sse"]
+        assert all(new != old for new, old in zip(evidence["legacy"], expected[identity]["legacy"]))
         assert not question_chart.is_product_revenue_share(query)
 
 
@@ -167,15 +169,18 @@ def test_standalone_month_share_uses_only_that_month(locale, query):
 
 
 @pytest.mark.parametrize("upload_grounding", [False, True])
-def test_legacy_pg_key_changes_only_for_exact_share(upload_grounding):
+def test_legacy_pg_key_separates_schema_scope_and_exact_share(upload_grounding):
     raw_query = QUERIES[0][1]
     normalized = normalize_for_match(raw_query)
-    parts = (["chat-general-answer-v7"] if upload_grounding else []) + ["TEST", normalized.lower(), "71"]
-    main_key = hashlib.sha256("|".join(parts).encode()).hexdigest()
-    assert compute_cache_key("TEST", normalized, 71, upload_grounding=upload_grounding) == main_key
+    parts = ["TEST", normalized.lower(), "71"]
+    main_parts = (["chat-general-answer-v7"] if upload_grounding else []) + parts
+    version = ANSWER_CACHE_VERSION if upload_grounding else f"{ANSWER_CACHE_VERSION}-legacy"
+    key = compute_cache_key("TEST", normalized, 71, upload_grounding=upload_grounding)
+    assert key != hashlib.sha256("|".join(main_parts).encode()).hexdigest()
+    assert key == hashlib.sha256("|".join([version, *parts]).encode()).hexdigest()
     assert compute_cache_key("TEST", normalized, 71, upload_grounding=upload_grounding,
                              product_share=question_chart.is_product_revenue_share(raw_query)) == hashlib.sha256(
-        "|".join([*parts, "share-v2"]).encode()
+        "|".join([version, *parts, "share-v2"]).encode()
     ).hexdigest()
 
 

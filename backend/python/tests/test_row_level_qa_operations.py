@@ -186,6 +186,71 @@ def test_legacy_ratio_keeps_independent_totals_when_numerator_has_blanks(frame):
     assert (fact.numerator.valid_rows, fact.denominator.valid_rows) == (6, 8)
 
 
+def test_mixed_measurements_never_pretend_partial_values_are_a_total():
+    df = pd.DataFrame({"日期": ["2026-01-01"] * 6,
+                       "重量(kg)": ["1,200", "200 kg", "0.2 t", "10%", "junk", 0]})
+    args = {"kind": "calendar", "col": "重量(kg)", "aggregate": "sum", "window": window()}
+    result = compute(df, **args)
+    fact, = result.facts
+    assert fact.unavailable == "invalid_reading" and fact.value is None
+    assert fact.numerator.valid_rows == 4 and fact.numerator.matched_rows == 6
+    assert "不可算" in render_block("", result) and "1,600" not in render_block("", result)
+    legacy = validate_plan({"metrics": [{"func": "sum", "col": "重量(kg)"}]}, df)
+    with pytest.raises(PlanError, match="不兼容的读数"):
+        execute_plan(df, legacy)
+
+    convertible = df.iloc[[0, 1, 2, 5]]
+    fact, = compute(convertible, **args).facts
+    assert (fact.value, fact.unit, fact.numerator.valid_rows) == (1600, "kg", 4)
+    assert execute_plan(convertible, legacy).rows == [[1600]]
+
+    df["重量(kg)"] = ["1,234", "2,345", None, "", " ", None]
+    assert compute(df, **args).facts[0].value == 3579
+    assert "仅覆盖有效读数 2/6" in render_block("", compute(df, **args))
+
+
+def test_inconsistent_row_units_refuse_even_if_groups_individually_agree():
+    df = pd.DataFrame({"日期": ["2026-01-01"] * 2, "重量": [1, 2],
+                       "单位": ["kg", "t"], "类别": ["甲", "乙"]})
+    args = {"kind": "calendar", "col": "重量", "aggregate": "sum", "window": window()}
+    result = compute(df, **args)
+    assert result.facts[0].unavailable == "mixed_units" and result.facts[0].value is None
+    assert "无法统一的行单位" in render_block("", result)
+    for group_by in ([], ["类别"]):
+        with pytest.raises(PlanError, match="无法统一的行单位"):
+            execute_plan(df, validate_plan({"metrics": [{"func": "sum", "col": "重量"}], "group_by": group_by}, df))
+    df["单位"] = ["kg", "公斤"]
+    fact, = compute(df, **args).facts
+    assert (fact.value, fact.unit) == (3, "kg")
+
+
+def test_numeric_threshold_is_numeric_and_equivalent_scopes_are_rejected():
+    df = pd.DataFrame({"日期": ["2026-01-01"] * 3, "number": [2, 10, 20]})
+    args = {"kind": "calendar", "col": "number", "aggregate": "sum", "window": window()}
+    assert compute(df, **args, filters=[{"col": "number", "op": ">=", "value": "10"}]).facts[0].value == 30
+    assert compute(df, **args, filters=[{"col": "number", "op": "contains", "value": "[0-9]"}]).facts[0].value is None
+    legacy = {"metrics": [{"func": "sum", "col": "number"}],
+              "filters": [{"col": "number", "op": ">=", "value": "10"}]}
+    assert execute_plan(df, validate_plan(legacy, df)).rows == [[30]]
+    for invalid in ("not numeric", True, {"a": 1}):
+        with pytest.raises(PlanError):
+            compute(df, **args, filters=[{"col": "number", "op": ">=", "value": invalid}])
+    with pytest.raises(PlanError, match="除以自身"):
+        compute(df, kind="share",
+                numerator={"col": "number", "filters": [equality("number", 10)]},
+                denominator={"col": "number", "filters": [equality("number", "10")]})
+
+
+@pytest.mark.parametrize(("intent", "column", "op", "value"), [
+    (True, "前提", "==", 1), ("query", "前提", "==", 1), ("compute", ["前提"], "==", 1),
+    ("compute", "前提", ["=="], 1), ("compute", "前提", "between", 1), ("compute", "前提", "==", {}),
+])
+def test_typed_plan_malformed_inputs_fail_closed(frame, intent, column, op, value):
+    with pytest.raises(PlanError):
+        validate_plan({"intent": intent, "operation": {"kind": "missing_count", "col": "抄表",
+                      "predicate": "is_null", "filters": [{"col": column, "op": op, "value": value}]}}, frame)
+
+
 @pytest.mark.asyncio
 async def test_existing_planner_entry_hands_verified_operation_to_the_prompt(frame):
     async def planner(prompt, system):
@@ -197,3 +262,24 @@ async def test_existing_planner_entry_hands_verified_operation_to_the_prompt(fra
     outcome = await answer_row_level("还有几条没填？", frame, list(frame), planner)
     assert outcome.kind == "computed" and outcome.facts[0].value == 5
     assert "5 行" in outcome.text and outcome.facts[0].id in outcome.text
+
+
+@pytest.mark.asyncio
+async def test_old_process_plan_cache_is_ignored(frame, monkeypatch):
+    from smartbi.services import row_level_qa as qa
+
+    question = "Review cached upload total"
+    upload = ("F006", 81)
+    schema = tuple((str(col), str(dtype)) for col, dtype in frame.dtypes.items())
+    old = json.dumps({"metrics": [{"func": "sum", "col": "电量(度)"}]}, ensure_ascii=False)
+    monkeypatch.setattr(qa, "_PLAN_CACHE", {(upload, question, schema, ()): old})
+    calls = []
+
+    async def fresh(prompt, system):
+        calls.append(prompt)
+        return json.dumps({"metrics": [{"func": "count"}]})
+
+    for _ in range(2):
+        outcome = await answer_row_level(question, frame, list(frame), fresh, upload_key=upload)
+        assert outcome.result.rows == [[8]]
+    assert len(calls) == 1

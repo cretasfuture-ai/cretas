@@ -20,6 +20,13 @@ from common.ai_output_language import DEFAULT_AI_LOCALE, request_ai_locale
 
 logger = logging.getLogger(__name__)
 
+UPLOAD_CALCULATION_SCHEMA_VERSION = "upload-calculation-schema-v2"
+_UPLOAD_CALCULATION_PROMPTS = frozenset({
+    ("chat-row-grounded", "row-grounded-v1"),
+    ("chat-row-grounded", "row-grounded-daily-v2"),
+    ("chat-general-sse", "chat-general-sse-v4"),
+})
+
 # The hash and its eviction index share a Redis cluster hash tag. Only the
 # generation lease expires. Successful analysis results have no time limit.
 _VALUES = "{cretas:smartbi:analysis:v1}:values"
@@ -132,6 +139,8 @@ def result_key(scope: AnalysisScope | None, surface: str, data, *,
                prompt_version: str, model_version: str, question: str = "") -> AnalysisKey | None:
     if scope is None:
         return None
+    if (surface, prompt_version) in _UPLOAD_CALCULATION_PROMPTS:
+        prompt_version = f"{prompt_version}:{UPLOAD_CALCULATION_SCHEMA_VERSION}"
     return AnalysisKey(scope, fingerprint((
         surface, prompt_version, model_version, normalize_question(question), data,
     )))

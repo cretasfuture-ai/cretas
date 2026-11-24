@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from calendar import monthrange
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from fractions import Fraction
 from functools import partial
 from typing import Callable
@@ -22,7 +22,7 @@ from smartbi.services.question_chart import _QUERY_DIM_WORDS, dimension_column, 
 from smartbi.services.row_level_qa import (
     MAX_TIE_ROWS, PlanError, RowLevelOutcome, _apply_filter, _date_column, _has_date_role, _metric_base,
     all_field_names, execute_plan, hash_escaped_column, identifier_columns, render_upload_facts, strip_code_hash,
-    validate_plan, _FACT_UNAVAILABLE,
+    validate_plan, _FACT_UNAVAILABLE, _measure_values, _numeric_literal,
 )
 
 
@@ -73,7 +73,6 @@ _USES_ROW_UNIT = re.compile(
     r"产量|数量|销量|出货量|入库量|出库量|用量|重量|\b(?:production|output|quantity|weight|volume|consumption|"
     r"produzione|quantità|peso|consumo)\b", re.I,
 )
-_GROUPED_NUMBER = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 _REASON = re.compile(r"原因|归因|\b(?:cause|reason|causa|motivo)\b", re.I)
 _SUMMARY_LABELS = {label.casefold() for label in _META_LABELS} | {"subtotal", "grand total", "totale", "subtotale"}
 
@@ -452,19 +451,7 @@ def _calendar_parts(match):
 
 
 def _numeric_values(source: pd.Series) -> pd.Series:
-    # Keep decimal precision through aggregation, including ties assembled from
-    # different row values. The import stores numbers in canonical decimal form.
-    def decimal_value(value):
-        raw = str(value).strip()
-        if _GROUPED_NUMBER.fullmatch(raw):
-            raw = raw.replace(",", "")
-        try:
-            number = Decimal(raw)
-        except InvalidOperation:
-            return None
-        return number if number.is_finite() else None
-
-    return source.map(decimal_value)
+    return source.map(_numeric_literal)
 
 
 def _detail_rows(frame: pd.DataFrame, metric: str) -> pd.Series:
@@ -1616,7 +1603,11 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
 
     # A daily chart on a whole-table total must account for every included row.
     groups = dates[detail].dt.strftime("%Y-%m-%d") if dates is not None and dates[detail].notna().all() else None
-    amounts = _numeric_values(source[metric]) if not rate else None
+    measure = _measure_values(source, metric, roles) if not rate else None
+    if measure is not None and measure.issue:
+        lang = {"en-US": 1, "it-IT": 2}.get(locale, 0)
+        return RowLevelOutcome("text_listing", _FACT_UNAVAILABLE[measure.issue][lang])
+    amounts = measure.values if measure is not None else None
     if amounts is not None and not amounts.notna().all():
         return RowLevelOutcome("text_listing", message("no_values"))
     if rollup == "line":

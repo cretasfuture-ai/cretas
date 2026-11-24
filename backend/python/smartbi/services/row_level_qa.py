@@ -729,7 +729,9 @@ class PlanError(Exception):
 
 
 def _resolve_col(name: Any, columns: Sequence[str]) -> str:
-    n = str(name or "").strip()
+    if not isinstance(name, str) or not name.strip():
+        raise PlanError("列引用必须是非空字符串")
+    n = name.strip()
     if n in columns:
         return n
     low = [c for c in columns if c.lower() == n.lower()]
@@ -783,36 +785,42 @@ def derive_ratio_from_header(col: str, columns: Sequence[str]) -> Optional[tuple
 
 def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
     """校验并规范化计划; 任何字段对不上都抛 PlanError (不猜)。"""
+    _plan_intent(plan)
     if "operation" in plan:
         if set(plan) - {"intent", "operation"}:
             raise PlanError("独立运算不能与普通或日级计划混用")
         if not df.columns.is_unique:
             raise PlanError("源表字段重名")
-        return {"operation": _validate_operation(plan["operation"], list(df.columns))}
+        return {"operation": _validate_operation(plan["operation"], df)}
     cols = [str(c) for c in df.columns]
     out: Dict[str, Any] = {"note": str(plan.get("note") or "").strip()}
     out["filters"] = []
-    for f in plan.get("filters") or []:
-        op = str(f.get("op") or "==")
+    for f in _plan_list(plan, "filters"):
+        if not isinstance(f, dict):
+            raise PlanError("筛选条件必须是对象")
+        op = f.get("op", "==")
         if op not in ("==", "!=", ">", ">=", "<", "<=", "contains", "notnull"):
             raise PlanError(f"不支持的筛选运算: {op}")
-        out["filters"].append({"col": _resolve_col(f.get("col"), cols), "op": op,
-                               "value": f.get("value")})
-    out["group_by"] = [_resolve_col(g, cols) for g in (plan.get("group_by") or [])]
+        col = _resolve_col(f.get("col"), cols)
+        out["filters"].append({"col": col, "op": op,
+                               "value": _filter_value(df[col], op, f.get("value"), legacy=True)})
+    out["group_by"] = [_resolve_col(g, cols) for g in _plan_list(plan, "group_by")]
     metrics = []
-    for m in plan.get("metrics") or []:
-        func = str(m.get("func") or "sum")
+    for m in _plan_list(plan, "metrics"):
+        if not isinstance(m, dict):
+            raise PlanError("聚合项必须是对象")
+        func = m.get("func", "sum")
         if func not in ("sum", "mean", "count", "min", "max", "nunique", "ratio"):
             raise PlanError(f"不支持的聚合: {func}")
         spec: Dict[str, Any] = {"func": func}
         if func == "ratio":
-            spec["num"] = [_resolve_col(c, cols) for c in (m.get("num") or [])]
-            spec["den"] = [_resolve_col(c, cols) for c in (m.get("den") or [])]
+            spec["num"] = [_resolve_col(c, cols) for c in _plan_list(m, "num")]
+            spec["den"] = [_resolve_col(c, cols) for c in _plan_list(m, "den")]
             if not spec["num"] or not spec["den"]:
                 raise PlanError("ratio 缺分子/分母")
             spec["name"] = str(m.get("name") or "比率")
         else:
-            if func == "count" and not m.get("col"):
+            if func == "count" and m.get("col") in (None, ""):
                 spec["col"] = None
             else:
                 spec["col"] = _resolve_col(m.get("col"), cols)
@@ -829,7 +837,9 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
         metrics.append(spec)
     out["metrics"] = metrics
     sb = plan.get("sort_by")
-    out["sort_by"] = str(sb) if sb else None
+    if sb is not None and not isinstance(sb, str):
+        raise PlanError("排序列必须是字符串")
+    out["sort_by"] = sb or None
     out["descending"] = bool(plan.get("descending", True))
     try:
         out["limit"] = max(1, min(int(plan.get("limit") or 10), MAX_RESULT_ROWS))
@@ -842,6 +852,26 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
         if out["sort_by"] not in known:
             out["sort_by"] = _resolve_col(out["sort_by"], cols)
     return out
+
+
+def _plan_list(node, key):
+    value = node.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise PlanError(f"{key} 必须是列表")
+    return value
+
+
+def _plan_intent(plan):
+    if not isinstance(plan, dict):
+        raise PlanError("计划必须是对象")
+    intent = plan.get("intent", "compute")
+    # Historical ordinary plans use "query" as an alias for "compute".
+    allowed = ("compute",) if "operation" in plan else ("compute", "query", "none", "no_metric")
+    if not isinstance(intent, str) or intent not in allowed:
+        raise PlanError("计划 intent 无效")
+    return intent
 
 
 # ---------------------------------------------------------------------------
@@ -955,6 +985,10 @@ def _apply_filter(
         return s.notna() & (s.astype(str).str.strip() != "")
     if op == "contains":
         return s.astype(str).str.contains(str(val), regex=False, na=False)
+    if isinstance(val, Decimal):
+        values = s.map(_numeric_literal)
+        result = getattr(values, {"==": "eq", "!=": "ne", ">": "gt", ">=": "ge", "<": "lt", "<=": "le"}[op])(val)
+        return result & values.notna()
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         n = _to_num(s)
         return {"==": n == val, "!=": n != val, ">": n > val, ">=": n >= val,
@@ -972,11 +1006,13 @@ def _apply_filter(
     return {">": sv > v, ">=": sv >= v, "<": sv < v, "<=": sv <= v}[op].where(s.notna(), False)
 
 
-def _metric_value(sub: pd.DataFrame, m: dict):
+def _metric_value(sub: pd.DataFrame, m: dict, roles=None):
     func = m["func"]
     if func == "ratio":
-        columns = {col: _to_num(sub[col]).replace([float("inf"), -float("inf")], float("nan"))
-                   for col in set(m["num"] + m["den"])}
+        units = {_measure_values(sub, col, roles or {}, legacy=True).unit for col in m["num"] + m["den"]} - {""}
+        if len(units) > 1:
+            raise PlanError("不同源单位的比率需要显式量纲率与换算")
+        columns = {col: _legacy_measure(sub, col, roles) for col in set(m["num"] + m["den"])}
         if any(not series.notna().any() for series in columns.values()):
             return None
         num = sum(columns[c].sum() for c in m["num"])
@@ -986,7 +1022,7 @@ def _metric_value(sub: pd.DataFrame, m: dict):
         return int(len(sub)) if m["col"] is None else int(sub[m["col"]].notna().sum())
     if func == "nunique":
         return int(sub[m["col"]].nunique(dropna=True))
-    n = _to_num(sub[m["col"]])
+    n = _legacy_measure(sub, m["col"], roles)
     if n.notna().sum() == 0:
         return None
     return float({"sum": n.sum, "mean": n.mean, "min": n.min, "max": n.max}[func]())
@@ -1092,25 +1128,65 @@ def _window(raw, columns):
     if start and end and start > end:
         raise PlanError("开始日期晚于结束日期")
     days = tuple(sorted(set(weekdays)))
-    return UploadWindow(_resolve_col(raw.get("col"), columns), start, end, () if len(days) == 7 else days)
+    return UploadWindow(_operation_col(raw.get("col"), columns), start, end, () if len(days) == 7 else days)
 
 
-def _scope(raw, columns, common=None):
+def _numeric_literal(value):
+    from smartbi.services.upload_ask.schema_card import numeric
+
+    return None if isinstance(value, bool) else numeric(value)
+
+
+def _filter_value(series, op, value, *, legacy=False):
+    if op in ("notnull", "present", "is_null"):
+        if value is not None:
+            raise PlanError("空值谓词无需 value")
+        return None
+    if value is None and legacy and op in ("==", "!="):
+        return None  # Keep the historical literal-equality behavior.
+    if type(value) not in (str, int, float) or not str(value).strip():
+        raise PlanError("无效的筛选值类型")
+    if isinstance(value, float) and _numeric_literal(value) is None:
+        raise PlanError("数值阈值必须有限")
+    if op == "contains":
+        if not isinstance(value, str):
+            raise PlanError("contains 需要文本筛选值")
+        return value
+    numeric_column = pd.api.types.is_numeric_dtype(series.dtype) and not pd.api.types.is_bool_dtype(series.dtype)
+    if not numeric_column and not _has_date_role(series, None):
+        from smartbi.services.upload_ask.schema_card import present
+
+        nonblank = series[present(series)]
+        numeric_column = not nonblank.empty and nonblank.map(_numeric_literal).notna().all()
+    if numeric_column:
+        threshold = _numeric_literal(value)
+        if threshold is None:
+            raise PlanError(f"数值字段「{series.name}」的阈值必须是有效数字")
+        return value if legacy and type(value) in (int, float) else threshold
+    return value.strip() if isinstance(value, str) and not legacy else value
+
+
+def _operation_col(name, columns):
+    if not isinstance(name, str) or name not in columns:
+        raise PlanError("独立运算列引用必须是源表字段名")
+    return name
+
+
+def _scope(raw, frame, common=None):
+    columns = list(frame.columns)
     scope_filters = list(common.filters) if common else []
     filters = raw.get("filters", [])
     if not isinstance(filters, list):
         raise PlanError("filters 须为列表")
     for item in filters:
         item = _shape(item, "col op value")
-        col, op, value = _resolve_col(item.get("col"), columns), item.get("op"), item.get("value")
+        col, op, value = _operation_col(item.get("col"), columns), item.get("op"), item.get("value")
         if op in ("present", "is_null"):
             if "value" in item:
                 raise PlanError("空值谓词无需 value")
-        elif (op not in ("==", "!=", ">", ">=", "<", "<=", "contains")
-              or type(value) not in (str, int, float) or not str(value).strip()
-              or (isinstance(value, float) and not Decimal(str(value)).is_finite())):
+        elif op not in ("==", "!=", ">", ">=", "<", "<=", "contains"):
             raise PlanError("无效的筛选条件")
-        scope_filters.append((col, op, value.strip() if isinstance(value, str) else value))
+        scope_filters.append((col, op, _filter_value(frame[col], op, value)))
     window = _window(raw["window"], columns) if "window" in raw else None
     if common and common.window:
         shared = common.window
@@ -1125,7 +1201,7 @@ def _scope(raw, columns, common=None):
             window = UploadWindow(window.col, start, end, () if len(days) == 7 else days)
         else:
             window = shared
-    return UploadScope(_resolve_col(raw.get("col"), columns) if "col" in raw else "",
+    return UploadScope(_operation_col(raw.get("col"), columns) if "col" in raw else "",
                        tuple(dict.fromkeys(scope_filters)), window)
 
 
@@ -1134,7 +1210,7 @@ def _same_scope(left, right):
             and left.window == right.window)
 
 
-def _validate_operation(raw, columns):
+def _validate_operation(raw, frame):
     if not isinstance(raw, dict):
         raise PlanError("需要独立运算参数")
     kind = raw.get("kind")
@@ -1144,12 +1220,12 @@ def _validate_operation(raw, columns):
     if kind in ("share", "rate"):
         _shape(raw, "kind filters window numerator denominator" +
                (" coverage source_unit output_unit" if kind == "rate" else ""))
-        common = _scope(raw, columns)
+        common = _scope(raw, frame)
         left = _shape(raw.get("numerator"), "col filters window")
         right = _shape(raw.get("denominator"), "col filters window")
-        _resolve_col(left.get("col"), columns)
-        _resolve_col(right.get("col"), columns)
-        numerator, denominator = _scope(left, columns, common), _scope(right, columns, common)
+        _operation_col(left.get("col"), frame.columns)
+        _operation_col(right.get("col"), frame.columns)
+        numerator, denominator = _scope(left, frame, common), _scope(right, frame, common)
         if _same_scope(numerator, denominator):
             raise PlanError("分子分母列与作用域相同，不能用同一口径除以自身")
         if kind == "share":
@@ -1162,8 +1238,8 @@ def _validate_operation(raw, columns):
         return UploadOperation(kind, numerator, denominator, coverage=coverage, source_unit=source, output_unit=output)
     if kind == "missing_count":
         _shape(raw, "kind col filters window predicate")
-        _resolve_col(raw.get("col"), columns)
-        target = _scope(raw, columns)
+        _operation_col(raw.get("col"), frame.columns)
+        target = _scope(raw, frame)
         predicate = raw.get("predicate")
         if predicate not in ("is_null", "present"):
             raise PlanError("缺值计数须声明 is_null 或 present")
@@ -1171,8 +1247,8 @@ def _validate_operation(raw, columns):
         return UploadOperation(kind, scope, aggregate="count_rows")
     if kind == "calendar":
         _shape(raw, "kind col filters window aggregate bucket")
-        _resolve_col(raw.get("col"), columns)
-        scope = _scope(raw, columns)
+        _operation_col(raw.get("col"), frame.columns)
+        scope = _scope(raw, frame)
         agg, bucket = raw.get("aggregate"), raw.get("bucket", "none")
         if not scope.window or agg not in ("sum", "count", "nunique", "min", "max") or bucket not in ("none", "iso_week", "month"):
             raise PlanError("日历运算需要有效的日期窗口、运算与分桶")
@@ -1210,24 +1286,97 @@ def _rate_factor(source, output):
 
 
 def _source_unit(frame, col, roles):
-    if not col:
-        return ""
-    from smartbi.services.upload_daily_ask import _declared_unit, _unit_key, _UNIT_HEADER, _USES_ROW_UNIT
+    return _measure_values(frame, col, roles, legacy=True).unit if col else ""
 
-    suffix = re.search(r"[（(]([^()（）]+)[）)]\s*$", col)
+
+@dataclass(frozen=True)
+class NumericMeasure:
+    values: pd.Series
+    unit: str
+    issue: str = ""
+    explicit_readings: bool = False
+
+
+_READING_WITH_UNIT = re.compile(r"^([+-]?(?:[\d,.]+)(?:[eE][+-]?\d+)?)\s*([^\d\s].*)$")
+
+
+def _unit_parts(raw):
+    key = str(raw).strip()
+    return _RATE_UNIT_ALIASES.get(key.casefold(), key.casefold())
+
+
+def _measure_values(frame, col, roles, *, legacy=False):
+    from smartbi.services.upload_ask.schema_card import present
+    from smartbi.services.upload_daily_ask import _declared_unit, _UNIT_HEADER, _USES_ROW_UNIT
+
+    series = frame[col]
+    has_value = present(series)
     declared = roles.get(col, {}).get("unit") or _declared_unit(col)
-    if not declared and suffix:
-        declared = _RATE_UNIT_ALIASES.get(suffix[1].strip().casefold(), "")
-    if declared:
-        return _RATE_UNIT_ALIASES.get(str(declared).casefold(), str(declared))
-    unit_columns = [name for name in frame.columns if _UNIT_HEADER.fullmatch(name)]
-    if len(unit_columns) == 1 and (roles.get(col, {}).get("uses_row_unit") or _USES_ROW_UNIT.search(col)
-                                   or _metric_base(col) == "良品数"):
-        raw_units = frame[unit_columns[0]].astype("string").str.strip()
-        units = raw_units.dropna().map(_unit_key).unique()
-        if len(units) == 1 and units[0] and raw_units.notna().all():
-            return units[0]
-    return ""
+    if not declared:
+        suffix = re.search(r"[（(]([^()（）]+)[）)]\s*$", col)
+        declared = _RATE_UNIT_ALIASES.get(suffix[1].strip().casefold(), "") if suffix else ""
+    unit = _unit_parts(declared)
+    row_columns = [name for name in frame if _UNIT_HEADER.fullmatch(name)]
+    uses_row_unit = (not declared or roles.get(col, {}).get("uses_row_unit")
+                     or _USES_ROW_UNIT.search(col) or _metric_base(col) == "良品数")
+    if row_columns and uses_row_unit and has_value.any():
+        row_units = frame.loc[has_value, row_columns].apply(lambda col: col.fillna("").map(_unit_parts))
+        distinct = set(row_units.to_numpy().flat)
+        if distinct != {""}:
+            available = distinct - {""}
+            if len(row_columns) > 1 or len(available) > 1 or (unit and available != {unit}) or ("" in distinct and not unit):
+                return NumericMeasure(series[[]], unit, "mixed_units")
+            unit = unit or next(iter(available))
+
+    if legacy and pd.api.types.is_numeric_dtype(series.dtype) and not pd.api.types.is_bool_dtype(series.dtype):
+        values = _to_num(series).replace([float("inf"), -float("inf")], float("nan"))
+        return NumericMeasure(values, unit, "invalid_reading" if (has_value & values.isna()).any() else "")
+
+    has_explicit = False
+
+    def parse(raw):
+        nonlocal has_explicit
+        value = _numeric_literal(raw)
+        if value is not None:
+            return value
+        match = _READING_WITH_UNIT.fullmatch(str(raw).strip()) if isinstance(raw, str) else None
+        if not match:
+            return None
+        magnitude, raw_unit = match.groups()
+        value = _numeric_literal(magnitude)
+        if value is None:
+            return None
+        source = _unit_parts(raw_unit)
+        if source == unit and unit:
+            has_explicit = True
+            return value
+        if source in _RATE_UNITS and unit in _RATE_UNITS:
+            src_dim, src_scale = _RATE_UNITS[source]
+            dst_dim, dst_scale = _RATE_UNITS[unit]
+            if src_dim == dst_dim:
+                has_explicit = True
+                return value * Decimal(src_scale) / Decimal(dst_scale)
+        return None
+
+    values = series.map(parse)
+    invalid = has_value & values.isna()
+    if legacy and invalid.any() and invalid.equals(has_value) and not unit and (
+        series[has_value].astype(str).str.strip().str.fullmatch(r"[+\-]?[\d.,]+%").all()
+    ):
+        # Preserve homogeneous percentage text in existing plans.
+        return NumericMeasure(_to_num(series), "%")
+    return NumericMeasure(values, unit, "invalid_reading" if invalid.any() else "", has_explicit)
+
+
+def _legacy_measure(frame, col, roles=None):
+    measure = _measure_values(frame, col, roles or {}, legacy=True)
+    if measure.issue:
+        if measure.issue == "invalid_reading" and not measure.values.notna().any() and not _to_num(frame[col]).notna().any():
+            return _to_num(frame[col])
+        raise PlanError(f"字段「{col}」不可算，{_FACT_UNAVAILABLE[measure.issue][0]}")
+    if measure.explicit_readings:
+        return pd.to_numeric(measure.values, errors="coerce")
+    return _to_num(frame[col])
 
 
 def _date_range(days):
@@ -1272,7 +1421,7 @@ def _upload_fact(source, operation, numerator, denominator, value, unit, precisi
 
 
 def _execute_operation(frame, operation, roles, hash_cols):
-    from smartbi.services.upload_ask.schema_card import numeric, present
+    from smartbi.services.upload_ask.schema_card import present
 
     if operation.kind == "unsupported_calendar":
         return ExecResult([], [], len(frame), 0, mode="unsupported_calendar")
@@ -1291,21 +1440,26 @@ def _execute_operation(frame, operation, roles, hash_cols):
     if operation.denominator:
         other = operation.denominator
         den_mask, den_days = _select_upload_scope(frame, other, roles, hash_cols, source_days)
-        left_unit = _source_unit(frame.loc[mask], scope.col, roles)
-        right_unit = _source_unit(frame.loc[den_mask], other.col, roles)
-        if operation.kind == "rate" and (left_unit, right_unit) != tuple(operation.source_unit.split("/")):
+        left_measure = _measure_values(frame.loc[mask], scope.col, roles)
+        right_measure = _measure_values(frame.loc[den_mask], other.col, roles)
+        left_unit, right_unit = left_measure.unit, right_measure.unit
+        issue = left_measure.issue or right_measure.issue
+        covered = left_measure.values.notna().any() and right_measure.values.notna().any()
+        if covered and not issue and operation.kind == "rate" and (left_unit, right_unit) != tuple(operation.source_unit.split("/")):
             raise PlanError("源列单位无法验证，不能计算量纲率")
-        if operation.kind == "share" and scope.col != other.col and (not left_unit or left_unit != right_unit):
+        if covered and not issue and operation.kind == "share" and (
+            left_unit != right_unit or (scope.col != other.col and not left_unit)
+        ):
             raise PlanError("不同列的占比必须有一致的源单位")
-        left = frame.loc[mask, scope.col].map(numeric).dropna()
-        right = frame.loc[den_mask, other.col].map(numeric).dropna()
+        left, right = left_measure.values.dropna(), right_measure.values.dropna()
         if operation.coverage == "paired":
             # Pair only rows eligible on both sides and with two numeric values.
             paired = left.index.intersection(right.index)
             left, right = left.loc[paired], right.loc[paired]
-        num = operand(scope, mask, days, sum(left) if len(left) else None, len(left), left_unit)
-        den = operand(other, den_mask, den_days, sum(right) if len(right) else None, len(right), right_unit)
-        reason = "no_coverage" if not num.valid_rows or not den.valid_rows else "zero_denominator" if not den.value else ""
+        num = operand(scope, mask, days, sum(left) if len(left) and not issue else None, len(left), left_unit)
+        den = operand(other, den_mask, den_days, sum(right) if len(right) and not issue else None, len(right), right_unit)
+        reason = issue or ("no_coverage" if not num.valid_rows or not den.valid_rows else
+                           "zero_denominator" if not den.value else "")
         unit = "%" if operation.kind == "share" else operation.output_unit
         factor = _rate_factor(operation.source_unit, operation.output_unit) if operation.kind == "rate" else 1
         value = None if reason else num.value * factor / den.value
@@ -1325,6 +1479,7 @@ def _execute_operation(frame, operation, roles, hash_cols):
             values = frame.loc[rows, scope.col]
             agg = operation.aggregate
             unit = ""
+            issue = ""
             if agg == "count_rows":
                 valid = int(rows.sum())
                 value, unit = valid, "rows"
@@ -1337,15 +1492,16 @@ def _execute_operation(frame, operation, roles, hash_cols):
                 valid = len(data)
                 value, unit = (getattr(data, agg)().date().isoformat() if valid else None), "date"
             else:
-                data = values.map(numeric).dropna()
+                measure = _measure_values(frame.loc[rows], scope.col, roles)
+                data = measure.values.dropna()
                 valid = len(data)
-                value = {"sum": sum, "min": min, "max": max}[agg](data) if valid else None
-                unit = _source_unit(frame.loc[rows], scope.col, roles)
+                issue, unit = measure.issue, measure.unit
+                value = {"sum": sum, "min": min, "max": max}[agg](data) if valid and not issue else None
             numerator = operand(scope, rows, days, value, valid, unit)
             group = ((operation.bucket, key),) if key else ()
             facts.append(_upload_fact(source, agg, numerator, None, value, unit, 2 if isinstance(value, Decimal) else 0,
                                       group=group, source_dates=_date_range(days),
-                                      unavailable="no_coverage" if value is None else ""))
+                                      unavailable=issue or ("no_coverage" if value is None else "")))
     return ExecResult(["value"], [[fact.value] for fact in facts], len(frame), int(mask.sum()), mode="operation", facts=facts)
 
 
@@ -1357,6 +1513,10 @@ _FACT_LABELS = {
               "Copertura della fonte", "Righe selezionate/valide", "Foglio di origine", "Risultato"),
 }
 _FACT_UNAVAILABLE = {
+    "mixed_units": ("所选范围存在无法统一的行单位", "Incompatible units in the selected rows",
+                    "Unità incompatibili nelle righe selezionate"),
+    "invalid_reading": ("存在无法解析或与源单位不兼容的读数", "Invalid readings or incompatible source units",
+                       "Valori non validi o incompatibili con l’unità della fonte"),
     "no_coverage": ("不可算：没有有效数据", "Unavailable: no valid data", "Non calcolabile: mancano dati validi"),
     "zero_denominator": ("不可算：分母为零", "Unavailable: zero denominator", "Non calcolabile: denominatore zero"),
     "adjusted_workdays": ("无法确定调休工作日：当前数据不含调休工作日历",
@@ -1365,13 +1525,13 @@ _FACT_UNAVAILABLE = {
 }
 
 
-def _format_fact_number(value, unit, precision, locale="zh-CN"):
+def _format_fact_number(value, unit, precision, locale="zh-CN", *, as_fraction=False):
     if isinstance(value, str):
         return value
     if value is None:
         return "—"
     number = Decimal(str(value))
-    if unit == "%":
+    if unit == "%" and as_fraction:
         number *= 100
     # Same localized separators and half-up precision as chart facts.
     with localcontext() as context:
@@ -1397,8 +1557,11 @@ def render_upload_facts(facts, locale="zh-CN", *, for_prompt=False):
     num, den, filters, window, covered, source_dates, rows, sheet, result = labels
     lines = []
     for fact in facts:
-        value = (_FACT_UNAVAILABLE[fact.unavailable][lang] if fact.unavailable else
-                 _format_fact_number(fact.value, fact.unit, fact.precision, locale))
+        value = ((("不可算", "Unavailable", "Non calcolabile")[lang] + " · " + _FACT_UNAVAILABLE[fact.unavailable][lang])
+                 if fact.unavailable in {"mixed_units", "invalid_reading"} else
+                 _FACT_UNAVAILABLE[fact.unavailable][lang] if fact.unavailable else
+                 _format_fact_number(fact.value, fact.unit, fact.precision, locale,
+                                     as_fraction=fact.operation in {"share", "ratio"}))
         group = " · ".join(f"{key}={val}" for key, val in fact.group)
         provenance = f" | {fact.id}" if for_prompt else ""
         lines.append(f"{result} · {fact.operation} {group} = {value}{provenance}")
@@ -1412,6 +1575,10 @@ def render_upload_facts(facts, locale="zh-CN", *, for_prompt=False):
             lines.append(f"{label} {scope.col} = {subtotal} | {filters} {conditions or '—'} | "
                          f"{window} {_fact_window(scope.window)} | {covered} {operand.covered_dates or '—'} | "
                          f"{rows} {operand.matched_rows}/{operand.valid_rows}")
+            if fact.value is not None and operand.valid_rows < operand.matched_rows:
+                lines.append(("仅覆盖有效读数", "Partial coverage: valid readings only",
+                              "Copertura parziale: solo valori validi")[lang] +
+                             f" {operand.valid_rows}/{operand.matched_rows}")
         if fact.coverage:
             label = ("有效行策略", "Coverage strategy", "Criterio di copertura")[lang]
             lines.append(f"{label}: {fact.coverage}")
@@ -1430,11 +1597,6 @@ def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
     hash_cols = {c for c in df.columns if hash_escaped_column(df[c], roles.get(c))}
     if "operation" in plan:
         return _execute_operation(df, plan["operation"], roles, hash_cols)
-    for metric in plan["metrics"]:
-        if metric["func"] == "ratio":
-            units = {_source_unit(df, col, roles) for col in metric["num"] + metric["den"]} - {""}
-            if len(units) > 1:
-                raise PlanError("不同源单位的比率需要显式量纲率与换算")
     res = _execute_plan(df, plan, question, strict_values, roles, hash_cols)
     res.asks_total = asks_total(question)
     res.code_cols = set(identifier_columns(res.columns, field_meta, df))
@@ -1469,7 +1631,7 @@ def _legacy_aggregate_facts(df, groups, metrics, filters, roles):
             if func == "ratio":
                 sides = []
                 for names in (metric["num"], metric["den"]):
-                    data = sub[names].apply(_to_num).replace([float("inf"), -float("inf")], float("nan"))
+                    data = pd.concat([_legacy_measure(sub, name, roles) for name in names], axis=1)
                     valid = data.notna()
                     units = {_source_unit(sub, name, roles) for name in names} - {""}
                     sides.append(operand(names, float(data.sum().sum()) if valid.any().all() else None,
@@ -1480,7 +1642,7 @@ def _legacy_aggregate_facts(df, groups, metrics, filters, roles):
                 col = metric["col"]
                 unit = ("rows" if func == "count" else "distinct" if func == "nunique" else _source_unit(sub, col, roles))
                 count = (len(sub) if col is None else int(sub[col].notna().sum()) if func in ("count", "nunique")
-                         else int(_to_num(sub[col]).notna().sum()))
+                         else int(_legacy_measure(sub, col, roles).notna().sum()))
                 num = operand([col] if col else [], value, count, unit)
             reason = ("zero_denominator" if den and den.value == 0 and num.value is not None else "no_coverage") if value is None else ""
             precision = 0 if func in ("count", "nunique") else 2
@@ -1518,12 +1680,19 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
     pct_cols: set = set()
 
     if gb and metrics:
+        # Per-group sums may have homogeneous units even when their grand total cannot.
+        for metric in metrics:
+            if metric["func"] in ("sum", "mean", "min", "max"):
+                _legacy_measure(work, metric["col"], roles)
+            elif metric["func"] == "ratio":
+                for col in set(metric["num"] + metric["den"]):
+                    _legacy_measure(work, col, roles)
         recs = []
         grouped_frames = {}
         for key, sub in work.groupby(gb, dropna=True, sort=False):
             key = key if isinstance(key, tuple) else (key,)
             grouped_frames[key] = sub
-            recs.append(list(key) + [_metric_value(sub, m) for m in metrics])
+            recs.append(list(key) + [_metric_value(sub, m, roles) for m in metrics])
         cols = gb + [m["name"] for m in metrics]
         out = pd.DataFrame(recs, columns=cols)
         pct_cols = {m["name"] for m in metrics if m["func"] == "ratio"}
@@ -1558,7 +1727,7 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
             first = metrics[0]
             lines = []
             for bval, sub in top.groupby(bcol, dropna=True, sort=False):
-                lines.append((bval, _metric_value(sub, first), len(sub)))
+                lines.append((bval, _metric_value(sub, first, roles), len(sub)))
             lines.sort(key=lambda t: (t[1] is None, -(t[1] or 0)))
             res.breakdown_values = (first["name"], out.iloc[0][first["name"]], lines[:8])
             res.breakdown = (
@@ -1577,7 +1746,7 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
                 return ExecResult([m["name"] for m in metrics], [[None] * len(metrics)],
                                   total, matched, fdesc, notes, mode="aggregate",
                                   incomplete_pair_coverage=(int(has_plan.sum()), int(has_made.sum()), paired))
-        vals = [_metric_value(work, m) for m in metrics]
+        vals = [_metric_value(work, m, roles) for m in metrics]
         res = ExecResult([m["name"] for m in metrics], [vals], total, matched, fdesc, notes,
                          mode="aggregate", metric_functions={m["name"]: m["func"] for m in metrics})
         res.facts = _legacy_aggregate_facts(df, [((), work, vals)], metrics, plan["filters"], roles)
@@ -1616,7 +1785,7 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
                          pct_cols=_rate_cols(work, show_cols))
         res.notes.append(f"按「{sb}」{'降序' if plan['descending'] else '升序'}取前 {plan['limit']} 行")
         if asks_total(question) and _to_num(work[sb]).notna().any():
-            tot = float(_to_num(work[sb]).sum())
+            tot = float(_legacy_measure(work, sb, roles).sum())
             res.totals[f"{sb}合计"] = int(tot) if tot == int(tot) else tot
             res.total_columns[f"{sb}合计"] = sb
         return res
@@ -2149,12 +2318,14 @@ async def _answer_row_plan(question, df, field_names, llm_call, field_meta, uplo
 
 
 async def _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer, daily_locale=None):
+    from common.smartbi_analysis_cache import UPLOAD_CALCULATION_SCHEMA_VERSION
+
     cache_key = None
     if upload_key is not None:
         schema = tuple((str(c), str(dtype)) for c, dtype in df.dtypes.items())
         roles = tuple((f.get("original_name"), f.get("standard_name"), bool(f.get("is_time")),
                        bool(f.get("is_dimension")), bool(f.get("is_measure"))) for f in (field_meta or []))
-        cache_key = (upload_key, question.strip(), schema, roles)
+        cache_key = (upload_key, question.strip(), schema, roles, UPLOAD_CALCULATION_SCHEMA_VERSION)
         if daily_locale is not None:
             cache_key += ("daily-v2",)
     prompt = build_plan_prompt(question, df, daily=daily_locale is not None)
@@ -2178,7 +2349,10 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
         plan = parse_plan(raw)
         if plan is None:
             return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason="查询规划无法解析"))
-        intent = str(plan.get("intent") or "compute")
+        try:
+            intent = _plan_intent(plan)
+        except PlanError as error:
+            return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(error)), plan=plan)
         if intent == "none":
             return RowLevelOutcome("none", plan=plan)
         if intent == "no_metric":

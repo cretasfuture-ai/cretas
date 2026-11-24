@@ -22,10 +22,11 @@ from typing import Any, Optional
 
 import asyncpg
 
+from common.smartbi_analysis_cache import UPLOAD_CALCULATION_SCHEMA_VERSION
 from smartbi.services.question_chart import PRODUCT_SHARE_CACHE_VERSION
 
 logger = logging.getLogger(__name__)
-ANSWER_CACHE_VERSION = "chat-general-answer-v7"
+ANSWER_CACHE_VERSION = f"chat-general-answer-v8-{UPLOAD_CALCULATION_SCHEMA_VERSION}"
 
 
 def compute_cache_key(factory_id: str, normalized_q: str, upload_id: Optional[int], *,
@@ -37,7 +38,7 @@ def compute_cache_key(factory_id: str, normalized_q: str, upload_id: Optional[in
     because the tenant, question and upload are required matches.
     """
     parts = [
-        *([ANSWER_CACHE_VERSION] if upload_grounding else []),
+        ANSWER_CACHE_VERSION if upload_grounding else f"{ANSWER_CACHE_VERSION}-legacy",
         (factory_id or "").strip(),
         (normalized_q or "").strip().lower(),  # lowered to match more variations
         str(upload_id or 0),
