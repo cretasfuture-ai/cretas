@@ -1,7 +1,7 @@
 import { createApp, h, ref } from 'vue';
 import { createPinia } from 'pinia';
 import { createRouter, createWebHistory, RouterView } from 'vue-router';
-import ElementPlus from 'element-plus';
+import ElementPlus, { ElConfigProvider } from 'element-plus';
 import NuxtUI from '@nuxt/ui/vue-plugin';
 import * as icons from '@element-plus/icons-vue';
 import 'element-plus/dist/index.css';
@@ -13,6 +13,9 @@ import AiEntryDrawer from '../../src/components/ai-entry/AiEntryDrawer.vue';
 import type { AiEntryConfig } from '../../src/components/ai-entry/types';
 import DigitalEmployeeConversation from '../../src/components/workdesk/DigitalEmployeeConversation.vue';
 import { i18n } from '../../src/i18n';
+import { elementLocale } from '../../src/i18n/elementLocale';
+import { setExplicitLocale } from '../../src/i18n/preferences';
+import AIReports from '../../src/views/analytics/ai-reports/index.vue';
 import { useAuthStore } from '../../src/store/modules/auth';
 import { usePermissionStore } from '../../src/store/modules/permission';
 import { registerEChartsTheme } from '../../src/utils/echarts-theme';
@@ -38,8 +41,9 @@ fixture.chartLabelBoxes = labels => {
   const container = document.querySelector<HTMLElement>('.message-chart .chart-container');
   const items = container && echarts.getInstanceByDom(container)?.getZr().storage.getDisplayList();
   return (items || []).flatMap(item => {
-    const text = item as typeof item & { style?: { text?: string } };
-    if (!text.style?.text || (labels.length && !labels.includes(text.style.text))) return [];
+    const text = item as typeof item & { style?: { text?: string; opacity?: number } };
+    if (item.invisible || item.ignore || text.style?.opacity === 0
+      || !text.style?.text || (labels.length && !labels.includes(text.style.text))) return [];
     const { x, y, width, height } = item.getBoundingRect();
     const [a, b, c, d, e, f] = item.transform ?? [1, 0, 0, 1, 0, 0];
     const corners = [[x, y], [x + width, y], [x + width, y + height], [x, y + height]]
@@ -69,11 +73,12 @@ const Employee = {
 };
 const router = createRouter({
   history: createWebHistory(),
-  routes: [{ path: location.pathname, component: surface === 'drawer'
+  routes: [{ path: location.pathname, name: 'AnalyticsAIReports', component: surface === 'report' ? AIReports : surface === 'drawer'
     ? { render: () => h(AiEntryDrawer, { modelValue: true, config }) }
-    : surface === 'side' ? Employee : AIQuery }],
+    : surface === 'side' ? Employee : AIQuery },
+  { path: '/tests/ask-format/reports/:reportId', name: 'AnalyticsAIReportDetail', component: AIReports }],
 });
-const app = createApp({ render: () => h(RouterView) });
+const app = createApp({ render: () => h(ElConfigProvider, { locale: elementLocale.value }, () => h(RouterView)) });
 const pinia = createPinia();
 registerEChartsTheme();
 app.use(pinia).use(i18n).use(ElementPlus).use(NuxtUI).use(router);
@@ -83,5 +88,6 @@ useAuthStore(pinia).setUser({
   factoryUser: { factoryId: 'F006', role: 'factory_super_admin', factoryType: 'FACTORY' },
 } as Parameters<ReturnType<typeof useAuthStore>['setUser']>[0]);
 usePermissionStore(pinia).setRole('factory_super_admin', 'F006', 'FACTORY', 1, { skipDbLoad: true });
+if (query.has('locale')) setExplicitLocale(query.get('locale') ?? undefined);
 await router.isReady();
 app.mount('#app');
