@@ -70,6 +70,59 @@ class NamedReadParameterPrecedenceEntryContractTest {
     }
 
     @Test
+    void unknownBatchNamesNeverFallThroughToAllBatches() throws Exception {
+        var batches = materialTool();
+        for (String text : List.of("查询火星牛肉的批次", "查询不存在的物料批次，物料名称是火星牛肉")) {
+            bothEntries(text, Map.of(), () -> clearInvocations(batches), wire -> {
+                assertThat(wire).contains("本厂没有找到", "火星牛肉").doesNotContain("SYN-BEAN-1", "SYN-NUT-1");
+                verifyNoInteractions(batches);
+            });
+        }
+    }
+
+    @Test
+    void naturalBatchNameSelectsOnlyThatMaterial() throws Exception {
+        var batches = materialTool();
+        assertBatch(batches, "查一下演示·鲜牛腱的批次", Map.of(), "SYN-BEEF-1", "M5", null, null, null, null);
+    }
+
+    @Test
+    void missingBatchNameAsksForTheName() throws Exception {
+        var batches = materialTool();
+        bothEntries("查询这个物料的批次", Map.of(), () -> clearInvocations(batches), "NEED_CLARIFICATION", wire -> {
+            assertThat(wire).contains("物料名称").doesNotContain("SYN-BEAN-1", "SYN-NUT-1", "SYN-BEEF-1");
+            verifyNoInteractions(batches);
+        });
+    }
+
+    @Test
+    void unnamedArchivesClarifyBeforeEitherDirectoryRead() throws Exception {
+        var batches = materialTool();
+        bothEntries("查询这个物料的档案", Map.of(), () -> clearInvocations(batches), "NEED_CLARIFICATION", wire -> {
+            assertThat(wire).contains("物料名称");
+            verifyNoInteractions(batches);
+        });
+
+        var service = mock(com.cretas.aims.service.CustomerService.class);
+        var tool = new CustomerSearchTool();
+        ReflectionTestUtils.setField(tool, "customerService", service);
+        ReflectionTestUtils.setField(tool, "entityResolver", new FactoryEntityResolver(
+                mock(FactoryEntityDirectoryRepository.class), mock(FlywheelMasterDataRepository.class)));
+        register("CUSTOMER_SEARCH", tool);
+        bothEntries("查询这家客户的档案", Map.of(), () -> clearInvocations(service), "NEED_CLARIFICATION", wire -> {
+            assertThat(wire).contains("客户名称");
+            verifyNoInteractions(service);
+        });
+    }
+
+    @Test
+    void todaysInboundBatchesAreFilteredByReceiptDate() throws Exception {
+        var batches = materialTool();
+        LocalDate today = LocalDate.now();
+        assertBatch(batches, "今天入库的物料批次", Map.of(), "SYN-BEAN-1", null, null, null, today, today);
+    }
+
+    @Test
     void quotedFiltersReachBatchQueryEvenWhenTheLiteralIsARealMaterialName() throws Exception {
         var batches = materialTool();
         var today = LocalDate.now();
@@ -165,11 +218,13 @@ class NamedReadParameterPrecedenceEntryContractTest {
                 new Object[]{"M1", "青豆", "RM-BEAN", "配料", "kg", true},
                 new Object[]{"M2", "板栗", "RM-NUT", "配料", "kg", true},
                 new Object[]{"M3", "过期", "RM-COLLISION", "配料", "kg", true},
-                new Object[]{"M4", "SYN-BEAN-1", "RM-BATCH-COLLISION", "配料", "kg", true}));
+                new Object[]{"M4", "SYN-BEAN-1", "RM-BATCH-COLLISION", "配料", "kg", true},
+                new Object[]{"M5", "演示·鲜牛腱", "RM-BEEF", "配料", "kg", true}));
         var batches = mock(MaterialBatchService.class);
         var today = LocalDate.now();
         var rows = List.of(new Batch("M1", "青豆", "SYN-BEAN-1", "AVAILABLE", today),
-                new Batch("M2", "板栗", "SYN-NUT-1", "EXPIRED", today.minusDays(30)));
+                new Batch("M2", "板栗", "SYN-NUT-1", "EXPIRED", today.minusDays(30)),
+                new Batch("M5", "演示·鲜牛腱", "SYN-BEEF-1", "AVAILABLE", today.minusDays(31)));
         when(batches.getMaterialBatchList(eq(actor.factoryId()), any(PageRequest.class), any(MaterialBatchListFilter.class)))
                 .thenAnswer(call -> {
                     var matching = rows.stream().filter(row -> row.matches(call.getArgument(1), call.getArgument(2)))
@@ -186,7 +241,7 @@ class NamedReadParameterPrecedenceEntryContractTest {
     private void assertBatch(MaterialBatchService batches, String text, Map<String, String> params, String expected,
                              String materialId, String keyword, String status, LocalDate from, LocalDate to) throws Exception {
         bothEntries(text, params, () -> clearInvocations(batches), wire -> {
-            var ids = List.of("SYN-BEAN-1", "SYN-NUT-1").stream().filter(wire::contains).toList();
+            var ids = List.of("SYN-BEAN-1", "SYN-NUT-1", "SYN-BEEF-1").stream().filter(wire::contains).toList();
             assertThat(ids).as(text).isEqualTo(expected == null ? List.of() : List.of(expected));
             verify(batches).getMaterialBatchList(eq(actor.factoryId()), argThat(request ->
                             java.util.Objects.equals(keyword, request.getKeyword()) && java.util.Objects.equals(status, request.getStatus())),
@@ -204,6 +259,11 @@ class NamedReadParameterPrecedenceEntryContractTest {
     }
 
     private void bothEntries(String text, Map<String, String> params, Runnable before, Consumer<String> verifyResult) throws Exception {
+        bothEntries(text, params, before, "SUCCESS", verifyResult);
+    }
+
+    private void bothEntries(String text, Map<String, String> params, Runnable before, String expectedStatus,
+                             Consumer<String> verifyResult) throws Exception {
         for (String endpoint : List.of("/execute", "/execute/stream")) {
             before.run();
             var exchange = mvc.perform(post("/api/mobile/{factory}/ai-intents" + endpoint, actor.factoryId())
@@ -215,7 +275,7 @@ class NamedReadParameterPrecedenceEntryContractTest {
                 exchange = mvc.perform(asyncDispatch(exchange)).andExpect(status().isOk()).andReturn();
             }
             String wire = exchange.getResponse().getContentAsString(StandardCharsets.UTF_8);
-            assertThat(wire).as(text + endpoint).contains("SUCCESS");
+            assertThat(wire).as(text + endpoint).contains(expectedStatus);
             if (endpoint.endsWith("stream")) {
                 assertThat(wire).containsOnlyOnce("event:result").containsOnlyOnce("event:complete").doesNotContain("event:error");
             }

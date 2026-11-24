@@ -3,15 +3,18 @@ package com.cretas.aims.ai.tool.impl.material;
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.ai.tool.NamedReadQuery;
 import com.cretas.aims.ai.tool.SameNameMatches;
+import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.config.NamedReadPhrases;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.common.PageRequest;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.material.MaterialBatchDTO;
 import com.cretas.aims.dto.material.MaterialBatchListFilter;
+import com.cretas.aims.entity.enums.MaterialBatchStatus;
 import com.cretas.aims.service.MaterialBatchService;
 import com.cretas.aims.service.entity.EntityKind;
 import com.cretas.aims.service.entity.FactoryEntityResolver;
+import com.cretas.aims.util.DateRangeUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -19,6 +22,7 @@ import org.springframework.stereotype.Component;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * 原料批次查询工具
@@ -34,11 +38,96 @@ import java.util.*;
 @Component
 public class MaterialBatchQueryTool extends AbstractBusinessTool {
 
+    private static final String READ_VERB = "(?:(?:请帮我|请|帮我)\\h*)?"
+            + "(?:查询|查看|查一下|看一下|查一查|看一看|查查|看看|看下|列出|查|看)\\h*";
+    private static final String MATERIAL = "(?:物料|原材料|原料)";
+    private static final String TARGET = "[\\p{L}\\p{N}\\p{Zs}·・._()（）\\-]";
+    private static final Pattern BATCH_OF_MATERIAL = Pattern.compile(
+            "^(?:" + READ_VERB + ")?(?<name>" + TARGET + "{0,120}?)\\h*的\\h*"
+                    + MATERIAL + "?批次(?:有哪些)?[？?。！!]*$");
+    private static final Pattern BATCH_WITH_MATERIAL_PREFIX = Pattern.compile(
+            "^" + READ_VERB + MATERIAL + "\\h*(?<name>" + TARGET + "{1,120}?)\\h*批次(?:有哪些)?[？?。！!]*$");
+    private static final Pattern EXPLICIT_MATERIAL_NAME = Pattern.compile(
+            "^[^，,]+(?:物料|原料|原材料)批次[，,]\\h*(?:物料|原料|原材料)名称(?:是|为)\\h*[:：]?\\h*"
+                    + "(?<name>[^，,。？?！!]{1,120})[。？?！!]*$");
+    private static final Pattern GROUP_OR_FILTER = Pattern.compile(
+            "^(?:(?:本厂|全厂|所有|全部|当前|现有|各类|各个|仓库(?:里|内)?)+|在库)" + MATERIAL + "?$");
+    private static final Pattern MISSING_NAME = Pattern.compile(
+            "^(?:这|那|哪|某|该|指定)(?:个|种|项|一批)?" + MATERIAL + "?$|^" + MATERIAL + "?$");
+    private static final Pattern DATE_JOIN = Pattern.compile("\\h*(?:到|至(?!今))\\h*");
+
     @Autowired
     private MaterialBatchService materialBatchService;
 
     @Autowired
     private FactoryEntityResolver entityResolver;
+
+    @Autowired
+    private InboundWeightSummary inboundWeightSummary;
+
+    public static boolean isNamedBatchQuestion(String input) {
+        return batchName(input).isPresent();
+    }
+
+    private static Optional<String> batchName(String input) {
+        if (input == null) return Optional.empty();
+        String text = input.strip();
+        var explicit = EXPLICIT_MATERIAL_NAME.matcher(text);
+        if (explicit.matches()) return Optional.of(explicit.group("name").strip());
+        if (!NamedReadPhrases.explicitNames(text, NamedReadPhrases.Domain.MATERIAL).isEmpty()) return Optional.empty();
+        var match = BATCH_OF_MATERIAL.matcher(text);
+        if (!match.matches()) {
+            match = BATCH_WITH_MATERIAL_PREFIX.matcher(text);
+            if (!match.matches()) return Optional.empty();
+        }
+        String name = match.group("name").strip();
+        if (GROUP_OR_FILTER.matcher(name).matches() || isBatchStatus(name)
+                || dateInBatchQuestion(name)) {
+            return Optional.empty();
+        }
+        return Optional.of(name);
+    }
+
+    public static boolean isDatedBatchQuestion(String input) {
+        return datedQualifier(input).isPresent();
+    }
+
+    private static Optional<String> datedQualifier(String input) {
+        if (input == null) return Optional.empty();
+        var match = BATCH_OF_MATERIAL.matcher(input.strip());
+        if (!match.matches()) return Optional.empty();
+        String qualifier = match.group("name").strip();
+        return dateInBatchQuestion(qualifier) ? Optional.of(qualifier.replaceFirst("\\h*入库$", "")) : Optional.empty();
+    }
+
+    private static boolean dateInBatchQuestion(String qualifier) {
+        String date = qualifier.replaceFirst("\\h*入库$", "");
+        return TimeRangeFilter.isStandaloneTimeExpression(date) || relativeBoundaryPair(DATE_JOIN.split(date, 2));
+    }
+
+    private static boolean relativeBoundaryPair(String[] endpoints) {
+        return endpoints.length == 2 && TimeRangeFilter.isStandaloneTimeExpression(endpoints[0])
+                && TimeRangeFilter.isStandaloneTimeExpression(endpoints[1]);
+    }
+
+    private static DateRangeUtils.DateRange requestedReceiptDates(String qualifier) {
+        LocalDate today = LocalDate.now();
+        String[] endpoints = DATE_JOIN.split(qualifier, 2);
+        if (relativeBoundaryPair(endpoints) && !TimeRangeFilter.isStandaloneTimeExpression(qualifier)) {
+            return DateRangeUtils.range(TimeRangeFilter.orderRangeFromSentence(endpoints[0], today).getStartDate(),
+                    TimeRangeFilter.orderRangeFromSentence(endpoints[1], today).getEndDate());
+        }
+        return TimeRangeFilter.orderRangeFromSentence(qualifier, today);
+    }
+
+    private static boolean isBatchStatus(String qualifier) {
+        String normalized = MaterialBatchStatusPhrase.normalizeParam(qualifier.replaceFirst("状态$", "").strip());
+        return Arrays.stream(MaterialBatchStatus.values()).anyMatch(status -> status.name().equals(normalized));
+    }
+
+    public static boolean requiresBatchName(String input) {
+        return batchName(input).filter(name -> MISSING_NAME.matcher(name).matches()).isPresent();
+    }
 
     @Override
     public String getToolName() {
@@ -47,8 +136,8 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
 
     @Override
     public String getDescription() {
-        return "查询原料批次列表。支持按批次号、原料类型ID、状态进行筛选，支持分页。" +
-                "适用场景：查看库存批次、查找特定批次、查询某类原料的所有批次。";
+        return "查询原料批次列表。支持按入库日期、批次号、物料名称、原料类型ID、状态筛选和分页。" +
+                "适用场景：今天入库的物料批次、查找指定物料的批次、按期间汇总入库重量。";
     }
 
     @Override
@@ -182,6 +271,11 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
 
         String input = context.get("request") instanceof IntentExecuteRequest request
                 ? request.getUserInput() : getString(params, "originalUserInput", getString(params, "userInput"));
+        var inboundScope = InboundWeightSummary.scope(input);
+        if (inboundScope.isPresent()) {
+            return inboundWeightSummary.query(factoryId, input, inboundScope.get(), context);
+        }
+        var dateQualifier = datedQualifier(input);
         // 解析分页参数
         Integer page = getInteger(params, "page", 1);
         Integer size = getInteger(params, "size", 10);
@@ -195,18 +289,28 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         if (materialTypeId == null || materialTypeId.isBlank()) {
             if (materialName != null && !materialName.isBlank()) {
                 named = entityResolver.resolve(factoryId, EntityKind.MATERIAL, materialName);
-            } else if (input != null && !input.isBlank()) {
-                var query = NamedReadQuery.resolve(input, NamedReadPhrases.Domain.MATERIAL,
-                        entityResolver.materialReadCatalog(factoryId));
-                if (query.targets().size() > 1) {
-                    return SameNameMatches.archiveNameRequired("物料");
-                }
-                if (!query.targets().isEmpty()) {
-                    named = query.targets().get(0);
-                    if (query.archive()) {
-                        return SameNameMatches.archiveResult("物料", named, matchesOf(named));
+            } else if (input != null && !input.isBlank() && dateQualifier.isEmpty()
+                    && (batchNumber == null || batchNumber.isBlank())) {
+                var catalog = entityResolver.materialReadCatalog(factoryId);
+                var target = batchName(input);
+                if (target.isPresent()) {
+                    if (requiresBatchName(input)) {
+                        throw new com.cretas.aims.exception.BusinessException(400, "请说清要查询的物料名称。");
                     }
+                    named = catalog.resolveExact(target.get());
                     materialName = named.query();
+                } else {
+                    var query = NamedReadQuery.resolve(input, NamedReadPhrases.Domain.MATERIAL, catalog);
+                    if (query.targets().size() > 1) {
+                        return SameNameMatches.archiveNameRequired("物料");
+                    }
+                    if (!query.targets().isEmpty()) {
+                        named = query.targets().get(0);
+                        if (query.archive()) {
+                            return SameNameMatches.archiveResult("物料", named, matchesOf(named));
+                        }
+                        materialName = named.query();
+                    }
                 }
             }
         }
@@ -228,6 +332,16 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         // 说了却认不出的在那里就 400 了, 不会静默变成「不限状态」。
         String startDateStr = getString(params, "startDate");
         String endDateStr = getString(params, "endDate");
+        if (dateQualifier.isPresent()) {
+            try {
+                var range = requestedReceiptDates(dateQualifier.get());
+                startDateStr = range.getStartDate().toString();
+                endDateStr = range.getEndDate().toString();
+                params.put(TimeRangeFilter.SAID, startDateStr + "~" + endDateStr);
+            } catch (DateTimeParseException invalid) {
+                throw new com.cretas.aims.exception.BusinessException(400, "入库日期无效，请核对开始和结束日期。");
+            }
+        }
 
         // 解析日期参数
         LocalDate startDate = parseDate(startDateStr);

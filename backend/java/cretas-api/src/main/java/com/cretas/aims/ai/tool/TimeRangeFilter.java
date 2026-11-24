@@ -85,7 +85,7 @@ public final class TimeRangeFilter {
                     + "|最近|近期|过去|未来|改天|上半年|下半年|年初|年底|月初|月底|月中|期间|某天|日期为|至今"
                     + "|节日期间|春节|国庆节|元旦|清明节|劳动节|端午节|中秋节");
     private static final Pattern NORMALIZED_TIME_SPAN = Pattern.compile(
-            "\\[\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} 至 \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}\\]");
+            "\\[\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} 至 \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}\\](?:\\h*期间)?");
     private static final TimeNormalizationRules RELATIVE_TIME = new TimeNormalizationRules();
 
     /** 用户写明的公历日期。识别到无效日期或不完整区间时，请调用方要求更正。 */
@@ -159,6 +159,18 @@ public final class TimeRangeFilter {
         if (input == null) return false;
         String text = Normalizer.normalize(input, Normalizer.Form.NFKC);
         return ORDER_TIME_HINT.matcher(text).find() || RELATIVE_TIME.containsTimeExpression(text);
+    }
+
+    /** Distinguish a complete date qualifier from a business name that happens to contain a time word. */
+    public static boolean isStandaloneTimeExpression(String input) {
+        if (input == null || input.isBlank()) return false;
+        String text = Normalizer.normalize(input.strip(), Normalizer.Form.NFKC);
+        String calendar = text.replaceFirst("\\h*期间$", "");
+        if (CALENDAR_RANGE.matcher(calendar).matches() || SINGLE_CALENDAR_DAY.matcher(calendar).matches()
+                || CALENDAR_MONTH.matcher(calendar).matches()) return true;
+        var relative = RELATIVE_TIME.extractAndReplace(text, LocalDate.now().atTime(LocalTime.NOON));
+        return relative.getExtractedRanges().size() == 1
+                && NORMALIZED_TIME_SPAN.matcher(relative.getProcessedText()).replaceAll("").isBlank();
     }
 
     /** The order list must resolve a time phrase from the original text or ask for a valid date. */

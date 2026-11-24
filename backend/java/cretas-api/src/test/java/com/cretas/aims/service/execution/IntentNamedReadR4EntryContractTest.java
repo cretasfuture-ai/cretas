@@ -175,8 +175,8 @@ class IntentNamedReadR4EntryContractTest {
                 new Inquiry("LIST", "看看当前库存", inventory, "SYN-BEAN-1,SYN-NUT-1", false),
                 new Inquiry("LIST", "本厂的客户都有哪些", customerSearch, "SYN-CUST-1", false),
                 new Inquiry("LIST", "帮我列一下客户名单", customerSearch, "SYN-CUST-1", false),
-                new Inquiry("LIST", "查询竹芋的物料批次", inventory, "SYN-BEAN-1,SYN-NUT-1", false),
-                new Inquiry("LIST", "查询物料RM-NUT2批次", inventory, "SYN-BEAN-1,SYN-NUT-1", false),
+                new Inquiry("NAMED", "查询竹芋的物料批次", inventory, "本厂没有找到", false),
+                new Inquiry("NAMED", "查询物料RM-NUT2批次", inventory, "本厂没有找到", false),
                 new Inquiry("LIST", "查看本厂所有的客户档案", customerSearch, "SYN-CUST-1", false),
                 new Inquiry("NAMED", "查询青豆库存", inventory, "SYN-BEAN-1", false),
                 new Inquiry("NAMED", "查一下物料板栗的档案", inventory, "RM-NUT", true),
@@ -276,7 +276,9 @@ class IntentNamedReadR4EntryContractTest {
                             checks.assertThat(mockingDetails(sales).getInvocations()).as(input).isEmpty();
                         } else if ("本厂没有找到".equals(question.expected())) {
                             checks.assertThat(evidence).as(input).contains("本厂没有找到");
-                            checks.assertThat(found).as(input).isEmpty();
+                            var data = body.path("resultData");
+                            checks.assertThat(data.path("_sameName").path("total").asInt(-1)).as(input).isZero();
+                            checks.assertThat(data.has("content")).as(input + " batch rows").isFalse();
                             checks.assertThat(mockingDetails(batches).getInvocations()).as(input).isEmpty();
                         } else {
                             List<String> expected = question.expected().isEmpty()
