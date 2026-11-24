@@ -61,6 +61,8 @@ let replyAnswer = originalAnswer;
 let autoSourceLabel: string | undefined;
 let replyBlocks: unknown;
 let replyChunk: string | undefined;
+let replyCacheToken: string | undefined;
+let replySuccess: boolean;
 
 type StreamCallbacks = {
   onDataSource?: (source: { uploadId: number; label: string; autoSelected: boolean }) => void;
@@ -75,7 +77,7 @@ const chatAnalysisStreamMock = vi.fn((_params: unknown, cb: StreamCallbacks) => 
     if (replyChunk) cb.onChunk?.(replyChunk);
     const charts = replyCharts ?? [replyChart];
     if (sendChartEvent) await cb.onCharts?.(charts);
-    await cb.onDone?.({ success: true, answer: replyAnswer, charts, blocks: replyBlocks });
+    await cb.onDone?.({ success: replySuccess, answer: replyAnswer, charts, blocks: replyBlocks, cacheToken: replyCacheToken });
   })();
   return { abort: vi.fn() };
 });
@@ -174,6 +176,8 @@ beforeEach(() => {
   autoSourceLabel = undefined;
   replyBlocks = undefined;
   replyChunk = undefined;
+  replyCacheToken = undefined;
+  replySuccess = true;
 });
 
 describe('BP 环形图销售收入', () => {
@@ -289,6 +293,63 @@ function bar(labels: string[], name: string) {
       series: [{ name: '产量 kg', type: 'bar', data: labels.map((_, i) => 300 + i) }] },
   };
 }
+
+it.each([2, 12, 13, 90])('renders a %i-point date chart and its table with the expected view', async count => {
+  const labels = Array.from({ length: count }, (_, i) => new Date(Date.UTC(2026, 7, 8 + i)).toISOString().slice(0, 10));
+  replyCharts = [bar(labels, 'Date')];
+  replyBlocks = { schema: 1, conclusion: { text: 'Daily output', emphasis: [] }, items: [{
+    type: 'table', initialView: 'table', tableCollapsed: count > 31, rowCount: count, previewRows: count > 20 ? 10 : count,
+    columns: [{ kind: 'text', label: 'Date' }, { kind: 'number', label: 'Output' }],
+    rows: labels.map((label, index) => [label, { value: 300 + index, display: String(300 + index) }]),
+  }] };
+  const wrapper = await askShareAs('factory_super_admin');
+  try {
+    const answer = wrapper.get('[data-testid="ai-answer-blocks"]');
+    expect(answer.find('.chart-container').exists()).toBe(true);
+    if (count <= 12) {
+      expect(answer.findAll('tbody tr')).toHaveLength(count);
+      expect(answer.find('.view-switch').exists()).toBe(false);
+      expect(answer.get('.chart-container').element.compareDocumentPosition(answer.get('table').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    } else {
+      expect(answer.find('table').exists()).toBe(false);
+      expect(answer.get('.chart-container').classes()).toContain('dense-date-chart');
+      const [option] = h.setOption.mock.lastCall!;
+      const label = option.xAxis.axisLabel;
+      expect(label.rotate).toBe(0);
+      const visible = labels.filter((date, index) => label.interval(index, date));
+      expect(visible.length).toBeGreaterThan(1);
+      expect(visible.length).toBeLessThanOrEqual(8);
+      expect(visible[0]).toBe(labels[0]);
+      expect(visible.at(-1)).toBe(labels.at(-1));
+      await answer.findAll('.view-switch button')[1]!.trigger('click');
+      expect(answer.findAll('tbody tr')).toHaveLength(count > 20 ? 10 : count);
+    }
+  } finally {
+    wrapper.unmount();
+  }
+});
+
+it.each(['complete', 'missing-fields', 'failed'] as const)('limits paired feedback to a completed answer (%s)', async status => {
+  replyCharts = [];
+  replyCacheToken = 'cache-only';
+  replySuccess = status !== 'failed';
+  if (status === 'missing-fields') replyBlocks = {
+    schema: 1, conclusion: { text: 'The input has no pressure field.', emphasis: [] },
+    items: [{ type: 'details', kind: 'fields', title: 'Available fields', fields: ['日期'] }],
+  };
+  const wrapper = await askShareAs('factory_super_admin');
+  try {
+    const buttons = wrapper.findAll('[data-testid="aiq-feedback"] button');
+    expect(buttons).toHaveLength(status === 'complete' ? 2 : 0);
+    if (status === 'complete') {
+      await buttons[0]!.trigger('click');
+      expect(buttons[0]!.attributes('aria-pressed')).toBe('true');
+      expect(buttons[1]!.attributes('aria-pressed')).toBe('false');
+    }
+  } finally {
+    wrapper.unmount();
+  }
+});
 
 it.each([
   ['常量分类', ['A01', 'A01', 'A01'], '产品'],

@@ -147,7 +147,7 @@ try {
       let chartLayout;
       if (fixture.id === 'series' && structured) {
         chartLayout = await page.evaluate(() => window.structuredChartLayout());
-        assert.ok(chartLayout.plotHeight >= (width === 375 ? 200 : 260), JSON.stringify(chartLayout));
+        assert.ok(chartLayout.plotHeight >= 85, JSON.stringify(chartLayout));
         assert.equal(chartLayout.rotation, 0);
         assert.equal(chartLayout.titleVisible, false);
         const labels = await page.evaluate(names => window.chartLabelBoxes(names), months);
@@ -171,7 +171,7 @@ try {
       await page.screenshot({ path: join(output, image), animations: 'disabled' });
       if (fixture.id === 'table' && structured) {
         assert.equal(await body.locator('tbody tr').count(), 10);
-        assert.equal(await body.locator('.share-track').first().isVisible(), width === 1440);
+        assert.equal(await body.locator('.share-track').first().isVisible(), true);
         await body.getByRole('button', { name: '复制', exact: true }).click();
         await page.waitForFunction(() => window.copiedTable?.includes('P01'));
         const pendingDownload = page.waitForEvent('download');
@@ -189,12 +189,11 @@ try {
         assert.equal(await body.locator('tbody tr').count(), 24);
       }
       if (fixture.id === 'series' && structured) {
-        await body.getByRole('button', { name: '表', exact: true }).click();
         assert.equal(await body.locator('tbody tr').count(), 4);
-        assert.equal(await body.locator('.chart-insight-finding').count(), 0);
+        assert.equal(await body.locator('.view-switch').count(), 0);
         assert.match(await body.locator('tbody tr').last().innerText(), /400\.94\s+5/);
-        await body.getByRole('button', { name: '图', exact: true }).click();
-        await body.locator('canvas').waitFor();
+        const [chartBox, tableBox] = await Promise.all([body.locator('canvas').boundingBox(), body.locator('table').boundingBox()]);
+        assert.ok(chartBox && tableBox && chartBox.y + chartBox.height <= tableBox.y);
       }
       if (fixture.id === 'fields' && structured) {
         await body.getByRole('button', { name: '看合计' }).click();

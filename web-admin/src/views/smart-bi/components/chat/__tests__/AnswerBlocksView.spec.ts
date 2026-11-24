@@ -35,7 +35,7 @@ function payload(items: AnswerBlocks['items']): AnswerBlocks {
 
 function show(blocks: AnswerBlocks, hasChart = false, busy = false) {
   return mount(AnswerBlocksView, {
-    props: { blocks, chartBlocks: blocks.items.map(block => hasChart && block.type === 'table'), busy },
+    props: { blocks, chartViews: blocks.items.map(block => hasChart && block.type === 'table' ? block.initialView : undefined), busy },
     slots: { chart: '<figure data-chart>1 kg</figure>' },
     global: { stubs: { UButton: button } },
   });
@@ -87,7 +87,20 @@ describe('schema 1 answers', () => {
     expect(wrapper.text()).not.toMatch(/cost|price|成本|毛利/i);
     expect(excelTableRows(safe, '')).toEqual([['Product', 'Weight (kg)'], ['P1', 1], ['P2', null]]);
     expect(wrapper.find('.view-switch').exists()).toBe(false);
+    expect(wrapper.find('.share-track').exists()).toBe(false);
     expect(wrapper.find('.follow-ups').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('uses only numeric percent cells supplied in blocks for the share bars', () => {
+    const source = table(3);
+    source.columns.push({ label: 'Share', kind: 'percent' });
+    source.rows[0]!.push({ value: 38, display: '38.00' });
+    source.rows[1]!.push(null);
+    source.rows[2]!.push('28.67%');
+    const wrapper = show(payload([source]));
+    expect(wrapper.findAll('.share-track > span').map(bar => (bar.element as HTMLElement).style.width)).toEqual(['38%']);
+    expect(wrapper.findAll('tbody tr').map(row => row.findAll('td').at(-1)?.text())).toEqual(['38.00%', '', '28.67%']);
     wrapper.unmount();
   });
 

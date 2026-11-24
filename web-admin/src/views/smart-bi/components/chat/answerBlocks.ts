@@ -31,6 +31,27 @@ export function answerTable(blocks?: AnswerBlocks) {
   return blocks?.items.find(block => block.type === 'table');
 }
 
+export const SHORT_TIME_SERIES_LIMIT = 12;
+
+function isDateBucket(label: unknown): boolean {
+  return typeof label === 'string' && /^\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?$/.test(label);
+}
+
+export function isDateCategoryAxis(axis: unknown): axis is { type: 'category'; data: unknown[] } {
+  return record(axis) && axis.type === 'category' && Array.isArray(axis.data) && axis.data.length > 0
+    && axis.data.every(label => isDateBucket(record(label) ? label.value : label));
+}
+
+export function tableChartView(table: AnswerTable, chart?: ChartConfig): 'both' | 'chart' | 'table' {
+  if (!chart) return 'table';
+  const axis = chart.option.xAxis;
+  if (isDateCategoryAxis(Array.isArray(axis) ? axis[0] : axis)
+    && table.rows.every(row => isDateBucket(row[0]))) {
+    return table.rowCount <= SHORT_TIME_SERIES_LIMIT ? 'both' : 'chart';
+  }
+  return table.initialView;
+}
+
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === 'string';

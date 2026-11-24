@@ -98,7 +98,7 @@ import { askPromptLabel } from './components/chat/askPromptLabel';
 import FactoryAnalysisChat from './FactoryAnalysisChat.vue';
 import { markAnalysisUnhelpful } from '@/api/smartbi/analysis-feedback';
 import AnswerBlocksView from './components/chat/AnswerBlocksView.vue';
-import { answerTable, chartForAnswerTable, excelTableRows, parseAnswerBlocks, type AnswerBlocks, type AnswerTable, type FollowUp } from './components/chat/answerBlocks';
+import { answerTable, chartForAnswerTable, excelTableRows, isDateCategoryAxis, parseAnswerBlocks, SHORT_TIME_SERIES_LIMIT, tableChartView, type AnswerBlocks, type AnswerTable, type FollowUp } from './components/chat/answerBlocks';
 
 const route = useRoute();
 const { t, locale } = i18n.global;
@@ -181,6 +181,7 @@ interface ChatMessage {
   };
   feedbackValue?: 1 | -1 | 0;  // local optimistic state
   feedbackPending?: boolean;  // Phase 1.5 Task 1 nit: prevent double-click POSTs
+  incompleteAnswer?: boolean;
   // P2 guardrail (Apr 24 2026): backend flags numeric hallucination in
   // LLM output (e.g. "合计 3.4 亿" on a 36M dataset).
   warning?: string | null;
@@ -941,11 +942,21 @@ function triggerRelatedFollowup(query: string, ownerActionScenario?: string) {
   void sendMessage(askPromptLabel(query));
 }
 
+function canRateAnswer(msg: ChatMessage): boolean {
+  return msg.role === 'assistant' && !msg.loading && !msg.streaming && !msg.truncated
+    && !msg.operationResponse && !msg.clarifyActions?.length && !msg.incompleteAnswer
+    && !msg.blocks?.items.some(block => block.type === 'details' && block.kind === 'fields')
+    && Boolean(msg.logId || msg.feedbackTarget || msg.cacheToken);
+}
+
 async function sendFeedback(msg: ChatMessage, value: 1 | -1) {
+  if (!canRateAnswer(msg) || msg.feedbackPending || msg.feedbackValue === value) return;
   const invalidate = value === -1 && msg.cacheToken;
-  if (!msg.logId && !msg.feedbackTarget && !invalidate) return;
-  if (msg.feedbackPending) return;  // in-flight, ignore rapid double-click
-  if (msg.feedbackValue === value) return;  // already this value, no-op
+  // A cache token can invalidate an answer but has no upstream positive vote endpoint.
+  if (!msg.logId && !msg.feedbackTarget && !invalidate) {
+    msg.feedbackValue = value;
+    return;
+  }
   const prevValue = msg.feedbackValue;
   msg.feedbackPending = true;
   msg.feedbackValue = value;  // optimistic
@@ -1955,6 +1966,7 @@ async function sendMessage(displayLabel?: string) {
         msg.templateCode = result.template_code;
         msg.logId = result.log_id ?? null;
         msg.cacheToken = result.cacheToken;
+        msg.incompleteAnswer = !result.success;
         msg.warning = (result as { warning?: string | null }).warning ?? null;
         // D1 (Apr 26 2026): detect 25s soft-timeout truncation marker
         // (chat.py emits one of "*分析超过 25 秒已截断*" or
@@ -1966,7 +1978,7 @@ async function sendMessage(displayLabel?: string) {
 
         // Render chart if not already rendered via onCharts
         if (structuredTable) {
-          await Promise.all(msg.blocks?.items.map((block, index) => block.type === 'table' && block.initialView === 'chart'
+          await Promise.all(msg.blocks?.items.map((block, index) => block.type === 'table' && tableChartView(block, msg.blockCharts?.[index]) !== 'table'
             ? setBlockChart(msg, index, true) : undefined) ?? []);
         } else if (pendingChart) {
           await nextTick();
@@ -2247,7 +2259,14 @@ function normalizeChartLayout(opt: Record<string, unknown>, width: number, concl
     Object.assign(al, { interval: horizontal && structured ? 0 : 'auto', rotate: horizontal ? 0 : 40,
       hideOverlap: !structured || !horizontal, width: horizontal ? undefined : 90,
       overflow: horizontal ? undefined : 'truncate' });
-    if (compact) {
+    const denseDates = cats.length > SHORT_TIME_SERIES_LIMIT && isDateCategoryAxis(xa);
+    if (denseDates) {
+      const count = Math.min(8, Math.max(2, Math.floor(labelSpace / 76)));
+      const ticks = new Set(Array.from({ length: count }, (_, i) => Math.round(i * (cats.length - 1) / (count - 1))));
+      Object.assign(al, { interval: (index: number) => ticks.has(index), rotate: 0,
+        showMinLabel: true, showMaxLabel: true, hideOverlap: true, width: undefined, overflow: undefined });
+      compactLabelBottom = 32;
+    } else if (compact) {
       const categoryNames = cats.map(category => String(
         category && typeof category === 'object' && 'value' in category ? category.value : category ?? '',
       ));
@@ -2259,8 +2278,8 @@ function normalizeChartLayout(opt: Record<string, unknown>, width: number, concl
         ...(cats.length <= 6 && { showMinLabel: true, showMaxLabel: true }) });
     }
     if (yAxes.length <= 1 && structured) {
-      Object.assign(grid, { containLabel: false, outerBoundsMode: 'none', left: 62, right: 16,
-        top: hasTitle ? 48 : 35, bottom: horizontal ? 42 : 76 });
+      Object.assign(grid, { containLabel: false, outerBoundsMode: 'none', left: 62, right: denseDates ? 42 : 16,
+        top: hasTitle ? 48 : 35, bottom: horizontal || denseDates ? 42 : 76 });
     }
   }
   for (const axis of yAxes) {
@@ -2305,6 +2324,11 @@ function renderChartFromConfig(messageId: string, chartConfig: ChartConfig, conc
       }
       return;
     }
+
+    const xAxis = chartConfig.option?.xAxis;
+    const categoryAxis = Array.isArray(xAxis) ? xAxis[0] : xAxis;
+    chartDom.classList.toggle('dense-date-chart', isDateCategoryAxis(categoryAxis)
+      && categoryAxis.data.length > SHORT_TIME_SERIES_LIMIT);
 
     // 销毁旧图表
     const oldChart = chartInstances.get(messageId);
@@ -2823,15 +2847,20 @@ function handleKeydown(event: KeyboardEvent) {
                 <AnswerBlocksView
                   v-else-if="message.role === 'assistant' && message.blocks"
                   :blocks="message.blocks"
-                  :chart-blocks="message.blockCharts?.map(Boolean)"
+                  :chart-views="message.blocks.items.map((block, index) => block.type === 'table'
+                    && message.blockCharts?.[index] ? tableChartView(block, message.blockCharts[index]) : undefined)"
                   :busy="isTyping"
                   @view="(index, show) => setBlockChart(message, index, show)"
                   @export="(table, notice, sheet) => exportMessageData(message, { table, notice, sheet })"
                   @follow-up="sendBlockFollowUp($event, message)"
                 >
-                  <template #chart="{ index }">
-                    <div class="message-chart structured-chart">
+                  <template #chart="{ index, compact }">
+                    <div class="message-chart structured-chart" :class="{ 'compact-series': compact }">
                       <div :id="`chart-${blockChartId(message, index)}`" class="chart-container"></div>
+                    </div>
+                  </template>
+                  <template #chart-insight="{ index }">
+                    <div class="message-chart structured-chart">
                       <ChartInsightProvider
                         :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}`"
                         :chart="messageChartWithMeta(message, message.blockCharts?.[index])"
@@ -3099,20 +3128,24 @@ function handleKeydown(event: KeyboardEvent) {
                 <!-- Feedback for both LLM and template answers (Apr 24 2026 extended).
                      Template hits get a logId via _log_template_hit_safe in chat.py. -->
                 <div
-                  v-if="message.role === 'assistant' && !message.loading && !message.streaming && (message.logId || message.feedbackTarget || message.cacheToken)"
+                  v-if="canRateAnswer(message)"
                   class="message-feedback"
+                  data-testid="aiq-feedback"
                 >
                   <span class="feedback-label">{{ t('common.ask.feedback') }}</span>
                   <el-button
-                    v-if="message.logId || message.feedbackTarget"
                     :size="uiBtnSize"
                     :type="message.feedbackValue === 1 ? 'success' : 'default'"
+                    :aria-pressed="message.feedbackValue === 1"
+                    :disabled="message.feedbackPending"
                     plain
                     @click="sendFeedback(message, 1)"
  > {{ t('common.ask.helpful') }}</el-button>
                   <el-button
                     :size="uiBtnSize"
                     :type="message.feedbackValue === -1 ? 'danger' : 'default'"
+                    :aria-pressed="message.feedbackValue === -1"
+                    :disabled="message.feedbackPending"
                     plain
                     @click="sendFeedback(message, -1)"
  > {{ t('common.ask.inaccurate') }}</el-button>
@@ -3579,6 +3612,10 @@ function handleKeydown(event: KeyboardEvent) {
       min-width: 0;
     }
 
+    .chart-container.dense-date-chart {
+      height: 330px;
+    }
+
     &.structured-chart {
       margin-top: 0;
 
@@ -3594,6 +3631,10 @@ function handleKeydown(event: KeyboardEvent) {
           height: 330px;
         }
       }
+    }
+
+    &.compact-series .chart-container {
+      height: 190px;
     }
   }
 
@@ -3689,6 +3730,12 @@ function handleKeydown(event: KeyboardEvent) {
     gap: 8px;
     margin-top: 12px;
     align-items: center;
+    flex-wrap: wrap;
+
+    .el-button {
+      min-height: 44px;
+      margin-inline-start: 0;
+    }
 
     .feedback-label {
       font-size: 12px;
