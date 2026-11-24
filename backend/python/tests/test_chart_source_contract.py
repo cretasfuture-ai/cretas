@@ -227,6 +227,12 @@ async def test_registered_dimensions_and_revocation_at_http_boundaries(chart_end
     client, policy, _, budget, _ = chart_endpoint
     conn = await asyncpg.connect(dsn)
     schema = "chart_dim_" + uuid4().hex
+    # The migration grants to the application role, which a bare CI database does not have.
+    await conn.execute("""DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'smartbi_user') THEN
+            CREATE ROLE smartbi_user NOLOGIN;
+        END IF;
+    END $$""")
     await conn.execute(f"CREATE SCHEMA {schema}")
     try:
         async with asyncpg.create_pool(dsn, min_size=1, max_size=2, server_settings={"search_path": schema}) as pg:
