@@ -225,7 +225,8 @@ public class IncomeStatementQueryTool extends AbstractBusinessTool {
         boolean revenueEmpty = dto.getTotalRevenue() == null || dto.getTotalRevenue().signum() == 0;
         boolean costEmpty = dto.getTotalCost() == null || dto.getTotalCost().signum() == 0;
         boolean expenseEmpty = dto.getTotalExpense() == null || dto.getTotalExpense().signum() == 0;
-        if (revenueEmpty && costEmpty && expenseEmpty) {
+        if (revenueEmpty && costEmpty && expenseEmpty && java.util.stream.Stream.of(dto.getRevenues(), dto.getCosts(), dto.getExpenses())
+                .allMatch(org.springframework.util.CollectionUtils::isEmpty)) {
             if (dto.getNetProfit() != null && dto.getNetProfit().signum() != 0)
                 return buildSimpleResult(periodLabel + " 利润表: 净利润 ¥" + dto.getNetProfit(), data);
             data.put("noPostedData", true);

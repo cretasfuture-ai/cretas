@@ -155,12 +155,14 @@ public class CashflowStatementQueryTool extends AbstractBusinessTool {
         }
         sameVisibilityAsRest(data);
 
-        if (Boolean.TRUE.equals(dto.getScopeApplied())
-                && isEmpty(dto.getOperatingActivities()) && isEmpty(dto.getInvestingActivities())
+        if (isEmpty(dto.getOperatingActivities()) && isEmpty(dto.getInvestingActivities())
                 && isEmpty(dto.getFinancingActivities()) && isZero(dto.getBeginningCash())
-                && isZero(dto.getEndingCash())) {
+                && isZero(dto.getEndingCash()) && isZero(dto.getOperatingNetCashFlow())
+                && isZero(dto.getInvestingNetCashFlow()) && isZero(dto.getFinancingNetCashFlow())
+                && isZero(dto.getNetIncreaseInCash())) {
             data.put("noPostedData", true);
-            return buildSimpleResult(VoucherReportScope.emptyInScopeMessage(periodLabel, "现金流量表"), data);
+            return buildSimpleResult(Boolean.TRUE.equals(dto.getScopeApplied())
+                    ? VoucherReportScope.emptyInScopeMessage(periodLabel, "现金流量表") : periodLabel + " 暂无现金流量表数据。", data);
         }
 
         String message = String.format(

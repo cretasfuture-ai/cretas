@@ -307,7 +307,7 @@ class FinanceStatementToolRowScopeContractTest {
                     .doesNotContain("¥").doesNotContain("请先确认该期间的财务凭证已录入");
             String period = java.time.YearMonth.now().toString();
             assertThat(message).startsWith(period);
-            assertThat(shown(entry.getKey(), data).replace(period + " 至 " + period, period)).isEqualTo(message);
+            assertThat(shown(entry.getKey(), data)).isEqualTo(message);
             assertThat(data.at("/data/scopeNote").asText()).contains("不等同完整法定报表");
         }
         String factoryWide = assertSuccess(call(incomeTool, "{}", context(BOSS, "factory_super_admin")))

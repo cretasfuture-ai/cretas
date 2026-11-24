@@ -733,21 +733,13 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
     // instead of generic key/value dump (was "startYear: 2026 | startMonth: 5 ...").
     private String formatIncomeStatement(Map<String, Object> d) {
         if (d == null) return null;
-        Integer startYear = getInteger(d, "startYear");
-        Integer startMonth = getInteger(d, "startMonth");
-        Integer endYear = getInteger(d, "endYear");
-        Integer endMonth = getInteger(d, "endMonth");
         BigDecimal revenue = getBigDecimal(d, "totalRevenue");
         BigDecimal cost = getBigDecimal(d, "totalCost");
         BigDecimal grossProfit = getBigDecimal(d, "grossProfit");
         BigDecimal operatingProfit = getBigDecimal(d, "operatingProfit");
         BigDecimal netProfit = getBigDecimal(d, "netProfit");
         BigDecimal grossMargin = getBigDecimal(d, "grossMarginPercent");
-        String period = (startYear != null && startMonth != null)
-                ? String.format("%d-%02d 至 %d-%02d", startYear, startMonth,
-                        endYear != null ? endYear : startYear,
-                        endMonth != null ? endMonth : startMonth)
-                : "本期";
+        String period = formatStatementPeriod(d);
         StringBuilder sb = new StringBuilder();
         if (revenue != null) sb.append("营业收入 ¥").append(AMOUNT_FORMATTER.format(revenue)).append(" / ");
         if (cost != null) sb.append("营业成本 ¥").append(AMOUNT_FORMATTER.format(cost)).append(" / ");
@@ -782,18 +774,12 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
 
     private String formatCashflowStatement(Map<String, Object> d) {
         if (d == null) return null;
-        Integer startYear = getInteger(d, "startYear");
-        Integer startMonth = getInteger(d, "startMonth");
         BigDecimal operatingInflow = getBigDecimal(d, "operatingInflow");
         BigDecimal operatingOutflow = getBigDecimal(d, "operatingOutflow");
         BigDecimal investingInflow = getBigDecimal(d, "investingInflow");
         BigDecimal financingInflow = getBigDecimal(d, "financingInflow");
         BigDecimal netCashFlow = getBigDecimal(d, d.containsKey("netIncreaseInCash") ? "netIncreaseInCash" : "netCashFlow");
-        String period = (startYear != null && startMonth != null)
-                ? String.format("%d-%02d", startYear, startMonth) : "本期";
-        Integer endYear = getInteger(d, "endYear"), endMonth = getInteger(d, "endMonth");
-        if (startYear != null && startMonth != null && endYear != null && endMonth != null
-                && !(startYear.equals(endYear) && startMonth.equals(endMonth))) period += String.format(" 至 %d-%02d", endYear, endMonth);
+        String period = formatStatementPeriod(d);
         StringBuilder sb = new StringBuilder();
         if (operatingInflow != null) sb.append("经营流入 ¥").append(AMOUNT_FORMATTER.format(operatingInflow)).append(" / ");
         if (operatingOutflow != null) sb.append("经营流出 ¥").append(AMOUNT_FORMATTER.format(operatingOutflow)).append(" / ");
@@ -808,6 +794,15 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
         if (netCashFlow != null) sb.append("现金净增加 ¥").append(AMOUNT_FORMATTER.format(netCashFlow));
         return statementText(d, period, "现金流量表", sb, operatingInflow, operatingOutflow,
                 investingInflow, financingInflow, operatingNet, investingNet, financingNet, netCashFlow);
+    }
+
+    private String formatStatementPeriod(Map<String, Object> data) {
+        Integer year = getInteger(data, "startYear"), month = getInteger(data, "startMonth");
+        if (year == null || month == null) return "本期";
+        Integer endYear = getInteger(data, "endYear"), endMonth = getInteger(data, "endMonth");
+        String start = String.format("%d-%02d", year, month);
+        return endYear != null && endMonth != null && !(year.equals(endYear) && month.equals(endMonth))
+                ? start + String.format(" 至 %d-%02d", endYear, endMonth) : start;
     }
 
     private String statementText(Map<String, Object> data, String period, String name, StringBuilder items, BigDecimal... amounts) {

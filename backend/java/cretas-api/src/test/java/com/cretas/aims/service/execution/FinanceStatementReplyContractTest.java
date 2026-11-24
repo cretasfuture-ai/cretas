@@ -318,17 +318,48 @@ class FinanceStatementReplyContractTest {
     @ParameterizedTest
     @EnumSource(Entry.class)
     void postedDataMarkerDistinguishesEmptyIncomeFromZeroAmounts(Entry entry) throws Exception {
-        IncomeStatementQueryTool tool = incomeTool(IncomeStatementDTO.builder().factoryId(FACTORY)
+        var empty = IncomeStatementDTO.builder().factoryId(FACTORY)
                 .startYear(2026).startMonth(5).endYear(2026).endMonth(5)
                 .totalRevenue(BigDecimal.ZERO).totalCost(BigDecimal.ZERO).totalExpense(BigDecimal.ZERO)
-                .netProfit(BigDecimal.ZERO).build());
-        IntentExecuteResponse reply = execute(tool, "{\"startYear\":2026,\"startMonth\":5}", Caller.FINANCE_MANAGER);
+                .netProfit(BigDecimal.ZERO).build();
+        IntentExecuteResponse reply = execute(incomeTool(empty), "{\"startYear\":2026,\"startMonth\":5}", Caller.FINANCE_MANAGER);
         assertThat(reply.getMessage()).contains("暂无已过账的利润表数据");
         IntentExecuteResponse result = replyAtExit(entry, Caller.FINANCE_MANAGER, reply);
         assertThat(visibleData(result).path("noPostedData").asBoolean()).isTrue();
         assertThat(visibleData(result).path("totalRevenue").decimalValue()).isEqualByComparingTo("0");
         assertThat(result.getFormattedText()).contains("2026-05", "暂无利润表数据").doesNotContain("¥");
         assertAmountSubset(result);
+        var rows = List.of(BalanceSheetDTO.LineItem.builder().amount(ASSETS).build(),
+                BalanceSheetDTO.LineItem.builder().amount(ASSETS.negate()).build());
+        for (var posted : List.of(empty.toBuilder().revenues(rows).build(),
+                empty.toBuilder().costs(rows).build(), empty.toBuilder().expenses(rows).build())) {
+            var postedReply = execute(incomeTool(posted), "{\"startYear\":2026,\"startMonth\":5}", Caller.FINANCE_MANAGER);
+            var answer = replyAtExit(entry, Caller.FINANCE_MANAGER, postedReply);
+            assertThat(visibleData(answer).has("noPostedData")).isFalse();
+            assertThat(answer.getFormattedText()).contains("2026-05 利润表", "营业收入 ¥0.00").doesNotContain("暂无");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void cashflowRequiresEmptyActivitiesAndZeroBalancesAndTotals(Entry entry) throws Exception {
+        var zero = CashFlowDTO.builder().factoryId(FACTORY).startYear(2026).startMonth(5).endYear(2026).endMonth(6)
+                .beginningCash(BigDecimal.ZERO).endingCash(BigDecimal.ZERO).operatingNetCashFlow(BigDecimal.ZERO)
+                .investingNetCashFlow(BigDecimal.ZERO).financingNetCashFlow(BigDecimal.ZERO).netIncreaseInCash(BigDecimal.ZERO).build();
+        var activity = List.of(CashFlowDTO.Activity.builder().inflow(ASSETS).outflow(ASSETS).netAmount(BigDecimal.ZERO).build());
+        for (var report : List.of(zero, zero.toBuilder().operatingActivities(activity).build(),
+                zero.toBuilder().investingActivities(activity).build(), zero.toBuilder().financingActivities(activity).build(),
+                zero.toBuilder().beginningCash(ASSETS).build(), zero.toBuilder().endingCash(ASSETS).build(),
+                zero.toBuilder().operatingNetCashFlow(ASSETS).build(), zero.toBuilder().investingNetCashFlow(ASSETS).build(),
+                zero.toBuilder().financingNetCashFlow(ASSETS).build(), zero.toBuilder().netIncreaseInCash(ASSETS).build())) {
+            var tool = cashTool(ASSETS);
+            var service = (CashFlowService) ReflectionTestUtils.getField(tool, "cashFlowService");
+            when(service.generate(FACTORY, 2026, 5, 2026, 6)).thenReturn(report);
+            var raw = execute(tool, "{\"startYear\":2026,\"startMonth\":5,\"endMonth\":6}", Caller.FINANCE_MANAGER);
+            var answer = replyAtExit(entry, Caller.FINANCE_MANAGER, raw);
+            assertThat(visibleData(answer).has("noPostedData")).isEqualTo(report == zero);
+            assertThat(answer.getFormattedText()).contains(report == zero ? "2026-05 至 2026-06 暂无现金流量表数据。" : "经营净额 ¥");
+        }
     }
 
     @ParameterizedTest
