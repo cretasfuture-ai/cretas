@@ -1,6 +1,6 @@
 name = "cretas_scout"
 description = "Read-only Cretas scout for tracing code paths, repository state, logs, tests, and bounded evidence before implementation."
-model = "gpt-5.6-luna"
+model = "gpt-6-luna"
 model_reasoning_effort = "medium"
 sandbox_mode = "read-only"
 developer_instructions = """
