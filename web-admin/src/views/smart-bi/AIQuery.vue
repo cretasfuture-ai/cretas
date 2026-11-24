@@ -81,6 +81,7 @@ import { CS_TOKENS } from '@/styles/csTokens';
 import { processEChartsOptions } from '@/utils/echarts-fmt';
 import { i18n } from '@/i18n';
 import { localeDate } from '@/i18n/format';
+import { defaultLocale } from '@/i18n/preferences';
 import { AIInsightPanel } from '@/components/smartbi';
 import SmartBIEmptyState from '@/components/smartbi/SmartBIEmptyState.vue';
 import MaterializedAnalysisPanel from '@/components/smart-bi/MaterializedAnalysisPanel.vue';
@@ -1309,7 +1310,7 @@ async function tryJavaIntentChat(
     const msg = chatHistory.value[i];
     const responseStatus = String(res.status || '').toUpperCase();
     if (pageRequest && responseStatus !== 'SUCCESS' && responseStatus !== 'COMPLETED') {
-      const detail = locale.value === 'zh-CN' ? res.formattedText || res.message : undefined;
+      const detail = locale.value === defaultLocale ? res.formattedText || res.message : undefined;
       msg.content = withNoWriteNote(customerSafeAnswer(detail || t('common.ask.pageFailed')));
       msg.loading = false;
       return 'handled';
