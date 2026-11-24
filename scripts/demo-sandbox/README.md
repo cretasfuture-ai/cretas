@@ -78,50 +78,18 @@ outside an active isolated round; the isolated node cannot call external AI.
 The exact pure form-assistant parse endpoint can generate visible field prefills
 at the gateway; form submission still writes through the isolated session.
 
-The gateway returns HTTP 409 with `errorCode=DEMO_SANDBOX_ANALYSIS_UNAVAILABLE`
-for the following proxy targets. Paths are relative to `/api/mobile/F006`.
-End the demo before asking questions against production data.
+The gateway intercepts only `POST /api/mobile/F006/smart-bi/factory-analysis`
+because this route requires Python SmartBI. The gateway reads the session state
+from the manager.
+For a READY session it returns HTTP 409 `DEMO_SANDBOX_ANALYSIS_UNAVAILABLE`
+with a localized message to end the demo and ask again. The analysis itself
+never reaches the node. Missing or non-READY sessions keep the manager's
+generic conflict message and HTTP 409. The state check is a read-only snapshot.
+The browser rewrites this request only while its session is READY.
 
-| Method | Proxy targets | Dependency |
-| --- | --- | --- |
-| POST | `/smart-bi/factory-analysis` | The analysis tool invokes Python SmartBI for both business and upload sources. |
-| GET | `/smart-bi/dashboard/executive/insights`, `/smart-bi/dashboard/executive/insights/custom`, `/smart-bi/dashboard/executive/insights/custom/stream` | Dedicated model insights and Python Agent Insights. |
-| POST | `/smart-bi/generate-adaptive-charts`, `/smart-bi/generate-chart` | Chart synthesis uses DashScope. |
-| POST | `/smart-bi/upload`, `/smart-bi/upload-and-analyze`, `/smart-bi/upload-batch`, `/smart-bi/upload-batch-stream`, `/smart-bi/retry-sheet/{uploadId}` | Python parses the workbook or sheet. |
-| POST | `/ai/analysis/cost/batch`, `/ai/analysis/cost/time-range`, `/ai/analysis/cost/time-range/stream`, `/ai/analysis/cost/compare`, `/ai/analysis/employee/{employeeId}`, `/ai/analysis/employee/{employeeId}/followup`, `/ai/reports/generate` | AI cost, employee and report generation use the remote model. |
-| POST | `/conversation/start`, `/conversation/start/stream`, `/conversation/{sessionId}/reply`, `/conversation/{sessionId}/reply/stream` | The dialogue service uses DashScope for language interpretation. |
-| POST | `/form-assistant/parse/stream`, `/form-assistant/ocr`, `/form-assistant/generate-schema`, `/form-assistant/validation-feedback` | Streaming parsing, OCR, schema generation and repair require their respective models. |
-| POST | `/ai-rules/parse-rule`, `/ai-rules/parse-and-save-rule`, `/ai-rules/parse-state-machine`, `/ai-rules/parse-and-save-state-machine` | Python generates the rule or state machine from text. |
-| POST | `/ai-config/language/recognize`, `/ai-config/trade-calibers/recognize`, `/warehouse/layout/recognize` | The language and trade recognizers use a model, and layout recognition uses Python vision. |
-| POST | `/food-kb/feedback/submit`, `/food-kb/feedback/log-query` | Python stores the feedback or query log. |
-| GET | `/food-kb/feedback/stats` | Python serves feedback statistics. |
-| POST | `/label-qc/capture-quality`, `/label-qc/tasks/{taskId}/submit`, `/label-qc/tasks/{taskId}/retry` | Capture checks and task analysis require the Python worker. |
-| GET | `/vision-training/templates`, `/vision-training/recipes`, `/vision-training/drafts`, `/vision-training/drafts/{projectId}`, `/vision-training/drafts/{projectId}/plan`, `/vision-training/drafts/{projectId}/jobs`, `/vision-training/drafts/{projectId}/preparation` | The factory vision-training controller delegates to Python. |
-| POST | `/vision-training/preview`, `/vision-training/drafts`, `/vision-training/drafts/{projectId}/jobs`, `/vision-training/drafts/{projectId}/preparation/{operation}` | The factory vision-training controller delegates to Python. Preparation operations are `photos`, `image`, `review`, `standard`, `submit`, and `export`. |
-
-`POST /form-assistant/parse` retains its direct gateway exception. The
-SmartBI query and drill-down, standard dashboards, upload metadata and
-confirmation, workbook sheet listing, existing AI reports and conversation
-management have local code paths. The intent endpoints, Canvas chat, findings
-action plan, SOP analysis, and ordinary reports can also complete through local
-rules or data for some requests. These retain their original routing. Speech
-recognition (`/voice/recognize`, `/voice/batch`) uses iFlytek and keeps its own
-recognition status and history. Customer call records keep optional transcription
-separate from the record write. Agent Ops evaluation sets, experiments and traces
-use Python and retain their diagnostic and feature-rollout responses. This
-includes GET `/agent-ops/eval-sets`, `/agent-ops/eval-sets/{id}`,
-`/agent-ops/experiments`, `/agent-ops/experiments/{id}`,
-`/agent-ops/experiments/{id}/compare`, and `/agent-ops/traces/{runId}`, as
-well as POST `/agent-ops/eval-sets`, `/agent-ops/eval-sets/import-runtime-corpus`,
-`/agent-ops/experiments`, `/agent-ops/experiments/runtime-shadow`, and
-`/agent-ops/experiments/{id}/rerun`. The rule health endpoint also retains its
-status reporting. Global model routes such as `/api/mobile/ai/chat` and platform
-vision training sit outside the factory proxy namespace.
-
-The proxy keeps its existing rejection of percent-encoded target paths. For the
-409 check it compares complete method and path patterns after removing path
-parameters and normalizing separators and dot segments. Paths that continue to
-the manager retain their original bytes.
+The route comparison removes semicolon path parameters. Encoded path rejection
+and the handling of repeated slashes, trailing slashes, and dot segments follow
+the existing proxy behavior.
 
 `local_relay.py` is an optional same-origin Vite development bridge at
 127.0.0.1:10050. It authenticates against production, limits the caller to F006
