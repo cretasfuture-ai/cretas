@@ -775,10 +775,10 @@ const purchaseTypeColumnFilters = [
   { get text() { return t('procurement.orders_list.text_aabb4cc1b44a'); }, value: 'UNIFIED' },
   { get text() { return t('procurement.orders_list.text_3560617612dd'); }, value: 'URGENT' },
 ];
-const purchaseStatusColumnFilters = PURCHASE_ORDER_STATUS_TIER_OPTIONS.map((tier) => ({
+const purchaseStatusColumnFilters = computed(() => PURCHASE_ORDER_STATUS_TIER_OPTIONS.map((tier) => ({
   text: tier.tierLabel,
   value: tier.tierKey,
-}));
+})));
 function filterPurchaseType(value: string, row: TableRow): boolean {
   return String(row.purchaseType || '') === value;
 }
@@ -811,10 +811,10 @@ const kanbanRows = computed<Record<string, any>[]>(() =>
     __statusTierKey: getPurchaseOrderStatusTier(String(row.status || ''))?.tierKey || String(row.status || ''),
   }))
 );
-const kanbanStatusColumns = PURCHASE_ORDER_STATUS_TIER_OPTIONS.map((tier) => ({
+const kanbanStatusColumns = computed(() => PURCHASE_ORDER_STATUS_TIER_OPTIONS.map((tier) => ({
   status: tier.tierKey,
   label: tier.tierLabel,
-}));
+})));
 
 // D13: Dirty form guard — warn user before leaving with unsaved changes
 const isDirty = ref(false);

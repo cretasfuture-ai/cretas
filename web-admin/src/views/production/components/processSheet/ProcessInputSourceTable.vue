@@ -71,7 +71,7 @@ function gridStyle(): Record<string, string> {
     <div class="sp-src-table">
       <div class="sp-src-head" :style="gridStyle()" aria-hidden="true">
         <span v-if="withSelector()">{{ t('production.process_input_source_table.text_ecf48370147e') }}</span>
-        <span>投入物料</span>
+        <span>{{ t('production.processinputsource.input_material_e17d8fa4f58e') }}</span>
         <span><i class="sp-required">*</i>{{ t('production.process_input_source_table.text_da588a086bec') }}</span>
         <span>{{ t('production.process_input_source_table.text_a4152d73d258') }}</span>
         <span></span>

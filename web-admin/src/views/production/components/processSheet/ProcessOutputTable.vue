@@ -77,7 +77,7 @@ function gridStyle(): Record<string, string> {
     <div class="sp-io-table">
       <div class="sp-io-head" :style="gridStyle()" aria-hidden="true">
         <span v-if="withSelector()">{{ t('production.process_output_table.text_ecf48370147e') }}</span>
-        <span>产出品</span>
+        <span>{{ t('production.processoutput.output_product_821dabd951e0') }}</span>
         <span><i class="sp-required">*</i>{{ t('production.process_output_table.text_655d269295bb') }}</span>
         <span>{{ t('production.process_output_table.text_14026dc5dd7f') }}</span>
         <span>{{ t('production.process_output_table.text_6a9906c79f26') }}</span>
