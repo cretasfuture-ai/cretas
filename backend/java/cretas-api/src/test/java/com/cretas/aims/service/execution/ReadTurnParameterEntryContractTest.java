@@ -188,11 +188,16 @@ class ReadTurnParameterEntryContractTest {
         var savedCall = new com.cretas.aims.entity.calibration.ToolCallRecord();
         savedCall.setId(1L);
         when(h.redundancy.recordToolCall(any())).thenReturn(savedCall);
+        when(h.redundancy.isRedundant(eq(SESSION), eq("material_batch_query"), anyMap()))
+                .thenReturn(true);
+        when(h.redundancy.getCachedResult(eq(SESSION), eq("material_batch_query"), anyMap()))
+                .thenReturn(java.util.Optional.of("{\"success\":true,\"message\":\"旧的全量批次\"}"));
         var reply = h.say(text);
-        assertThat(reply.getMessage()).contains("本厂没有找到", "火星牛肉");
+        assertThat(reply.getMessage()).contains("本厂没有找到", "火星牛肉").doesNotContain("旧的全量批次");
         verify(h.materialTool, times(2)).execute(any(), anyMap());
         verify(h.validator).validate(eq(text), eq("material_batch_query"), anyMap(), anyString());
         verify(h.redundancy, never()).isRedundant(eq(SESSION), eq("material_batch_query"), anyMap());
+        verify(h.redundancy, never()).getCachedResult(eq(SESSION), eq("material_batch_query"), anyMap());
         verify(h.redundancy, never()).cacheResult(eq(SESSION), eq("material_batch_query"), anyMap(), anyString(), eq(1L));
     }
 
