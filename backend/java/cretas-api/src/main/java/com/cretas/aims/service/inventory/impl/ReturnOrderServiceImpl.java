@@ -1,5 +1,6 @@
 package com.cretas.aims.service.inventory.impl;
 
+import com.cretas.aims.i18n.NotificationText;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.inventory.CreateReturnOrderRequest;
 import com.cretas.aims.entity.MaterialBatch;
@@ -292,7 +293,7 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
         returnOrderItemRepository.saveAll(items);
         order.setTotalAmount(totalAmount);
         order.setTaxAmount(returnType == ReturnType.SALES_RETURN
-                ? salesReturnTaxAmount(order.getSourceOrderId(), items) : BigDecimal.ZERO);
+                ? salesReturnTaxAmount(factoryId, order.getSourceOrderId(), items) : BigDecimal.ZERO);
         if (purchasePreparation != null && purchasePreparation.deterministicId() != null) {
             entityManager.flush();
         } else {
@@ -713,10 +714,10 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
         try {
             if (order.getCounterpartyId() != null) {
                 if (order.getReturnType() == ReturnType.SALES_RETURN && customerRepository != null) {
-                    customerRepository.findById(order.getCounterpartyId())
+                    customerRepository.findByIdAndFactoryId(order.getCounterpartyId(), order.getFactoryId())
                             .ifPresent(c -> order.setCounterpartyName(c.getName()));
                 } else if (order.getReturnType() == ReturnType.PURCHASE_RETURN && supplierRepository != null) {
-                    supplierRepository.findById(order.getCounterpartyId())
+                    supplierRepository.findByIdAndFactoryId(order.getCounterpartyId(), order.getFactoryId())
                             .ifPresent(s -> order.setCounterpartyName(s.getName()));
                 }
             }
@@ -732,7 +733,7 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
                                 .ifPresent(po -> order.setSourceOrderNumber(po.getOrderNumber()));
                     }
                 } else if (salesOrderRepository != null) {
-                    salesOrderRepository.findById(order.getSourceOrderId())
+                    salesOrderRepository.findByIdAndFactoryId(order.getSourceOrderId(), order.getFactoryId())
                             .ifPresent(so -> order.setSourceOrderNumber(so.getOrderNumber()));
                 }
             }
@@ -848,15 +849,15 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
             java.util.Map<String, String> nameById = new java.util.HashMap<>();
             if (!customerIds.isEmpty() && customerRepository != null) {
                 customerRepository.findAllById(customerIds)
-                        .forEach(c -> nameById.put(c.getId(), c.getName()));
+                        .forEach(c -> nameById.put(c.getFactoryId() + "|" + c.getId(), c.getName()));
             }
             if (!supplierIds.isEmpty() && supplierRepository != null) {
                 supplierRepository.findAllById(supplierIds)
-                        .forEach(s -> nameById.put(s.getId(), s.getName()));
+                        .forEach(s -> nameById.put(s.getFactoryId() + "|" + s.getId(), s.getName()));
             }
             for (ReturnOrder o : orders) {
                 if (o.getCounterpartyId() != null) {
-                    o.setCounterpartyName(nameById.get(o.getCounterpartyId()));
+                    o.setCounterpartyName(nameById.get(o.getFactoryId() + "|" + o.getCounterpartyId()));
                 }
             }
         } catch (Exception e) {
@@ -873,10 +874,10 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
             if (!sourceOrderIds.isEmpty() && salesOrderRepository != null) {
                 java.util.Map<String, String> numberById = new java.util.HashMap<>();
                 salesOrderRepository.findAllById(sourceOrderIds)
-                        .forEach(so -> numberById.put(so.getId(), so.getOrderNumber()));
+                        .forEach(so -> numberById.put(so.getFactoryId() + "|" + so.getId(), so.getOrderNumber()));
                 for (ReturnOrder o : orders) {
                     if (o.getSourceOrderId() != null && o.getReturnType() != ReturnType.PURCHASE_RETURN) {
-                        o.setSourceOrderNumber(numberById.get(o.getSourceOrderId()));
+                        o.setSourceOrderNumber(numberById.get(o.getFactoryId() + "|" + o.getSourceOrderId()));
                     }
                 }
             }
@@ -1248,7 +1249,7 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
     private void remindFinanceOfShipmentPriceDifferences(String factoryId, ReturnOrder order,
                                                          List<CreateReturnOrderRequest.ReturnOrderItemDTO> dtos,
                                                          List<ResolvedReturnPrice> resolved) {
-        List<String> lines = new ArrayList<>();
+        List<ShipmentPriceDifference> differences = new ArrayList<>();
         for (int i = 0; i < resolved.size(); i++) {
             ResolvedReturnPrice r = resolved.get(i);
             if (!PRICE_SOURCE_SHIPMENT.equals(r.source()) || r.orderPrice() == null
@@ -1257,30 +1258,30 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
             }
             CreateReturnOrderRequest.ReturnOrderItemDTO dto = dtos.get(i);
             String product = dto.getItemName() != null ? dto.getItemName() : dto.getProductTypeId();
-            lines.add("产品 " + product + " 按发货价 " + r.unitPrice().toPlainString() + " 冲减, 订单价 "
-                    + r.orderPrice().toPlainString() + ", 来源发货单 "
-                    + (r.deliveryNumbers() != null ? r.deliveryNumbers() : "未知"));
+            differences.add(new ShipmentPriceDifference(product, r.unitPrice(), r.orderPrice(), r.deliveryNumbers()));
         }
-        if (lines.isEmpty()) return;
-        String title = "[提醒] 销售退货按发货价冲减, 与订单价不同";
-        String body = "退货单 " + order.getReturnNumber() + ": " + String.join("; ", lines)
-                + "。退货已按发货价登记 (应收按发货价挂账), 请核对是否发货时让价。";
+        if (differences.isEmpty()) return;
         log.warn("RETURN_PRICE_SOURCE_DIFF factoryId={} returnOrderId={} returnNumber={} detail={}",
-                factoryId, order.getId(), order.getReturnNumber(), lines);
+                factoryId, order.getId(), order.getReturnNumber(), differences);
         Runnable send = () -> {
             if (notificationService == null) {
                 log.error("退货发货价提醒未发出(通知服务不可用), 仅有日志: returnNumber={}", order.getReturnNumber());
                 return;
             }
             try {
+                NotificationText text = NotificationText.of("return.priceDiff", order.getReturnNumber(),
+                        (java.util.function.Function<String, String>) lang -> differences.stream()
+                                .map(difference -> difference.localizedLine(lang))
+                                .collect(java.util.stream.Collectors.joining("; ")),
+                        differences);
                 if (transactionManager != null) {
                     org.springframework.transaction.support.TransactionTemplate tx =
                             new org.springframework.transaction.support.TransactionTemplate(transactionManager);
                     tx.setPropagationBehavior(
                             org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-                    tx.executeWithoutResult(s -> notificationService.notifyRole(factoryId, FINANCE_ALERT_ROLE, title, body));
+                    tx.executeWithoutResult(s -> notificationService.notifyRole(factoryId, FINANCE_ALERT_ROLE, text));
                 } else {
-                    notificationService.notifyRole(factoryId, FINANCE_ALERT_ROLE, title, body);
+                    notificationService.notifyRole(factoryId, FINANCE_ALERT_ROLE, text);
                 }
             } catch (RuntimeException e) {
                 log.error("退货发货价提醒发送失败(退货已保存): returnNumber={}", order.getReturnNumber(), e);
@@ -1299,6 +1300,15 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
         }
     }
 
+    private record ShipmentPriceDifference(String product, BigDecimal shipmentPrice, BigDecimal orderPrice,
+                                           String deliveryNumbers) {
+        private String localizedLine(String language) {
+            return NotificationText.lazy("return.priceDiff.line", product, shipmentPrice.toPlainString(),
+                    orderPrice.toPlainString(), deliveryNumbers != null ? deliveryNumbers : NotificationText.word("unknown"))
+                    .apply(language);
+        }
+    }
+
     /** 与待补账告警同一接收角色 (ArPostingPendingService.ALERT_ROLE)。 */
     static final String FINANCE_ALERT_ROLE = "finance_manager";
 
@@ -1314,12 +1324,12 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
      * 退货行没有源订单行 id, 按 SKU + 未税单价回源销售单行; 同 SKU 只有一种税率时只按 SKU。
      * 找不到源行时按销售单默认税率, 再没有视为 0 税 (与无税率数据的旧单一致)。
      */
-    private BigDecimal salesReturnTaxAmount(String sourceOrderId, List<ReturnOrderItem> items) {
+    private BigDecimal salesReturnTaxAmount(String factoryId, String sourceOrderId, List<ReturnOrderItem> items) {
         if (sourceOrderId == null || sourceOrderId.isBlank() || salesOrderRepository == null) {
             return BigDecimal.ZERO;
         }
         com.cretas.aims.entity.inventory.SalesOrder salesOrder =
-                salesOrderRepository.findById(sourceOrderId).orElse(null);
+                salesOrderRepository.findByIdAndFactoryId(sourceOrderId, factoryId).orElse(null);
         if (salesOrder == null) return BigDecimal.ZERO;
         List<com.cretas.aims.entity.inventory.SalesOrderItem> orderItems =
                 salesOrder.getItems() == null ? List.of() : salesOrder.getItems();

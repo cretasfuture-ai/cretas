@@ -24,6 +24,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from smartbi.config import get_pg_pool
+from smartbi.services.materialized_analytics.persistence import readable_template_rows
 from smartbi.gold import (
     channel_breakdown,
     daily_trend,
@@ -47,10 +48,14 @@ from smartbi.services.insight_price_visibility import can_view_insight_prices
 from smartbi.services.materialized_analytics.price_projection import restrict_stored_item
 from smartbi.tenant_ctx import INTERNAL_SENTINEL, get_factory_id, set_factory_id
 from smartbi_compat._rbac_strip import PRICE_VIEW_ROLES, strip_price_for_role
+from smartbi.services.dashboard_price_projection import platform_reader, price_projected_route
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/gold", tags=["Gold Reads"])
+# The three reads Java's dashboard is built from stay whole for its service call: Java cuts them per reader
+# (DashboardPriceProjection). Template results carry their own rule.
+router = APIRouter(prefix="/gold", tags=["Gold Reads"], route_class=price_projected_route(
+    service_reads=("/finance-summary", "/daily-trend", "/top-products"), skip=("/analysis-results", "/data-range")))
 
 # Module-level cache wrapper. The class is a thin stateless wrapper over the
 # asyncpg pool; we lazily bind it to the (singleton) pool on first use so the
@@ -249,6 +254,9 @@ async def get_finance_summary(
     # for this caller — we cache the POST-strip result and never re-strip.
     cacheable = fid != INTERNAL_SENTINEL
     cache = _get_cache(pool)
+    cache_options = {"top_n_stores": top_n_stores}
+    if platform_reader(request):
+        cache_options["platform_actor"] = True
     cache_key = compute_cache_key(
         "finance-summary",
         # start/end may be None (all-history). Pass the parsed date's ISO
@@ -257,7 +265,7 @@ async def get_finance_summary(
         # on None).
         start.isoformat() if start is not None else None,
         end.isoformat() if end is not None else None,
-        role, {"top_n_stores": top_n_stores},
+        role, cache_options,
     )
     try:
         if cacheable:
@@ -520,7 +528,7 @@ async def _query_analysis_results_batch(
                 """
                 SELECT r.upload_id, r.template_code, r.domain, r.analysis_type,
                        r.analysis_result, r.chart_configs, r.kpi_values,
-                       r.insights, r.created_at,
+                       r.insights, r.schema_version, r.created_at,
                        u.file_name  AS upload_label,
                        u.created_at AS upload_created_at
                   FROM smart_bi_pg_analysis_results r
@@ -531,7 +539,7 @@ async def _query_analysis_results_batch(
                 """,
                 factory_id, upload_id, template_codes,
             )
-            items = [_row_to_result(r) for r in rows]
+            items = [_row_to_result(r) for r in await readable_template_rows(rows, factory_id)]
             found = {i["template_code"] for i in items}
             # Among requested codes: found-in-upload vs not-found-in-upload vs never-seen.
             ever_seen_rows = await conn.fetch(
@@ -558,7 +566,7 @@ async def _query_analysis_results_batch(
             SELECT DISTINCT ON (r.template_code)
                    r.upload_id, r.template_code, r.domain, r.analysis_type,
                    r.analysis_result, r.chart_configs, r.kpi_values,
-                   r.insights, r.created_at,
+                   r.insights, r.schema_version, r.created_at,
                    u.file_name  AS upload_label,
                    u.created_at AS upload_created_at
               FROM smart_bi_pg_analysis_results r
@@ -569,7 +577,7 @@ async def _query_analysis_results_batch(
             """,
             factory_id, template_codes,
         )
-        items = [_row_to_result(r) for r in rows]
+        items = [_row_to_result(r) for r in await readable_template_rows(rows, factory_id)]
         found = {i["template_code"] for i in items}
         never = sorted(set(template_codes) - found)
         return {
@@ -652,7 +660,7 @@ async def get_analysis_results(
                 SELECT DISTINCT ON (r.template_code)
                        r.upload_id, r.template_code, r.domain, r.analysis_type,
                        r.analysis_result, r.chart_configs, r.kpi_values,
-                       r.insights, r.created_at,
+                       r.insights, r.schema_version, r.created_at,
                        u.file_name AS upload_label, u.created_at AS upload_created_at
                   FROM smart_bi_pg_analysis_results r
                   JOIN smart_bi_pg_excel_uploads u ON u.id = r.upload_id
@@ -663,7 +671,8 @@ async def get_analysis_results(
                 """,
                 fid, upload_id,
             )
-        return await _project_template_items({"items": [_row_to_result(r) for r in rows]}, request)
+        result = {"items": [_row_to_result(r) for r in await readable_template_rows(rows, fid)]}
+        return await _project_template_items(result, request)
     except Exception as e:
         logger.exception("analysis-results by-upload failed: %s", e)
         raise HTTPException(status_code=500, detail=f"Analysis read failed: {e}")

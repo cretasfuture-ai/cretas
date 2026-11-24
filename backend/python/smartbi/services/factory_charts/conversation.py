@@ -25,6 +25,7 @@ from fastapi import HTTPException
 
 from common.ai_output_language import DEFAULT_AI_LOCALE
 from common.smartbi_analysis_cache import AnalysisScope, analysis_result, normalize_question, result_key
+from smartbi.services.insights.answer_language import ANSWER_TERMS as _ANSWER_TERMS
 from .blacklake_ask import UNIT_COST_LIMIT as _BLACKLAKE_UNIT_COST_GAP
 from .planner_catalog import catalog_limit, rule_selection, shortlist
 
@@ -560,29 +561,6 @@ def limitations_for(selected: Sequence[Mapping[str, Any]], catalog: Sequence[Map
     return list(dict.fromkeys(limitations))[:16]
 
 
-_ANSWER_TERMS = {
-    "生产趋势": ("Production trend", "Andamento della produzione"),
-    "质量表现": ("Quality performance", "Risultati della qualità"),
-    "合计": ("total", "totale"),
-    "累计口径": ("cumulative value", "valore cumulativo"),
-    "产量": ("Production quantity", "Quantità prodotta"),
-    "良品率": ("Pass rate", "Tasso di conformità"),
-    "出成率": ("Production yield", "Resa di produzione"),
-    "营业收入": ("Revenue", "Fatturato"),
-    "销售额": ("Sales", "Vendite"),
-    "总成本": ("Total cost", "Costo totale"),
-    "件": ("pieces", "pezzi"),
-    "箱": ("boxes", "scatole"),
-    "盒": ("boxes", "scatole"),
-    "袋": ("bags", "sacchetti"),
-    "吨": ("t", "t"),
-    "公斤": ("kg", "kg"),
-    "千克": ("kg", "kg"),
-    "元": ("CNY", "CNY"),
-    "次": ("occurrences", "occorrenze"),
-}
-
-
 def render_quantity(value: str, unit: str, locale: str) -> str:
     if locale == DEFAULT_AI_LOCALE:
         return f"{value}{unit}"
@@ -791,7 +769,7 @@ def resolve_subject(question: str, subjects: Sequence[Mapping[str, Any]], explic
     return None, None
 
 
-def resolve_period(question: str, scope: Mapping[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
+def resolve_period(question: str, scope: Mapping[str, Any], *, today=None) -> tuple[dict[str, Any], Optional[str]]:
     """Resolve common periods; unsupported period language fails closed."""
     if "季度" in question:
         return dict(scope), "季度表达暂不支持，请明确年份或月份区间"
@@ -803,7 +781,7 @@ def resolve_period(question: str, scope: Mapping[str, Any]) -> tuple[dict[str, A
     rolling = False
     if relative:
         token = relative[0]
-        current = date.today()
+        current = today or date.today()
         if token == "今年":
             years = {current.year}
         elif token == "去年":
@@ -917,7 +895,9 @@ def public_catalog(catalog: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]
 
 
 def is_cancel(question: str) -> bool:
-    return bool(re.search(r"(?:取消|放弃|退出|结束)(?:本轮|这次|分析|对话)?", question))
+    return bool(re.search(r"(?:取消|放弃|退出|结束)(?:本轮|这次|分析|对话)?", question)
+                # Only the suggested prompts; words like "cancelled orders" must stay questions.
+                or re.fullmatch(r"\s*(?:cancel this analysis|annulla questa analisi)\s*[.!。]?\s*", question, re.I))
 
 
 def touch_context(context: ConversationContext, question: str, selected_ids: Sequence[str] = (),

@@ -1,4 +1,6 @@
-export const pseudoLocale = 'en-XA';
+import manifest from '../locales/locales.json';
+
+export const pseudoLocale = manifest.pseudoLocale;
 export const pseudoMarkers = { start: '⟦', end: '⟧' };
 
 // Preserve message syntax and round expansion to the nearest character.

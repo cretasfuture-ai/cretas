@@ -278,7 +278,7 @@ export function checksSource(path) {
 }
 
 function main(base, head) {
-  if (!base || !head) throw new Error('Usage: node scripts/check-hardcoded-chinese.mjs BASE HEAD|--working-tree');
+  if (!base || !head) throw new Error('Usage: node scripts/check-hardcoded-chinese.mjs --base BASE [HEAD|--working-tree]');
   const readGit = args => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   const working = head === '--working-tree';
   const diff = readGit(['diff', '--name-status', '-z', '--find-renames', '--diff-filter=ACMR', base,
@@ -310,5 +310,9 @@ function main(base, head) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exitCode = main(process.argv[2], process.argv[3]);
+  const [first, second, third] = process.argv.slice(2);
+  const [base, head] = first === '--base' ? [second, third ?? 'HEAD']
+    : first && second ? [first, second]
+    : [process.env.I18N_BASE_SHA, first ?? 'HEAD'];
+  process.exitCode = main(base, head);
 }

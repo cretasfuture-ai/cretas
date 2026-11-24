@@ -18,6 +18,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 from itertools import islice
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
@@ -294,8 +295,9 @@ _WEEKLY_RATIO_COLUMNS = {
 }
 
 
-def _date_column(df: pd.DataFrame, field_meta: Optional[Sequence[dict]] = None):
-    """仅在唯一日期字段的每一行都能定位到日期时，折算周/月。"""
+def _date_column(df: pd.DataFrame, field_meta: Optional[Sequence[dict]] = None, *,
+                 allow_missing: bool = False):
+    """Resolve a unique date column, optionally leaving undated rows as NaT."""
     roles = {f.get("original_name"): f for f in (field_meta or [])}
     dates = []
     for c in df.columns:
@@ -303,18 +305,18 @@ def _date_column(df: pd.DataFrame, field_meta: Optional[Sequence[dict]] = None):
             continue
         s = df[c]
         text = s.astype(str).str.strip().where(s.notna())
-        values = text.dropna()
-        if values.empty or not values.str.match(_DAY_VALUE_RE).all():
-            continue
         # Validate timestamp suffixes while allowing legacy slash dates.
-        if not values.str.replace(_DAY_VALUE_RE, "2000-01-01", regex=True).str.fullmatch(_ISO_DATE_VALUE_RE).all():
+        valid = text.str.match(_DAY_VALUE_RE, na=False) & text.str.replace(
+            _DAY_VALUE_RE, "2000-01-01", regex=True
+        ).str.fullmatch(_ISO_DATE_VALUE_RE, na=False)
+        if not valid.any() or (not allow_missing and not valid[text.notna()].all()):
             continue
-        days = text.str.extract(_DAY_VALUE_RE, expand=False).str.replace("/", "-", regex=False)
+        days = text.where(valid).str.extract(_DAY_VALUE_RE, expand=False).str.replace("/", "-", regex=False)
         d = pd.to_datetime(days, format="%Y-%m-%d", errors="coerce")
         dates.append((c, d))
     if len(dates) == 1:
         col, parsed = dates[0]
-        if pd.api.types.is_datetime64_any_dtype(parsed.dtype) and parsed.notna().all():
+        if pd.api.types.is_datetime64_any_dtype(parsed.dtype) and (allow_missing or parsed.notna().all()):
             return col, parsed
     return None, None
 
@@ -489,6 +491,122 @@ _PLAN_QUESTION_RE = re.compile(
     r")\s*[?？。]?", re.IGNORECASE,
 )
 _PLAN_QTY_WORDS = ("产量", "数量", "kg", "公斤", "重量")
+
+_DAY_WITH_COMPANION = re.compile(
+    _MONTH_PREFIX + rf"哪(?:一)?天(?P<metric>[^，。？?]+?)(?P<rank>{_RANK_WORD})[？?，,]\s*"
+    r"(?:是?多少[？?，,]\s*)?(?:当天|当日|同一天)(?P<companion>[^，。？?]+?)"
+    r"(?:是?多少)(?P<unit>公斤|kg|千克|件|批|箱|吨|分钟|人)?[。？?]?", re.I,
+)
+_BATCH_TOTAL_QUESTION = re.compile(
+    _MONTH_PREFIX + r"(?:一共|总共|合计|共)?(?:生产|完成)了?多少批[？?，,、]\s*"
+    r"(?:总产量|良品(?:总)?产量)(?:是)?多少(?:公斤|kg|千克)?[。？?]?", re.I,
+)
+
+
+def _daily_source_answer(question: str, frame: pd.DataFrame, field_meta) -> Optional[RowLevelOutcome]:
+    rank = _DAY_WITH_COMPANION.fullmatch(question.strip())
+    batches = _BATCH_TOTAL_QUESTION.fullmatch(question.strip())
+    match = rank or batches
+    if not match or not frame.columns.is_unique:
+        return None
+    source_rows = len(frame)
+    date_col, dates = _date_column(frame, field_meta)
+    if dates is None or dates.duplicated().any() or (match["month"] and dates.dt.year.nunique() != 1):
+        return None
+    if match["month"]:
+        dates = dates[dates.dt.month.eq(int(match["month"]))]
+        frame = frame.loc[dates.index]
+    if frame.empty:
+        return None
+
+    def column(labels, unit=""):
+        if unit in {"公斤", "千克", "kg"}:
+            unit = "kg|公斤|千克"
+        candidates = [name for name in frame if _metric_base(name) in labels
+                      and (not unit or re.search(unit, name, re.I))]
+        return candidates[0] if len(candidates) == 1 else None
+
+    count = column({"批次数", "生产批数", "生产批次", "生产批次数"})
+    if rank:
+        metric = column({rank["metric"].strip()})
+        companion = column({rank["companion"].strip()}, (rank["unit"] or "").lower())
+        if not metric or not companion:
+            return None
+        values = _to_num(frame[metric]).replace([float("inf"), -float("inf")], float("nan"))
+        if _metric_base(metric) == "出成率":
+            stopped = _to_num(frame[count]).eq(0) if count else pd.Series(False, index=frame.index)
+            formula = derive_ratio_from_header(metric, frame.columns)
+            if formula and "-" not in metric:
+                inputs = frame[formula[1]].apply(_to_num)
+                known = inputs.ge(0).all(axis=1) & inputs.lt(float("inf")).all(axis=1)
+                stopped = inputs.eq(0).all(axis=1).where(known, stopped)
+            values = values[~stopped]
+            dates = dates.loc[values.index]
+            if dates.empty:
+                return RowLevelOutcome("text_listing", "所问日期范围内没有生产日，无法比较出成率。")
+        if not values.notna().any():
+            return None
+        target = values.min() if rank["rank"] in _LOW_WORDS else values.max()
+        winners = dates[values.eq(target)].sort_values()
+        paired = _to_num(frame[companion]).replace([float("inf"), -float("inf")], float("nan"))
+        metric_value = _fmt(float(target), pct=metric in _rate_cols(frame, [metric]))
+        lines = [f"{date:%Y-%m-%d}，{_metric_base(metric)}{rank['rank']}，为 {metric_value}。"
+                 + (f"当天{rank['companion']}为 {_fmt(float(paired.at[index]))} {rank['unit'] or ''}。"
+                    if pd.notna(paired.at[index]) else f"当天{rank['companion']}未记录。")
+                 for index, date in winners.head(MAX_TIE_ROWS).items()]
+        if len(winners) > MAX_TIE_ROWS:
+            lines.append(f"共有 {len(winners)} 天并列，仅列出前 {MAX_TIE_ROWS} 天。")
+        charts = []
+        if metric != companion and values.notna().all() and paired.loc[dates.index].notna().all():
+            from services.chart_builder import ChartBuilder
+            from smartbi.services.question_chart import build_general_axis_chart
+
+            daily = pd.DataFrame({date_col: dates.dt.strftime("%Y-%m-%d"),
+                                  metric: values, companion: paired.loc[dates.index]}).sort_values(date_col)
+            title = f"每日{_metric_base(metric)}与{_metric_base(companion)}"
+            chart = build_general_axis_chart(ChartBuilder(), "line", daily.to_dict("records"), daily,
+                                             date_col, [metric, companion], title)
+            if chart.get("success"):
+                charts.append({"type": "line", "title": title, "option": chart["config"]})
+        text = "\n".join(lines)
+        selected = frame.loc[winners.head(MAX_TIE_ROWS).index]
+        result = ExecResult(list(selected.columns), selected.values.tolist(), source_rows, len(dates))
+        return RowLevelOutcome("computed", text=text, result=result, answer=text, charts=charts)
+
+    good = column({"良品", "良品产量", "良品重量"}, "kg|公斤|千克")
+    total_output = column({"总产量", "总生产量", "实产总量"}, "kg|公斤|千克")
+    output = good if "良品" in question else total_output or good
+    if not count or not output:
+        return None
+    counts = _to_num(frame[count])
+    weights = _to_num(frame[output])
+    if not (counts.notna() & counts.ge(0) & counts.mod(1).eq(0) & weights.ge(0)
+            & weights.lt(float("inf"))).all():
+        return None
+    calendar = dates.dt.isocalendar()
+    weeks = counts.groupby([calendar["year"], calendar["week"]]).sum()
+    highest = weeks.max()
+    leaders = "、".join(f"{year}-W{week:02d}" for year, week in weeks.index[weeks.eq(highest)])
+    text = (f"共生产 {_fmt(int(counts.sum()))} 批，{_metric_base(output)}合计 {_fmt(float(weights.sum()))} kg。\n"
+            f"{len(weeks)} 个有记录的 ISO 周平均 {_fmt(float(weeks.mean()))} 批，"
+            f"最高单周 {_fmt(int(highest))} 批（{leaders}）。")
+    if match["month"]:
+        text += " 周批次仅计所问月份的日期，跨月周可能不完整。"
+
+    rate_fields = [name for name in frame if _metric_base(name) == "出成率" and _FORMULA_RE.search(name)]
+    if len(rate_fields) == 1 and "-" not in rate_fields[0]:
+        formula = derive_ratio_from_header(rate_fields[0], frame.columns)
+        if formula and all(re.search(r"kg|公斤|千克", field, re.I) for field in (*formula[0], *formula[1])):
+            sums = {}
+            for field in set(formula[0]) | set(formula[1]):
+                values = _to_num(frame[field])
+                if not (values.ge(0) & values.lt(float("inf"))).all():
+                        return RowLevelOutcome("text_listing", text)
+                sums[field] = values.sum()
+            numerator, denominator = (sum(sums[field] for field in side) for side in formula)
+            if denominator > 0 and numerator <= denominator:
+                text += f"\n整体加权出成率 {_fmt(float(numerator / denominator), pct=True)}，按源表公式的分子、分母分别求和。"
+    return RowLevelOutcome("text_listing", text)
 
 
 def rule_based_plan(question: str, df: pd.DataFrame) -> Optional[tuple]:
@@ -1078,10 +1196,97 @@ def _all_groups_prefix(claim: str, labels: Optional[list]) -> int:
     return 0
 
 
-def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult]) -> tuple:
+_FOREIGN_TOTAL = {
+    "it-IT": re.compile(
+        r"^\s*(?:\*{1,2})?(?:in totale\s+(?:(?:sono stati (?:usati|prodotti|registrati)|sono|si contano)\s+)?"
+        r"|il totale\s+(?:è\s+(?:di\s+)?|ammonta a\s+)|totale\s*:\s*)(?:\*{1,2})?"
+        r"(?P<number>[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?)\s+(?P<unit>[a-z]+)\s*[.!?]?\s*$", re.I,
+    ),
+    "en-US": re.compile(
+        r"^\s*(?:\*{1,2})?(?:in total\s+|(?:the )?total\s+(?:is\s+|was\s+|amounts to\s+)|total\s*:\s*)"
+        r"(?:\*{1,2})?(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s+"
+        r"(?P<unit>[a-z]+)\s*[.!?]?\s*$", re.I,
+    ),
+}
+_FOREIGN_TOTAL_TRAILING = {
+    "it-IT": re.compile(
+        r"^\s*(?:(?:sono stat[ie] )?(?:usat[ie]|prodott[ie]|registrat[ie]|consumat[ie])\s+)?"
+        r"(?P<number>[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?)\s+(?P<unit>[a-z]+)"
+        r"\s+in totale\s*[.!?]?\s*$", re.I,
+    ),
+    "en-US": re.compile(
+        r"^\s*(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s+(?P<unit>[a-z]+)"
+        r"(?:\s+(?:were|was)\s+(?:used|produced|recorded|consumed))?\s+(?:in total|altogether)\s*[.!?]?\s*$", re.I,
+    ),
+}
+_FOREIGN_TOTAL_UNITS = {
+    "kg": {"it-IT": {"kg", "chilogrammi"}, "en-US": {"kg", "kilograms"}},
+    "公斤": {"it-IT": {"kg", "chilogrammi"}, "en-US": {"kg", "kilograms"}},
+    "卷": {"it-IT": {"rotolo", "rotoli"}, "en-US": {"roll", "rolls"}},
+}
+
+
+def _reconcile_foreign_total(answer: str, res: ExecResult, locale: str) -> tuple:
+    def formatted(value):
+        number = format(value, ".15g")
+        return number.replace(".", ",") if locale == "it-IT" else number
+
+    def value_of(match):
+        raw = match["number"]
+        return Decimal(raw.replace(".", "").replace(",", ".") if locale == "it-IT" else raw.replace(",", ""))
+
+    def normalize_grouping(text):
+        grouping = "." if locale == "it-IT" else ","
+        return re.sub(r"(?<![\d.,'])\d{1,3}(?P<sep>[ \u00a0\u202f])\d{3}(?:(?P=sep)\d{3})*(?!\d|[ \u00a0\u202f]\d)",
+                      lambda match: match[0].replace(match["sep"], grouping), text)
+
+    if len(res.totals) == 1 and res.matched_rows == res.total_rows:
+        name, value = next(iter(res.totals.items()))
+        unit = _UNIT_RE.search(res.total_columns.get(name) or name)
+        source_unit = (unit[1] or unit[2]).casefold() if unit else ""
+        units = _FOREIGN_TOTAL_UNITS.get(source_unit, {}).get(locale, set())
+        expected = Decimal(formatted(value).replace(",", "."))
+        labels = [re.escape(str(label)) for label in res.all_group_labels or [] if str(label).strip()]
+        groups = re.compile(r"(?<!\w)(?:" + "|".join(labels) + r")(?!\w)", re.I) if labels else None
+
+        normalized = normalize_grouping(answer)
+        match = _FOREIGN_TOTAL[locale].fullmatch(normalized)
+        if match and match["unit"].casefold() in units and not (groups and groups.search(answer)):
+            if value_of(match) == expected:
+                return answer, False
+            start, end = match.span("number")
+            return f"{answer[:start]}{formatted(value)}{answer[end:]}", True
+
+        stated_totals = []
+        conjunction = "e" if locale == "it-IT" else "and"
+        for sentence in _SENTENCE_SPLIT_RE.split(normalized):
+            if groups and groups.search(sentence):
+                continue
+            for line in sentence.splitlines():
+                first, *rest = re.split(rf",\s+(?:{conjunction}\s+)?|\s+{conjunction}\s+", line, flags=re.I)
+                shared_scope = (locale == "it-IT" and re.match(r"\s*in totale\s+", first, re.I)
+                                and _FOREIGN_TOTAL[locale].fullmatch(first))
+                for i, clause in enumerate([first, *rest]):
+                    match = _FOREIGN_TOTAL[locale].fullmatch(clause) or _FOREIGN_TOTAL_TRAILING[locale].fullmatch(clause)
+                    if not match and i and shared_scope:
+                        match = _FOREIGN_TOTAL[locale].fullmatch(f"in totale {clause.strip()}")
+                    if match and match["unit"].casefold() in units:
+                        stated_totals.append(value_of(match))
+        if stated_totals and all(total == expected for total in stated_totals):
+            return answer, False
+
+    prefix = {"en-US": "Source total", "it-IT": "Totale della fonte"}[locale]
+    lines = [f"{prefix} ({name}) = {formatted(value)}." for name, value in res.totals.items()]
+    return append_program_correction(answer, "\n".join(lines), locale), True
+
+
+def reconcile_answer_with_totals(answer: str, res: Optional[ExecResult], *, locale: str = "zh-CN") -> tuple:
     """Correct explicit totals with a uniquely identified metric."""
     if res is None or not res.asks_total or not res.totals or not answer:
         return answer, False
+
+    if locale != "zh-CN":
+        return _reconcile_foreign_total(answer, res, locale)
     protected = _THOUSANDS_COMMA_RE.sub(_PROTECT, answer)
     group_topic = _group_total_topic(res.all_group_labels, answer)
     parts = []
@@ -1340,6 +1545,9 @@ async def answer_row_level(
     """
     if not (question or "").strip() or df is None or df.empty:
         return RowLevelOutcome("none")
+    daily_answer = _daily_source_answer(question, df, field_meta)
+    if daily_answer is not None:
+        return daily_answer
 
     text_listing = _text_listing_answer(question, df, field_meta)
     if text_listing is not None:

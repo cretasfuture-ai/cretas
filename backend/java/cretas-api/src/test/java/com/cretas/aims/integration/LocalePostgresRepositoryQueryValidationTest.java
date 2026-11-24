@@ -2,6 +2,8 @@ package com.cretas.aims.integration;
 
 import com.cretas.aims.ai.capability.FactoryCapabilityPackRoutingPolicy;
 import com.cretas.aims.ai.client.PythonLLMClient;
+import com.cretas.aims.ai.tool.ToolRbacEnforcer;
+import com.cretas.aims.ai.tool.ToolRbacGuard;
 import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.audit.PlatformDataAccessLogInterceptor;
 import com.cretas.aims.client.AgentInsightsClient;
@@ -161,7 +163,8 @@ class LocalePostgresRepositoryQueryValidationTest {
             SmartBIDashboardController.class, InsightPriceAccess.class, PriceVisibility.class,
             PythonSmartBIConfig.class, AgentInsightsClient.class,
             FinanceAnalysisServiceImpl.class, AIIntentConfigController.class, IntentExecutorServiceImpl.class,
-            MultiIntentExecutionService.class, PythonLLMClient.class})
+            MultiIntentExecutionService.class, PythonLLMClient.class,
+            ToolRbacEnforcer.class, ToolRbacGuard.class})
     static class Runtime {
         @Bean
         SseStreamingService sseStreamingService(AIIntentService intents, ObjectMapper mapper) {
@@ -484,8 +487,21 @@ class LocalePostgresRepositoryQueryValidationTest {
     @Test
     void dashboardGoldShadowReadForwardsEnglishToPython() throws Exception {
         String route = "/api/mobile/" + WEIMEI + "/smart-bi/dashboard?period=month";
+        // The configured price check as PermissionServiceImpl answers it: the factory owner reads sales figures.
+        when(permissionService.hasConfiguredPermission(any(User.class), any(), any()))
+                .thenAnswer(call -> "factory_super_admin".equals(call.<User>getArgument(0).getRoleCode()));
+        var hidden = request("GET", route, token(WEIMEI, "it-IT", "equipment_admin"), "en-US", null);
+        assertLanguage(hidden, "en-US");
+        assertThat(data(hidden).path("amountsHidden").asBoolean()).as(hidden.body()).isTrue();
+        assertThat(data(hidden).path("finance").path("amountsHidden").asBoolean()).isTrue();
+        assertThat(data(hidden).path("finance").path("charts").size()).as(hidden.body()).isZero();
+        assertThat(data(hidden).path("finance").path("rankings").size()).isZero();
+        assertThat(hidden.body()).doesNotContain("777777", "\"unit\":\"元\"");
+        assertThat(upstreamRequest(goldRequests, "GET", GOLD_PATH).language()).isEqualTo("en-US");
+
         var response = request("GET", route, token(WEIMEI, "it-IT", "factory_super_admin"), "en-US", null);
         assertLanguage(response, "en-US");
+        assertThat(data(response).has("amountsHidden")).as(response.body()).isFalse();
         assertThat(data(response).path("finance").path("charts").size()).as(response.body()).isPositive();
         assertThat(response.body()).doesNotContain("777777");
 
