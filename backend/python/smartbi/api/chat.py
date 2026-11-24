@@ -14,7 +14,7 @@ Part of SmartBI Phase 6: AI Chat Deep Integration.
 """
 import asyncio
 import hashlib
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, aclosing, contextmanager
 import json as _json
 import logging
 import math
@@ -327,7 +327,7 @@ def _v2_inject_context(parent: Optional[Dict], user_prompt: str) -> str:
 def _v2_writeback_bg(session_id: Optional[str], factory_id: Optional[str],
                      user_id: Optional[int], query: str, answer: str,
                      template_code: Optional[str] = None,
-                     upload_id: Optional[int] = None, **turn) -> None:
+                     upload_id: Optional[int] = None) -> None:
     """Fire-and-forget v2 writeback. Anchored in _PENDING_BG_TASKS so survives
     generator cancellation. Skipped silently when session_id or factory_id missing.
     """
@@ -356,7 +356,6 @@ def _v2_writeback_bg(session_id: Optional[str], factory_id: Optional[str],
                 parent_template_code=template_code,
                 parent_upload_id=upload_id,
                 user_id=user_id,
-                **turn,
             )
         _spawn_bg(_do_upsert())
     except Exception:
@@ -1863,7 +1862,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
     # real HTTP 403/404 responses, never HTTP 200 followed by an SSE error.
     request_id = get_correlation_id()
     selection_started = time.perf_counter()
-    turn = {"turn_id": str(request.turn_id)} if request.turn_id else {}
+    turn = {"turn_id": str(request.turn_id), "attempt_started_ns": time.time_ns()} if request.turn_id else {}
     trusted_factory_id = _require_trusted_factory_id(http_request)
     trusted_role, _, trusted_session_user_id = _trusted_chat_identity(http_request)
     no_capture = _no_capture_requested(http_request)
@@ -1923,6 +1922,36 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
         return StreamingResponse(restricted_events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", CONTENT_LANGUAGE: locale})
+
+    pending_turn: Optional[dict] = None
+
+    def stage_turn(query, template_code, upload_id):
+        nonlocal pending_turn
+        pending_turn = {
+            "session_id": request.session_id,
+            "factory_id": trusted_factory_id,
+            "user_id": trusted_session_user_id,
+            "parent_query": query,
+            "parent_template_code": template_code,
+            "parent_upload_id": upload_id,
+            **turn,
+        }
+
+    async def remember_displayed_turn(payload):
+        writeback = pending_turn
+        if (writeback is None or not payload.get("success") or not payload.get("answer")
+                or payload.get("incomplete") or payload.get("incompleteReason")):
+            return
+        from smartbi.services.chat_session_service import ChatSessionService
+        from smartbi.config import get_pg_pool
+
+        # Persist before done so a follow-up cannot race the visible answer's writeback.
+        try:
+            pool = await get_pg_pool()
+            if pool is not None:
+                await ChatSessionService(pool).upsert(parent_answer_summary=payload["answer"], **writeback)
+        except Exception:
+            logger.warning("[chat-session] displayed turn writeback failed", exc_info=True)
 
     async def event_stream() -> AsyncGenerator[str, None]:
         async with AsyncExitStack() as leases:
@@ -2087,6 +2116,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             if syn.charts:
                                 yield _sse_event("charts", syn.charts)
                             wall_ms = int((time.time() - start_time) * 1000)
+                            if _session_can_persist and turn and syn.source != "degraded":
+                                stage_turn(user_q, "COMPREHENSIVE_SYNTHESIS", None)
                             yield _sse_event("done", {
                                 "success": not production_synthesis or syn.source != "degraded",
                                 "answer": answer_syn,
@@ -2104,7 +2135,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             # also has this turn in its turns_history. Mirrors
                             # the writeback pattern used by the gold ops /
                             # gold trend routes above.
-                            if _session_can_persist:
+                            if _session_can_persist and not turn:
                                 try:
                                     from smartbi.services.chat_session_service import (
                                         ChatSessionService as _CSS_SYN,
@@ -2118,7 +2149,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                         parent_template_code="COMPREHENSIVE_SYNTHESIS",
                                         parent_upload_id=None,
                                         user_id=_session_user_id,
-                                        **turn,
                                     ))
                                 except Exception as _e:
                                     logger.warning(f"[chat-session] writeback (synthesis) failed: {_e}")
@@ -2475,6 +2505,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                     )
                                 except (asyncio.TimeoutError, Exception):
                                     tpl_log_id = None
+                                if _session_can_persist and turn:
+                                    stage_turn(user_q, matched_code, upload_id)
                                 yield _sse_event("done", {
                                     "success": True,
                                     "answer": answer_text,
@@ -2487,7 +2519,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 })
                                 # Apr 26 2026 v2 conversation memory: write back
                                 # parent context for the template cache path.
-                                if _session_can_persist:
+                                if _session_can_persist and not turn:
                                     try:
                                         from smartbi.services.chat_session_service import (
                                             ChatSessionService as _CSS_TPL,
@@ -2501,7 +2533,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                             parent_template_code=matched_code,
                                             parent_upload_id=upload_id,
                                             user_id=_session_user_id,  # H2 binding
-                                            **turn,
                                         ))
                                     except Exception as _e:
                                         logger.warning(f"[chat-session] writeback (template) failed: {_e}")
@@ -3627,6 +3658,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     "processingTimeMs": int((time.time() - start_time) * 1000),
                 }
                 native_foreign_answer = _upload_aggregate_answer and locale != DEFAULT_AI_LOCALE
+                if _session_can_persist and turn:
+                    stage_turn(request.effective_query or "", None, upload_id)
                 if native_foreign_answer:
                     yield _sse_event("verified-upload-chunk", _ready_text)
                 else:
@@ -3637,7 +3670,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         yield _sse_event("charts", _ready_meta["charts"])
                     yield _sse_event("done", ready_payload)
                 # 直接作答或命中缓存时也保留下一轮需要的会话上下文。
-                if _session_can_persist:
+                if _session_can_persist and not turn:
                     try:
                         from smartbi.services.chat_session_service import ChatSessionService
                         from smartbi.api.materialized_analytics import _spawn_bg
@@ -3651,7 +3684,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 parent_template_code=None,
                                 parent_upload_id=upload_id,
                                 user_id=_session_user_id,  # H2 binding
-                                **turn,
                             ))
                     except Exception as _e:
                         logger.warning(f"[chat-session] ready-answer writeback failed: {_e}")
@@ -3682,9 +3714,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 if upload_grounding:
                     hit = {**hit, "answer": clean_answer(hit["answer"]),
                            "charts": _verified_upload_charts(hit.get("charts", []), truncated_upload_chart)}
-                if not (turn and upload_grounding and no_usable_plan):
+                if _session_can_persist and turn and not (upload_grounding and no_usable_plan):
+                    stage_turn(request.effective_query, None, validated_upload_id)
+                elif not turn:
                     _v2_writeback_bg(request.session_id, trusted_factory_id, trusted_session_user_id,
-                                     query=request.effective_query, answer=hit["answer"], upload_id=validated_upload_id, **turn)
+                                     query=request.effective_query, answer=hit["answer"], upload_id=validated_upload_id)
                 if upload_grounding and locale == DEFAULT_AI_LOCALE:
                     for sentence in _upload_answer_sentences(hit["answer"]):
                         yield _sse_event("chunk", sentence)
@@ -4278,7 +4312,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             # Apr 26 2026 v2 conversation memory: write back parent context
             # BEFORE done event for the same reason as cache write above.
-            if _session_can_persist and full_text and not _llm_truncated and not (turn and upload_grounding and no_usable_plan):
+            if _session_can_persist and turn and completion.completed and not _llm_truncated:
+                stage_turn(request.effective_query or "", None, validated_upload_id)
+            elif _session_can_persist and not turn and full_text and not _llm_truncated:
                 try:
                     from smartbi.services.chat_session_service import ChatSessionService
                     from smartbi.config import get_pg_pool as _get_pool_writeback
@@ -4300,7 +4336,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             parent_template_code=None,  # LLM path, no template
                             parent_upload_id=_wb_upload,
                             user_id=_session_user_id,  # H2 binding
-                            **turn,
                         ))
                 except Exception as e:
                     logger.warning(f"[chat-session] writeback (LLM path) failed: {e}")
@@ -4350,13 +4385,23 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             yield _sse_event("error", _stream_failure_message(e))
 
     return _analysis_stream_response(http_request, event_stream(), business_names(request.data),
-                                     prelocalized=production_synthesis)
+                                     prelocalized=production_synthesis, on_done=remember_displayed_turn if turn else None)
 
 
-def _analysis_stream_response(http_request, events, names=(), *, prelocalized=False):
+async def _observe_done(events, on_done):
+    async with aclosing(events):
+        async for event in events:
+            if event.startswith("event: done\n"):
+                await on_done(_json.loads(event.split("\n", 2)[1].removeprefix("data: ")))
+            yield event
+
+
+def _analysis_stream_response(http_request, events, names=(), *, prelocalized=False, on_done=None):
     locale = request_ai_locale(http_request)
     if locale != DEFAULT_AI_LOCALE and not prelocalized:
         events = _localized_chat_events(events, locale, _analysis_stream_scope(http_request), names)
+    if on_done is not None:
+        events = _observe_done(events, on_done)
     return StreamingResponse(
         events,
         media_type="text/event-stream",
