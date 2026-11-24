@@ -55,7 +55,7 @@ const cases = [
     id: 'series', question: '每个月的日均产量是多少？',
     answer: months.map((month, i) => `${month}: ${average[i]} kg (${[24, 30, 31, 5][i]} 天)`).join('\n'),
     blocks: result('2026-11 的日均产量最高，为 400.94 kg。', ['400.94 kg'], [{
-      type: 'table', columns: [{ label: '月', kind: 'text' }, { label: '日均产量', kind: 'number', unit: 'kg' },
+      type: 'table', columns: [{ label: '月', kind: 'month' }, { label: '日均产量', kind: 'number', unit: 'kg' },
         { label: '有记录天数', kind: 'number' }],
       rows: months.map((month, i) => [month, cell(average[i]), cell([24, 30, 31, 5][i], String([24, 30, 31, 5][i]))]),
       rowCount: 4, chartRowIndices: [0, 1, 2, 3], previewRows: 4, initialView: 'chart', tableCollapsed: false,

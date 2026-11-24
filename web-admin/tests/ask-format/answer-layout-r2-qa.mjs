@@ -32,7 +32,7 @@ function fixture(id, words, locale) {
   const values = monthly ? [394.77, 396.98, 395.20, 400.94] : daily
     ? dates.map((_, i) => 376.32 + (i % 9) * 4.97) : [13543.20, 11880, 10216.80];
   const conclusion = id === 'missing' ? refusal : `${labels[0]} · ${values[0]}`;
-  const table = { type: 'table', columns: [{ label: temporal ? fields[0] : fields[1], kind: 'text' },
+  const table = { type: 'table', columns: [{ label: temporal ? fields[0] : fields[1], kind: temporal ? 'date' : 'text' },
     { label: fields[4], kind: 'number', unit: 'kg' }, ...(shares ? [{ label: '%', kind: 'percent' }] : [])],
   rows: labels.map((label, i) => [label, number(values[i]), ...(shares ? [number([38, 33.33, 28.67][i])] : [])]),
   rowCount: labels.length, previewRows: daily ? 10 : labels.length,
@@ -163,7 +163,7 @@ try {
       }
       if (id === 'shares') assert.deepEqual(result.bars, ['38%', '33.33%', '28.67%']);
       if (id === 'no-share') assert.deepEqual(result.bars, []);
-      assert.deepEqual(result.feedback, id === 'missing' ? [] : [helpful, inaccurate]);
+      assert.deepEqual(result.feedback, id === 'missing' ? [] : [inaccurate]);
       if (id === 'missing') {
         assert.deepEqual(result.questionText.split('\n').filter(Boolean), [refusal, `${available} · ${fields.join(' · ')}`, total, average]);
         await body.getByRole('button', { name: total, exact: true }).click();
@@ -171,8 +171,7 @@ try {
         assert.equal(requests.at(-1), totalQuestion);
       }
       if (id === 'no-share') {
-        await message.getByRole('button', { name: helpful, exact: true }).click();
-        assert.equal(await message.getByRole('button', { name: helpful, exact: true }).getAttribute('aria-pressed'), 'true');
+        assert.equal(await message.getByRole('button', { name: helpful, exact: true }).count(), 0);
         assert.equal(votes.length, 0);
         const response = page.waitForResponse(response => response.url().endsWith('/analysis-feedback'));
         await message.getByRole('button', { name: inaccurate, exact: true }).click();

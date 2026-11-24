@@ -63,6 +63,9 @@ let replyBlocks: unknown;
 let replyChunk: string | undefined;
 let replyCacheToken: string | undefined;
 let replySuccess: boolean;
+let replyIncomplete: boolean;
+let replyLogId: number | undefined;
+let beforeDone: (() => Promise<void>) | undefined;
 
 type StreamCallbacks = {
   onDataSource?: (source: { uploadId: number; label: string; autoSelected: boolean }) => void;
@@ -77,7 +80,9 @@ const chatAnalysisStreamMock = vi.fn((_params: unknown, cb: StreamCallbacks) => 
     if (replyChunk) cb.onChunk?.(replyChunk);
     const charts = replyCharts ?? [replyChart];
     if (sendChartEvent) await cb.onCharts?.(charts);
-    await cb.onDone?.({ success: replySuccess, answer: replyAnswer, charts, blocks: replyBlocks, cacheToken: replyCacheToken });
+    await beforeDone?.();
+    await cb.onDone?.({ success: replySuccess, incomplete: replyIncomplete, log_id: replyLogId,
+      answer: replyAnswer, charts, blocks: replyBlocks, cacheToken: replyCacheToken });
   })();
   return { abort: vi.fn() };
 });
@@ -95,7 +100,7 @@ vi.mock('@/api/smartbi', () => ({
   getUploadHistory: vi.fn(async () => []),
   deduplicateUploads: vi.fn(async () => ({})),
   nl2sql: vi.fn(),
-  logFeedback: vi.fn(async () => ({})),
+  logFeedback: vi.fn(async () => true),
 }));
 vi.mock('@/store/modules/auth', () => ({ useAuthStore: () => h.authState }));
 vi.mock('vue-router', () => ({
@@ -118,6 +123,7 @@ vi.mock('@/api/smartbi/materialized', () => ({
 import AIQuery from '../AIQuery.vue';
 import ChartInsightProvider from '../components/ChartInsightProvider.vue';
 import { usePermissionStore } from '@/store/modules/permission';
+import { logFeedback } from '@/api/smartbi';
 
 const globalStubs = {
   UButton: { template: '<button><slot /></button>' },
@@ -178,6 +184,10 @@ beforeEach(() => {
   replyChunk = undefined;
   replyCacheToken = undefined;
   replySuccess = true;
+  replyIncomplete = false;
+  replyLogId = undefined;
+  beforeDone = undefined;
+  vi.mocked(logFeedback).mockReset().mockResolvedValue(true);
 });
 
 describe('BP 环形图销售收入', () => {
@@ -299,7 +309,7 @@ it.each([2, 12, 13, 90])('renders a %i-point date chart and its table with the e
   replyCharts = [bar(labels, 'Date')];
   replyBlocks = { schema: 1, conclusion: { text: 'Daily output', emphasis: [] }, items: [{
     type: 'table', initialView: 'table', tableCollapsed: count > 31, rowCount: count, previewRows: count > 20 ? 10 : count,
-    columns: [{ kind: 'text', label: 'Date' }, { kind: 'number', label: 'Output' }],
+    columns: [{ kind: 'date', label: 'Date' }, { kind: 'number', label: 'Output' }],
     rows: labels.map((label, index) => [label, { value: 300 + index, display: String(300 + index) }]),
   }] };
   const wrapper = await askShareAs('factory_super_admin');
@@ -329,10 +339,13 @@ it.each([2, 12, 13, 90])('renders a %i-point date chart and its table with the e
   }
 });
 
-it.each(['complete', 'missing-fields', 'failed'] as const)('limits paired feedback to a completed answer (%s)', async status => {
+it.each(['cache-only', 'logged', 'missing-fields', 'failed', 'incomplete', 'legacy-timeout'] as const)('limits feedback to valid completed targets (%s)', async status => {
   replyCharts = [];
   replyCacheToken = 'cache-only';
   replySuccess = status !== 'failed';
+  replyIncomplete = status === 'incomplete';
+  if (status !== 'cache-only') replyLogId = 725;
+  if (status === 'legacy-timeout') replyAnswer = '分析超过 25 秒已截断';
   if (status === 'missing-fields') replyBlocks = {
     schema: 1, conclusion: { text: 'The input has no pressure field.', emphasis: [] },
     items: [{ type: 'details', kind: 'fields', title: 'Available fields', fields: ['日期'] }],
@@ -340,14 +353,96 @@ it.each(['complete', 'missing-fields', 'failed'] as const)('limits paired feedba
   const wrapper = await askShareAs('factory_super_admin');
   try {
     const buttons = wrapper.findAll('[data-testid="aiq-feedback"] button');
-    expect(buttons).toHaveLength(status === 'complete' ? 2 : 0);
-    if (status === 'complete') {
+    expect(buttons).toHaveLength(status === 'logged' ? 2 : status === 'cache-only' ? 1 : 0);
+    expect(wrapper.find('.truncated-retry-bar').exists()).toBe(status === 'incomplete' || status === 'legacy-timeout');
+    if (status === 'logged') {
+      vi.mocked(logFeedback).mockResolvedValueOnce(false);
       await buttons[0]!.trigger('click');
+      await flushPromises();
+      expect(logFeedback).toHaveBeenCalledWith(725, 1, undefined);
+      expect(buttons[0]!.attributes('aria-pressed')).toBe('false');
+      await buttons[0]!.trigger('click');
+      await flushPromises();
+      expect(logFeedback).toHaveBeenCalledTimes(2);
       expect(buttons[0]!.attributes('aria-pressed')).toBe('true');
-      expect(buttons[1]!.attributes('aria-pressed')).toBe('false');
     }
   } finally {
     wrapper.unmount();
+  }
+});
+
+it.each(['Batch ID', 'Product ID'])('keeps date-shaped %s rows categorical', async heading => {
+  const labels = Array.from({ length: 13 }, (_, i) => `2026-01-${String(i + 1).padStart(2, '0')}`);
+  replyCharts = [{ ...bar(labels, heading), type: 'line' }];
+  replyBlocks = { schema: 1, conclusion: { text: 'Grouped output', emphasis: [] }, items: [{
+    type: 'table', initialView: 'table', tableCollapsed: false, rowCount: 13, previewRows: 13,
+    columns: [{ kind: 'text', label: heading }, { kind: 'number', label: 'Output' }],
+    rows: labels.map(label => [label, { value: 1, display: '1' }]),
+  }] };
+  const wrapper = await askShareAs('factory_super_admin');
+  try {
+    const answer = wrapper.get('[data-testid="ai-answer-blocks"]');
+    expect(answer.findAll('tbody tr')).toHaveLength(13);
+    expect(answer.find('.chart-container').exists()).toBe(false);
+    await answer.findAll('.view-switch button')[0]!.trigger('click');
+    await flushPromises();
+    expect(answer.find('.dense-date-chart').exists()).toBe(false);
+    expect(h.setOption.mock.lastCall?.[0].xAxis.axisLabel.interval).toBe('auto');
+  } finally {
+    wrapper.unmount();
+  }
+});
+
+it('keeps one Tier2 provider and request per completed answer block', async () => {
+  setExplicitLocale('en-US');
+  const labels = Array.from({ length: 13 }, (_, i) => `Channel ${i}`);
+  const data = labels.map((_, i) => i === 0 ? 11 : 0);
+  const chart = bar(labels, 'Channel');
+  const options = { ...chart.option, title: { text: 'Total Revenue by Channel' }, yAxis: { type: 'value', name: 'CNY' },
+    series: [{ name: 'Total Revenue', type: 'bar', data }] };
+  replyCharts = [{ ...chart, option: options }];
+  replyAnswer = 'Total Revenue by Channel';
+  replyBlocks = { schema: 1, conclusion: { text: replyAnswer, emphasis: [] }, items: [{
+    type: 'table', initialView: 'chart', tableCollapsed: false, rowCount: 13, previewRows: 13,
+    columns: [{ kind: 'text', label: 'Channel' }, { kind: 'number', label: 'Revenue', unit: 'CNY' }],
+    rows: labels.map((label, i) => [label, { value: data[i], display: String(data[i]) }]),
+  }] };
+  const fetchMock = vi.fn(async (_url: RequestInfo | URL) => Response.json({ success: true, data: { finding: 'Tier2 result', source: 'template' } }));
+  vi.stubGlobal('fetch', fetchMock);
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  beforeDone = () => gate;
+  const wrapper = await askShareAs('factory_super_admin');
+  try {
+    expect(wrapper.findComponent(ChartInsightProvider).exists()).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    finish();
+    await flushPromises();
+    const answer = wrapper.get('[data-testid="ai-answer-blocks"]');
+    await vi.waitFor(() => expect(answer.get('.chart-insight-finding').text()).toContain('Tier2 result'));
+    const finding = answer.get('.chart-insight-finding').element;
+    const [showChart, showTable] = answer.findAll('.view-switch button');
+    await showTable!.trigger('click');
+    const hiddenFinding = answer.find('.chart-insight-finding');
+    expect(hiddenFinding.exists() && hiddenFinding.isVisible()).toBe(false);
+    await showChart!.trigger('click');
+    await flushPromises();
+    await vi.waitFor(() => expect(answer.get('.chart-insight-finding').text()).toContain('Tier2 result'));
+    replyBlocks = undefined;
+    replyCharts = [];
+    replyAnswer = 'Next answer';
+    const vm = wrapper.vm as unknown as Vm;
+    vm.inputQuery = 'Next question';
+    await vm.handleSendMessage();
+    await flushPromises();
+    await wrapper.findAll('button').find(button => button.text() === 'New topic')!.trigger('click');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/chart-insight'))).toHaveLength(1);
+    expect(answer.get('.chart-insight-finding').element === finding).toBe(true);
+  } finally {
+    finish();
+    wrapper.unmount();
+    vi.unstubAllGlobals();
   }
 });
 
@@ -522,8 +617,10 @@ it('reopens an older structured answer after a second reply and uses the final c
     expect(insight.exists()).toBe(true);
     expect(insight.props('perms')).toEqual({ canViewFinance: false });
     expect(insight.props('chart')?.config.series[0]?.data).toEqual([1, 2, 3]);
+    const finding = first.get('.chart-insight-finding').element;
     await table!.trigger('click');
-    expect(first.findComponent(ChartInsightProvider).exists()).toBe(false);
+    expect(first.get('.chart-insight-finding').element === finding).toBe(true);
+    expect(first.get('.chart-insight-finding').isVisible()).toBe(false);
     expect(first.findAll('tbody tr').map(row => row.findAll('td').map(cell => cell.text())))
       .toEqual([['A01', '1'], ['B02', '2'], ['C03', '3']]);
     expect(wrapper.findAll('.ai-answer-markdown').at(-1)?.text()).toContain(replyAnswer);
@@ -583,7 +680,7 @@ it('keeps each grouped daily chart paired with its table and localized insight',
     await flushPromises();
     expect(second!.get('.chart-insight-suggestion').text()).toContain('Suggerimento');
     await second!.findAll('.view-switch button')[1]!.trigger('click');
-    expect(second!.findComponent(ChartInsightProvider).exists()).toBe(false);
+    expect(second!.get('.chart-insight-finding').isVisible()).toBe(false);
     expect(first!.findComponent(ChartInsightProvider).exists()).toBe(true);
     expect(second!.findAll('tbody tr').map(row => row.findAll('td')[1]?.text())).toEqual(['252', '251', '250']);
   } finally {

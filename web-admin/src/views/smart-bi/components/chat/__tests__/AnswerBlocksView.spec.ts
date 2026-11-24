@@ -79,6 +79,18 @@ describe('schema 1 answers', () => {
     expect(parseAnswerBlocks(payload([table()]))?.items[0]).toEqual(table());
   });
 
+  it('accepts a one-row force_table result and emits the complete table for export', async () => {
+    const source = { ...table(1), chartRowIndices: [0] };
+    const parsed = parseAnswerBlocks(payload([source]));
+    expect(parsed?.items[0]).toEqual(source);
+    const wrapper = show(parsed!);
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1);
+    await wrapper.findAll('.data-actions button')[1]!.trigger('click');
+    expect(wrapper.emitted('export')?.[0]?.[0]).toEqual(source);
+    expect(excelTableRows(source, '')).toEqual([['Product', 'Weight (kg)'], ['P1', 1]]);
+    wrapper.unmount();
+  });
+
   it('leaves a redacted cell empty and exports only the received fields', () => {
     const safe = table(2);
     safe.rows[1]![1] = null;

@@ -5,7 +5,7 @@ export interface FollowUp { label: string; question: string }
 type Cell = string | { value: number; display: string } | null;
 export interface AnswerTable {
   type: 'table';
-  columns: Array<{ label: string; kind: 'text' | 'number' | 'percent'; unit?: string }>;
+  columns: Array<{ label: string; kind: 'text' | 'number' | 'percent' | 'date' | 'month' | 'time'; unit?: string }>;
   rows: Cell[][];
   rowCount: number;
   chartRowIndices?: number[];
@@ -33,20 +33,24 @@ export function answerTable(blocks?: AnswerBlocks) {
 
 export const SHORT_TIME_SERIES_LIMIT = 12;
 
-function isDateBucket(label: unknown): boolean {
-  return typeof label === 'string' && /^\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?$/.test(label);
+export function isTextColumn(column: AnswerTable['columns'][number]): boolean {
+  return column.kind !== 'number' && column.kind !== 'percent';
 }
 
-export function isDateCategoryAxis(axis: unknown): axis is { type: 'category'; data: unknown[] } {
-  return record(axis) && axis.type === 'category' && Array.isArray(axis.data) && axis.data.length > 0
-    && axis.data.every(label => isDateBucket(record(label) ? label.value : label));
+export function isTimeSeries(chart: ChartConfig, table?: AnswerTable): boolean {
+  const xAxis = chart.option?.xAxis;
+  const axis = Array.isArray(xAxis) ? xAxis[0] : xAxis;
+  const column = table?.columns[0];
+  if (column?.kind === 'date' || column?.kind === 'month' || column?.kind === 'time') return true;
+  if (record(axis) && axis.type === 'time') return true;
+  const heading = column?.label ?? (record(axis) ? axis.name : undefined);
+  return chart.type === 'line' && typeof heading === 'string'
+    && /^(?:日期|月份?|时间|周次|周|date|day|month|week|time|data|giorno|mese|settimana)$/iu.test(heading.trim());
 }
 
 export function tableChartView(table: AnswerTable, chart?: ChartConfig): 'both' | 'chart' | 'table' {
-  if (!chart) return 'table';
-  const axis = chart.option.xAxis;
-  if (isDateCategoryAxis(Array.isArray(axis) ? axis[0] : axis)
-    && table.rows.every(row => isDateBucket(row[0]))) {
+  if (!chart || table.rowCount === 1) return 'table';
+  if (isTimeSeries(chart, table)) {
     return table.rowCount <= SHORT_TIME_SERIES_LIMIT ? 'both' : 'chart';
   }
   return table.initialView;
@@ -63,7 +67,7 @@ const isCell = (cell: unknown) => cell === null || text(cell)
 function isTable(block: Record<string, unknown>): boolean {
   const { columns, rows, rowCount, chartRowIndices, previewRows, initialView, tableCollapsed, truncated } = block;
   if (!Array.isArray(columns) || !columns.length || !Array.isArray(rows)
-    || typeof rowCount !== 'number' || !Number.isSafeInteger(rowCount) || rowCount < 2) return false;
+    || typeof rowCount !== 'number' || !Number.isSafeInteger(rowCount) || rowCount < 1) return false;
   return rows.length === Math.min(rowCount, 500)
     && (chartRowIndices === undefined || (Array.isArray(chartRowIndices) && chartRowIndices.length === rows.length
       && new Set(chartRowIndices).size === rows.length
@@ -72,7 +76,8 @@ function isTable(block: Record<string, unknown>): boolean {
     && (rowCount > 500 ? truncated === true : truncated === undefined || truncated === false)
     && (initialView === 'chart' || initialView === 'table') && typeof tableCollapsed === 'boolean'
     && columns.every(column => record(column) && text(column.label) && optionalText(column.unit)
-      && (column.kind === 'text' || column.kind === 'number' || column.kind === 'percent'))
+      && (column.kind === 'text' || column.kind === 'number' || column.kind === 'percent'
+        || column.kind === 'date' || column.kind === 'month' || column.kind === 'time'))
     && rows.every(row => Array.isArray(row) && row.length === columns.length && row.every(isCell));
 }
 
@@ -189,7 +194,7 @@ export function localizeNumberDisplay(display: string, locale: string): string {
 export function cellDisplay(cell: Cell, column: AnswerTable['columns'][number], locale: string): string {
   if (cell === null) return '';
   const display = typeof cell === 'string' ? cell : cell.display;
-  if (column.kind === 'text') return display;
+  if (isTextColumn(column)) return display;
   const localized = localizeNumberDisplay(display, locale);
   return column.kind === 'percent' && /\d$/.test(display) ? `${localized}%` : localized;
 }
