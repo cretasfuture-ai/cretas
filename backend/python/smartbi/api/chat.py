@@ -3506,7 +3506,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     "processingTimeMs": int((time.time() - start_time) * 1000),
                 }
                 native_foreign_answer = _upload_aggregate_answer and locale != DEFAULT_AI_LOCALE
-                if not native_foreign_answer:
+                if native_foreign_answer:
+                    yield _sse_event("verified-upload-chunk", _ready_text)
+                else:
                     _chunk_size = 80
                     for i in range(0, len(_ready_text), _chunk_size):
                         yield _sse_event("chunk", _ready_text[i:i + _chunk_size])
@@ -3545,7 +3547,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # case is caught by post-loop safety net below.
             key = result_key(cache_scope, "chat-general-sse",
                              (data, prompt, system_role, upload_id,
-                              *(("upload-grounding-v5",) if upload_grounding else ()),
+                              *(("upload-grounding-v6",) if upload_grounding else ()),
                               trusted_session_user_id if chat_session_parent else None,
                               *(("upload-language-v6",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ())),
                              prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
@@ -3576,11 +3578,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             completion = StreamCompletion()
             _silent_timeout = False
             answer_names = business_names(data) if locale != DEFAULT_AI_LOCALE else set()
-            chinese_upload = upload_grounding and locale == DEFAULT_AI_LOCALE
-            # A chart or an executed plan can replace claims across sentences. Hold
-            # those answers until the complete chart/plan reconciliation has run.
-            live_sentences = (chinese_upload and full_source and _rl_result is None
+            foreign_upload = upload_grounding and locale != DEFAULT_AI_LOCALE
+            # Chart reconciliation can replace the entire answer, and total
+            # reconciliation needs to know which totals the model omitted.
+            live_sentences = (upload_grounding and full_source
+                              and not (_rl_result and _rl_result.asks_total)
                               and not plan_question_chart(query, df))
+            verified_chunk_event = "verified-upload-chunk" if foreign_upload else "chunk"
             streamed = ""
             checked_through = 0
             money_support = prompt[len(session_context_block):] if session_context_block else prompt
@@ -3599,8 +3603,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 fields = [field for field in available if field in (requested | named)]
                 if not fields and len(available) == 1:
                     fields = available
+                summary = verified_source_summary(locale, _rl_df, fields[:4])
                 return _sse_event("verified-upload-answer", {
-                    "success": True, "answer": verified_source_summary(locale, _rl_df, fields[:4]),
+                    "success": True, "answer": f"{streamed}\n\n{summary}" if streamed else summary,
                     "incomplete": True, "charts": [], "source": "verified_upload_summary",
                     "processingTimeMs": int((time.time() - start_time) * 1000),
                 })
@@ -3663,18 +3668,33 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     if boundary <= checked_through:
                         continue
                     checked_through = boundary
-                    if group_claim_present(prefix) or re.search(r"(?m)^\s*(?:#|\||[-•]\s)", prefix):
+                    # Tables and grouped claims share an audit across their rows.
+                    if group_claim_present(prefix) or re.search(r"(?m)^[ \t]*\|", prefix):
                         continue
                     try:
+                        from smartbi.services.row_level_qa import strip_code_separators
+
+                        prefix, _ = strip_code_separators(prefix, _rl_result)
                         checked, _ = reconcile_free_answer(
-                            prefix, _rl_df, locale, query=query, full_source=True, include_notes=False, field_meta=_rl_fm,
+                            prefix, _rl_df, locale, query=query, result=_rl_result, full_source=True,
+                            include_notes=False, field_meta=_rl_fm,
                         )
                         checked, _ = strip_unsupported_money_claims(checked, money_support)
+                        if foreign_upload:
+                            checked = plain_model_answer(checked)
                         checked = checked.rstrip()
                         if checked.startswith(streamed) and not detect_numeric_hallucination(checked, aggregates_for_guard):
                             for sentence in _upload_answer_sentences(checked[len(streamed):]):
-                                yield _sse_event("chunk", sentence)
-                            streamed = checked
+                                if not sentence:
+                                    continue
+                                if foreign_upload:
+                                    require_language(sentence, locale, names=answer_names)
+                                streamed += sentence
+                                yield _sse_event(verified_chunk_event, sentence)
+                    except AnswerLanguageError:
+                        # Wait for the full language check if a fragment is too
+                        # short or cannot be classified in isolation.
+                        pass
                     except Exception:
                         logger.warning("[general-analysis-stream] deferred upload sentence verification", exc_info=True)
                         live_sentences = False
@@ -4028,7 +4048,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     raise AnswerLanguageError
                 require_language(full_text, locale, names=answer_names)
 
-            if chinese_upload and not full_text.startswith(streamed):
+            if upload_grounding and not full_text.startswith(streamed):
+                if foreign_upload:
+                    yield verified_upload_fallback()
+                    return
                 notice = "\n\n未能核实完整答复。请缩小日期范围或明确要核对的指标后重试。"
                 yield _sse_event("chunk", notice)
                 yield _sse_event("done", _upload_grounding_fallback(streamed + notice, incomplete=True))
@@ -4110,7 +4133,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             # + chat-session upsert above use _spawn_bg to schedule background
             # tasks anchored in _PENDING_BG_TASKS, so they survive generator
             # cancellation.
-            remaining_chunks = _upload_answer_sentences(full_text[len(streamed):]) if chinese_upload else []
+            remaining_text = full_text[len(streamed):]
+            remaining_chunks = (_upload_answer_sentences(remaining_text) if upload_grounding and not foreign_upload
+                                else [])
             final = {
                 "success": True,
                 "answer": full_text,
@@ -4126,7 +4151,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             for sentence in remaining_chunks:
                 if sentence:
                     yield _sse_event("chunk", sentence)
-            event = "verified-upload-answer" if upload_grounding and locale != DEFAULT_AI_LOCALE else "done"
+            event = "verified-upload-answer" if foreign_upload else "done"
             yield _sse_event(event, {**final, **cached.response_fields,
                                      "processingTimeMs": int((time.time() - start_time) * 1000)})
 
@@ -4181,8 +4206,9 @@ def _upload_answer_sentences(text: str) -> list[str]:
 
 
 async def _localized_chat_events(events, locale, scope, names):
-    """Hold answer tokens until the full text passes its language and numeric checks."""
+    """Forward verified upload chunks and localize other answers at completion."""
     sent_progress = False
+    verified_prefix = ""
     try:
         async for raw in events:
             event_line, data_line = raw.splitlines()[:2]
@@ -4196,9 +4222,18 @@ async def _localized_chat_events(events, locale, scope, names):
                 continue
             if kind == "error":
                 raise AnswerLanguageError
+            if kind == "verified-upload-chunk":
+                text = _json.loads(data_line.removeprefix("data: "))
+                verified_prefix += text
+                yield _sse_event("chunk", text)
+                continue
             if kind == "verified-upload-answer":
                 payload = _json.loads(data_line.removeprefix("data: "))
-                yield _sse_event("chunk", payload["answer"])
+                if not payload["answer"].startswith(verified_prefix):
+                    raise AnswerLanguageError
+                remainder = payload["answer"][len(verified_prefix):]
+                if remainder:
+                    yield _sse_event("chunk", remainder)
                 if payload["charts"]:
                     yield _sse_event("charts", payload["charts"])
                 yield _sse_event("done", payload)

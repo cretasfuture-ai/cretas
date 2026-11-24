@@ -57,6 +57,10 @@ _LABELLED_DEADLINE = re.compile(
     rf"(?:[，,；;]\s*)?\s*(?P<label_bold>\*\*)?(?:{_DEADLINE_LABEL})\s*(?:[:：为]\s*)?"
     rf"(?P<period_bold>\*\*)?{_PERIOD}(?(period_bold)\*\*)(?(label_bold)\*\*)", re.I,
 )
+_LABELLED_BEFORE_DATE = re.compile(
+    rf"^[ \t]*(?:[-•][ \t]+)*(?:\*\*)?(?:{_DEADLINE_LABEL})(?:\*\*)?\s*[:：]\s*"
+    r"(?:需要?|须|应)?\s*在\s*(?P<period>\d{4}-\d{2}-\d{2})\s*(?:之前|前)\s*", re.I,
+)
 _INLINE_DEADLINE = re.compile(
     rf"(?P<intro>实施\s*|为期\s*|在\s*|within\s+|for\s+|entro\s+|per\s+|截止\s*|截至\s*|by\s+)?"
     rf"(?P<bold>\*\*)?{_PERIOD}(?(bold)\*\*)", re.I,
@@ -766,6 +770,7 @@ def _rewrite_deadlines(text: str, deadlines: set[str], day_deadlines: set[str], 
             return m[0]
         return ""
 
+    text = _LABELLED_BEFORE_DATE.sub(labelled, text)
     text = _LABELLED_DEADLINE.sub(labelled, text)
 
     def inline(m: re.Match) -> str:
@@ -794,8 +799,13 @@ def _rewrite_deadlines(text: str, deadlines: set[str], day_deadlines: set[str], 
 
 
 def upload_sentence_needs_context(sentence: str) -> bool:
-    # Advice later on the same line can change how a period or amount is interpreted.
-    return bool(_INLINE_DEADLINE.search(sentence) or _MONEY_CLAIM.search(sentence))
+    # A date of observation is already a complete fact. Hold actual timing
+    # instructions and amounts whose interpretation may depend on the advice line.
+    return bool(_MONEY_CLAIM.search(sentence) or re.search(_DEADLINE_LABEL, sentence, re.I) or any(
+        (match["intro"] or "").strip().casefold() not in {"", "在", "for", "per"}
+        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", match["period"])
+        for match in _INLINE_DEADLINE.finditer(sentence)
+    ))
 
 
 def reconcile_free_answer(answer: str, frame: pd.DataFrame, locale: str, *,
