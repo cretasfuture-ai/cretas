@@ -262,6 +262,13 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     scoped_datasets, subject_gap, scope_label = engine.scope_datasets(
         datasets, request, subjects, can_price)
     stock_datasets = native_period.current_stock_datasets(scoped_datasets) if request.include_current_stock else []
+    inbound_question = (getattr(http_request.state, 'native_inbound_question', None)
+                        if request.source == 'business' else None)
+    inbound = None
+    if (inbound_question and request.start_date and request.end_date and not subject_gap
+            and not any(error.get('source') == 'purchase' for error in errors)):
+        inbound = native_period.inbound_totals(
+            scoped_datasets, inbound_question, request.start_date, request.end_date)
     if request.source != 'upload' and request.start_date and request.end_date:
         # Names resolve and the product is selected against the full catalogue (same single
         # fetch); only then is the day window applied, so a product with no rows in the window
@@ -269,16 +276,18 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         scoped_datasets, window_excluded, window_records = native_period.apply_to_datasets(
             scoped_datasets, request.start_date, request.end_date)
     candidates, gaps = await run_in_threadpool(engine.build, scoped_datasets, request, can_price)
-    inbound_question = getattr(http_request.state, 'native_inbound_question', None)
-    if inbound_question:
-        http_request.state.native_inbound_totals = []
-        if (request.start_date and request.start_date == request.end_date
-                and not any(error.get('source') == 'purchase' for error in errors)
-                and not native_period.has_object_evidence({'inbound'}, candidates)):
-            # A daily trend needs two dates. For a one-day inbound question,
-            # the same authorized, period-filtered receipts can support a
-            # quantity fact without fabricating a second chart point.
-            http_request.state.native_inbound_totals = native_period.inbound_totals(scoped_datasets, inbound_question)
+    http_request.state.native_inbound_totals = None
+    if inbound is not None:
+        if native_period.purchase_inbound_question(inbound_question):
+            # A trend requires two dates per unit. When the read is empty or
+            # has units a single chart cannot represent, answer from the rows.
+            if len(inbound) != 1 or not any(
+                candidate['id'].startswith('purchase.purchase.quantity@') for candidate in candidates
+            ):
+                http_request.state.native_inbound_totals = inbound
+        elif (inbound and request.start_date == request.end_date
+              and not native_period.has_object_evidence({'inbound'}, candidates)):
+            http_request.state.native_inbound_totals = inbound
     stock_readings = None
     if request.include_current_stock:
         balances, failed_stock = native_period.stock_totals(stock_datasets)
@@ -1025,12 +1034,14 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                       answer=answer, selected_ids=[], recommendations=[], catalog=catalog, facts=facts,
                                       limitations=limitations, context_id=context.context_id, subjects=subjects,
                                       follow_up_questions=[], planner_mode=stock_mode)
+    inbound = getattr(http_request.state, 'native_inbound_totals', None)
     if (window and not period_phrase and not stock_analysis
-            and recommendation_data.get('windowRecords') == 0 and not recommendation_data.get('sourceErrors')):
+            and (inbound == [] or (recommendation_data.get('windowRecords') == 0
+                                  and not recommendation_data.get('sourceErrors')))):
         # Relative period with no source rows at all: say so, never widen to all history or show 0.
         # (Rows but too few for any chart is a different case and keeps the normal path.)
         conversation.touch_context(context, request.question, [], scope=scope)
-        text = stock_fallback or native_period.empty_answer(*window, locale)
+        text = stock_fallback or native_period.empty_answer(*window, locale, purchase=inbound == [])
         notice = '' if stock_fallback else native_period.excluded_notice(
             recommendation_data.get('windowExcluded') or [], request.question, locale)
         if notice:
@@ -1052,7 +1063,6 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
             objects.discard('cost')
     if stock_analysis or historical_stock:
         objects.difference_update({'inventory', 'production'})
-    inbound = getattr(http_request.state, 'native_inbound_totals', [])
     if inbound and not period_phrase and window:
         label = {'en-US': 'Purchase receipt quantity', 'it-IT': 'Quantità ricevuta da acquisti'}.get(locale, '采购入库数量')
         facts = [conversation.quantity_fact(label, row['source'], row, '') for row in inbound]

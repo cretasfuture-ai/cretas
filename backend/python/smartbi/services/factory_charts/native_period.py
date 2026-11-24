@@ -28,6 +28,7 @@ WINDOW_CACHE_VERSION = 2
 _LAST_MONTH = ("上个月", "上月")
 _THIS_MONTH = ("本月", "这个月", "当月")
 _MONTHS = {*_LAST_MONTH, *_THIS_MONTH}
+_CURRENT_CALENDAR_ALIAS = re.compile(r"(?:当前|目前)(?P<unit>[月年])(?:度)?|本年度")
 _DAY_WORDS = {"今天": 0, "昨天": 1, "昨日": 1, "前天": 2}
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _RECENT = re.compile(r"(?:最近|近|过去)\s*(\d{1,3}|[一二两三四五六七八九十])\s*(天|周|个星期)")
@@ -56,12 +57,12 @@ _CALENDAR_DATE = re.compile(r"(?<![\w-])(20\d{2})-(\d{2})-(\d{2})(?![\w-])", re.
 _QUARTER = re.compile(r"(?<![A-Za-z0-9_])Q([1-4])(?![A-Za-z0-9_]|\s*产品)", re.I)
 _PERIOD_PHRASE = re.compile(
     rf"{_DAY_PART}{_DATE_JOIN}(?:\d{{1,2}}月)?{_DAY_PART}"
-    rf"|(?:{MONTH.pattern})\s*(?:{_DAY_PART}(?!\s*\d+\s*[件盒袋箱包瓶个])|(?:上|中|下)旬|(?:前|后|上|下)半月|以来|起至今)"
+    rf"|(?:{MONTH.pattern}|{_CURRENT_CALENDAR_ALIAS.pattern})\s*(?:{_DAY_PART}(?!\s*\d+\s*[件盒袋箱包瓶个])|(?:上|中|下)旬|(?:前|后|上|下)半月|以来|起至今)"
     rf"|(?:过去|此前|未来|最近|近|(?<![目当以之])前(?=\s*{_CN_PERIOD_COUNT}))"
     rf"\s*(?:{_CN_PERIOD_COUNT}\s*)?个?(?:年|月|周(?!转|期)|星期|天)"
     r"|(?:上|下|前|后)半月|(?:月|年)(?:初|末|底)|[上下本这近]半年"
     r"|\b(?:year|month|quarter|week)\s+to\s+date\b"
-    r"|\b(?:(?:quest|quell)['’]anno|(?:dell|l)['’]anno scorso)\b"
+    r"|\b(?:(?:quest|quell)['’]anno|(?:dell|l)['’]anno scorso|anno (?:corrente|attuale))\b"
     r"|\b(?:the\s+)?(?:season|week|month|quarter|year)\s+(?:before|after)\s+(?:the\s+)?"
     r"(?:(?:last|previous|next)\s+)?(?:holiday|season|week|month|quarter|year)\b"
     r"|\b(?:last|previous|past|current|this|next|recent)\s+(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
@@ -179,7 +180,8 @@ def historical_stock_question(question: str) -> bool:
     if not stock_topic(question) or _STOCK_FLOW.search(question) or _OTHER_STOCK_METRIC.search(question):
         return False
     tokens, recent = _ours(question, "business")
-    return bool(_HISTORY_STOCK.search(question) or recent or any(token != "今天" for token in tokens))
+    return bool(_HISTORY_STOCK.search(_period_words(question, "business"))
+                or recent or any(token != "今天" for token in tokens))
 
 
 def has_stock_evidence(selected: Iterable[Mapping[str, Any]], facts: Iterable[Mapping[str, Any]]) -> bool:
@@ -294,6 +296,9 @@ def focused_stock_ids(question: str, selected_ids: list[str]) -> list[str]:
 
 def _period_words(question: str, source: str) -> str:
     if source == "business":
+        question = _CURRENT_CALENDAR_ALIAS.sub(
+            lambda match: "本月" if match["unit"] == "月" else "今年", question
+        )
         question = FOREIGN_PERIOD.sub(lambda match: FOREIGN_PERIOD_WORDS[match[0].lower()], question)
         question = FOREIGN_RECENT.sub(lambda match: f"近{match[1] or match[2]}天", question)
     return question
@@ -564,24 +569,47 @@ def production_totals(datasets: Iterable[Any]) -> list[dict[str, Any]]:
 def inbound_quantity_question(question: str, objects: set[str]) -> bool:
     return ("inbound" in objects and objects <= {"inbound", "purchase"}
             and stock_sources(question) & CURRENT_STOCK_SOURCES != {"finished-goods-inventory"}
-            and not production_question(question) and not _OTHER_STOCK_METRIC.search(question))
+            and not production_question(question) and not _OTHER_STOCK_METRIC.search(question)
+            and not re.search(
+                r"价格|单价|均价|趋势|按(?:供应商|物料|原料)|\b(?:prices?|trend|by)\b|prezz|andamento|per fornitore",
+                question, re.I,
+            ))
 
 
-def inbound_totals(datasets: Iterable[Any], question: str) -> list[dict[str, Any]]:
+def purchase_inbound_question(question: str) -> bool:
+    return "purchase" in business_objects(question) or stock_sources(question) == {"inventory"}
+
+
+def inbound_totals(datasets: Iterable[Any], question: str, start: date,
+                   end: date) -> list[dict[str, Any]] | None:
+    """Return None for unknown coverage and [] for a successful empty read."""
     from .metrics import number
 
-    nonempty = [dataset for dataset in datasets if not dataset.frame.empty]
-    purchase_question = "purchase" in business_objects(question) or stock_sources(question) == {"inventory"}
-    if not purchase_question and any(_source_head(dataset) == "finished-goods-inbound" for dataset in nonempty):
-        return []
-    inbound = [dataset for dataset in nonempty if _source_head(dataset) == "purchase"]
+    if not purchase_inbound_question(question):
+        for dataset in datasets:
+            if _source_head(dataset) == "finished-goods-inbound" and "日期" in dataset.frame:
+                days = pd.to_datetime(dataset.frame["日期"], errors="coerce").dt.date
+                if days.between(start, end).any():
+                    return None
+    inbound = [dataset for dataset in datasets if _source_head(dataset) == "purchase"]
     if len(inbound) != 1:
-        return []
+        return None
     dataset = inbound[0]
     frame = dataset.frame
-    if "入库数量" not in frame or not frame["入库数量"].map(number).ge(0).all():
+    if frame.empty:
         return []
-    return [{**row, "source": dataset.source} for row in _unit_totals(frame, "入库数量", "单位")]
+    if "日期" not in frame:
+        return None
+    days = pd.to_datetime(frame["日期"], errors="coerce").dt.date
+    if days.isna().any():
+        return None
+    frame = frame.loc[days.between(start, end)]
+    if frame.empty:
+        return []
+    if "入库数量" not in frame or not frame["入库数量"].map(number).ge(0).all():
+        return None
+    totals = _unit_totals(frame, "入库数量", "单位")
+    return [{**row, "source": dataset.source} for row in totals] if totals else None
 
 
 def read_at() -> str:
@@ -702,7 +730,13 @@ def opening(start: date, end: date, locale: str) -> str:
     return f"统计期间：{label(start, end)}（上海时区）。"
 
 
-def empty_answer(start: date, end: date, locale: str) -> str:
+def empty_answer(start: date, end: date, locale: str, *, purchase: bool = False) -> str:
+    if purchase:
+        prefix = opening(start, end, locale)
+        return prefix + {
+            "en-US": " No purchase receipts were recorded for this period.",
+            "it-IT": " Nessuna registrazione per questo periodo per le ricezioni da acquisti.",
+        }.get(locale, "该期间没有采购入库记录。")
     if locale == "en-US":
         return f"{opening(start, end, locale)} There are no records for this period."
     if locale == "it-IT":
