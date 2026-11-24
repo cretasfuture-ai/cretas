@@ -265,6 +265,50 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+it('保留问数页中文图下洞察的原始文案', async () => {
+  setExplicitLocale('zh-CN');
+  const wrapper = await askShareAs('factory_super_admin');
+  expect({ finding: insightText(wrapper), suggestion: wrapper.get('.chart-insight-suggestion').text() })
+    .toMatchInlineSnapshot(`
+      {
+        "finding": "DEMO产品C占44.0%（¥4,399），是最大一项；其次DEMO产品B28.4%、DEMO产品A27.6%。",
+        "suggestion": "建议：DEMO产品C占合计的44.0%，先从这一项核对本期订单的销量和成交单价，确认销售额主要来自哪些订单。",
+      }
+    `);
+  wrapper.unmount();
+});
+
+it('re-renders the mounted Ask Data insight when the interface language changes', async () => {
+  replyChart = {
+    ...SHARE_PIE,
+    option: {
+      ...SHARE_PIE.option,
+      series: [{
+        ...SHARE_PIE.option.series[0],
+        data: [{ name: 'SKU-C', value: 4399 }, { name: 'SKU-B', value: 2845 }, { name: 'SKU-A', value: 2756 }],
+      }],
+    },
+  };
+  const wrapper = await askShareAs('factory_super_admin');
+  expect(insightText(wrapper)).toContain('SKU-C占44.0%（¥4,399）');
+
+  for (const [locale, shares, amount, suggestion] of [
+    ['en-US', ['44.0%', '28.4%', '27.6%'], 'CN¥4,399', 'Suggestion: SKU-C accounts for 44.0% of the total.'],
+    ['it-IT', ['44,0%', '28,4%', '27,6%'], '4399 CN¥', 'Suggerimento: SKU-C rappresenta il 44,0% del totale.'],
+  ] as const) {
+    setExplicitLocale(locale);
+    await flushPromises();
+    const finding = insightText(wrapper);
+    const advice = wrapper.get('.chart-insight-suggestion').text();
+    expect(finding.match(/\d+[.,]\d+%/g)).toEqual(shares);
+    expect(finding).toContain(amount);
+    expect(advice).toContain(suggestion);
+    expect(finding + advice).not.toMatch(/[\p{Script=Han}{}]|%%/u);
+  }
+  expect(chatAnalysisStreamMock).toHaveBeenCalledTimes(1);
+  wrapper.unmount();
+});
+
 it.each([
   ['zh-CN', '数据源：产品毛利'],
   ['en-US', 'Data source: 产品毛利'],
@@ -381,6 +425,49 @@ it('keeps an accompanying chart and its export for metric-only structured answer
     expect(wrapper.find('.message-chart').exists()).toBe(true);
     expect(wrapper.find('.chart-export-row').exists()).toBe(true);
     expect(h.setOption).toHaveBeenCalledOnce();
+  } finally {
+    wrapper.unmount();
+  }
+});
+
+it('keeps each grouped daily chart paired with its table and localized insight', async () => {
+  const labels = ['SKU-A', 'SKU-B', 'SKU-C'];
+  const high = [300, 301, 302];
+  const low = [250, 251, 252];
+  const table = (values: number[]) => ({
+    type: 'table', rowCount: 3, previewRows: 3, initialView: 'chart', tableCollapsed: false,
+    chartRowIndices: [2, 1, 0],
+    columns: [{ kind: 'text', label: 'Product' }, { kind: 'number', label: 'Yield', unit: 'kg' }],
+    rows: ([2, 1, 0]).map(i => [labels[i], { value: values[i], display: String(values[i]) }]),
+  });
+  replyBlocks = {
+    schema: 1, conclusion: { text: 'Maximum yield · Minimum yield', emphasis: [] },
+    items: [table(high), { type: 'details', kind: 'dates', title: 'Dates', items: [] }, table(low)],
+  };
+  replyCharts = [high, low].map((data, index) => ({
+    type: 'bar', title: index === 0 ? 'Maximum yield' : 'Minimum yield',
+    option: { title: { text: index === 0 ? 'Maximum yield' : 'Minimum yield' },
+      xAxis: { type: 'category', data: labels }, yAxis: { type: 'value', name: 'kg' },
+      series: [{ name: 'Yield', type: 'bar', data }] },
+  }));
+  setExplicitLocale('en-US');
+  const wrapper = await askShareAs('warehouse_manager');
+  try {
+    const [first, second] = wrapper.findAll('[data-testid="answer-table-block"]');
+    expect(h.setOption.mock.calls.map(([option]) => [option.title?.text, option.title?.show !== false]).slice(-2)).toEqual([
+      ['Maximum yield', true], ['Minimum yield', true],
+    ]);
+    expect(first!.getComponent(ChartInsightProvider).props('chart')?.config.series[0]?.data).toEqual([302, 301, 300]);
+    expect(second!.getComponent(ChartInsightProvider).props('chart')?.config.series[0]?.data).toEqual([252, 251, 250]);
+    expect(second!.getComponent(ChartInsightProvider).props('perms')).toEqual({ canViewFinance: false });
+    expect(second!.get('.chart-insight-suggestion').text()).toContain('Suggestion');
+    setExplicitLocale('it-IT');
+    await flushPromises();
+    expect(second!.get('.chart-insight-suggestion').text()).toContain('Suggerimento');
+    await second!.findAll('.view-switch button')[1]!.trigger('click');
+    expect(second!.findComponent(ChartInsightProvider).exists()).toBe(false);
+    expect(first!.findComponent(ChartInsightProvider).exists()).toBe(true);
+    expect(second!.findAll('tbody tr').map(row => row.findAll('td')[1]?.text())).toEqual(['252', '251', '250']);
   } finally {
     wrapper.unmount();
   }

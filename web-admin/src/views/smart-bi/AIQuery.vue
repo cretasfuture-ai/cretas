@@ -143,6 +143,7 @@ interface ChatMessage {
     data: Record<string, unknown>;
   };
   chartConfig?: ChartConfig;
+  blockCharts?: Array<ChartConfig | undefined>;
   // P2 综合分析 (2026-06-02): multi-chart answers (synthesis returns several
   // charts — 评价 pie / 门店 bar / VIP bar / 时段 line). Rendered as a stack of
   // chart containers below the answer. Single-chart tools keep using chartConfig.
@@ -273,8 +274,7 @@ function normalizeSeriesData(
   }));
 }
 
-function messageChartWithMeta(msg: ChatMessage): ChartWithMeta | null {
-  const cfg = msg.chartConfig;
+function messageChartWithMeta(msg: ChatMessage, cfg = msg.chartConfig): ChartWithMeta | null {
   if (!cfg || !cfg.option) return null;
   const ct = (cfg.type ?? '').toLowerCase();
   if (EXOTIC_CHART_TYPES_AIQUERY.has(ct)) return null;
@@ -1943,8 +1943,17 @@ async function sendMessage(displayLabel?: string) {
         const structuredTable = answerTable(msg.blocks);
 
         msg.content = customerSafeAnswer(finalContent);
-        if (structuredTable) msg.chartConfig = chartForAnswerTable(firstUsableAnalysisChart(result.charts), structuredTable);
-        else msg.chartConfig ??= pendingChart;
+        if (structuredTable) {
+          let chartIndex = 0;
+          msg.blockCharts = msg.blocks?.items.map(block => {
+            if (block.type !== 'table') return undefined;
+            const chart = result.charts?.[chartIndex++];
+            return chartForAnswerTable(chart && firstUsableAnalysisChart([chart]), block);
+          });
+          chartInstances.get(msg.id)?.dispose();
+          chartInstances.delete(msg.id);
+          msg.chartConfig = undefined;
+        } else msg.chartConfig ??= pendingChart;
         msg.insights = result.insights;
         msg.table = result.table as ChatMessage['table'];
         msg.source = result.source;
@@ -1962,7 +1971,8 @@ async function sendMessage(displayLabel?: string) {
 
         // Render chart if not already rendered via onCharts
         if (structuredTable) {
-          await setBlockChart(msg, structuredTable.initialView === 'chart');
+          await Promise.all(msg.blocks?.items.map((block, index) => block.type === 'table' && block.initialView === 'chart'
+            ? setBlockChart(msg, index, true) : undefined) ?? []);
         } else if (pendingChart) {
           await nextTick();
           renderChartFromConfig(assistantId, pendingChart);
@@ -2286,12 +2296,19 @@ function renderChartFromConfig(messageId: string, chartConfig: ChartConfig, conc
   tryRender();
 }
 
-async function setBlockChart(message: ChatMessage, show: boolean) {
-  chartInstances.get(message.id)?.dispose();
-  chartInstances.delete(message.id);
+function blockChartId(message: ChatMessage, index: number): string {
+  return `${message.id}__block-${index}`;
+}
+
+async function setBlockChart(message: ChatMessage, index: number, show: boolean) {
+  const id = blockChartId(message, index);
+  chartInstances.get(id)?.dispose();
+  chartInstances.delete(id);
   await nextTick();
-  if (show && message.chartConfig && document.getElementById(`chart-${message.id}`)) {
-    renderChartFromConfig(message.id, message.chartConfig, message.blocks?.conclusion.text);
+  const chart = message.blockCharts?.[index];
+  if (show && chart && document.getElementById(`chart-${id}`)) {
+    const singleChart = message.blockCharts?.filter(Boolean).length === 1;
+    renderChartFromConfig(id, chart, singleChart ? message.blocks?.conclusion.text : '');
   }
 }
 
@@ -2759,18 +2776,18 @@ function handleKeydown(event: KeyboardEvent) {
                 <AnswerBlocksView
                   v-else-if="message.role === 'assistant' && message.blocks"
                   :blocks="message.blocks"
-                  :has-chart="Boolean(message.chartConfig?.option)"
+                  :chart-blocks="message.blockCharts?.map(Boolean)"
                   :busy="isTyping"
-                  @view="setBlockChart(message, $event)"
+                  @view="(index, show) => setBlockChart(message, index, show)"
                   @export="(table, notice, sheet) => exportMessageData(message, { table, notice, sheet })"
                   @follow-up="sendBlockFollowUp($event, message)"
                 >
-                  <template #chart>
+                  <template #chart="{ index }">
                     <div class="message-chart structured-chart">
-                      <div :id="`chart-${message.id}`" class="chart-container"></div>
+                      <div :id="`chart-${blockChartId(message, index)}`" class="chart-container"></div>
                       <ChartInsightProvider
                         :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}`"
-                        :chart="messageChartWithMeta(message)"
+                        :chart="messageChartWithMeta(message, message.blockCharts?.[index])"
                         :perms="chartInsightPerms"
                         :factory-id="factoryId ?? ''"
                         depth="detailed"

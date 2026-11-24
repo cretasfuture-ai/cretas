@@ -26,7 +26,7 @@ function payload(items: AnswerBlocks['items']): AnswerBlocks {
 
 function show(blocks: AnswerBlocks, hasChart = false, busy = false) {
   return mount(AnswerBlocksView, {
-    props: { blocks, hasChart, busy },
+    props: { blocks, chartBlocks: blocks.items.map(block => hasChart && block.type === 'table'), busy },
     slots: { chart: '<figure data-chart>1 kg</figure>' },
     global: { stubs: { UButton: button } },
   });
@@ -87,7 +87,7 @@ describe('schema 1 answers', () => {
     const wrapper = show(payload([source]), true);
     expect(wrapper.get('[data-chart]').exists()).toBe(true);
     await wrapper.findAll('.view-switch button')[1]!.trigger('click');
-    expect(wrapper.emitted('view')).toEqual([[false]]);
+    expect(wrapper.emitted('view')).toEqual([[0, false]]);
     expect(wrapper.findAll('tbody tr')).toHaveLength(10);
     await wrapper.get('button[aria-expanded]').trigger('click');
     expect(wrapper.findAll('tbody tr')).toHaveLength(21);

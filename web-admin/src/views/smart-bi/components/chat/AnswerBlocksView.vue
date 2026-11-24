@@ -3,9 +3,9 @@ import { computed, ref } from 'vue';
 import { effectiveLocale } from '@/i18n/preferences';
 import { cellDisplay, columnHeading, copyAnswerTable, emphasisParts, localizeNumberDisplay, type AnswerBlocks, type AnswerTable, type FollowUp } from './answerBlocks';
 
-const props = defineProps<{ blocks: AnswerBlocks; hasChart: boolean; busy: boolean }>();
+const props = defineProps<{ blocks: AnswerBlocks; chartBlocks?: readonly boolean[]; busy: boolean }>();
 const emit = defineEmits<{
-  view: [chart: boolean];
+  view: [index: number, chart: boolean];
   export: [table: AnswerTable, notice: string, sheet: string];
   followUp: [item: FollowUp];
 }>();
@@ -31,19 +31,20 @@ const labels = {
   },
 };
 const words = computed(() => labels[effectiveLocale.value as keyof typeof labels] ?? labels['en-US']);
-const primaryTable = computed(() => props.blocks.items.find(block => block.type === 'table'));
-const view = ref<'table' | 'chart'>();
-const showChart = computed(() => props.hasChart
-  && (view.value ?? primaryTable.value?.initialView) === 'chart');
+const views = ref(new Map<number, 'table' | 'chart'>());
 const expanded = ref(new Set<AnswerTable>());
 const copyStatus = ref('');
 const copying = ref(false);
 const conclusion = computed(() => emphasisParts(props.blocks.conclusion));
 
-function selectView(next: 'table' | 'chart') {
-  if (props.busy || next === (showChart.value ? 'chart' : 'table')) return;
-  view.value = next;
-  emit('view', showChart.value);
+function showChart(index: number, block: AnswerTable): boolean {
+  return Boolean(props.chartBlocks?.[index] && (views.value.get(index) ?? block.initialView) === 'chart');
+}
+
+function selectView(index: number, block: AnswerTable, next: 'table' | 'chart') {
+  if (props.busy || next === (showChart(index, block) ? 'chart' : 'table')) return;
+  views.value.set(index, next);
+  emit('view', index, next === 'chart');
 }
 
 function toggleRows(table: AnswerTable) {
@@ -87,9 +88,9 @@ async function copy(table: AnswerTable) {
       </dl>
       <div v-else-if="block.type === 'table'" class="table-block" data-testid="answer-table-block">
         <div class="table-actions">
-          <div v-if="hasChart && primaryTable === block" class="view-switch" role="group" :aria-label="words.switchView">
-            <UButton :variant="showChart ? 'soft' : 'ghost'" :aria-pressed="showChart" :disabled="busy" @click="selectView('chart')">{{ words.chart }}</UButton>
-            <UButton :variant="showChart ? 'ghost' : 'soft'" :aria-pressed="!showChart" :disabled="busy" @click="selectView('table')">{{ words.table }}</UButton>
+          <div v-if="chartBlocks?.[index]" class="view-switch" role="group" :aria-label="words.switchView">
+            <UButton :variant="showChart(index, block) ? 'soft' : 'ghost'" :aria-pressed="showChart(index, block)" :disabled="busy" @click="selectView(index, block, 'chart')">{{ words.chart }}</UButton>
+            <UButton :variant="showChart(index, block) ? 'ghost' : 'soft'" :aria-pressed="!showChart(index, block)" :disabled="busy" @click="selectView(index, block, 'table')">{{ words.table }}</UButton>
           </div>
           <div class="data-actions">
             <UButton variant="ghost" color="neutral" :disabled="busy || copying" @click="copy(block)">{{ words.copy }}</UButton>
@@ -98,7 +99,7 @@ async function copy(table: AnswerTable) {
         </div>
         <p v-if="copyStatus" class="subtle" role="status">{{ copyStatus }}</p>
         <p v-if="block.truncated" class="subtle">{{ words.truncated }}</p>
-        <slot v-if="showChart && primaryTable === block" name="chart" />
+        <slot v-if="showChart(index, block)" name="chart" :index="index" />
         <template v-else>
           <div class="responsive-results" :class="{ 'wide-mobile': block.columns.length > 4, 'wide-desktop': block.columns.length > 8 }">
             <table class="result-table">

@@ -259,6 +259,15 @@ async def test_blocks_cache_version_and_legacy_text_fallback(monkeypatch, source
         _, preview_cache, _, _ = await post(monkeypatch, question, source_rows, cache=cache)
     assert not preview_cache["cacheHit"] and preview_cache["cacheToken"] != hit["cacheToken"]
 
+    with monkeypatch.context() as previous_version:
+        def v3_key(*args, **kwargs):
+            kwargs["model_version"] = "deterministic-v3"
+            return current_result_key(*args, **kwargs)
+
+        previous_version.setattr(answer_blocks, "result_key", v3_key)
+        _, v3, _, _ = await post(monkeypatch, question, source_rows, cache=cache)
+    assert not v3["cacheHit"] and v3["cacheToken"] != hit["cacheToken"]
+
     monkeypatch.setattr(answer_blocks, "SCHEMA", 2)
     _, changed, _, _ = await post(monkeypatch, question, source_rows, cache=cache)
     assert changed["blocks"]["schema"] == 2 and not changed["cacheHit"]
