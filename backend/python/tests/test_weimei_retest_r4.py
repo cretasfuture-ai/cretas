@@ -234,8 +234,8 @@ async def test_1_fresh_bundle_with_unchanged_roles_is_still_used_not_recomputed(
                     {"品类": [{"label": "刀切", "total": 99.0}, {"label": "花卷", "total": 80.0}]})
     fresh["agg_lines"].append("- 架次 总计: 188,709,501")          # 仪器: 缓存包里的数确实会进提示词
     get_cache().set(5336, fresh)
-    _, _, prompts, _ = await ask(monkeypatch, "10月醒发平均多少分钟？温湿度有无异常？",
-                                 {5336: (xingfa_rows(), XINGFA_FIELDS)})
+    _, _, prompts, _ = await ask(monkeypatch, "10月醒发、温度和湿度的记录概况如何？",
+                                 {5336: (xingfa_rows(), XINGFA_FIELDS)}, sheet_id="5336")
     assert get_cache().get(5336) is fresh                         # 角色没变: 缓存包原样保留 (不白白重算)
     assert "188,709,501" in "".join(prompts)                      # 阳性对照: 同样的装置下, 缓存包里的数读得到
 

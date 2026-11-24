@@ -86,16 +86,19 @@ async def test_share_requires_the_executed_group_and_whole_table_denominator(mon
     assert "占 FIL 系列的近一半" in done["answer"] and "近半年总用量" in done["answer"]
 
 
-async def test_unseparated_judgments_get_an_unconfirmed_notice(monkeypatch):
+async def test_compound_measurement_uses_readings_and_discards_unsupported_judgments(monkeypatch):
     rows = [{"日期": "2026-10-01", "平均醒发分钟": 53.35, "温度℃": 43.2, "湿度%": 99}]
     answer = ("醒发平均 53.35 分钟；温湿度存在显著异常，温度最高 43.2℃，湿度最高 99%。"
               "表明部分批次严重偏离标准区间。\n醒发平均仍为 53.35 分钟，建议温度控制在 35～40℃。"
               "\n湿度超过 90% 的有 1 天。\n\n## 行动建议\n- 筛查温度 <35℃ 或 >40℃、湿度 <60% 或 >90%，核对日期。")
-    events, done, _, _ = await ask(
+    events, done, prompts, _ = await ask(
         monkeypatch, "10月醒发平均多少分钟？温湿度有无异常？", {5336: (rows, fields(rows))}, sheet_id="5336",
         answer=answer,
     )
-    assert done["answer"] == answer + "\n\n源表没有该指标的阈值，无法确认相关判定。"
+    assert not prompts and done["source"] == "upload_daily_rollup"
+    assert all(value in done["answer"] for value in ("53.35 min", "43.2 ℃", "99%"))
+    assert done["answer"].count("源表未提供可用的判定阈值") == 2
+    assert not any(claim in done["answer"] for claim in ("显著异常", "偏离", "35～40", "90%", "行动建议"))
     assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
 
 

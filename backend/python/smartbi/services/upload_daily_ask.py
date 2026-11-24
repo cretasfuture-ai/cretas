@@ -514,11 +514,12 @@ def _grouped_day_keys(bucket, source, group, roles, dates, locale):
     return codes, label, group
 
 
-def _ratio_formula(metric, columns):
+def _ratio_formula(metric, columns, *, aliases=None):
     header = re.search(r"[（(](.+)[）)]\s*$", metric)
     if not header:
         return None
     names = {column for column in columns if column and column != metric}
+    names.update(aliases or ())
     if not names:
         return None
     names_pattern = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
@@ -533,7 +534,7 @@ def _ratio_formula(metric, columns):
         for match in term.finditer(expression):
             if match.start() != end:
                 return None
-            columns.append(match[1])
+            columns.append((aliases or {}).get(match[1], match[1]))
             end = match.end()
         return columns if end == len(expression) else None
 
@@ -576,18 +577,23 @@ def _chart(kind, title, metric, unit, values):
     option = {
         "title": {"text": title}, "tooltip": {"trigger": "axis"},
         "xAxis": {"type": "category", "data": list(values)}, "yAxis": {"type": "value", "name": unit},
-        "series": [{"type": kind, "name": metric, "data": [float(value) for value in values.values()]}],
+        "series": [{"type": kind, "name": metric,
+                    "data": [float(value) if value is not None else None for value in values.values()]}],
     }
     return {"type": kind, "title": title, "option": option}
 
 
 async def cached_upload_aggregate(question, frame, field_meta, locale, scope, upload_id, data_version):
-    rollup = _prepare_upload_rollup(question, frame, field_meta, locale)
+    from smartbi.services.upload_operational_rollup import prepare_operational_rollup
+
+    operational = prepare_operational_rollup(question, frame, field_meta, locale)
+    rollup = operational or _prepare_upload_rollup(question, frame, field_meta, locale)
     unit_check = any(_UNIT_HEADER.fullmatch(name) for name in frame) and any(_declared_row_unit(name) for name in frame)
     record, cache_fields = await cached_upload_answer(
         scope, question, upload_id, data_version, field_meta,
         rollup if rollup else lambda: answer_upload_aggregate(question, frame, field_meta, locale),
-        version=_ROLLUP_CACHE_VERSION if rollup else "deterministic-v5-unit-check" if unit_check else None,
+        version=("operational-rollup-v1" if operational else _ROLLUP_CACHE_VERSION if rollup
+                 else "deterministic-v5-unit-check" if unit_check else None),
     )
     return RowLevelOutcome(**record) if record is not None else None, cache_fields
 

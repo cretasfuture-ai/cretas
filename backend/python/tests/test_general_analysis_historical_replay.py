@@ -18,17 +18,7 @@ IDS = ("Q01", "Q02", "Q03", "Q04", "Q05", "Q06", "Q07", "Q08", "Q09", "Q10",
        "R04", "Q11", "R05", "C04", "C05A", "C05B", "R05N")
 RULE_TURNS = {"Q07", "Q10", "R04", "Q11", "R05", "C04", "R05N"}
 CHANGES = {
-    "Q01": [("下季度内", "按实际安排")],
-    "Q02": [("14 天内完成", "按实际安排完成"), ("下季度内优化", "按实际安排优化")],
-    "Q03": [("，实施时长为 **14 天试点**", ""), ("，实施时长为 **下季度**", "")],
-    "Q04": [("，实施时长：**14 天试点**", ""), ("，实施时长：**本月内**", "")],
-    "Q05": [("，温湿度均在正常范围内，无异常", ""),
-            ("，未超出合理范围", ""), ("，未见明显异常波动", ""),
-            ("，实施时长 **14 天试点**", ""), ("，实施时长 **下季度**", "")],
     "Q06": [("，实施时长：**本月内**", ""), ("，实施时长：**下季度**", "")],
-    "Q08": [("，**实施时长：14 天试点**", ""), ("，**实施时长：本月内**", "")],
-    "Q09": [("实施 **14 天试点**", "试点由工厂按实际安排"), ("**本月内** 完成", "按实际安排 完成")],
-    "C05A": [("在 **14 天内**", "按实际安排"), ("在 **本月内**", "按实际安排")],
     "C05B": [("客流量", "作业人数"), ("，**实施时长：14天试点**", ""), ("，**实施时长：本月内**", "")],
 }
 
@@ -69,8 +59,8 @@ def _fixture_source(turn, source, recorded_answer):
                                                     ("甲机", "伺服报警", 243, 670),
                                                     ("甲机", "其他", 441, 600), ("乙机", "换线", 37, 570)]]
     elif upload == 5336:
-        rows = [{"日期": "2026-10-01", "醒发分钟": 567, "温度℃": 31, "湿度%": 13.8},
-                {"日期": "2026-10-02", "醒发分钟": 53.35, "温度℃": 43.2, "湿度%": 99}]
+        rows = [{"日期": "2026-10-01", "醒发分钟": 50, "温度℃": 31, "湿度%": 13.8},
+                {"日期": "2026-10-02", "醒发分钟": 56.7, "温度℃": 43.2, "湿度%": 99}]
     elif upload == 5338:
         detail = re.findall(r"\*\*(\d{4}-\d{2}-\d{2})\*\* 的 \*\*(.+?)\*\* 有 \*\*(\d+) 趟\*\*", recorded_answer)
         assert len(detail) == 2
@@ -104,17 +94,48 @@ async def test_review_recorded_turn(monkeypatch, recording, qid):
     events, done, prompts, _ = await ask(monkeypatch, turn["query"], {upload: (rows, metadata)},
                                          sheet_id=str(upload), answer=chunks, plans=plans)
     assert done["success"] and not any(kind == "error" for kind, _ in events)
+    computed = {
+        "Q01": ("96 批", "317,273.3 kg", "2026-W41", "97.42%"),
+        "Q02": ("317,273.3 kg", "97.42%"),
+        "Q03": ("2026-10-07", "90.20%", "1,381 公斤"),
+        "Q04": ("984 min", "传送带故障: 300 min", "伺服报警: 243 min"),
+        "Q05": ("53.35 min", "31 ℃ – 43.2 ℃", "13.8% – 99%", "未提供可用的判定阈值"),
+        "Q08": ("趟次: 8", "2026-10-03", "2026-10-24"),
+        "C05A": ("2026-10-07", "90.20%", "1,381 公斤"),
+    }
+    if qid in computed:
+        assert not prompts
+        assert all(expected in done["answer"] for expected in computed[qid]), done["answer"]
+        assert not any(claim in done["answer"] for claim in ("试点", "无异常", "稳定", "检修"))
+        charts = done["charts"]
+        if qid == "Q02":
+            [chart] = charts
+            assert chart["option"]["xAxis"]["data"] == sorted({row["日期"] for row in rows})
+            assert [axis["name"] for axis in chart["option"]["yAxis"]] == ["kg", "%"]
+        if qid in {"Q03", "C05A"}:
+            assert {series["name"] for chart in charts for series in chart["option"]["series"]} == {
+                "出成率(良品/(良品+废品+次品))", "废品kg",
+            }
+        if qid == "Q04":
+            [chart] = charts
+            assert chart["option"]["series"][0]["name"] == "停机分钟"
+            assert chart["option"]["series"][0]["data"] == [984, 37]
+        if qid == "Q05":
+            assert {chart["option"]["yAxis"]["name"] for chart in charts} == {"min", "℃", "%"}
+        if qid == "Q08":
+            [chart] = charts
+            assert chart["option"]["series"][0]["data"] == [3, 5]
+        return
+    if qid == "Q09":
+        # This older recording lacked the denominator. The complete 1124C
+        # rows are exercised by test_upload_operational_rollup.py.
+        assert upload not in sources and not prompts
+        assert done["answer"].startswith("无法按") and not done["charts"]
+        return
     expected = previous["answer"]
     for old, new in CHANGES.get(qid, ()):
         assert expected.count(old) == 1, (qid, old)
         expected = expected.replace(old, new, 1)
-    if qid == "Q05":
-        expected += "\n\n源表没有该指标的阈值，无法确认相关判定。"
-    if qid == "Q09":
-        # 已知限制：缺少原始分组源行，回放不能核实录文的 553 趟和 46.1%。
-        assert upload not in sources
-        assert "共有 **120 趟**" in done["answer"]
-        assert "**553 趟**" in done["answer"] and "**46.1%**" in done["answer"], "缺原始源表，保留未核实录文"
     assert done["answer"] == expected, "".join(unified_diff(expected.splitlines(keepends=True),
                                                             done["answer"].splitlines(keepends=True)))
     if qid in RULE_TURNS:
@@ -123,8 +144,3 @@ async def test_review_recorded_turn(monkeypatch, recording, qid):
             assert done["charts"] == previous["charts"]
     else:
         assert len(prompts) == 1 and done["answer_corrected"]
-    if qid == "Q02":
-        axes = done["charts"][-1]["option"]["yAxis"]
-        assert axes[0]["axisLabel"]["formatter"] == "{value}万kg" and axes[1]["name"] == "%"
-    if qid == "Q04":
-        assert {series["name"] for chart in done["charts"] for series in chart["option"]["series"]} == {"停机分钟"}

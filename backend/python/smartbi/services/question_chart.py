@@ -454,6 +454,28 @@ def guard_requested_chart_metrics(query: str, charts: List[Dict[str, Any]]) -> t
     return (matching, False) if len(covered) == len(requested) else ([], True)
 
 
+def bind_measure_chart(chart: dict, metric: str) -> Optional[dict]:
+    """Reject any series that does not represent the resolved source metric."""
+    series = chart["option"]["series"]
+    return chart if [item.get("name") for item in series] == [metric] else None
+
+
+def combine_bound_chart_axes(left: dict, right: dict) -> Optional[dict]:
+    """Plot aligned measures with separate labeled value axes."""
+    a, b = left["option"], right["option"]
+    if a["xAxis"]["data"] != b["xAxis"]["data"]:
+        return None
+    axes = [{**a["yAxis"], "position": "left"}, {**b["yAxis"], "position": "right", "splitLine": {"show": False}}]
+    option = {
+        **a, "yAxis": axes,
+        "series": [a["series"][0], {**b["series"][0], "yAxisIndex": 1}],
+        "legend": {"data": [a["series"][0]["name"], b["series"][0]["name"]]},
+    }
+    _set_axis_tooltip(option, [f" {axis['name']}" if axis["name"] and axis["name"] != "%" else axis["name"]
+                              for axis in axes])
+    return {**left, "option": option}
+
+
 def relevant_measure_columns(query: str, numeric_cols: List[str], *, upload_grounding: bool = True) -> List[str]:
     """问题点名的指标对应哪几列 (保持列原顺序); 一列都对不上返回 [] (调用方保持原来的默认选列)。
 

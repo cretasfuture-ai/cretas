@@ -316,6 +316,78 @@ def _bound_specs(text: str) -> list[tuple]:
     return specs
 
 
+_SOURCE_UPPER = re.compile(r"上限|\bupper (?:limit|threshold)\b|\b(?:maximum limit|limite massimo|soglia massima)\b", re.I)
+_SOURCE_LOWER = re.compile(r"下限|\blower (?:limit|threshold)\b|\b(?:minimum limit|limite minimo|soglia minima)\b", re.I)
+_SOURCE_RANGE = re.compile(
+    rf"\s*(?P<low>{_THRESHOLD_NUMBER})\s*(?P<low_unit>{_BOUND_UNIT})"
+    rf"\s*(?:到|至|~|～|[-–—]|\bto\b|\ba\b)\s*(?P<high>{_THRESHOLD_NUMBER})\s*(?P<high_unit>{_BOUND_UNIT})\s*",
+    re.I,
+)
+_SOURCE_POINT = re.compile(rf"\s*(?P<point>{_THRESHOLD_NUMBER})\s*(?P<unit>{_BOUND_UNIT})\s*", re.I)
+
+
+def compare_source_thresholds(frame, metric, values, query, unit):
+    """Compare readings with a complete set of compatible, metric-specific bounds."""
+    unit = _bound_unit(unit)
+    audits = _JudgmentAudit(frame, query)
+    name = _MEASURE_UNIT.sub("", metric).strip()
+    fields = {
+        field: frame.loc[values.index, field] for field in frame
+        if _THRESHOLD_FIELD.search(field) and (
+            audits.mentioned(field) == {metric} or _names_column(field, name)
+            or (len(audits.labels) == 1 and not _THRESHOLD_FIELD.sub("", field).strip(" _-:："))
+        )
+    }
+    if not fields:
+        supplied = [bound for bound in _bound_specs(query) if bound[2] == unit]
+        if len(supplied) != 1 or len([m for m in audits.asked if m == metric]) != 1:
+            return None
+        spec = supplied[0]
+        if spec[0] == "range" and spec[4] == unit and spec[1] <= spec[3]:
+            outside = values.lt(spec[1]) | values.gt(spec[3])
+        elif spec[0] in _COMPARISONS:
+            outside = ~_COMPARISONS[spec[0]](values, spec[1])
+        else:
+            return None
+        return int(outside.sum()), len(values)
+
+    def compatible(*units):
+        return all(not item or _bound_unit(item) == unit for item in units)
+
+    limits = {}
+    for field, cells in fields.items():
+        upper = bool(_SOURCE_UPPER.search(field))
+        lower = bool(_SOURCE_LOWER.search(field))
+        for index, cell in cells.items():
+            raw = str(cell).strip()
+            if raw.casefold() in _MISSING_VALUES or pd.isna(cell):
+                return None
+            if (span := _SOURCE_RANGE.fullmatch(raw)) and not (upper or lower):
+                if not compatible(span["low_unit"], span["high_unit"]):
+                    return None
+                bounds = ((">=", _bound_number(span["low"])), ("<=", _bound_number(span["high"])))
+            elif (point := _SOURCE_POINT.fullmatch(raw)) and upper != lower and compatible(point["unit"]):
+                bounds = ((("<=" if upper else ">="), _bound_number(point["point"])),)
+            else:
+                spec = _bound_specs(raw)
+                if not _VALID_BOUND.fullmatch(raw) or len(spec) != 1 or spec[0][0] not in _COMPARISONS:
+                    return None
+                op, number, literal_unit = spec[0]
+                if not compatible(literal_unit):
+                    return None
+                bounds = ((op, number),)
+            limits.setdefault(index, set()).update(bounds)
+    outside = 0
+    for index, value in values.items():
+        bounds = limits.get(index, set())
+        low = [number for op, number in bounds if op.startswith(">")]
+        high = [number for op, number in bounds if op.startswith("<")]
+        if not bounds or len(low) > 1 or len(high) > 1 or (low and high and low[0] > high[0]):
+            return None
+        outside += any(not _COMPARISONS[op](value, number) for op, number in bounds)
+    return outside, len(values)
+
+
 def _calendar_window(text: str) -> tuple | None:
     windows = {tuple(int(part) if part else None for part in (
         match["iso_year"] or match["year"], match["iso_month"] or match["month"], match["iso_day"] or match["day"],
