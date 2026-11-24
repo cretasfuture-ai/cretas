@@ -1,0 +1,186 @@
+{
+  "allowlist": [],
+  "base_commit": "c20786422660829ff7361829748fb87e530f7c8d",
+  "baseline": {
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/ai/grounding/ChatBusinessFactGuard.java": {
+      "regex": 12
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/ai/synthetic/GRAPEFilter.java": {
+      "phrase": 141
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/ai/synthetic/IntentSkelBuilder.java": {
+      "phrase": 26,
+      "regex": 21
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/ai/tool/OwnFactoryDataOnlyGuard.java": {
+      "regex": 62
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/ai/tool/impl/material/MaterialBatchCreateTool.java": {
+      "regex": 14
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/ai/tool/impl/workdesk/IncomeStatementQueryTool.java": {
+      "phrase": 5
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/ai/tool/impl/workdesk/WechatRecordCreateTool.java": {
+      "regex": 2
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/config/BusinessQueryPhrases.java": {
+      "regex": 121
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/config/IntentKnowledgeBase.java": {
+      "phrase": 5801,
+      "regex": 8
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/config/NamedReadPhrases.java": {
+      "regex": 57
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/FormOrderInputPostProcessor.java": {
+      "regex": 8
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/TwoStageIntentClassifier.java": {
+      "phrase": 155,
+      "regex": 7
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/calibration/impl/SelfCorrectionServiceImpl.java": {
+      "phrase": 14
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/calibration/impl/ToolResultValidatorServiceImpl.java": {
+      "phrase": 2,
+      "regex": 14
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/execution/IntentTurnSharedSteps.java": {
+      "phrase": 5
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/execution/PhraseShortcutEligibility.java": {
+      "regex": 24
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/execution/TaskContinuationRule.java": {
+      "regex": 37
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/impl/AgenticRAGRouterServiceImpl.java": {
+      "phrase": 10,
+      "regex": 10
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/impl/AnalysisRouterServiceImpl.java": {
+      "phrase": 9
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/impl/FactoryAssemblyConversationServiceImpl.java": {
+      "regex": 9
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/impl/LlmIntentFallbackClientImpl.java": {
+      "phrase": 165,
+      "regex": 1
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/impl/QueryPreprocessorServiceImpl.java": {
+      "phrase": 148,
+      "regex": 9
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/impl/SmartClarificationServiceImpl.java": {
+      "regex": 15
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/intent/flywheel/FlywheelValueMasker.java": {
+      "regex": 5
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/intent/impl/IntentRecognitionPipelineServiceImpl.java": {
+      "phrase": 102,
+      "regex": 90
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/smartbi/DepartmentEntityRecognizer.java": {
+      "regex": 4
+    },
+    "backend/java/cretas-api/src/main/java/com/cretas/aims/service/smartbi/impl/SmartBIIntentServiceImpl.java": {
+      "phrase": 322,
+      "regex": 105
+    },
+    "backend/python/ai/matcher/decision.py": {
+      "phrase": 2
+    },
+    "backend/python/blacklake/section_insights.py": {
+      "phrase": 11
+    },
+    "backend/python/common/training_values.py": {
+      "regex": 1
+    },
+    "backend/python/food_kb/api/manual_chat.py": {
+      "phrase": 16
+    },
+    "backend/python/scripts/training_name_leak_count.py": {
+      "regex": 4
+    },
+    "backend/python/smartbi/agent/synthesis_engine.py": {
+      "regex": 44
+    },
+    "backend/python/smartbi/agent/synthesis_production.py": {
+      "regex": 6
+    },
+    "backend/python/smartbi/api/chat.py": {
+      "regex": 5
+    },
+    "backend/python/smartbi/services/cache_intent_classifier.py": {
+      "phrase": 193
+    },
+    "backend/python/smartbi/services/dataset_capabilities.py": {
+      "phrase": 164
+    },
+    "backend/python/smartbi/services/factory_charts/blacklake_ask.py": {
+      "phrase": 7,
+      "regex": 34
+    },
+    "backend/python/smartbi/services/factory_charts/configured_blacklake_ask.py": {
+      "phrase": 7,
+      "regex": 225
+    },
+    "backend/python/smartbi/services/factory_charts/conversation.py": {
+      "phrase": 1,
+      "regex": 110
+    },
+    "backend/python/smartbi/services/factory_charts/native_period.py": {
+      "phrase": 1,
+      "regex": 284
+    },
+    "backend/python/smartbi/services/factory_charts/planner_catalog.py": {
+      "regex": 28
+    },
+    "backend/python/smartbi/services/materialized_analytics/query_router.py": {
+      "phrase": 90,
+      "regex": 7
+    },
+    "backend/python/smartbi/services/question_chart.py": {
+      "regex": 2
+    },
+    "backend/python/smartbi/services/row_level_qa.py": {
+      "phrase": 8,
+      "regex": 76
+    },
+    "backend/python/smartbi/services/sql_generator.py": {
+      "phrase": 103,
+      "regex": 2
+    },
+    "backend/python/smartbi/services/structure/table_classifier.py": {
+      "regex": 2
+    },
+    "backend/python/smartbi/services/table_classifier.py": {
+      "regex": 2
+    },
+    "backend/python/smartbi/services/upload_daily_ask.py": {
+      "phrase": 8,
+      "regex": 586
+    },
+    "backend/python/smartbi/shared/benchmark_alert_engine.py": {
+      "phrase": 8
+    },
+    "web-admin/src/composables/useWorkdeskIntent.ts": {
+      "regex": 1
+    },
+    "web-admin/src/views/platform/factory-onboarding/factoryConversationBlocks.ts": {
+      "phrase": 1
+    },
+    "web-admin/src/views/smart-bi/components/chat/aiQueryRoute.ts": {
+      "regex": 30
+    },
+    "web-admin/src/views/system/product-processes/workflow/workflowAiIntent.ts": {
+      "regex": 46
+    }
+  },
+  "route_inventory": null
+}
