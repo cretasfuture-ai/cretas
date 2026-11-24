@@ -30,6 +30,7 @@ public interface LearnedExpressionRepository extends JpaRepository<LearnedExpres
     @Query("SELECT e FROM LearnedExpression e WHERE e.expressionHash = :hash " +
            "AND (e.factoryId IS NULL OR e.factoryId = :factoryId) " +
            "AND e.isActive = true " +
+           "AND (e.isVerified = true OR e.sourceType = MANUAL) " +
            "ORDER BY e.factoryId DESC NULLS LAST, e.hitCount DESC")
     List<LearnedExpression> findByExpressionHash(
         @Param("hash") String expressionHash,
@@ -128,7 +129,7 @@ public interface LearnedExpressionRepository extends JpaRepository<LearnedExpres
      * 验证表达
      */
     @Modifying
-    @Query("UPDATE LearnedExpression e SET e.isVerified = true, e.updatedAt = :now WHERE e.id = :id")
+    @Query("UPDATE LearnedExpression e SET e.isVerified = true, e.isActive = true, e.updatedAt = :now WHERE e.id = :id")
     int markAsVerified(@Param("id") String id, @Param("now") LocalDateTime now);
 
     /**

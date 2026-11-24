@@ -56,7 +56,7 @@ class NoCrossFactoryLearningContractTest {
         when(filter.checkTrainingSample(anyString(), anyString(), org.mockito.ArgumentMatchers.any(String[].class)))
                 .thenReturn(com.cretas.aims.service.consent.ProcessSecretSampleFilter.SampleVerdict.CLEAR);
         return new KeywordLearningServiceImpl(intents, mock(KeywordEffectivenessService.class), factoryConfig,
-                new com.fasterxml.jackson.databind.ObjectMapper(), consent, filter);
+                new com.fasterxml.jackson.databind.ObjectMapper(), consent, filter, null);
     }
 
     @Test
@@ -67,7 +67,8 @@ class NoCrossFactoryLearningContractTest {
         when(intents.findByIntentCodeAndIsActiveTrueAndDeletedAtIsNull("PRODUCTION_QUERY")).thenReturn(java.util.Optional.of(platform));
         when(intents.findByFactoryIdAndIntentCode("F001", "PRODUCTION_QUERY")).thenReturn(java.util.Optional.of(own));
 
-        int added = keywordLearning(intents).addKeywordsToIntent("F001", "PRODUCTION_QUERY", List.of("今天出货情况"));
+        int added = keywordLearning(intents).addKeywordsToIntent("F001", "PRODUCTION_QUERY", List.of("今天出货情况"),
+                com.cretas.aims.service.KeywordLearningService.LearnSource.MANUAL_ADD);
 
         assertThat(added).isEqualTo(1);                                    // 一定发生: 真的写了
         assertThat(own.getKeywords()).contains("今天出货情况");
@@ -143,6 +144,8 @@ class NoCrossFactoryLearningContractTest {
         AIIntentConfigRepository intents = mock(AIIntentConfigRepository.class);
         when(embedding.isAvailable()).thenReturn(true);
         when(intents.findAllEnabled()).thenReturn(List.of());
+        LearnedExpression own = expression("own", "F006", LearnedExpression.SourceType.LLM_FALLBACK);
+        own.setIsVerified(true);
         when(repo.findByIsActiveTrue()).thenReturn(List.of(
                 expression("manual", "*", LearnedExpression.SourceType.MANUAL),
                 // 复审 L3: 空白工厂字段同样是全局 (以前落在 " " 键下, 既不全局也不属于任何工厂)
@@ -150,7 +153,8 @@ class NoCrossFactoryLearningContractTest {
                 expression("learned-blank", "", LearnedExpression.SourceType.SEMANTIC_HIGH),
                 expression("learned-star", "*", LearnedExpression.SourceType.LLM_FALLBACK),
                 expression("learned-null", null, LearnedExpression.SourceType.USER_FEEDBACK),
-                expression("own", "F006", LearnedExpression.SourceType.LLM_FALLBACK)));
+                expression("own-pending", "F006", LearnedExpression.SourceType.LLM_FALLBACK),
+                own));
         when(embedding.encodeBatch(any())).thenReturn(List.of());
         IntentEmbeddingCacheServiceImpl service = new IntentEmbeddingCacheServiceImpl(intents,
                 mock(com.cretas.aims.repository.SemanticCacheConfigRepository.class), embedding, repo,

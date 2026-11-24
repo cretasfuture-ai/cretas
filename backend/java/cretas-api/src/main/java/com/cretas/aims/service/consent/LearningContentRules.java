@@ -73,8 +73,9 @@ public final class LearningContentRules {
                 && e.getSourceType() != LearnedExpression.SourceType.MANUAL;
     }
 
-    /** 读出口能不能把这一行给调用方 (本厂行、或人工预置的全局行)。 */
+    /** 已核实的本厂表达，或人工维护的表达，可以进入匹配和召回。 */
     public static boolean servable(LearnedExpression e) {
-        return e != null && !systemLearnedGlobal(e);
+        return e != null && !systemLearnedGlobal(e)
+                && (Boolean.TRUE.equals(e.getIsVerified()) || e.getSourceType() == LearnedExpression.SourceType.MANUAL);
     }
 }

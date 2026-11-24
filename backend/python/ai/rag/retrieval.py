@@ -43,6 +43,7 @@ SELECT
 FROM ai_learned_expressions
 WHERE embedding_vec IS NOT NULL
   AND is_active = true
+  AND (is_verified IS TRUE OR source_type = 'MANUAL')
   AND (factory_id = $2 OR (factory_id IS NULL AND source_type = 'MANUAL'))
 ORDER BY similarity DESC
 LIMIT $3
@@ -54,13 +55,13 @@ class RAGCase:
     """One retrieved historical case for context enrichment."""
     query: str
     intent_code: str
-    confidence: float
+    confidence: float | None
     similarity: float
     source: str  # "learned_expression" (match_record arm removed 2026-07-23)
 
 
 class RAGRetriever:
-    """Reads existing intent_match_records + ai_learned_expressions for context retrieval."""
+    """Reads approved learned expressions for context retrieval."""
 
     def __init__(self, pool):
         self.pool = pool
@@ -83,9 +84,11 @@ class RAGRetriever:
             code = canonical_code(r.get("intent_code"))
             if not code or is_retired(r.get("intent_code")):
                 continue
+            confidence = r["confidence"]
             cases.append(RAGCase(
                 query=r["query"], intent_code=code,
-                confidence=float(r["confidence"]), similarity=float(r["similarity"]),
+                confidence=None if confidence is None else float(confidence),
+                similarity=float(r["similarity"]),
                 source=r["source"],
             ))
         return cases

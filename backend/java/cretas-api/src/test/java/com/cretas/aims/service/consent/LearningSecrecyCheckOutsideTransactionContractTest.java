@@ -196,7 +196,7 @@ class LearningSecrecyCheckOutsideTransactionContractTest {
             when(factoryConfig.getMaxKeywordsPerIntent(anyString())).thenReturn(50);
             when(factoryConfig.getLlmNewKeywordWeight(anyString())).thenReturn(BigDecimal.ONE);
             return new KeywordLearningServiceImpl(intents, mock(KeywordEffectivenessService.class), factoryConfig,
-                    new com.fasterxml.jackson.databind.ObjectMapper(), consent, filter);
+                    new com.fasterxml.jackson.databind.ObjectMapper(), consent, filter, mock(com.cretas.aims.service.ExpressionLearningService.class));
         }
 
         @Bean

@@ -130,7 +130,7 @@ public class IntentEmbeddingCacheServiceImpl implements IntentEmbeddingCacheServ
             if (!expression.hasEmbedding()) {
                 continue;
             }
-            if (learnedGlobalExpression(expression)) {
+            if (!com.cretas.aims.service.consent.LearningContentRules.servable(expression)) {
                 continue;
             }
             // 空 / 空白 / "*" 都是全局 (复审 L3, 2026-10-29: 以前只把 null 归到 "*", 空白工厂的行落在 "" 键下)
@@ -467,7 +467,7 @@ public class IntentEmbeddingCacheServiceImpl implements IntentEmbeddingCacheServ
     }
 
     private void cacheExpressionInternal(LearnedExpression expression) {
-        if (learnedGlobalExpression(expression)) {
+        if (!com.cretas.aims.service.consent.LearningContentRules.servable(expression)) {
             return;
         }
         String factoryId = expression.getFactoryId();
