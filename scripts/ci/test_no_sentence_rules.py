@@ -1,156 +1,160 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.ci import check_no_sentence_rules as gate
 
 
 class SentenceRulesTest(unittest.TestCase):
-    knowledge = 'backend/java/cretas-api/src/main/java/com/cretas/aims/config/IntentKnowledgeBase.java'
-    business = 'backend/java/cretas-api/src/main/java/com/cretas/aims/config/BusinessQueryPhrases.java'
-    conversation = 'backend/python/smartbi/services/factory_charts/conversation.py'
-    phrase_line = 'phraseToIntentMapping.put("这个月业绩如何", "MONTHLY_FINANCIAL_CLOSE");'
+    java = 'backend/java/IntentKnowledgeBase.java'
+    business = 'backend/java/BusinessQueryPhrases.java'
+    python = 'backend/python/upload_daily_ask.py'
+    web = 'web-admin/src/AIQuery.vue'
+    phrase = 'phraseToIntentMapping.put("这个月业绩如何", "MONTHLY_FINANCIAL_CLOSE");'
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.git("init", "-q")
-        fixtures = {
-            self.knowledge: 'class IntentKnowledgeBase { void register() {\n    ' + self.phrase_line + '\n} }\n',
-            self.business: 'class BusinessQueryPhrases {\n'
-                           '    private static final Pattern ORDER_PROGRESS = Pattern.compile("订单进度");\n}\n',
-            self.conversation: 'import re\n\ndef is_joint_intent(question):\n'
-                               '    return bool(re.search("联合结果", question))\n',
-        }
-        live = os.environ.get('CRETAS_SENTENCE_RULES_LIVE_FIXTURES') == '1'
-        self.baseline = gate.BASELINE if live else self.root / 'baseline.json'
-        for path, content in fixtures.items():
-            dest = self.root / path
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if live:
-                shutil.copyfile(gate.ROOT / path, dest)
-            else:
-                dest.write_text(content, encoding="utf-8")
-        if not live:
-            self.baseline.write_text(json.dumps({'baseline': {self.knowledge: {'phrase': 1},
-                                                             self.business: {'regex': 1},
-                                                             self.conversation: {'regex': 1}},
-                                                 'allowlist': []}), encoding="utf-8")
-        self.git("add", ".")
-        self.commit("initial snapshot")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.git('init', '-q')
+        self.write(self.java, f'class IntentKnowledgeBase {{ void initPhrases() {{\n    {self.phrase}\n}} }}\n')
+        self.write(self.business, '''class BusinessQueryPhrases {
+  static final Pattern STOCK = Pattern.compile("查库存");
+  static final String FIRST = "查";
+  static final String SECOND = "入库";
+  String intentCode(String question) { return "NONE"; }
+}\n''')
+        self.write(self.python, 'import re\n_FORMS = {"daily": (r"日均", r"平均每天")}\n')
+        self.write(self.web, '<script setup lang="ts">\nfunction looksLikeWriteAction(question: string) { return false; }\n</script>\n')
+        self.registry = {self.java: {'initPhrases': 'java_map'}, self.business: {'STOCK': 'java_regex', 'intentCode': 'java_question'},
+                         self.python: {'_FORMS': 'python_regex'}, self.web: {'looksLikeWriteAction': 'web_question'}}
+        self.counts = {self.java: {'initPhrases': 1}, self.business: {'STOCK': 1, 'intentCode': 0},
+                       self.python: {'_FORMS': 2}, self.web: {'looksLikeWriteAction': 0}}
+        self.write_policy()
+        self.commit()
 
     def git(self, *args):
-        subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(self.root), *args], check=True, capture_output=True)
 
-    def commit(self, message):
-        self.git("-c", "user.email=ci@example.invalid", "-c", "user.name=CI", "-c", "commit.gpgsign=false",
-                 "-c", "core.hooksPath=.git/no-hooks", "commit", "-qam", message)
+    def commit(self):
+        self.git('add', '.')
+        self.git('-c', 'user.email=ci@example.invalid', '-c', 'user.name=CI', '-c', 'commit.gpgsign=false',
+                 '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'fixture')
+
+    def write(self, path, content):
+        dest = self.root / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding='utf-8')
 
     def replace(self, path, old, new):
-        file = self.root / path
-        original = file.read_text(encoding="utf-8")
+        original = (self.root / path).read_text(encoding='utf-8')
         self.assertIn(old, original)
-        file.write_text(original.replace(old, new, 1), encoding="utf-8")
+        self.write(path, original.replace(old, new, 1))
 
-    def run_gate(self, expected, *args, message=None):
-        result = subprocess.run([sys.executable, str(Path(gate.__file__)), "--root", str(self.root),
-                                 "--baseline", str(self.baseline), *args],
-                                capture_output=True, text=True, encoding="utf-8")
-        output = result.stdout + result.stderr
-        self.assertEqual(expected, result.returncode, output)
-        if message:
-            self.assertIn(message, output)
-        return output
+    def write_policy(self, **extra):
+        self.write(gate.REGISTRY, json.dumps({'files': self.registry}))
+        self.write(gate.BASELINE, json.dumps({'counts': self.counts, **extra}))
 
-    def test_knowledge_base_phrase_addition_fails(self):
-        anchor = self.phrase_line
-        self.replace(self.knowledge, anchor, anchor + '\n        phraseToIntentMapping.put("本周赚多少", "REPORT_KPI");')
-        self.run_gate(1, message=f"{self.knowledge}: phrase")
+    def check_rc(self, expected, message, base='HEAD'):
+        output_stream = StringIO()
+        argv = ['check_no_sentence_rules.py', '--root', str(self.root), '--base-ref', base]
+        with patch.object(sys, 'argv', argv), redirect_stdout(output_stream), redirect_stderr(output_stream):
+            result = gate.main()
+        output = output_stream.getvalue()
+        self.assertEqual(expected, result, output)
+        self.assertIn(message, output)
 
-    def test_business_pattern_addition_fails(self):
-        anchor = 'private static final Pattern ORDER_PROGRESS'
-        self.replace(self.business, anchor, 'private static final Pattern NEW_RULE = Pattern.compile("订单去哪了");\n    ' + anchor)
-        self.run_gate(1, message=f"{self.business}: regex")
+    def test_01_phrase_insertion_is_blocked(self):
+        self.replace(self.java, self.phrase, self.phrase + ' phraseToIntentMapping.put("库存", "REPORT_KPI");')
+        self.check_rc(1, 'added ["库存","REPORT_KPI"]')
 
-    def test_conversation_intent_regex_addition_fails(self):
-        self.replace(self.conversation, 'def is_joint_intent(', '_INTENT_RE = re.compile(r"想看联合结果")\n\ndef is_joint_intent(')
-        self.run_gate(1, message=f"{self.conversation}: regex")
+    def test_02_multiline_pattern_edit_is_blocked(self):
+        self.replace(self.business, 'Pattern.compile("查库存")', 'Pattern.compile(\n "查库存" + "|入库"\n)')
+        self.check_rc(1, '查库存|入库')
 
-    def test_new_python_file_fails(self):
-        path = 'backend/python/new_decision.py'
-        (self.root / path).write_text(
-            'from re import compile as pattern\n\n'
-            'def choose(question):\n'
-            '    if pattern("库存|入库").search(question):\n'
-            '        return "INVENTORY_QUERY"\n', encoding="utf-8")
-        self.run_gate(1, "--base-ref", "HEAD", message=f"{path}: regex 2 > 0")
+    def test_05_registered_web_set_and_includes_is_blocked(self):
+        self.replace(self.web, 'function looksLikeWriteAction(question: string) { return false; }', '''
+const clues = new Set(["库存", "入库"]);
+function looksLikeWriteAction(question: string) {
+  return Array.from(clues).some((word) => question.includes(word));
+}
+''')
+        self.check_rc(1, 'added ["includes","库存"]')
 
-    def test_new_frontend_file_fails(self):
-        path = 'web-admin/src/decision.ts'
-        dest = self.root / path
-        dest.parent.mkdir(parents=True)
-        dest.write_text('export const choose = (question: string) => /库存|入库/.test(question) ? "INVENTORY" : null;\n',
-                        encoding="utf-8")
-        self.run_gate(1, message=f"{path}: regex 2 > 0")
+    def test_06_registered_java_multiline_matches_is_blocked(self):
+        self.replace(self.business, 'return "NONE";', 'return question.matches(\n FIRST +\n SECOND\n) ? "STOCK" : "NONE";')
+        self.check_rc(1, 'added ["matches","查入库"]')
 
-    def test_new_frontend_question_type_table_fails(self):
-        path = 'web-admin/src/decision.ts'
-        dest = self.root / path
-        dest.parent.mkdir(parents=True)
-        dest.write_text('export const rules = [{ questionType: "ROLLUP", keywords: ["总量", "合计"] }];\n',
-                        encoding="utf-8")
-        self.run_gate(1, message=f"{path}: phrase 2 > 0")
+    def test_unregistered_java_is_advisory_only(self):
+        path = 'backend/java/Outside.java'
+        self.write(path, 'class Outside { boolean match(String question) { return question.matches("查库存"); } }')
+        self.git('add', path)
+        self.check_rc(0, 'advisory: backend/java/Outside.java')
 
-    def test_new_java_file_fails(self):
-        path = 'backend/java/NewDecision.java'
-        (self.root / path).write_text('class NewDecision { String choose(String question) { '
-                                     'return question.contains("入库") ? "INVENTORY" : null; } }\n', encoding="utf-8")
-        self.run_gate(1, message=f"{path}: phrase 1 > 0")
+    def test_10_candidate_exception_cannot_override(self):
+        self.write_policy(allowlist=[{'path': self.java, 'reason': 'self approved'}])
+        self.check_rc(1, 'unknown policy keys')
 
-    def test_date_parser_passes(self):
-        anchor = 'def is_joint_intent('
-        self.replace(self.conversation, anchor, r'_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")' + '\n\n'
-                     'def parse_date(question):\n    match = _ISO_DATE.search(question)\n'
-                     '    return match.group(0) if match else None\n\n' + anchor)
-        self.run_gate(0, "--base-ref", "HEAD", message="sentence rules: PASS")
+    def test_11_ceiling_only_increase_is_blocked(self):
+        self.counts[self.java]['initPhrases'] += 1
+        self.write_policy()
+        self.check_rc(1, 'ceiling raised 1 -> 2')
 
-    def test_comment_passes(self):
-        anchor = self.phrase_line
-        self.replace(self.knowledge, anchor, '// phraseToIntentMapping.put("本周赚多少", "REPORT_KPI");\n        ' + anchor)
-        self.run_gate(0, message="sentence rules: PASS")
+    def test_registry_removal_is_blocked(self):
+        self.registry.pop(self.python)
+        self.counts.pop(self.python)
+        self.write_policy()
+        self.check_rc(1, 'removed or changed backend/python/upload_daily_ask.py:_FORMS')
 
-    def test_phrase_deletion_passes_and_lowers_relative_ceiling(self):
-        anchor = self.phrase_line
-        self.replace(self.knowledge, anchor, '// removed phrase')
-        self.run_gate(0, "--base-ref", "HEAD", message="sentence rules: PASS")
-        self.commit("remove one phrase")
-        self.replace(self.knowledge, '// removed phrase', anchor)
-        self.run_gate(1, "--base-ref", "HEAD", message=f"{self.knowledge}: phrase")
+    def test_12_equal_count_replacement_is_blocked(self):
+        self.replace(self.java, self.phrase, 'phraseToIntentMapping.put("库存", "REPORT_KPI");')
+        self.check_rc(1, 'added ["库存","REPORT_KPI"]')
 
-    def test_bad_allowlist_is_instrument_error(self):
-        baseline = self.root / 'bad.json'
-        baseline.write_text(json.dumps({'baseline': {}, 'allowlist': [
-            {'path': self.knowledge, 'kind': 'phrase', 'max': 9999, 'date': '2026-11-24', 'reason': 'test'}
-        ]}), encoding="utf-8")
-        self.run_gate(2, '--baseline', str(baseline), message="sentence rules: ERROR")
+    def test_same_phrase_with_new_intent_is_blocked(self):
+        self.replace(self.java, 'MONTHLY_FINANCIAL_CLOSE', 'REPORT_KPI')
+        self.check_rc(1, 'added ["这个月业绩如何","REPORT_KPI"]')
 
-    def test_positive_control_for_approved_exception(self):
-        path = 'backend/python/new_decision.py'
-        (self.root / path).write_text('def classify(question):\n    return "ROLLUP" if "合计" in question else None\n',
-                                     encoding="utf-8")
-        self.run_gate(1, message=f"{path}: phrase 1 > 0")
-        baseline = self.root / 'exception.json'
-        config = json.loads(self.baseline.read_text(encoding="utf-8"))
-        config['allowlist'].append({'path': path, 'kind': 'phrase', 'max': 1,
-                                    'date': '2026-11-24', 'reason': 'test fixture', 'approval_source': 'test fixture'})
-        baseline.write_text(json.dumps(config), encoding="utf-8")
-        self.run_gate(0, '--baseline', str(baseline), message="sentence rules: PASS")
+    def test_python_table_equal_count_replacement_is_blocked(self):
+        self.replace(self.python, '平均每天', '每日平均')
+        self.check_rc(1, '每日平均')
+
+    def test_13_entity_and_answer_cleaning_regexes_are_advisory_only(self):
+        with (self.root / self.python).open('a', encoding='utf-8') as out:
+            out.write(r'''ISO = re.compile(r"\d{4}-\d{2}-\d{2}")
+JOIN = re.compile(r"介于|between|tra|fra")
+UNIT = re.compile(r"kg|公斤")
+ANSWER = re.compile(r"样本统计|sample")
+''')
+        self.check_rc(0, 'sentence rules: PASS')
+
+    def test_14_comment_is_ignored(self):
+        self.replace(self.java, self.phrase, f'// {self.phrase}\n{self.phrase}')
+        self.replace(self.business, 'Pattern.compile("查库存")', 'Pattern.compile(/* note */ "查库存")')
+        self.check_rc(0, 'sentence rules: PASS')
+
+    def test_reordering_a_table_is_allowed(self):
+        self.replace(self.python, '(r"日均", r"平均每天")', '(r"平均每天", r"日均")')
+        self.check_rc(0, 'sentence rules: PASS')
+
+    def test_15_17_delete_then_regrow(self):
+        self.replace(self.java, self.phrase, '// deleted')
+        self.check_rc(0, 'sentence rules: PASS')
+        self.commit()
+        self.replace(self.java, '// deleted', self.phrase)
+        self.check_rc(1, 'added ["这个月业绩如何","MONTHLY_FINANCIAL_CLOSE"]')
+
+    def test_16_missing_target_is_instrument_error(self):
+        self.check_rc(2, 'sentence rules: ERROR', base='absent-base')
+
+    def test_parse_error_is_instrument_error(self):
+        self.write(self.python, 'def unfinished(\n')
+        self.check_rc(2, 'sentence rules: ERROR')
 
 
 if __name__ == '__main__':

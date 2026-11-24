@@ -18,7 +18,7 @@ AI 意图系统采用 **Tool-Skill 架构**，所有业务逻辑通过 Tool 和 
 - 在决策层前后都禁止用句式、主题词或短语包含来拦截、定案或改判句意。`IntentKnowledgeBase`、`BusinessQueryPhrases`、`NamedReadPhrases`、`detectQuestionType`、`conversation.py`、`row_level_qa.py`、`upload_daily_ask.py` 等存量只减不增。
 - 允许精确句、实体候选（日期、数字、编号、本厂档案名、引号）、枚举与条件落位校验、权限、写确认和否定拦截。候选可以重叠，档案名由决策层选择。句式最多增加候选和偏向。
 - 决策错了，修选项说明、补候选意图和金标，或把常用原句加入人工审核的精确表。禁止在决策层前加规则。同一模块两轮未收敛就停，先查根因。离线题目、手写计划桩、规则不得出自同一人。验收须有真实模型输出和别人出的盲测换措辞题。
-- 例外须经 Steve 明确批准并登记到 `scripts/ci/no_sentence_rules_baseline.json` 的允许清单。案例见 [决策层案例](../../docs/rules-casebook/ai-luna-core-cases.md)。
+- 例外须经 Steve 明确批准，由有权限的管理员按仓库规则集绕过必需检查并留下审批记录。案例见 [决策层案例](../../docs/rules-casebook/ai-decision-core-cases.md)。
 
 ## ⛔ 禁止事项
 

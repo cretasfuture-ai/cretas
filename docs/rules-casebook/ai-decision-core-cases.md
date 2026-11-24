@@ -10,7 +10,7 @@
 
 ## Java 短语与早期判型
 
-- 8 月 23 日基线保留 `IntentKnowledgeBase` 短语表及 `detectQuestionType`。11 月 14 日早期判型又接进流式，能在决策层前决定问题类型。
+- 8 月 23 日基线已有 `IntentKnowledgeBase` 短语表，流式也已调用 `detectQuestionType`。11 月 14 日调整早期判型后的流式分支及业务问法护栏，11 月 17 日由 #1790 统一接线。
 - 11 月 20–24 日继续新增句式与短语路径，[#2006](https://github.com/cretasfuture-ai/cretas/pull/2006)、[#2012](https://github.com/cretasfuture-ai/cretas/pull/2012)、[#2089](https://github.com/cretasfuture-ai/cretas/pull/2089)、[#2104](https://github.com/cretasfuture-ai/cretas/pull/2104)、[#2130](https://github.com/cretasfuture-ai/cretas/pull/2130)。相关实现包括 `BusinessQueryPhrases`、`NamedReadPhrases`、流式入口和识别管线。
 - 面对误判，修选项说明、候选和金标。人工审核后可登记常用整句，程序做归一化后的全句相等匹配。不同措辞由决策层判断。
 
@@ -21,10 +21,14 @@
 
 ## 源码闸与盘点范围
 
-- 在四个产品目录扫描 Java、Python、TS/TSX/JS 和 Vue 脚本。Python 用 AST 寻找用户问题上的正则和短语分支、常见映射、已知动态表的字面量。Java 与前端识别常见的正则声明、容器填充和直接匹配形状，忽略注释。一个短语字面量计一条。正则计编译或使用中的字面片段，每个未转义且位于字符类之外的 `|` 再计一条。计数用于观察增量，覆盖边界上的候选、条件或否定用法可能需要人工判读。
-- `scripts/ci/no_sentence_rules_baseline.json` 列出基线中每个命中文件的上限。CI 也比较目标基线树的实测值，已删条目会降低后续上限。新文件从零起算。明确例外按文件与形状登记最高数量、理由、日期和批准来源。
-- 形状扫描不能做跨文件、运行时或所有变量别名的数据流追踪。数据库配置、SQL、资源/生成词表、测试夹具、Vue 模板、动态拼接以及只按数据源状态分流的入口需要人工审查。未用到字面量的早期判型调用与新增 AI 入口由后续 `AUDIT-AI-ENTRIES` 登记处理，基线中的 `route_inventory` 字段预留给该登记。
-- `0` 为通过，`1` 为超过上限，`2` 为扫描或配置错误。CI 入口为 `Secret regression gate / tracked-secret-scan` 的 `AI sentence rule ratchet` 步骤。
+- `scripts/ci/no_sentence_rules_registry.json` 按文件和符号登记已有短语表、句式表和句子裁决正则。Python 用 AST，Java 和前端用语法树提取字面条目。短语映射含意图码，正则按完整表达式和标志比较。条目可删除，等量替换或增加重复项也会失败。日期、单位、数字、区间连接词解析及答复清理均排除在登记范围外。
+- CI 比较目标 Git 树的条目与 `scripts/ci/no_sentence_rules_baseline.json` 的上限。提额、删除登记项、改变已登记的提取方式或加例外配置都会失败。确需放行时，由有权限的管理员按仓库规则集绕过必需检查并保留审批记录。
+- 登记范围外的启发式扫描只在 PR 作业日志提示人工复核。动态词表、跨文件数据流、非静态拼接和未登记的写法仍须人工审查。新增 AI 入口的登记由 `AUDIT-AI-ENTRIES` 处理。
+- `0` 为通过，`1` 为条目或配置违规，`2` 为解析器、Git 或读取目标基线失败。CI 入口为 `Secret regression gate / tracked-secret-scan` 的 `AI sentence rule ratchet` 步骤。
+
+## 每周纠错闭环
+
+线上继续使用普通模型。按 `BASE-TEACHER-STUDENT` 与 `FLYWHEEL-LOOP-DESIGN` 的 11 月 24 日决定，每周用 Claude 或 Codex 套餐额度审计脱敏样本。确认错例按放行规则进入训练语料、考题、候选说明或答题核对，下周复验实际效果。
 
 ## 文档盘点
 
