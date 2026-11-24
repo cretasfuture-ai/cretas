@@ -13,6 +13,7 @@ from .plan_validate import PlanError
 from .render import render
 from .resources import WORDS, outcome_message
 from .schema_card import SchemaCache, build_card
+from .span_roles import decide_number_uses
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Factory:
     decision_transport: DecisionTransport = field(default=_configured_decision, repr=False)
     proposal_config: ProposalConfig | None = None
     proposal_transport: ProposalTransport | None = field(default=None, repr=False)
+    decision_pair: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -87,13 +89,17 @@ async def answer_upload(factory, sources, question, history, locale, *, selected
         cards = {
             t.id: (Decisions(t.card, question, scan(question, t.card, locale=locale), factory.gates,
                              tables, factory.json_slots, factory.json_transport, prior,
-                             factory.decision_transport, locale), t.name)
+                             factory.decision_transport, locale, factory.decision_pair), t.name)
             for t in tables
         }
         initial, _ = next(iter(cards.values()))
+        number_uses = await decide_number_uses(initial, cards)
+        cards = {tid: (replace(d, number_uses=number_uses[tid]), name) for tid, (d, name) in cards.items()}
+        initial, _ = next(iter(cards.values()))
         upload_id, plan = await pick_plan(initial, cards, factory.proposal_transport, factory.proposal_config, question_type)
         d, _ = cards[upload_id]
-        result = execute(uploads[upload_id].frame, d.card, plan, d.entities, question=question, locale=locale)
+        result = execute(uploads[upload_id].frame, d.card, plan, d.entities, question=question, locale=locale,
+                         number_uses=d.number_uses)
         if result.suspected_subtotals:
             return replace(stop("clarify", "suspected_subtotals"), upload_id=upload_id, result=result)
         return Outcome("result", upload_id=upload_id, result=result, response=render(result, locale))

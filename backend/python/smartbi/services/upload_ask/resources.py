@@ -56,6 +56,7 @@ def outcome_message(locale, status, code):
 WORDS = {
     "en-US": {
         "excluded_subtotals": "Excluded {n} registered subtotal rows", "suspected_subtotals": "Possible subtotals",
+        "unfiltered": "No filter applied for “{value}”",
         "sum": "Total", "mean": "Average", "max": "Maximum", "min": "Minimum", "count": "Count",
         "nunique": "Distinct count", "ratio": "Ratio", "day": "day", "week": "week", "month": "month",
         "row": "row", "share": "Share", "den": "Denominator", "how": "Calculation",
@@ -65,6 +66,7 @@ WORDS = {
     },
     "zh-CN": {
         "excluded_subtotals": "已排除 {n} 条已登记的小计行", "suspected_subtotals": "疑似含小计",
+        "unfiltered": "未按「{value}」筛选",
         "sum": "合计", "mean": "平均", "max": "最高", "min": "最低", "count": "计数", "nunique": "去重计数",
         "ratio": "比率", "day": "日", "week": "周", "month": "月", "row": "行", "share": "占比",
         "den": "分母", "how": "计算口径", "scope": "纳入 {n} 条明细", "none": "无有效值", "whole": "全部匹配明细",
@@ -73,6 +75,7 @@ WORDS = {
     },
     "it-IT": {
         "excluded_subtotals": "Escluse {n} righe di subtotale registrate", "suspected_subtotals": "Possibili subtotali",
+        "unfiltered": "Nessun filtro applicato per «{value}»",
         "sum": "Totale", "mean": "Media", "max": "Massimo", "min": "Minimo", "count": "Conteggio",
         "nunique": "Conteggio distinto", "ratio": "Rapporto", "day": "giorno", "week": "settimana",
         "month": "mese", "row": "riga", "share": "Quota", "den": "Denominatore", "how": "Calcolo",

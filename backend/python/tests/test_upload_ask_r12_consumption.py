@@ -18,6 +18,7 @@ from tests.test_upload_ask_r12_rollout import plan, setup, upload
     ("3成", "0.3"), ("4成", "0.4"), ("5千", "5000"),
     ("正１２点五万件", "125000"), ("负两千零五", "-2005"), ("千分之七", "0.007"),
     ("七点五折", "0.75"), ("三千六", None), ("１．５‰", "0.0015"), ("百分之三十五", "0.35"),
+    ("万分之六", "0.0006"),
 ])
 async def test_whole_chinese_numeral_is_selected_and_consumed(literal, value):
     threshold = Decimal(value) if value is not None else Decimal(1)
@@ -25,7 +26,8 @@ async def test_whole_chinese_numeral_is_selected_and_consumed(literal, value):
                     ({"original_name": "Quantity", "is_measure": True},))
     question = "超过" + literal
     entity, = scan(question, source.schema(), locale="zh-CN")
-    assert entity.kind == "number" and entity.quote == literal and entity.value is None
+    assert entity.kind == "number" and entity.quote == literal
+    assert entity.value == (threshold if value is not None else None)
     assert question[entity.start:entity.end] == literal
     assert parse_literal(entity.quote, "zh-CN") == (threshold if value is not None else None)
     proposed = plan(filters=[Filter(col="Quantity", op="gt", ent=[entity.id], quote=literal)])
@@ -45,13 +47,19 @@ async def test_whole_chinese_numeral_is_selected_and_consumed(literal, value):
     "一起核对总量", "一般怎么查看总量", "给我一览", "一直想查总量", "一并给出汇总",
     "总量一眼能看明白吗", "一向关注总量", "给出唯一口径", "统一看总量", "一定要核对汇总",
     "这次一律汇总", "一贯关心总量", "看半成品的汇总",
-], ids=[f"ordinary-{i:02d}" for i in range(18)])
-async def test_lexical_nonquantities_do_not_trigger_clarification(query):
+    "进一步看合计", "让总量一目了然", "一步到位看总量", "一键查看总量",
+    "从一开始就看总体", "请一如既往地汇总", "看一看总量", "问一问总量",
+    "按一贯的习惯看合计", "汇总一并给我", "这就看一眼总量", "唯一要知道的是总量",
+], ids=[f"ordinary-{i:02d}" for i in range(30)])
+async def test_explicit_ignore_allows_ordinary_questions(query):
     source = upload([{"Quantity": 7}])
-    assert scan(query, source.schema(), locale="zh-CN") == ()
-    factory, _ = setup(plan())
+    entities = scan(query, source.schema(), locale="zh-CN")
+    assert entities and all(e.kind == "number" for e in entities)
+    factory, stages = setup(plan())
     outcome = await answer_upload(factory, [source], query, (), "zh-CN")
     assert outcome.status == "result" and outcome.result.rows[0].cells[0].value == 7
+    assert stages.count("span_uses") == 1
+    assert outcome.result.abandoned_entities == tuple(e.id for e in entities)
 
 
 def test_find_every_numeral_including_real_quantity_lookalikes():

@@ -47,7 +47,8 @@ INSTRUCTIONS = (
     "Copy the selected candidate value only from the entity's column/value candidates. Return null for "
     "an unsupported or underspecified plan. Fill unused arrays with [] and nullable fields with null. "
     "Use v=1, per=row unless required otherwise, and an empty quote for an unused quote. "
-    "A plan must account for every entity and respect any supplied kind."
+    "Follow number_uses for every listed numeric entity: use it only in the selected slot and column. "
+    "Do not bind ignore/reference entities to a calculation. Respect any supplied kind."
 )
 
 
@@ -147,7 +148,9 @@ async def pick_plan(decisions, cards, producer, config, kind):
         if kind is not None and plan.kind != kind:
             return False
         try:
-            validate(plan, d.card, d.entities, question=d.question, locale=d.locale)
+            if any(use.table not in {None, tid} for use in d.number_uses.values()):
+                raise PlanError("numeric decision requires another table", code="numeric_span")
+            validate(plan, d.card, d.entities, question=d.question, locale=d.locale, number_uses=d.number_uses)
         except PlanError as exc:
             invalid_codes.add(exc.code)
             return False
@@ -170,16 +173,23 @@ async def pick_plan(decisions, cards, producer, config, kind):
         append(tid, plan)
 
     grounded_errors = {"numeric_span", "date_span"}
+    ask_alternative = None
     if first and (candidates or not grounded_errors & invalid_codes):
         tid, plan = first
         d, _ = cards[tid]
-        for slot in ("per", "group", "measure", "share", "agg"):
+        for slot in ("per", "group", "measure", "ask", "share", "agg"):
             if slot == "share" and plan.share is None:
                 continue
             offered = options(slot, d.card, detail=plan.kind == "detail")
             if len(offered) < 2:
                 continue
             ranked = await d.rank(slot, offered, context=plan)
+            if slot == "ask":
+                if ranked[1].value == ("yes",):
+                    ask_alternative = "反问（候选计划仅将 ask 改为需要反问）\n" + json.dumps(
+                        {"table": tid, "plan": plan.model_dump(mode="json"), "ask": True}, ensure_ascii=False)
+                    break
+                continue
             if append(tid, _alternative(plan, slot, ranked[1].value, d.card)):
                 break
 
@@ -194,7 +204,7 @@ async def pick_plan(decisions, cards, producer, config, kind):
         raise Ambiguous("plan_pick", ())
     offered = tuple(Option((str(i),), json.dumps({"table": tid, "plan": plan.model_dump(mode="json")},
                                                  ensure_ascii=False))
-                    for i, (tid, plan) in enumerate(candidates)) + (Option(("ask",), "反问"),)
+                    for i, (tid, plan) in enumerate(candidates)) + (Option(("ask",), ask_alternative or "反问"),)
     first, second, *_ = await decisions.rank("plan_pick", offered, context={"tables": tables})
     gap = Decimal(str(first.p)) - Decimal(str(second.p))
     if (first.value == ("ask",) or first.p == second.p or first.p < decisions.gates.minimum

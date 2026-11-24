@@ -49,6 +49,8 @@ class WireRequest:
     choices: tuple[tuple[str, str], ...]
     predicate: bool
     slot: str
+    pair: tuple[str, str] | None = None
+    batch: dict[str, list[tuple[str, str]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -60,15 +62,21 @@ class TableOption:
 
 # A JSON transport returns one offered option ID or a boolean, never a generated column/value.
 JsonTransport = Callable[[WireRequest], Awaitable[str | bool]]
-DecisionTransport = Callable[[WireRequest], Awaitable[dict[str, float] | float]]
+DecisionTransport = Callable[[WireRequest], Awaitable[dict[str, float] | dict[str, dict[str, float]] | float]]
 
 
 async def _configured_decision(req):
-    from common.llm_router import call_decision_choice, call_decision_predicate
+    from common.llm_router import call_decision_choice, call_decision_choice_batch, call_decision_predicate
 
+    if req.pair is None or not all(req.pair):
+        raise Unavailable("decision model is not configured")
+    configured = {"pair": req.pair}
+    messages = [{"role": "user", "content": req.prompt}]
+    if req.batch is not None:
+        return await call_decision_choice_batch(messages, req.batch, **configured)
     if req.predicate:
-        return await call_decision_predicate("按给出的规则判断。", req.prompt, name="slot")
-    return await call_decision_choice([{"role": "user", "content": req.prompt}], list(req.choices), name="slot")
+        return await call_decision_predicate("按给出的规则判断。", req.prompt, name="slot", **configured)
+    return await call_decision_choice(messages, list(req.choices), name="slot", **configured)
 
 
 async def _try_transport(transport, request):
@@ -116,6 +124,8 @@ def named(value, *parts, template="{}"):
 def options(slot, card, *, entity=None, tables=(), detail=False):
     dims = [c.name for c in card.columns if c.role == "dimension"]
     measures = [c.name for c in card.columns if c.role in {"measure", "rate"}]
+    if slot == "ask":
+        return _enum({"no": "可以回答", "yes": "需要反问"})
     if slot == "table":
         return tuple(named((t.id,), t.name, *t.card.fields,
                            template="{} (" + ", ".join("{}" for _ in t.card.fields) + ")")
@@ -178,6 +188,8 @@ class Decisions:
     history: tuple[str | Plan, ...] = field(default=(), repr=False)
     decision_transport: DecisionTransport = field(default=_configured_decision, repr=False)
     locale: str = "en-US"
+    pair: tuple[str, str] | None = None
+    number_uses: dict = field(default_factory=dict, repr=False)
 
     def request(self, slot, choices, context):
         payload = {
@@ -186,11 +198,13 @@ class Decisions:
             "history": [h.model_dump(mode="json") if isinstance(h, Plan) else h for h in self.history],
             "columns": [[c.name, c.role, c.unit, c.additive, c.num, c.den, c.mixed_units] for c in self.card.columns],
             "entities": [[e.id, e.kind, e.start, e.end, e.quote, e.candidates] for e in self.entities],
+            "number_uses": {eid: {"kind": use.kind, "table": use.table, "column": use.column}
+                            for eid, use in self.number_uses.items()},
             "context": context.model_dump(mode="json") if isinstance(context, Plan) else context,
         }
         prompt = RULES[slot] + "\n" + json.dumps(payload, ensure_ascii=False)
         return WireRequest(prompt, tuple((f"o{i}", option.label) for i, option in enumerate(choices)),
-                           not choices, slot)
+                           not choices, slot, self.pair)
 
     async def rank(self, slot, choices, *, context=""):
         req = self.request(slot, choices, context)

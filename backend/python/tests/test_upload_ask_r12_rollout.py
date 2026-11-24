@@ -44,6 +44,11 @@ def setup(first, second=None, *, p=.9, slots=None):
 
     async def judge(req):
         sent.append(req.slot)
+        if req.batch is not None:
+            column = first.filters[0].col if first.filters else None
+            return {name: {key: float(label.startswith(f"比较或筛选：Report / {column}［")
+                                      if column else label == "不是条件")
+                           for key, label in choices} for name, choices in req.batch.items()}
         ids = [key for key, _ in req.choices]
         if req.slot == "plan_pick":
             return {key: p if i == 0 else (1-p if i == 1 else 0) for i, key in enumerate(ids)}
@@ -202,7 +207,7 @@ async def test_registered_subtotal_excluded_otherwise_clarify(registered):
 async def test_full_grouped_threshold_selects_one_row(locale, question, literal):
     source = upload([{"Quantity (kg)": 1234.50}, {"Quantity (kg)": 1234.90}])
     e, = scan(question, source.schema(), locale=locale)
-    assert e.quote == literal and e.value is None
+    assert e.quote == literal and e.value == Decimal("1234.75")
     first = plan("Quantity (kg)", filters=[Filter(col="Quantity (kg)", op="gt", ent=[e.id], quote=literal)])
     factory, _ = setup(first)
     result = await answer_upload(factory, [source], question, (), locale)
@@ -222,7 +227,7 @@ async def test_ambiguous_or_partial_threshold_clarifies(locale, literal, quote):
     factory, stages = setup(first)
     result = await answer_upload(factory, [source], "Threshold " + literal, (), locale)
     assert result.status == "clarify" and result.reason == "numeric_span"
-    assert result.result is None and stages == ["proposal"]
+    assert result.result is None and stages == ["span_uses", "proposal"]
 
 
 @pytest.mark.parametrize("discarded", [False, True])

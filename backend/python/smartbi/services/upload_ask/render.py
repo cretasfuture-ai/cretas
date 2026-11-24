@@ -64,6 +64,9 @@ def render(result, locale):
         details["scope"] += " · " + w["excluded_subtotals"].format(n=result.excluded_subtotals)
     if result.suspected_subtotals:
         details["scope"] += " · " + w["suspected_subtotals"]
+    notices = [w["unfiltered"].format(value=value) for value in result.unfiltered_literals]
+    if notices:
+        details["filter"] = "\n".join([scope, *notices])
     overview = []
     if not plan.order:
         for m, unit, cell in zip(plan.measures, result.units, result.overall):
@@ -107,6 +110,6 @@ def render(result, locale):
                       "yAxis": [{"type": "value", "name": unit} for unit in axes], "series": series}
             charts.append({"type": kind, "title": title, "option": option})
     preview = lines[:10] if overview else lines[1:10]
-    text = "\n".join([summary, *preview, f"{w['how']}: {formula} · {scope} · {details['scope']}"])
+    text = "\n".join([summary, *preview, *notices, f"{w['how']}: {formula} · {scope} · {details['scope']}"])
     return {"answer": "\n".join(_display_label(line) for line in text.splitlines()),
             "blocks": blocks, "charts": charts}

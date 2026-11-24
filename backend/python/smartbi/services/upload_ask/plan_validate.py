@@ -1,5 +1,6 @@
 """Structural and grounding gates. No question interpretation takes place here."""
 from collections import Counter
+from dataclasses import dataclass
 
 from .normalization import canonical
 from .numeric_literal import parse_literal, unit_key
@@ -12,14 +13,29 @@ class PlanError(ValueError):
         super().__init__(message)
 
 
+@dataclass(frozen=True)
+class SpanUse:
+    kind: str
+    table: str | None = None
+    column: str | None = None
+
+
+def abandoned_ids(number_uses):
+    return tuple(eid for eid, use in (number_uses or {}).items() if use.kind in {"ignore", "reference"})
+
+
+def _numeric_conflict():
+    raise PlanError("numeric span needs clarification", code="numeric_span")
+
+
 def _require(condition, message):
     if not condition:
         raise PlanError(message)
 
 
-def require_consumption(entities, consumed):
+def require_consumption(entities, consumed, abandoned=()):
     required = Counter({e.id: 1 for e in entities if e.kind in {"number", "date"}})
-    actual = Counter(consumed)
+    actual = Counter((*consumed, *abandoned))
     if actual != required:
         missing = {e.kind for e in entities if e.id in required and actual[e.id] != 1}
         raise PlanError("numeric or calendar span was not consumed",
@@ -36,9 +52,11 @@ def date_field(plan, card):
 
 def filter_values(f, entities, locale="en-US"):
     args = [entities[e] for e in f.ent if entities[e].kind != "column"]
-    if f.op in {"gt", "ge", "lt", "le"}:
+    if f.op in {"gt", "ge", "lt", "le"} or any(e.kind == "number" for e in args):
         _require(len(args) == 1 and args[0].kind == "number" and f.candidate is None,
                  "numeric filter requires one number")
+        if f.op in {"is_null", "not_null"}:
+            _numeric_conflict()
         return [selected_number(args[0], f.quote, locale)]
     if f.candidate is not None:
         _require(len(args) == 1 and (f.col, f.candidate) in args[0].candidates, "unknown value candidate")
@@ -55,10 +73,21 @@ def selected_number(entity, quote, locale):
     return value
 
 
-def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
+def validate(plan: Plan, card, entities, *, question=None, locale="en-US", number_uses=None):
     fields = card.fields
     found = {e.id: e for e in entities}
     used = Counter()
+    abandoned = set(abandoned_ids(number_uses))
+    if number_uses is not None and set(number_uses) != {e.id for e in entities if e.kind == "number"}:
+        _numeric_conflict()
+
+    def number_binding(e, purpose, column=None):
+        if e.id in abandoned:
+            _numeric_conflict()
+        if number_uses is not None:
+            role = number_uses[e.id]
+            if (role.kind, role.column) != (purpose, column):
+                _numeric_conflict()
 
     def field(name):
         if name not in fields:
@@ -115,21 +144,39 @@ def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
         _require(bool(g.grain) != bool(g.col), "specify one grouping key")
         name = g.col or date_field(plan, card)
         _require(field(name).role in {"time", "dimension"}, "not a grouping column")
-        periods = evidence(g, {"column", "date"} if field(name).role == "time" else {"column"}, [name])
-        _require(all(e.value is not None for e in periods), "unresolved grouping period")
+        kinds = {"column", "date"} if field(name).role == "time" else {"column"}
+        if g.grain:
+            kinds.add("number")
+        periods = evidence(g, kinds, [name])
+        for e in periods:
+            if e.kind == "number":
+                number_binding(e, "period", name)
+                amount = selected_number(e, "", locale)
+                width = {("天", 1): "day", ("天", 7): "week", ("周", 1): "week", ("个月", 1): "month"}
+                if width.get((e.unit, amount)) != g.grain:
+                    _numeric_conflict()
+            else:
+                _require(e.value is not None, "unresolved grouping period")
         _require((name, g.grain) not in keys, "repeated grouping key")
         keys.add((name, g.grain))
     for f in plan.filters:
         c = field(f.col)
         parts = evidence(f, {"column", "value", "code", "literal", "partial", "number"}, [f.col])
         args = [e for e in parts if e.kind != "column"]
+        numbers = [e for e in args if e.kind == "number"]
+        for e in numbers:
+            number_binding(e, "filter", f.col)
         values = filter_values(f, found, locale)
+        if numbers:
+            _require(c.role in {"dimension", "rate", "measure"}, "numeric filter requires a numeric source")
+            _require(not numbers[0].unit or not c.unit or unit_key(numbers[0].unit) == unit_key(c.unit),
+                     "threshold unit mismatch")
         if f.op in {"eq", "ne", "in", "not_in"}:
-            if c.role != "dimension" or not values or not all(v in c.values for v in values):
+            if not numbers and (c.role != "dimension" or not values or not all(v in c.values for v in values)):
                 raise PlanError("value absent", code="value_absent")
             _require(f.op in {"in", "not_in"} or len(values) == 1, "expected one value")
         elif f.op in {"gt", "ge", "lt", "le"}:
-            _require(c.role in {"rate", "measure"} and len(args) == 1 and args[0].kind == "number",
+            _require(c.role in {"rate", "measure", "dimension"} and len(args) == 1 and args[0].kind == "number",
                      "numeric filter requires threshold")
             _require(not args[0].unit or not c.unit or unit_key(args[0].unit) == unit_key(c.unit), "threshold unit mismatch")
         else:
@@ -148,10 +195,18 @@ def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
         _require(plan.share.denominator != "parent_group" or len(keys) >= 2, "parent group missing")
     if plan.order:
         _require(plan.order.by in ids, "unknown order measure")
+        limits = evidence(plan.order, {"number"})
+        if limits:
+            _require(len(limits) == 1, "top-N requires one count")
+            number_binding(limits[0], "top_n")
+            if selected_number(limits[0], "", locale) != plan.order.limit:
+                _numeric_conflict()
     for r in plan.rejected:
         _require(r.quote and question is not None and r.quote in question, "unverified rejected phrase")
         for eid in r.ent:
             _require(eid in found and found[eid].quote == r.quote, "rejected quote mismatch")
+            if found[eid].kind == "number" and eid in abandoned:
+                continue
             if found[eid].kind in {"number", "date"}:
                 raise PlanError("numeric or calendar span needs clarification",
                                 code="numeric_span" if found[eid].kind == "number" else "date_span")
@@ -170,12 +225,18 @@ def validate(plan: Plan, card, entities, *, question=None, locale="en-US"):
             e.kind == ("number" if claim.kind == "threshold" else "date") for e in parts), "invalid claim evidence")
         if claim.kind == "threshold":
             for part in parts:
+                if part.id in abandoned:
+                    _numeric_conflict()
                 selected_number(part, "", locale)
         else:
             _require(all(e.value is not None for e in parts), "claim lacks evidence")
         _require(all(not e.unit or unit_key(e.unit) == unit_key(fields[claim.col].unit) for e in parts),
                  "claim unit mismatch")
     for e in entities:
+        if e.id in abandoned:
+            if used[e.id]:
+                _numeric_conflict()
+            continue
         if e.kind in {"number", "date"} and used[e.id] != 1:
             raise PlanError("numeric or calendar span needs clarification",
                             code="numeric_span" if e.kind == "number" else "date_span")

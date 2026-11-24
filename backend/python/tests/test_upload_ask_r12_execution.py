@@ -7,7 +7,7 @@ import pytest
 from smartbi.services.upload_ask.entity_scan import scan
 from smartbi.services.upload_ask.executor import execute
 from smartbi.services.upload_ask.plan import Filter, Group, Measure, Order, Plan, Rejected, Share, Time
-from smartbi.services.upload_ask.plan_validate import PlanError, validate
+from smartbi.services.upload_ask.plan_validate import PlanError, SpanUse, validate
 from smartbi.services.upload_ask.render import render
 from smartbi.services.upload_ask.schema_card import build_card
 from tests.test_upload_daily_ask import FIXTURE, number, post, source_rows as frozen_source_rows  # noqa: F401
@@ -167,7 +167,7 @@ def test_share_scope_respects_filter_and_parent(scope, total):
 def test_threshold_comparison_uses_selected_spans():
     frame, card = source([{"温度℃": 3}, {"温度℃": 4}, {"温度℃": 5}, {"温度℃": 6}])
     entities = scan("3到5度", card)
-    assert [(e.quote, e.value) for e in entities] == [("3", None), ("5度", None)]
+    assert [(e.quote, e.value) for e in entities] == [("3", 3), ("5度", 5)]
     plan = Plan(measures=[metric("温度℃", "count")], filters=[
         Filter(col="温度℃", op="ge", ent=["E1"]), Filter(col="温度℃", op="le", ent=["E2"])])
     result = execute(frame, card, plan, entities)
@@ -243,14 +243,15 @@ def test_duplicates_subtotals_missing_zero_and_absent():
 def test_entity_must_be_placed():
     _, card = source([{"产品": "A01", "产量": 12}])
     entities = scan("A01", card)
-    assert [e.quote for e in entities] == ["A01"]
+    assert [e.quote for e in entities] == ["A01", "01"]
+    uses = {"E2": SpanUse("reference")}
     plan = Plan(measures=[metric("产量")])
     with pytest.raises(PlanError, match="bound exactly once"):
-        validate(plan, card, entities)
+        validate(plan, card, entities, number_uses=uses)
     valid = plan.model_copy(update={"filters": (Filter(col="产品", op="eq", ent=["E1"]),)})
-    assert validate(valid, card, entities) == valid
+    assert validate(valid, card, entities, number_uses=uses) == valid
     with pytest.raises(PlanError, match="bound exactly once"):
-        validate(valid.model_copy(update={"filters": valid.filters * 2}), card, entities)
+        validate(valid.model_copy(update={"filters": valid.filters * 2}), card, entities, number_uses=uses)
 
 
 def test_column_enum_rejects_unknown_field():
@@ -289,15 +290,16 @@ def scoped_plan(card, question, *, agg="mean", code=None, grouped=False):
     # replayed decisions. No sentence interpretation is asserted by this helper.
     plan = plan.model_copy(update={"rejected": tuple(
         Rejected(quote=e.quote, ent=[e.id], why="not_candidate") for e in entities if e.id not in used)})
-    return plan, entities
+    uses = {e.id: SpanUse("reference") for e in entities if e.kind == "number"}
+    return plan, entities, uses
 
 
 @pytest.mark.parametrize("locale,question,expected,scope,days", F006)
 async def test_legacy_scope_parity(monkeypatch, frozen_source_rows, locale, question, expected, scope, days):  # noqa: F811
     frame, card = source(frozen_source_rows)
     code = scope if scope in FIXTURE["byCode"] else None
-    plan, entities = scoped_plan(card, question, code=code, grouped=len(expected) > 1)
-    result = execute(frame, card, plan, entities, question=question)
+    plan, entities, uses = scoped_plan(card, question, code=code, grouped=len(expected) > 1)
+    result = execute(frame, card, plan, entities, question=question, number_uses=uses)
     assert sorted(float(r.cells[0].value) for r in result.rows) == pytest.approx(sorted(expected))
     assert all(r.cells[0].denominator == days for r in result.rows)
     _, old, _, _ = await post(monkeypatch, question, frozen_source_rows, locale=locale)
@@ -321,8 +323,8 @@ async def test_legacy_scope_parity(monkeypatch, frozen_source_rows, locale, ques
 ])
 def test_historical_recoveries(frozen_source_rows, question, code, grouped, agg, total):  # noqa: F811
     frame, card = source(frozen_source_rows)
-    plan, entities = scoped_plan(card, question, agg=agg, code=code, grouped=grouped)
-    values = [float(r.cells[0].value) for r in execute(frame, card, plan, entities, question=question).rows]
+    plan, entities, uses = scoped_plan(card, question, agg=agg, code=code, grouped=grouped)
+    values = [float(r.cells[0].value) for r in execute(frame, card, plan, entities, question=question, number_uses=uses).rows]
     if total is None:
         # Cross-filter expectation comes from synthetic detail, whose marginal
         # totals match the archive but whose intersection is reconstructed.

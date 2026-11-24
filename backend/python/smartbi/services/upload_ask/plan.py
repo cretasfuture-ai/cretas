@@ -57,7 +57,7 @@ class Share(Evidence, Confidence):
     base_col: str | None = None
 
 
-class Order(Node):
+class Order(Evidence):
     by: str
     dir: Literal["asc", "desc"]
     limit: int = Field(gt=0, strict=True)

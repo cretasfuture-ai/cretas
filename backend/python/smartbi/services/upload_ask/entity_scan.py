@@ -10,10 +10,6 @@ from .numeric_literal import NUMERAL_CHARS, UNIT_NAMES, parse_literal, split_uni
 from .resources import DATE_JOINERS, ELIDED_DATE_JOINERS, MONTHS
 
 MONTH_NUMBERS = {name: month for names in MONTHS.values() for month, name in enumerate(names, 1)}
-NON_QUANTITY_WORDS = (
-    "一共", "一个", "一下", "万一", "十分", "一起", "一般", "一览", "一直", "一并", "一眼",
-    "一向", "唯一", "统一", "一定", "一连", "一律", "一贯", "半成品", "万全",
-)
 # Entity: ISO/Chinese/English/Italian calendar date or calendar month.
 CALENDAR = re.compile(
     r"(?<![\d-])(?P<iso>\d{4})[-/](?P<m>\d{1,2})(?:[-/](?P<d>\d{1,2}))?(?!\d)"
@@ -181,17 +177,13 @@ def scan(question, card, *, locale="en-US"):
         if not m[0][0].isdigit() and not any(a < y and x < b for x, y in calendar_spans):
             add(a, b, 3, "code", question[a:b].removeprefix("#"))
 
-    # Numeric text already belonging to a date, code, column or known name is
-    # grounded through that entity. Every other span needs its own binding.
-    ordinary_words = [m.span() for word in NON_QUANTITY_WORDS for m in literal_matches(key_question, word)]
+    # A calendar literal already has one entity. Numbers inside codes and
+    # names remain visible so the decision layer can classify their role.
     for match in NUMBER.finditer(key_question):
-        if any(start <= match.start() and match.end() <= end for start, end in ordinary_words):
-            continue
         a, b = normalized.original(*match.span())
-        if not any(x <= a and b <= y and (kind in {"date", "code", "column"} or (kind == "value" and (x, y) != (a, b)))
-                   for x, y, _, kind, *_ in hits):
+        if not any(x <= a and b <= y for x, y in calendar_spans):
             _, unit = split_unit(match[0])
-            add(a, b, 0, "number", None, unit=unit)
+            add(a, b, 0, "number", parse_literal(question[a:b], locale), unit=unit)
 
     # Retain partial value candidates without interpreting the surrounding sentence.
     partials = {}

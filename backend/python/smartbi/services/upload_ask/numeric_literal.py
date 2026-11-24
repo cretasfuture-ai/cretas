@@ -17,8 +17,8 @@ NUMERAL_CHARS = "".join(DIGITS) + "".join(SMALL) + "万亿半拾佰仟萬億兩�
 UNIT_NAMES = ("摄氏度", "百分点", "公斤", "千克", "毫克", "毫升", "分钟", "小时", "公吨", "台套",
               "个月", "个小时", "平方米", "立方米", "千米", "公里", "千瓦时",
               "kg", "ml", "kwh", "cny", "usd", "°c", "℃",
-              "件", "盒", "箱", "袋", "个", "份", "张", "台", "支", "瓶", "包", "盘", "批", "单",
-              "辆", "人", "位", "套", "桶", "罐", "杯", "棵", "枝", "羽", "头", "亩",
+              "件", "盒", "箱", "袋", "个", "份", "张", "台", "支", "瓶", "包", "盘", "批", "单", "条",
+              "辆", "人", "位", "名", "项", "笔", "组", "类", "套", "桶", "罐", "杯", "棵", "枝", "羽", "头", "亩",
               "元", "斤", "克", "吨", "升", "米", "秒", "天", "周", "分", "度", "次")
 UNIT_ALIASES = {"公斤": "kg", "千克": "kg", "摄氏度": "°c", "度": "°c"}
 
@@ -70,6 +70,8 @@ def _plain(raw, locale):
 def _amount(raw, locale):
     if not raw:
         return None
+    if raw in LARGE:
+        return Decimal(LARGE[raw])
     for unit, factor in reversed(tuple(LARGE.items())):
         if unit not in raw:
             continue
@@ -128,3 +130,10 @@ def parse_literal(text, locale):
             return None
         value /= factor
     return -value if negative else value
+
+
+def noticeable_literal(text):
+    raw = canonical(text).translate(WORD_FORMS)
+    amount, unit = split_unit(raw)
+    return (bool(unit) or any(c in "十百千万亿点.,%‰成折" for c in amount)
+            or "分之" in amount or sum(c.isdecimal() or c in DIGITS for c in amount) >= 2)

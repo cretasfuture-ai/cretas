@@ -64,13 +64,13 @@ def has_suspected_subtotal(frame, measures):
     """Flag arithmetic coincidences in one output scope without dropping rows."""
     if not measures or len(frame) < 3:
         return False
-    vectors = [tuple(numeric(value) for value in row)
-               for row in frame[list(measures)].itertuples(index=False, name=None)]
-    if any(None in vector for vector in vectors):
-        return False
-    total = tuple(map(sum, zip(*vectors)))
-    return any(any(vector) and all(value * 2 == full for value, full in zip(vector, total))
-               for vector in vectors)
+    for column in measures:
+        values = frame[column].map(numeric).dropna().tolist()
+        if len(values) >= 3:
+            total = sum(values)
+            if any(value and value * 2 == total for value in values):
+                return True
+    return False
 
 
 def dates(series):

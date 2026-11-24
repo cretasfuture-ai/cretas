@@ -7,7 +7,8 @@ from decimal import Decimal
 import pandas as pd
 
 from .plan import Plan
-from .plan_validate import PlanError, date_field, filter_values, require_consumption, validate
+from .numeric_literal import noticeable_literal
+from .plan_validate import PlanError, abandoned_ids, date_field, filter_values, require_consumption, validate
 from .schema_card import dates, has_suspected_subtotal, numeric, present
 
 
@@ -37,6 +38,8 @@ class Result:
     excluded_subtotals: int = 0
     suspected_subtotals: bool = False
     consumed_entities: tuple[str, ...] = ()
+    abandoned_entities: tuple[str, ...] = ()
+    unfiltered_literals: tuple[str, ...] = ()
 
 
 def _bucket(day, grain):
@@ -115,18 +118,23 @@ def _select(frame, plan, fields, evidence, days, locale):
     for f in plan.filters:
         s = frame[f.col]
         args = filter_values(f, evidence, locale)
-        if f.op in {"is_null", "not_null"}:
+        number_ids = [eid for eid in f.ent if evidence[eid].kind == "number"]
+        if number_ids:
+            values = s.map(numeric)
+            if f.op in {"in", "not_in"}:
+                hit = values.isin(args)
+                mask = ~hit if f.op == "not_in" else hit
+            else:
+                mask = getattr(values, f.op)(args[0])
+            mask &= values.notna()
+            consumed.extend(number_ids)
+        elif f.op in {"is_null", "not_null"}:
             missing = ~present(s)
             mask = missing if f.op == "is_null" else ~missing
         elif f.op in {"eq", "ne", "in", "not_in"}:
             column = fields[f.col]
             hit = s.map(column.compare).isin([column.compare(v) for v in args])
             mask = present(s) & (~hit if f.op in {"ne", "not_in"} else hit)
-        else:
-            values = s.map(numeric)
-            threshold = args[0]
-            mask = getattr(values, f.op)(threshold) & values.notna()
-            consumed.extend(e for e in f.ent if evidence[e].kind == "number")
         selected &= mask
     return frame.loc[selected], tuple(consumed)
 
@@ -146,8 +154,8 @@ def _share_denominator(frame, measure, days):
     return _aggregate(frame, measure, days).value
 
 
-def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
-    validate(plan, card, entities, question=question, locale=locale)
+def execute(frame, card, plan, entities=(), *, question=None, locale="en-US", number_uses=None):
+    validate(plan, card, entities, question=question, locale=locale, number_uses=number_uses)
     if tuple(frame.columns) != tuple(card.fields) or len(frame) != card.row_count:
         raise PlanError("schema and source columns differ")
     fields = card.fields
@@ -157,7 +165,7 @@ def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
     data = frame.reset_index(drop=True).drop(index=list(card.subtotal_positions))
     days = dates(data[date_field(plan, card)]) if needs_date else None
     matched, consumed = _select(data, plan, fields, evidence, days, locale)
-    require_consumption(entities, consumed)
+    applied = list(consumed)
     if matched.empty:
         raise PlanError("no matching detail rows", code="no_rows")
     suspected = has_suspected_subtotal(matched, additive)
@@ -165,7 +173,10 @@ def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
     overall_share = None
     for g in plan.group_by:
         if g.grain:
-            key_columns.append(days.loc[matched.index].map(lambda day: _bucket(day, g.grain) if pd.notna(day) else None))
+            keys = days.loc[matched.index].map(lambda day: _bucket(day, g.grain) if pd.notna(day) else None)
+            key_columns.append(keys)
+            if keys.notna().any():
+                applied.extend(eid for eid in g.ent if evidence[eid].kind == "number")
         else:
             key_columns.append(matched[g.col].where(present(matched[g.col])).map(
                 lambda v: fields[g.col].literal(v) if pd.notna(v) else None))
@@ -214,6 +225,9 @@ def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
             rows.append(ResultRow(key, cells, share))
         if plan.order:
             rows = _rank(rows, list(measures).index(plan.order.by), plan.order)
+            applied.extend(plan.order.ent)
+    abandoned = abandoned_ids(number_uses)
+    require_consumption(entities, applied, abandoned)
     if not rows:
         raise PlanError("no eligible result rows", code="no_rows")
     units = tuple("" if m.agg in {"count", "nunique"} and plan.kind != "detail" else fields[m.col].unit
@@ -222,5 +236,7 @@ def execute(frame, card, plan, entities=(), *, question=None, locale="en-US"):
     scope += tuple(e.quote for e in entities if e.kind == "date" and any(e.id in g.ent for g in plan.group_by))
     scope += tuple(f.quote for f in plan.filters if not f.ent and f.quote)
     overall = tuple(_aggregate(matched, m, days) for m in plan.measures) if plan.group_by else ()
+    unfiltered = tuple(evidence[eid].quote for eid in abandoned
+                       if number_uses[eid].kind == "ignore" and noticeable_literal(evidence[eid].quote))
     return Result(plan, units, tuple(rows), len(matched), scope, overall_share, overall,
-                  len(card.subtotal_positions), suspected, consumed)
+                  len(card.subtotal_positions), suspected, tuple(applied), abandoned, unfiltered)
