@@ -59,7 +59,7 @@ public interface LearnedExpressionRepository extends JpaRepository<LearnedExpres
     @Query(value = "SELECT * FROM ai_learned_expressions e " +
            "WHERE e.expression_hash = :hash " +
            "AND ((CAST(:factoryId AS varchar) IS NULL AND e.factory_id IS NULL) OR e.factory_id = :factoryId) " +
-           "LIMIT 1",
+           "LIMIT 1 FOR UPDATE",
            nativeQuery = true)
     java.util.Optional<LearnedExpression> findOneByHashAndFactory(
         @Param("hash") String expressionHash,

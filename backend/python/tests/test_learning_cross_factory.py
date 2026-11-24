@@ -214,7 +214,8 @@ async def test_keyword_learner_stages_only_full_utterances_for_each_factory():
 
 def test_rag_sql_serves_only_manual_global_rows():
     sql = " ".join(retrieval.RAG_SQL.split())
-    assert "(factory_id = $2 OR (factory_id IS NULL AND source_type = 'MANUAL'))" in sql
+    assert "(factory_id = $2 AND btrim(factory_id) NOT IN ('', '*'))" in sql
+    assert "OR (factory_id IS NULL AND source_type = 'MANUAL')" in sql
     assert "OR factory_id IS NULL)" not in sql
 
 

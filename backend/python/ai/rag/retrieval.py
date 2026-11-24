@@ -44,7 +44,8 @@ FROM ai_learned_expressions
 WHERE embedding_vec IS NOT NULL
   AND is_active = true
   AND (is_verified IS TRUE OR source_type = 'MANUAL')
-  AND (factory_id = $2 OR (factory_id IS NULL AND source_type = 'MANUAL'))
+  AND ((factory_id = $2 AND btrim(factory_id) NOT IN ('', '*'))
+       OR (factory_id IS NULL AND source_type = 'MANUAL'))
 ORDER BY similarity DESC
 LIMIT $3
 """

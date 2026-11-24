@@ -105,7 +105,7 @@ class TrainingNamesAlwaysFilteredContractTest {
     final ExpressionLearningServiceImpl expressions = new ExpressionLearningServiceImpl(
             expressionRepo, samples, null, null, null, consent, filter);
     final ActiveLearningServiceImpl active = new ActiveLearningServiceImpl(
-            alSamples, null, null, null, null, null, null, null, null, consent, filter, null, null, null, null);
+            alSamples, null, null, null, null, null, null, null, null, consent, filter, null, null, null);
     final IntentScenGenerator generator = mock(IntentScenGenerator.class);
     KeywordLearningServiceImpl keywords;
     TrainingSampleHoldRejudger rejudger;

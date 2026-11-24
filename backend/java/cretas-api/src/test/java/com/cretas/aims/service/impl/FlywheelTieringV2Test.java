@@ -224,8 +224,10 @@ class FlywheelTieringV2Test {
         @Test
         void thirdProposalLowConf_doesNotPromote() {
             LearnedExpression staged = buildRow(false, 2);
+            when(repo.findOneByHashAndFactory(anyString(), eq(FACTORY_ID))).thenReturn(Optional.of(staged));
 
-            LearnedExpression result = service.recordRepeatedProposal(staged);
+            LearnedExpression result = service.learnExpression(
+                    FACTORY_ID, INTENT_CODE, EXPRESSION, 0.69, LearnedExpression.SourceType.LLM_FALLBACK);
 
             assertThat(result.getProposalCount()).isEqualTo(3);
             assertThat(result.getIsActive()).isFalse();  // NOT promoted
@@ -234,9 +236,12 @@ class FlywheelTieringV2Test {
         @Test
         void manyProposalsVeryLowConf_neverPromotes() {
             LearnedExpression staged = buildRow(false, 10);
+            when(repo.findOneByHashAndFactory(anyString(), eq(FACTORY_ID))).thenReturn(Optional.of(staged));
 
-            LearnedExpression result = service.recordRepeatedProposal(staged);
+            LearnedExpression result = service.learnExpression(
+                    FACTORY_ID, INTENT_CODE, EXPRESSION, 0.50, LearnedExpression.SourceType.LLM_FALLBACK);
 
+            assertThat(result.getProposalCount()).isEqualTo(11);
             assertThat(result.getIsActive()).isFalse();
         }
     }

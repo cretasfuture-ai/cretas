@@ -94,21 +94,30 @@ public class ExpressionLearningServiceImpl implements ExpressionLearningService 
             return null;
         }
         String hash = LearnedExpression.computeHash(normalized);
+        boolean tenantApproval = sourceType == LearnedExpression.SourceType.MANUAL && !isGlobalFactory(factoryId);
+        if (tenantApproval && !isPromoteAllowedByGuard(intentCode, factoryId)) {
+            return null;
+        }
 
         // 去重后继续追踪待审表达的提议次数。
         Optional<LearnedExpression> existing = expressionRepository.findOneByHashAndFactory(hash, factoryId);
         if (existing.isPresent()) {
             LearnedExpression row = existing.get();
-            if (sourceType == LearnedExpression.SourceType.MANUAL
-                    && Objects.equals(intentCode, row.getIntentCode())
-                    && !LearningContentRules.systemLearnedGlobal(row)
-                    && !servable(row)
-                    && isPromoteAllowedByGuard(intentCode, factoryId)) {
+            if (tenantApproval && !servable(row)) {
+                String previousIntent = row.getIntentCode();
+                row.setIntentCode(intentCode);
+                row.setSourceType(LearnedExpression.SourceType.MANUAL);
+                row.setConfidence(java.math.BigDecimal.valueOf(confidence));
                 row.setIsVerified(true);
                 row.setIsActive(true);
                 LearnedExpression reviewed = expressionRepository.save(row);
-                log.info("人工审核放行已有表达: factory={}, intent={}, id={}", factoryId, intentCode, row.getId());
+                log.info("人工审核放行已有表达: factory={}, id={}, previousIntent={}, intent={}",
+                        factoryId, row.getId(), previousIntent, intentCode);
                 return reviewed;
+            }
+            if (tenantApproval) {
+                return Boolean.TRUE.equals(row.getIsActive()) && Objects.equals(row.getIntentCode(), intentCode)
+                        ? row : null;
             }
             // 已经 active 的行无需处理
             if (Boolean.TRUE.equals(row.getIsActive())) {
@@ -130,7 +139,7 @@ public class ExpressionLearningServiceImpl implements ExpressionLearningService 
                 .sourceType(sourceType)
                 .confidence(java.math.BigDecimal.valueOf(confidence))
                 .hitCount(0)
-                .isVerified(false)
+                .isVerified(tenantApproval)
                 .isActive(shouldBeActive)
                 .proposalCount(1)
                 .lastProposedAt(LocalDateTime.now())
@@ -449,7 +458,7 @@ public class ExpressionLearningServiceImpl implements ExpressionLearningService 
             if (expression == null || LearningContentRules.systemLearnedGlobal(expression)) {
                 return false;
             }
-            if (!Boolean.TRUE.equals(expression.getIsActive())
+            if ((!Boolean.TRUE.equals(expression.getIsActive()) || !Boolean.TRUE.equals(expression.getIsVerified()))
                     && !isPromoteAllowedByGuard(expression.getIntentCode(), expression.getFactoryId())) {
                 return false;
             }

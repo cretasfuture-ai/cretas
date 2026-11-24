@@ -52,6 +52,12 @@ VALUES(gen_random_uuid()::text, $1, $2, $3, $6,
 ON CONFLICT (expression_hash, factory_id) DO NOTHING
 """
 
+FILL_VECTOR_SQL = """
+UPDATE ai_learned_expressions
+SET embedding_vec = $1::vector, updated_at = NOW()
+WHERE expression_hash = $2 AND factory_id = $3 AND embedding_vec IS NULL
+"""
+
 
 def normalize_expression(expression: str) -> str:
     """与 Java 一致: 存小写、去首尾空白的原话 (Java learnExpression 的 normalized)。"""
@@ -66,10 +72,14 @@ def _compute_expression_hash(expression: str) -> str:
 
 async def stage_expression(conn, *, query: str, intent_code: str, factory_id: str,
                            source: str, vector: str | None = None) -> bool:
-    return await conn.execute(
+    expression_hash = _compute_expression_hash(query)
+    inserted = await conn.execute(
         INSERT_SQL, intent_code, normalize_expression(query),
-        _compute_expression_hash(query), vector, factory_id, source,
+        expression_hash, vector, factory_id, source,
     ) == "INSERT 0 1"
+    if not inserted and vector is not None:
+        await conn.execute(FILL_VECTOR_SQL, vector, expression_hash, factory_id)
+    return inserted
 
 
 class ExpressionLearner:

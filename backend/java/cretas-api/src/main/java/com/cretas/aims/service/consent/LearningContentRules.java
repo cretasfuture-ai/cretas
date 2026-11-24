@@ -1,5 +1,6 @@
 package com.cretas.aims.service.consent;
 
+import com.cretas.aims.entity.intent.IntentMatchRecord;
 import com.cretas.aims.entity.learning.LearnedExpression;
 import lombok.extern.slf4j.Slf4j;
 
@@ -77,5 +78,10 @@ public final class LearningContentRules {
     public static boolean servable(LearnedExpression e) {
         return e != null && !systemLearnedGlobal(e)
                 && (Boolean.TRUE.equals(e.getIsVerified()) || e.getSourceType() == LearnedExpression.SourceType.MANUAL);
+    }
+
+    public static boolean confirmedMatchForFactory(IntentMatchRecord record, String factoryId) {
+        return !isGlobalFactory(factoryId) && factoryId.equals(record.getFactoryId())
+                && Boolean.TRUE.equals(record.getUserConfirmed()) && record.getMatchedIntentCode() != null;
     }
 }

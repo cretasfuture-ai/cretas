@@ -115,6 +115,40 @@ async def test_keyword_cron_stages_full_sentence_without_updating_live_keywords(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("keyword_first", [True, False])
+async def test_pipeline_order_keeps_first_source_and_fills_vector_without_review_changes(
+    conn, monkeypatch, keyword_first,
+):
+    phrase = "查看仓库库存数量"
+    monkeypatch.setattr(expression_learner, "get_embedding", AsyncMock(return_value=[1.0, 0.0]))
+    monkeypatch.setattr(retrieval, "get_embedding_cached", AsyncMock(return_value=[1.0, 0.0]))
+    await conn.execute("""
+        INSERT INTO intent_match_records VALUES ($1, 'INVENTORY_QUERY', 'FA', 0.99, NOW())
+    """, phrase)
+    await conn.execute("""
+        INSERT INTO ai_training_samples VALUES ($1, 'INVENTORY_QUERY', 'FA', 0.99, true, NOW())
+    """, phrase)
+    await conn.execute("""INSERT INTO ai_intent_configs VALUES ('INVENTORY_QUERY', 'FA', '[]', NULL, NOW())""")
+    pool = ConnectionPool(conn)
+    expression = expression_learner.ExpressionLearner(pool, consent_scope=consent_scope, factory_lists=factory_lists)
+    keyword = keyword_learner.KeywordLearner(pool, existing_keywords={},
+                                            consent_scope=consent_scope, factory_lists=factory_lists)
+    runners = (keyword, expression) if keyword_first else (expression, keyword)
+    await runners[0].run_once()
+    first = await conn.fetchrow("SELECT id, source_type, embedding_vec, is_active, is_verified FROM ai_learned_expressions")
+    assert first["source_type"] == ("KEYWORD_MATCH" if keyword_first else "SEMANTIC_HIGH")
+    assert (first["embedding_vec"] is None) == keyword_first
+    await runners[1].run_once()
+    rows = await conn.fetch("SELECT id, source_type, embedding_vec, is_active, is_verified FROM ai_learned_expressions")
+    assert [tuple(row) for row in rows] == [(first["id"], first["source_type"], "[1,0]", False, False)]
+    retriever = retrieval.RAGRetriever(pool)
+    assert await retriever.retrieve(phrase, "FA") == []
+    await conn.execute("UPDATE ai_learned_expressions SET is_active = true, is_verified = true")
+    assert [case.query for case in await retriever.retrieve(phrase, "FA")] == [phrase]
+    assert await retriever.retrieve(phrase, "FB") == []
+
+
+@pytest.mark.asyncio
 async def test_match_retrieves_only_reviewed_or_manual_cases_and_preserves_null_confidence(conn, monkeypatch):
     monkeypatch.setattr(retrieval, "get_embedding_cached", AsyncMock(return_value=[1.0, 0.0]))
     cases = [
@@ -125,6 +159,8 @@ async def test_match_retrieves_only_reviewed_or_manual_cases_and_preserves_null_
         ("disabled manual", "FA", "MANUAL", False, False, 0.87, "[1,0]"),
         ("other factory", "FB", "SEMANTIC_HIGH", True, True, 0.88, "[1,0]"),
         ("global automatic", None, "SEMANTIC_HIGH", True, True, 0.89, "[1,0]"),
+        ("星号工厂旧自动表达", "*", "SEMANTIC_HIGH", True, True, 0.89, "[1,0]"),
+        ("空白工厂旧自动表达", " ", "SEMANTIC_HIGH", True, True, 0.89, "[1,0]"),
         ("global manual", None, "MANUAL", True, None, 0.90, "[0.98,0.2]"),
     ]
     await conn.executemany("""
@@ -156,3 +192,7 @@ async def test_match_retrieves_only_reviewed_or_manual_cases_and_preserves_null_
     ]
     assert retrieved[0].confidence is None
     assert retrieved[1].confidence == pytest.approx(0.86)
+    for scope in ("*", " "):
+        assert [case.query for case in await orchestrator.rag_retriever.retrieve(
+            "查看库存", scope,
+        )] == ["global manual"]
