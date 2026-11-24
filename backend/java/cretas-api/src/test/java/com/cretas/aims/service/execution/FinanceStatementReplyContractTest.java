@@ -1,8 +1,12 @@
 package com.cretas.aims.service.execution;
 
-import com.cretas.aims.ai.dto.ToolCall;
+import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.ai.tool.ToolExecutor;
+import com.cretas.aims.ai.tool.ToolRbacGuard;
+import com.cretas.aims.ai.tool.ToolRbacEnforcer;
+import com.cretas.aims.ai.tool.ToolRegistry;
+import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.ai.tool.impl.workdesk.BalanceSheetQueryTool;
 import com.cretas.aims.ai.tool.impl.workdesk.CashflowStatementQueryTool;
 import com.cretas.aims.ai.tool.impl.workdesk.IncomeStatementQueryTool;
@@ -11,16 +15,30 @@ import com.cretas.aims.dto.ai.IntentExecuteResponse;
 import com.cretas.aims.dto.finance.report.BalanceSheetDTO;
 import com.cretas.aims.dto.finance.report.CashFlowDTO;
 import com.cretas.aims.dto.finance.report.IncomeStatementDTO;
+import com.cretas.aims.controller.AIPublicDemoController;
+import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.entity.User;
+import com.cretas.aims.entity.auth.UserMenuPermission;
 import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.entity.config.FactoryModuleConfig;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.repository.auth.UserMenuPermissionRepository;
 import com.cretas.aims.repository.config.FactoryModuleConfigRepository;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.security.PriceFieldResponseAdvice;
 import com.cretas.aims.security.PriceSensitiveContext;
+import com.cretas.aims.service.AIIntentService;
+import com.cretas.aims.service.IntentExecutorService;
+import com.cretas.aims.service.LinUCBService;
+import com.cretas.aims.service.ParameterExtractionLearningService;
+import com.cretas.aims.service.calibration.CorrectionAgentService;
+import com.cretas.aims.service.calibration.ExternalVerifierService;
+import com.cretas.aims.service.calibration.SelfCorrectionService;
+import com.cretas.aims.service.calibration.ToolCallRedundancyService;
+import com.cretas.aims.service.calibration.ToolResultValidatorService;
 import com.cretas.aims.service.execution.IntentTurnSharedStepsEntryParityContractTest.Entry;
 import com.cretas.aims.service.execution.IntentTurnSharedStepsEntryParityContractTest.Harness;
 import com.cretas.aims.service.finance.BalanceSheetService;
@@ -30,17 +48,20 @@ import com.cretas.aims.service.finance.VoucherReportScope;
 import com.cretas.aims.service.finance.VoucherReportScopeTestSupport;
 import com.cretas.aims.service.impl.PermissionServiceImpl;
 import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
+import com.cretas.aims.service.platform.PlatformEmployeeModulePermissions;
 import com.cretas.aims.testutil.PermissionRepositoryFixtures;
 import com.cretas.aims.utils.SecurityUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.math.BigDecimal;
@@ -48,20 +69,29 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class FinanceStatementReplyContractTest {
     private static final String FACTORY = "F006";
     private static final long FINANCE = 11L;
     private static final BigDecimal ASSETS = new BigDecimal("123456.78");
+    private static final Map<String, BigDecimal> CASH_AMOUNTS = Map.of(
+            "operatingNetCashFlow", ASSETS, "investingNetCashFlow", new BigDecimal("-2222.31"),
+            "financingNetCashFlow", new BigDecimal("3333.42"), "netIncreaseInCash", new BigDecimal("124567.89"));
     private static final Pattern CURRENCY = Pattern.compile("¥(-?[0-9][0-9,]*(?:\\.[0-9]+)?)");
     private static final Pattern PERCENT = Pattern.compile("(-?[0-9]+(?:\\.[0-9]+)?)%");
     private static final List<String> MONEY_KEYS = List.of("totalAssets", "totalLiabilities", "totalEquity",
@@ -71,29 +101,33 @@ class FinanceStatementReplyContractTest {
             "financingNetCashFlow", "netIncreaseInCash", "beginningCash", "endingCash");
 
     private enum Caller {
-        OWNER(10L, "factory_super_admin", true, true),
-        FINANCE_MANAGER(FINANCE, "finance_manager", true, true),
-        CASHIER(12L, "cashier", false, false),
-        PROCUREMENT(13L, "procurement_manager", true, true),
-        TYPED_PLATFORM(14L, "super_admin", false, false),
-        FACTORY_PLATFORM_ROLE(15L, "platform_admin", true, true),
-        ROW_SCOPED(16L, "finance_manager", true, true),
-        NULL_VIEWER(FINANCE, "finance_manager", true, false);
+        OWNER(10L, "factory_super_admin", true),
+        FINANCE_MANAGER(FINANCE, "finance_manager", true),
+        CASHIER(12L, "cashier", false),
+        PROCUREMENT(13L, "procurement_manager", true),
+        TYPED_PLATFORM(14L, "super_admin", false),
+        FACTORY_PLATFORM_ROLE(15L, "platform_admin", true),
+        ROW_SCOPED(16L, "finance_manager", true),
+        NULL_VIEWER(FINANCE, "finance_manager", false),
+        ROW_NULL_VIEWER(16L, "finance_manager", false),
+        PERSONAL_FINANCE(17L, "viewer", false);
 
         final long userId;
         final String role;
-        final boolean incomeToolAmount;
-        final boolean incomeViewerAmount;
+        final boolean seesPrices;
 
-        Caller(long userId, String role, boolean incomeToolAmount, boolean incomeViewerAmount) {
+        Caller(long userId, String role, boolean seesPrices) {
             this.userId = userId;
             this.role = role;
-            this.incomeToolAmount = incomeToolAmount;
-            this.incomeViewerAmount = incomeViewerAmount;
+            this.seesPrices = seesPrices;
         }
 
         Long viewer() {
-            return this == NULL_VIEWER ? null : userId;
+            return this == NULL_VIEWER || this == ROW_NULL_VIEWER ? null : userId;
+        }
+
+        boolean rowScoped() {
+            return this == ROW_SCOPED || this == ROW_NULL_VIEWER;
         }
 
         AuthenticatedActor platformActor() {
@@ -104,7 +138,8 @@ class FinanceStatementReplyContractTest {
 
     private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
     private final ResultFormatterServiceImpl formatter = new ResultFormatterServiceImpl();
-    private final ToolDispatchService dispatcher = mock(ToolDispatchService.class, CALLS_REAL_METHODS);
+    private ToolDispatchService dispatcher;
+    private final IntentPermissionGate intentGate = new IntentPermissionGate();
     private final PriceFieldResponseAdvice priceView = new PriceFieldResponseAdvice();
 
     @BeforeEach
@@ -119,7 +154,8 @@ class FinanceStatementReplyContractTest {
         }
         FactoryModuleConfig config = new FactoryModuleConfig();
         config.setFactoryId(FACTORY);
-        config.setRoleModuleOverride(Map.of("cashier", Map.of("finance", "rw")));
+        config.setRoleModuleOverride(Map.of("cashier", Map.of("finance", "rw"),
+                "procurement_manager", Map.of("finance", "r"), "viewer", Map.of("finance", "-")));
         FactoryModuleConfigRepository factoryConfig =
                 (FactoryModuleConfigRepository) ReflectionTestUtils.getField(permissions, "factoryConfigRepo");
         when(factoryConfig.findByFactoryIdAndConfigVersion(FACTORY, 1)).thenReturn(List.of(config));
@@ -127,7 +163,40 @@ class FinanceStatementReplyContractTest {
         ReflectionTestUtils.setField(priceView, "userRepository", users);
         ReflectionTestUtils.setField(priceView, "objectMapper", mapper);
         ReflectionTestUtils.setField(formatter, "priceView", priceView);
-        ReflectionTestUtils.setField(dispatcher, "objectMapper", mapper);
+        UserMenuPermissionRepository grants = mock(UserMenuPermissionRepository.class);
+        when(grants.findByFactoryIdAndUserId(FACTORY, String.valueOf(Caller.PERSONAL_FINANCE.userId)))
+                .thenReturn(List.of(financeGrant("read", UserMenuPermission.GrantType.GRANT),
+                        financeGrant("write", UserMenuPermission.GrantType.REVOKE)));
+        ReflectionTestUtils.setField(permissions, "employeeModulePermissions",
+                new PlatformEmployeeModulePermissions(grants, users, null, null));
+        assertThat(permissions.hasPermission(user(Caller.PERSONAL_FINANCE.userId, "viewer"), "finance:read")).isTrue();
+        assertThat(permissions.hasPermission(user(Caller.PERSONAL_FINANCE.userId, "viewer"), "finance:read_write")).isFalse();
+        assertThat(priceView.showsSpec(Caller.PERSONAL_FINANCE.userId, PriceFieldResponseAdvice.PRICE_VIEW_PERMISSION)).isFalse();
+
+        ToolRbacGuard guard = new ToolRbacGuard();
+        ReflectionTestUtils.setField(guard, "userRepository", users);
+        ReflectionTestUtils.setField(guard, "permissionService", permissions);
+        ReflectionTestUtils.setField(intentGate, "rbacGuard", guard);
+        ToolRbacEnforcer enforcer = new ToolRbacEnforcer();
+        ReflectionTestUtils.setField(enforcer, "rbacGuard", guard);
+        ToolRegistry registry = mock(ToolRegistry.class);
+        when(registry.isToolEnabledForFactory(anyString(), anyString())).thenReturn(true);
+        dispatcher = new ToolDispatchService(registry, mapper, mock(DashScopeClient.class),
+                mock(ToolCallRedundancyService.class), mock(SelfCorrectionService.class),
+                mock(CorrectionAgentService.class), mock(ExternalVerifierService.class),
+                mock(ToolResultValidatorService.class), mock(ParameterExtractionLearningService.class));
+        ReflectionTestUtils.setField(dispatcher, "writeGuardService", new WriteGuardService());
+        ReflectionTestUtils.setField(dispatcher, "toolRbacEnforcer", enforcer);
+        ReflectionTestUtils.setField(dispatcher, "priceUserRepository", users);
+        ReflectionTestUtils.setField(dispatcher, "pricePermissionService", permissions);
+    }
+
+    private static UserMenuPermission financeGrant(String action, UserMenuPermission.GrantType type) {
+        UserMenuPermission row = new UserMenuPermission();
+        row.setMenuCode("platform.module.finance." + action);
+        row.setGrantType(type);
+        row.setGrantedBy("PLATFORM_ADMIN:1");
+        return row;
     }
 
     @AfterEach
@@ -143,43 +212,66 @@ class FinanceStatementReplyContractTest {
     @ParameterizedTest
     @MethodSource("exitsAndViewers")
     void statementAmountsComeOnlyFromTheFinalVisibleData(Entry entry, Caller caller) throws Exception {
-        checkStatement(entry, caller, balanceTool(ASSETS, true), "{\"year\":2026,\"month\":5}", "totalAssets", true);
-        checkStatement(entry, caller, incomeTool(IncomeStatementDTO.builder()
-                        .startYear(2026).startMonth(5).endYear(2026).endMonth(5)
-                        .totalRevenue(ASSETS).totalCost(BigDecimal.ONE).totalExpense(BigDecimal.ZERO)
-                        .grossProfit(new BigDecimal("34567.89")).netProfit(new BigDecimal("23456.78"))
-                        .grossMarginStatus(IncomeStatementDTO.GrossMarginStatus.CALCULABLE).build()),
-                "{\"startYear\":2026,\"startMonth\":5}", "totalRevenue", caller.incomeViewerAmount);
+        checkStatement(entry, caller, balanceTool(ASSETS, true), "{\"year\":2026,\"month\":5}", "totalAssets");
+        checkStatement(entry, caller, positiveIncomeTool(),
+                "{\"startYear\":2026,\"startMonth\":5}", "totalRevenue");
         checkStatement(entry, caller, cashTool(ASSETS), "{\"startYear\":2026,\"startMonth\":5,\"endMonth\":6}",
-                "operatingNetCashFlow", true);
+                "operatingNetCashFlow");
     }
 
     private void checkStatement(Entry entry, Caller caller, AbstractBusinessTool tool, String args,
-                                String amountKey, boolean amountVisible) throws Exception {
+                                String amountKey) throws Exception {
         PriceSensitiveContext.clear();
-        IntentExecuteResponse toolReply = execute(tool, args, caller);
-        boolean toolAmount = !(tool instanceof IncomeStatementQueryTool) || caller.incomeToolAmount;
-        assertThat(toolReply.getMessage().contains(ASSETS.toPlainString())).isEqualTo(toolAmount);
-        if (caller == Caller.NULL_VIEWER) {
-            PriceSensitiveContext.clear();
+        if (caller == Caller.TYPED_PLATFORM) {
+            IntentExecuteResponse toolReply = execute(tool, args, caller);
+            assertThat(toolReply.getStatus()).isEqualTo("PERMISSION_DENIED");
+            assertThat(toolReply.getResultData()).isNull();
+            return;
         }
-        IntentExecuteResponse result = replyAtExit(entry, caller, toolReply);
-        JsonNode data = visibleData(result);
-        assertThat(data.path("scopeApplied").asBoolean()).isEqualTo(caller == Caller.ROW_SCOPED
-                && (!(tool instanceof IncomeStatementQueryTool) || caller.incomeToolAmount));
-        assertThat(data.path(amountKey).isNumber()).as("%s %s masked field", caller, amountKey)
-                .isEqualTo(amountVisible);
+        IntentExecuteResponse result;
+        if (caller.viewer() == null) {
+            IntentExecuteResponse toolReply = execute(tool, args, caller);
+            assertThat(toolReply.getStatus()).as("tool execution: %s", toolReply.getMessage()).isEqualTo("SUCCESS");
+            assertThat(toolReply.getMessage()).contains(ASSETS.toPlainString());
+            if (tool instanceof IncomeStatementQueryTool) {
+                assertThat(PriceSensitiveContext.approvedKeys(toolReply.getResultData())).contains("totalRevenue");
+            }
+            result = replyAtExit(entry, caller, toolReply);
+        } else {
+            bindTool(tool, caller);
+            String name = tool.getToolName();
+            String code = statementIntent(name).getIntentCode();
+            Harness harness = statementHarness(entry, code, name);
+            harness.dispatcher = dispatcher;
+            when(harness.toolRegistry.getExecutor(name)).thenReturn(Optional.of(tool));
+            result = sendAtEntry(harness, actualRequest(code, args), caller,
+                    entry == Entry.SSE ? new ResultEmitter() : null);
+        }
         assertThat(result.getFormattedText()).contains("2026-05").doesNotEndWith(" / ");
         if (tool instanceof CashflowStatementQueryTool) {
             assertThat(result.getFormattedText()).contains("2026-05 至 2026-06");
         }
-        assertThat(amountsIn(result.getFormattedText()).stream().anyMatch(n -> n.compareTo(ASSETS) == 0))
-                .as("%s %s formatted amount", caller, amountKey).isEqualTo(amountVisible);
-        if (!amountVisible) {
-            assertThat(result.getFormattedText()).contains("没有可显示的金额").doesNotContain("暂无", "¥");
+        if (!caller.seesPrices) {
+            assertNoAmounts(result);
+            assertThat(result.getResultData()).isNull();
+            return;
         }
+        JsonNode data = visibleData(result);
+        assertThat(data.path("scopeApplied").asBoolean()).isEqualTo(caller.rowScoped());
+        assertThat(data.path(amountKey).decimalValue()).as("%s %s masked field", caller, amountKey)
+                .isEqualByComparingTo(ASSETS);
+        if (tool instanceof CashflowStatementQueryTool) {
+            CASH_AMOUNTS.forEach((key, amount) ->
+                    assertThat(data.path(key).decimalValue()).as(key).isEqualByComparingTo(amount));
+            assertThat(result.getFormattedText()).contains("经营净额 ¥123,456.78", "投资净额 ¥-2,222.31",
+                    "筹资净额 ¥3,333.42", "现金净增加 ¥124,567.89");
+        }
+        if (tool instanceof BalanceSheetQueryTool) {
+            assertThat(result.getFormattedText()).contains("借贷不平衡", "期间未结账");
+        }
+        assertThat(amountsIn(result.getFormattedText())).anyMatch(n -> n.compareTo(ASSETS) == 0);
         if (tool instanceof IncomeStatementQueryTool) {
-            assertThat(numericMatches(PERCENT, result.getFormattedText()).isEmpty()).isEqualTo(!amountVisible);
+            assertThat(numericMatches(PERCENT, result.getFormattedText())).isNotEmpty();
         }
         assertAmountSubset(result);
     }
@@ -243,32 +335,144 @@ class FinanceStatementReplyContractTest {
         IntentExecuteResponse reply = IntentExecuteResponse.builder().status("SUCCESS")
                 .intentCode(code).intentCategory("ANALYSIS").message(staleMessage)
                 .resultData(Map.of("data", noPostedData ? Map.of("noPostedData", true) : Map.of())).build();
-        IntentExecuteResponse result = replyAtExit(entry, Caller.NULL_VIEWER, reply);
+        IntentExecuteResponse result = replyAtExit(entry, noPostedData ? Caller.FINANCE_MANAGER : Caller.NULL_VIEWER, reply);
 
         String name = switch (code) {
             case "INCOME_STATEMENT_QUERY" -> "利润表";
             case "BALANCE_SHEET_QUERY" -> "资产负债表";
             default -> "现金流量表";
         };
-        assertThat(result.getMessage()).isEqualTo(staleMessage);
         assertThat(result.getFormattedText()).hasSizeGreaterThanOrEqualTo(15).isEqualTo(noPostedData
                 ? "当前会计期间 暂无" + name + "数据。"
                 : "当前会计期间 " + name + "：没有可显示的金额。");
         assertAmountSubset(result);
     }
 
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void taxOnlyIncomeOverridesLegacyEmptyMarker(Entry entry) throws Exception {
+        IncomeStatementQueryTool tool = incomeTool(IncomeStatementDTO.builder()
+                .startYear(2026).startMonth(5).endYear(2026).endMonth(5)
+                .totalRevenue(BigDecimal.ZERO).totalCost(BigDecimal.ZERO).totalExpense(BigDecimal.ZERO)
+                .incomeTax(new BigDecimal("75.25")).netProfit(new BigDecimal("-75.25")).build());
+        IntentExecuteResponse reply = execute(tool, "{\"startYear\":2026,\"startMonth\":5}", Caller.FINANCE_MANAGER);
+        assertThat(visibleData(reply).path("noPostedData").asBoolean()).isTrue();
+        IntentExecuteResponse result = replyAtExit(entry, Caller.FINANCE_MANAGER, reply);
+        assertThat(result.getFormattedText()).contains("净利润 ¥-75.25").doesNotContain("暂无");
+        assertAmountSubset(result);
+    }
+
+    @Test
+    void publicDemoReformatsAnAlreadyApprovedResultForTheAnonymousViewer() throws Exception {
+        IntentExecuteResponse approved = execute(positiveIncomeTool(), "{\"startYear\":2026,\"startMonth\":5}",
+                Caller.FINANCE_MANAGER);
+        assertThat(PriceSensitiveContext.approvedKeys(approved.getResultData())).contains("totalRevenue");
+        formatter.formatAndSet(approved, FINANCE);
+        assertThat(approved.getFormattedText()).contains("营业收入 ¥123,456.78", "毛利率");
+
+        AIIntentService recognizer = mock(AIIntentService.class);
+        AIIntentConfig intent = statementIntent("income_statement_query");
+        when(recognizer.recognizeIntentWithConfidence(anyString(), eq("F_DEMO"), eq(1), anyLong(),
+                eq("viewer"), anyString())).thenReturn(IntentMatchResult.builder().bestMatch(intent)
+                        .matchMethod(IntentMatchResult.MatchMethod.KEYWORD).confidence(0.99).build());
+        IntentExecutorService executor = mock(IntentExecutorService.class);
+        when(executor.execute(eq("F_DEMO"), any(IntentExecuteRequest.class), anyLong(), eq("viewer")))
+                .thenReturn(approved);
+        AIPublicDemoController controller = new AIPublicDemoController(recognizer, executor, formatter,
+                mock(LinUCBService.class));
+        var request = new AIPublicDemoController.DemoExecuteRequest();
+        request.setUserInput("查看利润表");
+        var http = new MockHttpServletRequest();
+        http.setRemoteAddr("127.0.0.1");
+        var body = controller.executeDemo(request, http).getBody();
+        assertThat(body).isNotNull();
+        assertThat(body.getData()).isSameAs(approved);
+        assertNoAmounts(body.getData());
+    }
+
+    @Test
+    void missingViewerRecordCannotUseExecutorApproval() throws Exception {
+        IntentExecuteResponse approved = execute(positiveIncomeTool(), "{\"startYear\":2026,\"startMonth\":5}",
+                Caller.FINANCE_MANAGER);
+        assertThat(PriceSensitiveContext.approvedKeys(approved.getResultData())).contains("totalRevenue");
+        formatter.formatAndSet(approved, 999L);
+        assertNoAmounts(approved);
+    }
+
+    static Stream<Arguments> foreignExits() {
+        return Stream.of(Entry.values()).flatMap(entry ->
+                Stream.of("en-US", "it-IT").map(locale -> Arguments.of(entry, locale)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("foreignExits")
+    void foreignFallbackCannotRecoverCashAmountsDeniedByPriceGate(Entry entry, String locale) throws Exception {
+        String args = "{\"startYear\":2026,\"startMonth\":5,\"endMonth\":6}";
+        CashflowStatementQueryTool tool = cashTool(ASSETS);
+        IntentExecuteResponse raw = execute(tool, args, Caller.CASHIER);
+        assertThat(raw.getStatus()).isEqualTo("SUCCESS");
+        JsonNode masked = mapper.valueToTree(priceView.maskedViewFor(raw.getResultData(), Caller.CASHIER.userId));
+        CASH_AMOUNTS.forEach((key, amount) ->
+                assertThat(masked.path("data").path(key).decimalValue()).as(key).isEqualByComparingTo(amount));
+        DashScopeClient llm = mock(DashScopeClient.class);
+        var summarizer = spy(new WorkdeskOutputSummarizer(llm, mapper));
+        ReflectionTestUtils.setField(summarizer, "enabled", true);
+        String name = tool.getToolName();
+        String code = statementIntent(name).getIntentCode();
+        Harness harness = statementHarness(entry, code, name);
+        harness.dispatcher = spy(dispatcher);
+        harness.workdeskSummarizer = summarizer;
+        doAnswer(call -> {
+            IntentExecuteResponse response = (IntentExecuteResponse) call.callRealMethod();
+            response.setMetadata(Map.of("readNotices", List.of(Map.of("text", "按当前筛选条件查询财务报表。"))));
+            return response;
+        }).when(harness.dispatcher).executeWithTool(any(), eq(FACTORY), any(), any(), any(), any(), any());
+        when(harness.toolRegistry.getExecutor(name)).thenReturn(Optional.of(tool));
+        try (var ignored = RequestLocaleContext.bind(locale)) {
+            IntentExecuteResponse result = sendAtEntry(harness, actualRequest(code, args), Caller.CASHIER,
+                    entry == Entry.SSE ? new ResultEmitter() : null);
+            verify(summarizer).apply(any(IntentExecuteResponse.class), eq(FACTORY));
+            verifyNoInteractions(llm);
+            assertThat(result.getResultData()).isNull();
+            assertThat(result.getFormattedText()).isEqualTo(locale.equals("en-US")
+                    ? "2026-05 – 2026-06 Cash flow statement: There are no amounts to show for this statement."
+                    : "2026-05 – 2026-06 Rendiconto finanziario: Non ci sono importi da mostrare per questo prospetto.");
+            assertThat(result.getMessage()).isEqualTo(result.getFormattedText());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void postedRevenueKeepsTheMissingCostWarning(Entry entry) throws Exception {
+        IncomeStatementQueryTool tool = incomeTool(IncomeStatementDTO.builder()
+                .startYear(2026).startMonth(5).endYear(2026).endMonth(5).totalRevenue(ASSETS)
+                .grossMarginStatus(IncomeStatementDTO.GrossMarginStatus.MISSING_COST_DATA).build());
+        IntentExecuteResponse reply = execute(tool, "{\"startYear\":2026,\"startMonth\":5}", Caller.ROW_SCOPED);
+        IntentExecuteResponse result = replyAtExit(entry, Caller.ROW_SCOPED, reply);
+        assertThat(result.getFormattedText()).contains("当前账号的数据范围内", "营业收入 ¥123,456.78",
+                "缺少已过账成本，无法计算利润和毛利率");
+        assertAmountSubset(result);
+    }
+
+    private static void assertNoAmounts(IntentExecuteResponse result) {
+        assertThat(result.getFormattedText()).contains("没有可显示的金额").doesNotContain("暂无", "¥", "%");
+        assertThat(result.getMessage()).contains("没有可显示的金额").doesNotContain("¥", "%");
+    }
+
     private IntentExecuteResponse replyAtExit(Entry entry, Caller caller, IntentExecuteResponse reply) throws Exception {
-        Harness harness = new Harness(entry);
-        harness.formatter = formatter;
-        harness.priceView = priceView;
         String code = reply.getIntentCode();
         String tool = code.toLowerCase(java.util.Locale.ROOT);
-        AIIntentConfig intent = harness.intent(code, "财务报表", tool, "LOW", ToolExecutor.AccessMode.READ);
-        intent.setIntentCategory("ANALYSIS");
-        when(harness.permissionGate.check(intent, caller.viewer(), caller.role))
-                .thenReturn(IntentPermissionGate.PermissionCheck.allowed());
+        Harness harness = statementHarness(entry, code, tool);
         harness.toolReturns(reply);
         ResultEmitter wire = entry == Entry.SSE ? new ResultEmitter() : null;
+        if (entry == Entry.ORDINARY && caller.viewer() == null) {
+            // A missing viewer is only meaningful for an already executed result.
+            IntentExecutionOrchestrator ordinary = harness.ordinary();
+            boolean masked = ReflectionTestUtils.invokeMethod(ordinary, "applyCallerPriceView", reply, null);
+            ReflectionTestUtils.invokeMethod(ordinary, "applyResultFormatting", reply, null);
+            ReflectionTestUtils.invokeMethod(ordinary, "applyFormattedTextFallback", FACTORY, reply, masked);
+            return reply;
+        }
         if (entry == Entry.SSE && caller.viewer() == null) {
             // SSE rejects a missing principal at admission. Exercise its real successful-result
             // finalizer directly for the distinct case of a missing viewer on an existing result.
@@ -276,22 +480,38 @@ class FinanceStatementReplyContractTest {
             try {
                 doCallRealMethod().when(sse).sendSseEvent(wire, "result", reply);
                 ReflectionTestUtils.invokeMethod(sse, "applySharedResultSteps",
-                        reply, intent, tool, FACTORY, null);
+                        reply, statementIntent(tool), tool, FACTORY, null);
                 sse.sendSseEvent(wire, "result", reply);
                 return wire.readResult();
             } finally {
                 sse.destroy();
             }
         }
+        IntentExecuteResponse result = sendAtEntry(harness, actualRequest(code, "{}"), caller, wire);
+        assertThat(harness.executedIntents).containsExactly(code);
+        return result;
+    }
+
+    private Harness statementHarness(Entry entry, String code, String tool) {
+        Harness harness = new Harness(entry);
+        harness.formatter = formatter;
+        harness.priceView = priceView;
+        harness.permissionGate = intentGate;
+        AIIntentConfig intent = harness.intent(code, "财务报表", tool, "LOW", ToolExecutor.AccessMode.READ);
+        intent.setIntentCategory("ANALYSIS");
+        intent.setRequiredPermission("finance:read,finance:read_write");
+        return harness;
+    }
+
+    private IntentExecuteResponse sendAtEntry(Harness harness, IntentExecuteRequest request, Caller caller,
+                                             ResultEmitter wire) throws Exception {
         AuthenticatedActor actor = caller.platformActor();
         if (actor == null && caller.viewer() != null) {
             actor = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, caller.userId, FACTORY, caller.role);
         }
         try (var ignored = SecurityUtils.trustedUserIdScope(caller.viewer())) {
-            IntentExecuteResponse result = harness.send(IntentExecuteRequest.builder()
-                    .intentCode(code).userInput("请查看财务报表").build(), caller.viewer(), caller.role, actor, wire);
-            assertThat(harness.executedIntents).containsExactly(code);
-            assertThat(result.getStatus()).isEqualTo("SUCCESS");
+            IntentExecuteResponse result = harness.send(request, caller.viewer(), caller.role, actor, wire);
+            assertThat(result.getStatus()).as("entry: %s", result.getMessage()).isEqualTo("SUCCESS");
             return wire == null ? result : wire.readResult();
         } finally {
             if (harness.sse != null) harness.sse.destroy();
@@ -332,6 +552,7 @@ class FinanceStatementReplyContractTest {
 
     private void assertAmountSubset(IntentExecuteResponse response) {
         assertThat(response.getFormattedText()).isNotBlank();
+        assertThat(response.getMessage()).isEqualTo(response.getFormattedText());
         JsonNode data = visibleData(response);
         List<BigDecimal> visible = MONEY_KEYS.stream().map(data::path)
                 .filter(JsonNode::isNumber).map(JsonNode::decimalValue).toList();
@@ -352,13 +573,22 @@ class FinanceStatementReplyContractTest {
         return tool;
     }
 
+    private IncomeStatementQueryTool positiveIncomeTool() {
+        return incomeTool(IncomeStatementDTO.builder()
+                .startYear(2026).startMonth(5).endYear(2026).endMonth(5)
+                .totalRevenue(ASSETS).totalCost(BigDecimal.ONE).totalExpense(BigDecimal.ZERO)
+                .grossProfit(new BigDecimal("34567.89")).netProfit(new BigDecimal("23456.78"))
+                .grossMarginStatus(IncomeStatementDTO.GrossMarginStatus.CALCULABLE).build());
+    }
+
     private CashflowStatementQueryTool cashTool(BigDecimal amount) {
         CashflowStatementQueryTool tool = new CashflowStatementQueryTool();
         CashFlowService service = mock(CashFlowService.class);
         when(service.generate(FACTORY, 2026, 5, 2026, 6)).thenReturn(CashFlowDTO.builder()
                 .startYear(2026).startMonth(5).endYear(2026).endMonth(6)
-                .operatingNetCashFlow(amount).investingNetCashFlow(BigDecimal.ZERO)
-                .financingNetCashFlow(BigDecimal.ZERO).netIncreaseInCash(amount).endingCash(amount).build());
+                .operatingNetCashFlow(amount).investingNetCashFlow(CASH_AMOUNTS.get("investingNetCashFlow"))
+                .financingNetCashFlow(CASH_AMOUNTS.get("financingNetCashFlow"))
+                .netIncreaseInCash(CASH_AMOUNTS.get("netIncreaseInCash")).endingCash(amount).build());
         ReflectionTestUtils.setField(tool, "cashFlowService", service);
         return tool;
     }
@@ -370,13 +600,29 @@ class FinanceStatementReplyContractTest {
                 ? List.of(BalanceSheetDTO.LineItem.builder().accountCode("1001").amount(assets).build()) : List.of();
         when(service.generate(FACTORY, 2026, 5)).thenReturn(BalanceSheetDTO.builder()
                 .factoryId(FACTORY).year(2026).month(5).assets(rows).liabilities(List.of()).equity(List.of())
-                .totalAssets(assets).totalLiabilities(BigDecimal.ZERO).totalEquity(BigDecimal.ZERO).build());
+                .totalAssets(assets).totalLiabilities(BigDecimal.ZERO).totalEquity(BigDecimal.ZERO)
+                .balanceCheck(!hasRow).build());
         ReflectionTestUtils.setField(tool, "balanceSheetService", service);
         return tool;
     }
 
     private IntentExecuteResponse execute(AbstractBusinessTool tool, String arguments, Caller caller) throws Exception {
-        if (caller == Caller.ROW_SCOPED) {
+        bindTool(tool, caller);
+        AIIntentConfig intent = statementIntent(tool.getToolName());
+        try (var ignored = AuthenticatedActor.trustedAsyncScope(caller.platformActor())) {
+            return dispatcher.executeWithTool(tool, FACTORY, actualRequest(intent.getIntentCode(), arguments),
+                    intent, caller.userId, caller.role, null);
+        }
+    }
+
+    private IntentExecuteRequest actualRequest(String code, String arguments) throws Exception {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> filters = mapper.readValue(arguments, Map.class);
+        return IntentExecuteRequest.builder().intentCode(code).userInput("查询财务报表").context(filters).build();
+    }
+
+    private void bindTool(AbstractBusinessTool tool, Caller caller) {
+        if (caller.rowScoped()) {
             BusinessRowScope scope = mock(BusinessRowScope.class);
             when(scope.creatorIdsForExecution(FACTORY, caller.userId, caller.role)).thenReturn(List.of(caller.userId));
             ReflectionTestUtils.setField(tool, "voucherReportScope", new VoucherReportScope(scope));
@@ -387,25 +633,11 @@ class FinanceStatementReplyContractTest {
         }
         ReflectionTestUtils.setField(tool, "objectMapper", mapper);
         ReflectionTestUtils.setField(tool, "priceView", priceView);
-        String toolName = tool.getToolName();
-        ToolCall call = ToolCall.of("statement", toolName, arguments);
-        String json;
-        Set<String> visibleKeys;
-        try (var ignored = AuthenticatedActor.trustedAsyncScope(caller.platformActor())) {
-            // Keep the same approved-key binding as ToolDispatchService.executeWithTool.
-            PriceSensitiveContext.startRecordingVisible();
-            try {
-                json = tool.execute(call, Map.of("factoryId", FACTORY, "userId", caller.userId, "userRole", caller.role));
-            } finally {
-                visibleKeys = PriceSensitiveContext.stopRecordingVisible();
-            }
-        }
-        AIIntentConfig intent = AIIntentConfig.builder().intentCode(toolName.toUpperCase(java.util.Locale.ROOT))
-                .intentCategory("ANALYSIS").toolName(toolName).build();
-        IntentExecuteResponse response = dispatcher.parseToolResultToResponse(json, intent);
-        PriceSensitiveContext.approveKeys(response.getResultData(), visibleKeys);
-        assertThat(response.getStatus()).as("tool execution: %s", response.getMessage()).isEqualTo("SUCCESS");
-        return response;
+    }
+
+    private static AIIntentConfig statementIntent(String toolName) {
+        return AIIntentConfig.builder().intentCode(toolName.toUpperCase(java.util.Locale.ROOT))
+                .intentCategory("ANALYSIS").toolName(toolName).sensitivityLevel("LOW").build();
     }
 
     private static User user(long id, String role) {

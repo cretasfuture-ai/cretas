@@ -14,12 +14,15 @@ import com.cretas.aims.dto.finance.report.IncomeStatementDTO;
 import com.cretas.aims.dto.skill.SkillContext;
 import com.cretas.aims.dto.skill.SkillDefinition;
 import com.cretas.aims.entity.enums.DataScope;
+import com.cretas.aims.entity.User;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.security.DataScopeContext;
 import com.cretas.aims.security.DataScopeResolver;
+import com.cretas.aims.security.PriceFieldResponseAdvice;
+import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.service.execution.ToolPermissionChain;
 import com.cretas.aims.service.finance.BalanceSheetService;
 import com.cretas.aims.service.finance.CashFlowService;
@@ -27,6 +30,8 @@ import com.cretas.aims.service.finance.IncomeStatementService;
 import com.cretas.aims.service.finance.VoucherReportScope;
 import com.cretas.aims.service.finance.VoucherRowScopeContext;
 import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
+import com.cretas.aims.service.impl.PermissionServiceImpl;
+import com.cretas.aims.testutil.PermissionRepositoryFixtures;
 import com.cretas.aims.service.intent.FrontlineAiWriteGrantService;
 import com.cretas.aims.service.skill.impl.SkillExecutorImpl;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -299,7 +304,8 @@ class FinanceStatementToolRowScopeContractTest {
             String message = data.get("message").asText();
             assertThat(message).contains("当前账号的数据范围内没有").contains("不代表全厂没有数据")
                     .doesNotContain("¥").doesNotContain("请先确认该期间的财务凭证已录入");
-            assertThat(shown(entry.getKey(), data)).isEqualTo(message);
+            assertThat(shown(entry.getKey(), data)).contains("当前账号的数据范围内", "暂无")
+                    .doesNotContain("¥", "请先确认");
             assertThat(data.at("/data/scopeNote").asText()).contains("不等同完整法定报表");
         }
         String factoryWide = assertSuccess(call(incomeTool, "{}", context(BOSS, "factory_super_admin")))
@@ -314,7 +320,8 @@ class FinanceStatementToolRowScopeContractTest {
         JsonNode data = assertSuccess(call(incomeTool, "{}", context(CLERK, "finance_manager")));
         assertThat(data.get("message").asText()).contains("当前账号的数据范围内").contains("范围外是否有成本凭证不在本次统计内")
                 .doesNotContain("请先补录");
-        assertThat(shown("income_statement_query", data)).isEqualTo(data.get("message").asText());
+        assertThat(shown("income_statement_query", data)).contains("当前账号的数据范围内", "缺少已过账成本",
+                "无法计算利润和毛利率", "营业收入 ¥1,000.00").doesNotContain("请先补录");
         assertThat(assertSuccess(call(incomeTool, "{}", context(BOSS, "factory_super_admin"))).get("message").asText())
                 .contains("请先补录或同步成本凭证");
     }
@@ -331,9 +338,25 @@ class FinanceStatementToolRowScopeContractTest {
     }
 
     private String shown(String tool, JsonNode data) {
-        return new ResultFormatterServiceImpl().format(IntentExecuteResponse.builder()
+        User clerk = new User();
+        clerk.setId(CLERK);
+        clerk.setFactoryId(FACTORY);
+        clerk.setRoleCode("finance_manager");
+        clerk.setIsActive(true);
+        UserRepository users = mock(UserRepository.class);
+        when(users.findById(CLERK)).thenReturn(Optional.of(clerk));
+        PermissionServiceImpl permissions = new PermissionServiceImpl();
+        PermissionRepositoryFixtures.installSuccessfulEmpty(permissions);
+        PriceFieldResponseAdvice advice = new PriceFieldResponseAdvice();
+        ReflectionTestUtils.setField(advice, "userRepository", users);
+        ReflectionTestUtils.setField(advice, "permissionService", permissions);
+        ReflectionTestUtils.setField(advice, "objectMapper", mapper);
+        ResultFormatterServiceImpl formatter = new ResultFormatterServiceImpl();
+        ReflectionTestUtils.setField(formatter, "priceView", advice);
+        return formatter.formatAndSet(IntentExecuteResponse.builder()
                 .intentCode(tool.toUpperCase(java.util.Locale.ROOT)).intentCategory("ANALYSIS").status("SUCCESS")
-                .message(data.get("message").asText()).resultData(mapper.convertValue(data, Map.class)).build());
+                .message(data.get("message").asText()).resultData(mapper.convertValue(data, Map.class)).build(),
+                CLERK).getFormattedText();
     }
 
     private static String call(AbstractBusinessTool tool, String arguments, Map<String, Object> context) throws Exception {

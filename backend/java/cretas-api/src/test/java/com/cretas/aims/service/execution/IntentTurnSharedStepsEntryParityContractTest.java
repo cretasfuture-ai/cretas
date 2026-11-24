@@ -380,11 +380,12 @@ class IntentTurnSharedStepsEntryParityContractTest {
         final Entry entry;
         final AIIntentService recognizer = mock(AIIntentService.class);
         final IntentConfigManagementService configService = mock(IntentConfigManagementService.class);
-        final IntentPermissionGate permissionGate = mock(IntentPermissionGate.class);
+        IntentPermissionGate permissionGate = mock(IntentPermissionGate.class);
         final SemanticCacheService semanticCache = mock(SemanticCacheService.class);
         final IntentKnowledgeBase knowledgeBase = spy(new IntentKnowledgeBase());
         final QueryPreprocessorService preprocessor = mock(QueryPreprocessorService.class);
         final ToolDispatchService toolDispatch = mock(ToolDispatchService.class);
+        ToolDispatchService dispatcher = toolDispatch;
         final ToolRegistry toolRegistry = mock(ToolRegistry.class);
         final DashScopeClient llm = mock(DashScopeClient.class);
         final DashScopeConfig llmConfig = mock(DashScopeConfig.class);
@@ -392,6 +393,7 @@ class IntentTurnSharedStepsEntryParityContractTest {
         ResultFormatterService formatter = mock(ResultFormatterService.class);
         final DynamicToolSelectionService dynamicTools = mock(DynamicToolSelectionService.class);
         PriceFieldResponseAdvice priceView = mock(PriceFieldResponseAdvice.class);
+        WorkdeskOutputSummarizer workdeskSummarizer;
         /** 写意图一律「还缺参数」: 咨询 tab 的拦写必须在它之前, 否则用户先被追问一个根本不该办的写操作。 */
         final com.cretas.aims.service.SlotFillingService slotFilling = mock(com.cretas.aims.service.SlotFillingService.class);
         final ChatBusinessFactGuard guard = new ChatBusinessFactGuard();
@@ -574,14 +576,14 @@ class IntentTurnSharedStepsEntryParityContractTest {
             }
         }
 
-        private IntentExecutionOrchestrator ordinary() {
+        IntentExecutionOrchestrator ordinary() {
             IntentExecutionOrchestrator orchestrator = new IntentExecutionOrchestrator(
                     recognizer, mock(IntentSemanticsParser.class), semanticCache,
                     mock(RuleEngineService.class), conversations, mock(ConversationMemoryService.class),
                     new ObjectMapper(), llm, llmConfig,
                     knowledgeBase, mock(AIAnalysisResultRepository.class), toolRegistry,
                     mock(AnalysisRouterService.class), mock(ComplexityRouter.class), mock(AgentOrchestrator.class),
-                    rag, mock(ResultValidatorService.class), toolDispatch,
+                    rag, mock(ResultValidatorService.class), dispatcher,
                     dynamicTools, preprocessor);
             ReflectionTestUtils.setField(orchestrator, "intentPermissionGate", permissionGate);
             ReflectionTestUtils.setField(orchestrator, "writeGuardService", new WriteGuardService());
@@ -589,6 +591,7 @@ class IntentTurnSharedStepsEntryParityContractTest {
             ReflectionTestUtils.setField(orchestrator, "chatBusinessFactGuard", guard);
             ReflectionTestUtils.setField(orchestrator, "resultFormatterService", formatter);
             ReflectionTestUtils.setField(orchestrator, "priceView", priceView);
+            ReflectionTestUtils.setField(orchestrator, "workdeskOutputSummarizer", workdeskSummarizer);
             ReflectionTestUtils.setField(orchestrator, "slotFillingService", slotFilling);
             BusinessTypeGate businessTypeGate = mock(BusinessTypeGate.class);
             when(businessTypeGate.check(anyString(), any())).thenReturn(Optional.empty());
@@ -607,7 +610,7 @@ class IntentTurnSharedStepsEntryParityContractTest {
             SseStreamingService s = spy(new SseStreamingService(
                     recognizer, semanticCache, knowledgeBase, mock(AnalysisRouterService.class),
                     new ObjectMapper().findAndRegisterModules(),
-                    toolRegistry, toolDispatch, dynamicTools, llm, llmConfig));
+                    toolRegistry, dispatcher, dynamicTools, llm, llmConfig));
             ReflectionTestUtils.setField(s, "factoryCapabilityPackRoutingPolicy", new FactoryCapabilityPackRoutingPolicy(
                     factories, new FactoryCapabilityPackSelector(new FactoryCapabilityPackRegistry()), false));
             FactoryAnalysisTestMetadata.bindNamedFactories(s);
@@ -618,6 +621,7 @@ class IntentTurnSharedStepsEntryParityContractTest {
             ReflectionTestUtils.setField(s, "chatBusinessFactGuard", guard);
             ReflectionTestUtils.setField(s, "resultFormatterService", formatter);
             ReflectionTestUtils.setField(s, "priceView", priceView);
+            ReflectionTestUtils.setField(s, "workdeskOutputSummarizer", workdeskSummarizer);
             ReflectionTestUtils.setField(s, "slotFillingService", slotFilling);
             doAnswer(invocation -> null).when(s).sendSseEvent(any(), anyString(), any());
             return s;
