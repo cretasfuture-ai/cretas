@@ -795,7 +795,13 @@ def _stock_analysis_text(data, question, window, locale):
         return f"{fact['label']}: {conversation.render_quantity(fact['value'], fact['unit'], locale)}"
 
     lines = [native_period.stock_opening(stock['readAt'], locale)]
-    lines.extend(map(render, facts))
+    stock_lines = [render(fact) for fact in facts if fact['value'] != '0']
+    lines.extend(stock_lines)
+    if facts and not stock_lines:
+        lines.append({
+            'en-US': 'The recorded available stock totals are zero.',
+            'it-IT': 'Le giacenze disponibili registrate sono pari a zero.',
+        }.get(locale, '已记录的可用库存合计为零。'))
     read_sources = sources.intersection(stock['readSources'])
     required_sources = native_period.CORE_STOCK_SOURCES if sources == native_period.CURRENT_STOCK_SOURCES else sources
     confirmed_empty = (not facts and required_sources <= read_sources
@@ -1038,6 +1044,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
 
     cache_scope = None if period_phrase else request_scope(http_request)
     objects = native_period.business_objects(request.question) if context.source == 'business' else set()
+    focus_stock = guard_stock_selection and objects == {'inventory'}
     if 'cost' in objects:
         from smartbi.api.factory_production_gold import _can_view_cost
 
@@ -1072,6 +1079,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         candidates_by_id = conversation._catalog_by_id(planning_candidates)
 
         def selection_cacheable(ids):
+            if focus_stock and native_period.focused_stock_ids(request.question, ids) != ids:
+                return False
             return native_period.has_object_evidence(objects, (candidates_by_id[i] for i in ids if i in candidates_by_id))
 
         selected_ids, planner_mode = await conversation.plan(
@@ -1109,6 +1118,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                   recommendations=[], catalog=catalog, facts=[],
                                   limitations=['所选图表不在当前授权目录中'], context_id=context.context_id,
                                   subjects=subjects, follow_up_questions=factory_analysis_prompts(locale, 'ask_again'))
+    if focus_stock:
+        selected_ids = native_period.focused_stock_ids(request.question, selected_ids)
     # The planner only saw a metadata catalogue.  Re-read the same authorized
     # source/scope and lazily allocate contexts for its actual 1-4 selections.
     # This second pass also prevents stale IDs, source changes, or unit changes

@@ -280,6 +280,18 @@ def stock_sources(question: str) -> set[str]:
     return specific or CURRENT_STOCK_SOURCES
 
 
+def focused_stock_ids(question: str, selected_ids: list[str]) -> list[str]:
+    """Prefer authorized balance charts over incidental inventory evidence."""
+    if (_OTHER_STOCK_METRIC.search(question) or _STOCK_FLOW.search(question)
+            or _STOCK_CHANGE.search(question) or _STOCK_IN_TRANSIT.search(question)
+            or historical_stock_question(question)):
+        return selected_ids
+    prefixes = tuple(prefix for source in stock_sources(question)
+                     for prefix in QUANTITY_CHART_PREFIXES[source])
+    matching = [candidate_id for candidate_id in selected_ids if candidate_id.startswith(prefixes)]
+    return matching or selected_ids
+
+
 def _period_words(question: str, source: str) -> str:
     if source == "business":
         question = FOREIGN_PERIOD.sub(lambda match: FOREIGN_PERIOD_WORDS[match[0].lower()], question)
