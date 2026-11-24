@@ -1,6 +1,4 @@
 {
-  "common.chartinsight.rules.repeatedCategories": "{metric}: {count} record, highest {max}, lowest {min}. | {metric}: {count} records, highest {max}, lowest {min}.",
-  "common.chartinsight.rules.metricFinding": "{metric}: {finding}",
   "common.chartinsight.rules.comma": ", ",
   "common.chartinsight.rules.context.cleaned.finding": "This slow-seller list excludes system rows such as test items and no-cutlery options. Look for actual dishes with persistently low sales.",
   "common.chartinsight.rules.context.cleaned.implication": "Check whether low-selling dishes tie up inventory or kitchen capacity, or cause waste.",
@@ -17,6 +15,8 @@
   "common.chartinsight.rules.item": "Item {index}",
   "common.chartinsight.rules.series": "Series {index}",
   "common.chartinsight.rules.period": "Period {index}",
+  "common.chartinsight.rules.repeatedCategories": "{metric}: {count} record, highest {max}, lowest {min}. | {metric}: {count} records, highest {max}, lowest {min}.",
+  "common.chartinsight.rules.metricFinding": "{metric}: {finding}",
   "common.chartinsight.rules.percent": "{number}%",
   "common.chartinsight.rules.points": "{number} percentage points",
   "common.chartinsight.rules.wan": "{number} × 10,000",
