@@ -509,6 +509,7 @@ class ChatSessionService:
         parent_upload_id: Optional[int] = None,
         user_id: Optional[int] = None,
         structured_context: Optional[Dict[str, Any]] = None,
+        turn_id: Optional[str] = None,
     ) -> None:
         """Write back the parent context after this turn finishes.
 
@@ -540,6 +541,8 @@ class ChatSessionService:
         safe_context = compact_structured_context(structured_context)
         if safe_context:
             new_turn["context"] = safe_context
+        if turn_id:
+            new_turn["turn_id"] = turn_id
         new_turn_json = _json.dumps([new_turn], ensure_ascii=False)
         wrote_turn = False
         try:
@@ -589,18 +592,20 @@ class ChatSessionService:
                             WHERE factory_id = $1
                               AND user_id = $2
                               AND session_id = $3
+                              AND ($9::text IS NULL OR NOT COALESCE(turns_history, '[]'::jsonb)
+                                  @> jsonb_build_array(jsonb_build_object('turn_id', $9::text)))
                             """,
                             factory_id, trusted_user_id, session_id,
                             parent_query, summary,
                             parent_template_code, parent_upload_id,
-                            new_turn_json,
+                            new_turn_json, turn_id,
                         )
                         # Under the legacy global UNIQUE(session_id), another
                         # user can own the conflicting sid. Never overwrite it.
                         if update_result != "UPDATE 1":
                             logger.info(
-                                "[chat-session] write skipped: "
-                                "error_code=SESSION_IDENTITY_CONFLICT"
+                                "[chat-session] write skipped: error_code=%s",
+                                "SESSION_WRITE_NOT_APPLIED" if turn_id else "SESSION_IDENTITY_CONFLICT",
                             )
                             return
 

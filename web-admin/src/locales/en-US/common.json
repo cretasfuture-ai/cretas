@@ -185,6 +185,7 @@
   "common.ask.incomplete.verification": "The full answer could not be verified.",
   "common.ask.incomplete.plan": "A usable query plan could not be prepared.",
   "common.ask.incomplete.unknown": "A complete answer is unavailable.",
+  "common.ask.incomplete.connection": "The connection ended before the full answer arrived.",
   "common.ask.insights": "AI insights",
   "common.ask.chartGuideMany": "How to read these charts:",
   "common.ask.chartGuide": "How to read this chart:",

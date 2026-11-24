@@ -72,11 +72,11 @@ async def test_fallback_reason_reaches_real_sse_done(monkeypatch, caplog, case, 
     with caplog.at_level("INFO", logger=chat.__name__):
         events, done, prompts, calls = await post(monkeypatch, "请概述源表记录。", answer, locale, **options)
     assert len(calls) == 1
-    assert len(prompts) == (0 if case == "plan" else 1)
+    assert len(prompts) == 1
     assert [kind for kind, _ in events].count("done") == 1 and events[-1][0] == "done"
     assert not any(kind == "error" for kind, _ in events)
     assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
-    records = [entry.getMessage() for entry in caplog.records if entry.getMessage().startswith("[ask] incomplete")]
+    records = [entry.getMessage() for entry in caplog.records if entry.getMessage().startswith("[ask] request_id=")]
     if reason is None:
         assert_complete(events, done)
         assert done["answer"] == answer and "incompleteReason" not in done
@@ -84,18 +84,18 @@ async def test_fallback_reason_reaches_real_sse_done(monkeypatch, caplog, case, 
         assert len(captures) == 1 and captures[0].answer == answer
         return
 
-    assert done["success"] and done["incomplete"] and done["incompleteReason"] == reason
+    assert done["success"] and done["incompleteReason"] == reason
+    assert bool(done.get("incomplete")) == (case not in ("plan", "verification"))
     assert "987654" not in done["answer"] and "25 秒" not in done["answer"]
-    if case in ("plan", "language"):
-        assert done["source"] == "verified_upload_summary"
-        assert "without filtering" not in done["answer"] and "senza filtro" not in done["answer"]
-        assert "未按" not in done["answer"]
-    if case in ("verification", "final_guard"):
+    if case == "language":
+        assert not done.get("source") and "Righe nella fonte" not in done["answer"]
+    if case == "final_guard":
         assert answer not in done["answer"]
-    assert captures == []
+    if case in ("plan", "verification"):
+        assert done["answer"] == answer
     [record] = records
     match = re.fullmatch(
-        rf"\[ask\] incomplete request_id=ask-fallback-test-01 reason={reason}"
+        rf"\[ask\] request_id=ask-fallback-test-01 reason={reason}"
         r" select_ms=(\d+\.\d+) plan_ms=(\d+\.\d+) execute_ms=(\d+\.\d+)"
         r" write_answer_ms=(\d+\.\d+) verify_ms=(\d+\.\d+)",
         record,
@@ -104,23 +104,22 @@ async def test_fallback_reason_reaches_real_sse_done(monkeypatch, caplog, case, 
     if case == "deadline":
         assert float(match[4]) >= 35
     if case == "plan":
-        assert float(match[4]) == 0
-    assert "敏感核对原文" not in caplog.text
+        assert "行级计算未完成" in prompts[0]
+    assert "敏感核对原文" not in record
 
 
-@pytest.mark.parametrize("locale,title,total,italian", [
-    ("zh-CN", "已核对的计算结果", "全部分组合计", False),
-    ("en-US", "Verified calculation", "Totals across all groups", False),
-    ("it-IT", "Calcolo verificato", "Totali di tutti i gruppi", True),
-])
-async def test_wrong_language_preserves_executed_period_metrics_and_groups(monkeypatch, locale, title, total, italian):
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_wrong_language_does_not_publish_calculated_or_summary_values(monkeypatch, locale, filtered):
+    from smartbi.services.insights.answer_language import MESSAGES
+
     rows = [
         {"日期": "2026-09-15", "产品ID": "SEP-SENTINEL", "产量kg": 9000.99, "投入kg": 10000.0},
         {"日期": "2026-10-04", "产品ID": "A01", "产量kg": 120.50, "投入kg": 150.0},
         {"日期": "2026-10-22", "产品ID": "C01", "产量kg": 164.16, "投入kg": 205.20},
     ]
     plan = {
-        "filters": [{"col": "日期", "op": "==", "value": "2026-10"}],
+        "filters": [{"col": "日期", "op": "==", "value": "2026-10"}] if filtered else [],
         "group_by": ["产品ID"],
         "metrics": [
             {"func": "sum", "col": "产量kg", "name": "错误别名"},
@@ -128,18 +127,16 @@ async def test_wrong_language_preserves_executed_period_metrics_and_groups(monke
         ],
         "note": "这段不受信任的说明声称还有 123456 条记录。",
     }
-    wrong = "The source has 999999 records and incorrect quantities." if locale == "zh-CN" else "源表有 999999 条错误记录。"
+    wrong = "源表有 999999 条错误记录。"
     events, done, prompts, calls = await post(
         monkeypatch, "2026年10月各产品的产量和产出比是什么？", wrong, locale, rows=rows, plans=[plan],
     )
     assert len(prompts) == len(calls) == 1 and "2026-10" in prompts[0]
     assert done["success"] and done["incomplete"] and done["incompleteReason"] == "language_mismatch"
-    assert done["source"] == "verified_upload_calculation" and done["charts"] == []
+    assert "source" not in done and done["charts"] == []
     answer = done["answer"]
-    assert title in answer and total in answer and "日期 == 2026-10" in answer
-    assert "A01" in answer and "C01" in answer and "80%" in answer
-    assert all(number.replace(".", "," if italian else ".") in answer for number in ("120.5", "164.16", "284.66"))
-    assert not any(marker in answer for marker in ("SEP-SENTINEL", "9000", "999999", "123456", "错误别名", "随机别名"))
+    assert answer == MESSAGES[locale]["unavailable"]
+    assert not any(marker in answer for marker in ("SEP-SENTINEL", "9000", "999999", "120.5", "164.16"))
     assert "".join(text for kind, text in events if kind == "chunk") == answer
 
 
@@ -290,7 +287,12 @@ async def test_unverified_tail_cannot_replace_verified_prefix(monkeypatch, compl
                                          observe_event=sends.append)
     assert len(prompts) == 1 and done["success"] and done["incomplete"]
     assert done["answer"].startswith(prefix) and "999999" not in done["answer"]
-    assert "The complete answer could not be verified" in done["answer"]
+    if complete:
+        from smartbi.services.insights.answer_language import MESSAGES
+
+        assert done["answer"] == f"{prefix}\n\n{MESSAGES['en-US']['unavailable']}"
+    else:
+        assert "The complete answer could not be verified" in done["answer"]
     assert "".join(text for event, text in events if event == "chunk") == done["answer"]
     assert not any(event == "error" for event, _ in events)
 
@@ -348,7 +350,7 @@ async def test_foreign_verification_progress_does_not_publish_mixed_sentence(mon
     assert len(prompts) == 1 and done["success"] and done["incomplete"]
     assert ("status", progress) in snapshots[0]
     assert not any(kind == "chunk" for kind, _ in snapshots[-1])
-    assert done["source"] == "verified_upload_summary"
+    assert done["incompleteReason"] == "language_mismatch" and not done.get("source")
     assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
     assert "未经核对的数据" not in done["answer"]
 

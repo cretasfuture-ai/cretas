@@ -20,7 +20,6 @@ import re
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from decimal import Decimal
-from html import escape
 from itertools import islice
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
@@ -1198,84 +1197,6 @@ _LOCAL_TOTAL_MARKER_RE = re.compile(r"方面|其中|中的|这一类|的话")
 _RANK_ANSWER_RE = re.compile(rf"(?:{_RANK_WORD})\s*的是\s*[「“\"]?\s*$")
 
 
-_CALCULATION_LABELS = {
-    "zh-CN": ("已核对的计算结果", "命中 {matched} / {total} 行", "筛选条件", "展示 {count} 个分组",
-              "展示 {count} 行", "全部分组合计", "空", "包含", "非空",
-              ("合计", "平均值", "计数", "最小值", "最大值", "去重计数", "比率")),
-    "en-US": ("Verified calculation", "{matched} of {total} source rows matched", "Filters", "{count} groups shown",
-              "{count} rows shown", "Totals across all groups", "Empty", "contains", "is not empty",
-              ("Sum", "Mean", "Count", "Minimum", "Maximum", "Distinct count", "Ratio")),
-    "it-IT": ("Calcolo verificato", "{matched} righe corrispondenti su {total}", "Filtri", "{count} gruppi mostrati",
-              "{count} righe mostrate", "Totali di tutti i gruppi", "Vuoto", "contiene", "non è vuoto",
-              ("Somma", "Media", "Conteggio", "Minimo", "Massimo", "Conteggio distinto", "Rapporto")),
-}
-
-
-def render_verified_calculation(result: ExecResult, plan: dict, locale: str) -> str:
-    """Render the executed filters and values, omitting model notes and aliases."""
-    title, scope, filters, groups, rows, totals, empty, contains, notnull, operations = _CALCULATION_LABELS[locale]
-    functions = dict(zip(("sum", "mean", "count", "min", "max", "nunique", "ratio"), operations))
-
-    def literal(value) -> str:
-        return re.sub(r"([\\`*_\[\]~])", r"\\\1", escape(" ".join(str(value).splitlines()))).replace("|", "&#124;")
-
-    def display(column, value, percent=False) -> str:
-        if pd.api.types.is_scalar(value) and pd.isna(value):
-            return empty
-        if column in result.code_cols or not isinstance(value, (int, float, Decimal)):
-            text = _fmt(value, code=column in result.code_cols, strip_hash=column in result.hash_cols)
-        elif isinstance(value, int) and not percent:
-            text = str(value)
-        else:
-            if not float("-inf") < value < float("inf"):
-                return empty
-            text = format(value * 100, ".15g") + "%" if percent else format(value, ".15g")
-            if locale == "it-IT":
-                text = text.replace(".", ",")
-        return literal(text)
-
-    def metric_label(metric):
-        label = functions[metric["func"]]
-        if metric["func"] == "ratio":
-            numerator = " + ".join(map(literal, metric["num"]))
-            denominator = " + ".join(map(literal, metric["den"]))
-            label += f" ({numerator}) / ({denominator})"
-        elif metric["col"] is not None:
-            label += f" ({literal(metric['col'])})"
-        return label
-
-    lines = [f"**{title}**", scope.format(matched=result.matched_rows, total=result.total_rows)]
-    if plan["filters"]:
-        applied = []
-        for condition in plan["filters"]:
-            field = literal(condition["col"])
-            op = condition["op"]
-            applied.append(f"{field} {notnull}" if op == "notnull" else
-                           f"{field} {contains if op == 'contains' else literal(op)} {literal(condition['value'])}")
-        lines.append(f"{filters}: " + "; ".join(applied))
-    if result.mode == "grouped" and result.totals:
-        labels = {metric["name"]: metric_label(metric) for metric in plan["metrics"]}
-        lines.append(f"{totals}: " + "; ".join(
-            f"{labels[column]} = {display(column, value)}" for column, value in result.totals.items()
-        ))
-    if result.mode in ("grouped", "rows"):
-        lines.append((groups if result.mode == "grouped" else rows).format(count=len(result.rows)))
-    if not result.rows:
-        return "\n\n".join(lines)
-    if result.mode == "rows":
-        headings = list(map(literal, result.columns))
-        percent_columns = [column in result.pct_cols for column in result.columns]
-    else:
-        headings = list(map(literal, result.group_by)) + [metric_label(metric) for metric in plan["metrics"]]
-        percent_columns = [False] * len(result.group_by) + [metric["func"] == "ratio" for metric in plan["metrics"]]
-    table = ["| " + " | ".join(headings) + " |", "|" + "---|" * len(headings)]
-    for row in result.rows:
-        table.append("| " + " | ".join(
-            display(column, value, percent) for column, value, percent in zip(result.columns, row, percent_columns)
-        ) + " |")
-    return "\n\n".join(lines) + "\n\n" + "\n".join(table)
-
-
 def _group_total_topic(labels: Optional[list], answer: str) -> Optional[re.Pattern]:
     text = answer.casefold()
     names = {name for label in labels or [] if (name := str(label).strip()) and name.casefold() in text}
@@ -1659,9 +1580,7 @@ async def answer_row_level(
 
     if daily_locale is None:
         return await _answer_row_plan(question, df, field_names, llm_call, field_meta, upload_key, execution_timer)
-    return await _run_planner(
-        question, df, field_names, llm_call, field_meta, upload_key, execution_timer, daily_locale,
-    )
+    return await _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer, daily_locale)
 
 
 async def _answer_row_plan(question, df, field_names, llm_call, field_meta, upload_key, execution_timer):
@@ -1733,7 +1652,7 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
         try:
             return await llm_call(prompt + extra, PLAN_SYSTEM)
         except Exception as e:  # LLM 不可用: 如实标记未计算, 不退回样本猜
-            logger.warning("[row-level-qa] planner call failed (%s)", type(e).__name__)
+            logger.warning("[row-level-qa] planner call failed: %s", e)
             return None
 
     if raw is None:
@@ -1771,7 +1690,7 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
         except PlanError as e:
             if from_cache:
                 # 同上传的数据也可能变更：严格检查失败时，丢掉缓存并重新规划。
-                logger.info("[row-level-qa] cached plan invalid for this upload (%s), re-planning", type(e).__name__)
+                logger.info("[row-level-qa] cached plan invalid for this upload (%s), re-planning", e)
                 _PLAN_CACHE.pop(cache_key, None)
                 from_cache = False
                 raw = await _ask_planner()
@@ -1782,7 +1701,7 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
             if attempt == 1:
                 # 字段/取值对不上 (如在按日表上 group_by 周): 把错误和真实字段交回规划器重写一次,
                 # 不让「行定位时好时坏」停在 uncomputed。
-                logger.info("[row-level-qa] plan invalid (%s), retrying once", type(e).__name__)
+                logger.info("[row-level-qa] plan invalid (%s), retrying once", e)
                 raw = await _ask_planner(f"\n\n上一次的计划无效: {e}。只能使用上面列出的字段, 请重新输出 JSON。")
                 if raw is None:
                     return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(e)), plan=plan)

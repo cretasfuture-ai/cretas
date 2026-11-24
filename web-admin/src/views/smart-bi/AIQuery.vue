@@ -185,9 +185,9 @@ interface ChatMessage {
   /** 「全部数据」时后端按问题自动选用的数据表名 (SSE data_source 事件) */
   autoSourceLabel?: string | null;
   autoSourceUploadId?: number;
-  // D1 (Apr 26 2026): set when backend response contains 25s timeout marker.
-  // FE shows a "重试" button so user doesn't need to retype.
-  incompleteReason?: AnalysisResult['incompleteReason'] | 'unknown';
+  incompleteReason?: AnalysisResult['incompleteReason'] | 'connection_interrupted' | 'unknown';
+  userMessageId?: string;
+  analysisRequest?: Parameters<typeof chatAnalysisStream>[0];
   // Original query for retry button to re-send.
   origQuery?: string;
   // AI Chat Unification (2026-05-13): Tool produced a downloadable file.
@@ -993,7 +993,6 @@ function withNoWriteNote(text: string): string {
 }
 let sseWarningTimer: ReturnType<typeof setTimeout> | null = null;
 let sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingRetryQuery = '';
 
 function clearSseDegradationTimers() {
   if (sseWarningTimer) { clearTimeout(sseWarningTimer); sseWarningTimer = null; }
@@ -1002,18 +1001,29 @@ function clearSseDegradationTimers() {
   sseRetryVisible.value = false;
 }
 
-function handleSseRetry() {
-  if (!pendingRetryQuery) return;
-  clearSseDegradationTimers();
-  inputQuery.value = pendingRetryQuery;
-  pendingRetryQuery = '';
-  handleSendMessage();
-}
-
 function handleIncompleteRetry(message: ChatMessage) {
-  if (!message.origQuery) return;
-  inputQuery.value = message.origQuery;
-  handleSendMessage();
+  const request = message.analysisRequest;
+  const index = chatHistory.value.findIndex(item => item.id === message.id);
+  const watchdogRetry = sseRetryVisible.value && message.content === sseTimeoutText.value;
+  if (!request || index < 0 || (isTyping.value && !watchdogRetry)) return;
+  activeStreamController?.abort();
+  clearSseDegradationTimers();
+  chartInstances.get(message.id)?.dispose();
+  chartInstances.delete(message.id);
+  chatHistory.value[index] = {
+    id: message.id,
+    role: 'assistant',
+    timestamp: message.timestamp,
+    content: '',
+    loading: true,
+    sourceUploadId: message.sourceUploadId,
+    userMessageId: message.userMessageId,
+    analysisRequest: request,
+  };
+  isTyping.value = true;
+  // An older retry can use its captured context without moving the session's latest turn backwards.
+  const isLatest = !chatHistory.value.slice(index + 1).some(item => item.role === 'user');
+  startAnalysisStream(message.id, isLatest ? request : { ...request, sessionId: undefined });
 }
 
 const incompleteMessages = {
@@ -1022,6 +1032,7 @@ const incompleteMessages = {
   language_mismatch: 'common.ask.incomplete.language',
   verification_failed: 'common.ask.incomplete.verification',
   no_usable_plan: 'common.ask.incomplete.plan',
+  connection_interrupted: 'common.ask.incomplete.connection',
   unknown: 'common.ask.incomplete.unknown',
 } as const;
 
@@ -1778,6 +1789,7 @@ async function sendMessage(displayLabel?: string) {
     timestamp: new Date(),
     loading: true,
     sourceUploadId: effectiveUploadId.value,
+    userMessageId: userMessage.id,
   };
   chatHistory.value.push(loadingMessage);
 
@@ -1816,15 +1828,23 @@ async function sendMessage(displayLabel?: string) {
     uploadId: selectedUploadId.value ? String(selectedUploadId.value) : undefined,
     history: historyForContext.length > 0 ? historyForContext : undefined,
     sessionId: getOrCreateChatSessionId(),
+    turnId: createChatSessionId(),
   };
+  startAnalysisStream(assistantId, requestParams);
+}
 
+function startAnalysisStream(assistantId: string, requestParams: NonNullable<ChatMessage['analysisRequest']>) {
+  const { query } = requestParams;
   // Helper to find the assistant message
   const getMessageIndex = () => chatHistory.value.findIndex(m => m.id === assistantId);
+  const assistant = chatHistory.value[getMessageIndex()];
+  if (!assistant) return;
+  assistant.analysisRequest = requestParams;
 
   // SSE degradation watchdog: 30s warning + 60s retry button (backend status 心跳会 reset)
   // 200K 行冷缓存聚合实测 35s — 30s 有 brief "网络不稳定" 警告是可接受的,60s 才 retry 兜底
   let firstChunkReceived = false;
-  pendingRetryQuery = query;
+  let partialAnswer = '';
 
   const startSseWatchdog = () => {
     clearSseDegradationTimers();
@@ -1855,10 +1875,7 @@ async function sendMessage(displayLabel?: string) {
       }
     }, 60000);
   };
-  const clearSseWatchdog = () => {
-    clearSseDegradationTimers();
-    pendingRetryQuery = '';
-  };
+  const clearSseWatchdog = clearSseDegradationTimers;
 
   // Try streaming first, fall back to non-streaming
   activeStreamController = chatAnalysisStream(requestParams, {
@@ -1875,6 +1892,7 @@ async function sendMessage(displayLabel?: string) {
     },
 
     onChunk(text: string) {
+      partialAnswer += text;
       // First chunk arrived — cancel watchdog and clear degradation UI
       if (!firstChunkReceived) {
         firstChunkReceived = true;
@@ -1928,7 +1946,7 @@ async function sendMessage(displayLabel?: string) {
           ? parseAnswerBlocks(result.blocks) : undefined;
         const structuredTable = answerTable(msg.blocks);
 
-        msg.content = customerSafeAnswer(finalContent);
+        msg.content = result.incompleteReason === 'language_mismatch' ? '' : customerSafeAnswer(finalContent);
         if (structuredTable) {
           let chartIndex = 0;
           msg.blockCharts = msg.blocks?.items.map(block => {
@@ -1946,9 +1964,9 @@ async function sendMessage(displayLabel?: string) {
         msg.templateCode = result.template_code;
         msg.logId = result.log_id ?? null;
         msg.cacheToken = result.cacheToken;
-        msg.incompleteAnswer = !result.success;
         msg.warning = (result as { warning?: string | null }).warning ?? null;
-        msg.incompleteReason = result.incomplete === true ? result.incompleteReason || 'unknown' : undefined;
+        msg.incompleteReason = result.incompleteReason ?? (result.incomplete === true ? 'unknown' : undefined);
+        msg.incompleteAnswer = !result.success || !!msg.incompleteReason;
         msg.origQuery = query;
         msg.loading = false;
         msg.streaming = false;
@@ -1963,6 +1981,25 @@ async function sendMessage(displayLabel?: string) {
         }
       }
 
+      isTyping.value = false;
+      activeStreamController = null;
+      scrollToBottom(true);
+    },
+
+    onInterrupted() {
+      clearSseWatchdog();
+      if (chunkFlushTimer) { clearTimeout(chunkFlushTimer); chunkFlushTimer = null; }
+      flushChunkBuffer();
+      flushTypewriterImmediate();
+      const msg = chatHistory.value[getMessageIndex()];
+      if (msg) {
+        msg.content = customerSafeAnswer(partialAnswer);
+        msg.loading = false;
+        msg.streaming = false;
+        msg.incompleteAnswer = true;
+        msg.incompleteReason = 'connection_interrupted';
+        msg.origQuery = query;
+      }
       isTyping.value = false;
       activeStreamController = null;
       scrollToBottom(true);
@@ -2690,7 +2727,7 @@ function handleKeydown(event: KeyboardEvent) {
               <!-- SSE retry button shown after 15s timeout -->
               <div v-if="sseRetryVisible && !message.loading && !message.streaming && message.content === sseTimeoutText" class="sse-retry-area" data-testid="aiq-timeout">
                 <span class="sse-retry-text">{{ message.content }}</span>
-                <el-button type="primary" :size="uiBtnSize" :icon="Refresh" @click="handleSseRetry">{{ t('common.ask.retry') }}</el-button>
+                <el-button type="primary" :size="uiBtnSize" :icon="Refresh" @click="handleIncompleteRetry(message)">{{ t('common.ask.retry') }}</el-button>
               </div>
               <template v-else>
                 <!-- AI 读写分离: 咨询 tab 撞写意图 → 拦截卡 (前往操作页 / 只读提示) -->

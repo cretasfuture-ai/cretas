@@ -185,6 +185,7 @@
   "common.ask.incomplete.verification": "Non è stato possibile verificare la risposta completa.",
   "common.ask.incomplete.plan": "Non è stato possibile definire un piano di interrogazione utilizzabile.",
   "common.ask.incomplete.unknown": "La risposta completa non è disponibile.",
+  "common.ask.incomplete.connection": "La connessione si è interrotta prima di ricevere la risposta completa.",
   "common.ask.insights": "Approfondimenti IA",
   "common.ask.chartGuideMany": "Come leggere questi grafici:",
   "common.ask.chartGuide": "Come leggere questo grafico:",

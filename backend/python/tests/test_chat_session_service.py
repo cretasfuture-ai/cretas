@@ -623,6 +623,49 @@ async def _reset(pool, *tenants):
             )
 
 
+async def test_retry_at_real_ask_entry_uses_model_again_and_records_turn_once(pool, monkeypatch):
+    import asyncio
+    from smartbi.services.chat_session_service import coerce_turns_history
+    from tests.test_upload_ask_stream_delivery import post
+    from tests.test_weimei_retest_r4 import FACTORY
+
+    session_id, turn_id = str(uuid.uuid4()), str(uuid.uuid4())
+    request = {"session_id": session_id, "turn_id": turn_id}
+    question = "请概述源表记录。"
+    first = "第一轮没有结束。"
+    second = "源表记录可以核对。"
+    original_init = ChatSessionService.__init__
+    original_upsert = ChatSessionService.upsert
+    history_writes = asyncio.Queue()
+
+    async def observed_upsert(self, **kwargs):
+        await original_upsert(self, **kwargs)
+        history_writes.put_nowait(kwargs)
+
+    monkeypatch.setattr(ChatSessionService, "__init__", lambda self, _: original_init(self, pool))
+    monkeypatch.setattr(ChatSessionService, "upsert", observed_upsert)
+    _, incomplete, prompts, _ = await post(monkeypatch, question, first, "zh-CN", complete=False,
+                                            request_options=request)
+    assert incomplete["incompleteReason"] == "provider_incomplete" and len(prompts) == 1
+    assert history_writes.empty()
+
+    _, retry, prompts, _ = await post(monkeypatch, question, second, "zh-CN", request_options=request)
+    assert retry["answer"] == second and len(prompts) == 1 and first not in prompts[0]
+    written = await asyncio.wait_for(history_writes.get(), 5)
+    assert written["turn_id"] == turn_id
+    svc = ChatSessionService(pool)
+    stored = await svc.lookup(session_id, FACTORY, user_id=written["user_id"])
+    assert stored["turn_count"] == 1 and stored["parent_answer_summary"] == second
+    assert [entry["turn_id"] for entry in coerce_turns_history(stored["turns_history"])] == [turn_id]
+
+    # A client can lose the final frame even after the original turn was persisted.
+    # A further provider call is valid, but that same turn cannot be appended again.
+    _, replay, prompts, _ = await post(monkeypatch, question, "源表保留生产记录。", "zh-CN", request_options=request)
+    assert replay["answer"] == "源表保留生产记录。" and len(prompts) == 1 and second not in prompts[0]
+    await asyncio.wait_for(history_writes.get(), 5)
+    assert await svc.lookup(session_id, FACTORY, user_id=written["user_id"]) == stored
+
+
 @pytest.mark.asyncio
 async def test_lookup_miss_returns_none(pool):
     await _reset(pool, _TENANT_A)

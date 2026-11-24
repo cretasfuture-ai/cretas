@@ -428,12 +428,32 @@ it.each([
     expect(bar.text().includes('25 秒')).toBe(reason === 'deadline_exceeded');
     expect(bar.get('button').text()).toBe('重新提问');
     const [firstRequest] = chatAnalysisStreamMock.mock.calls[0]!;
+    const bubbles = wrapper.findAll('[data-testid="aiq-user-bubble"]').length;
     await bar.get('button').trigger('click');
     await flushPromises();
     expect(chatAnalysisStreamMock).toHaveBeenCalledTimes(2);
-    expect(chatAnalysisStreamMock.mock.calls[1]?.[0]).toMatchObject({
-      query: (firstRequest as { query: string }).query,
-    });
+    expect(chatAnalysisStreamMock.mock.calls[1]?.[0]).toEqual(firstRequest);
+    expect(firstRequest).toHaveProperty('turnId', expect.any(String));
+    expect(wrapper.findAll('[data-testid="aiq-user-bubble"]')).toHaveLength(bubbles);
+    if (reason === 'language_mismatch') expect(wrapper.text()).not.toContain(replyAnswer);
+  } finally {
+    wrapper.unmount();
+  }
+});
+
+it('keeps a failed question and answer out of the next turn context', async () => {
+  replyIncomplete = true;
+  replyIncompleteReason = 'provider_incomplete';
+  replyCharts = [];
+  replyAnswer = '第一次只有残片。';
+  const wrapper = await askShareAs('factory_super_admin');
+  try {
+    const vm = wrapper.vm as unknown as Vm;
+    vm.inputQuery = '请继续核对其它记录。';
+    await vm.handleSendMessage();
+    await flushPromises();
+    expect(chatAnalysisStreamMock).toHaveBeenCalledTimes(2);
+    expect(chatAnalysisStreamMock.mock.calls[1]?.[0]).toMatchObject({ history: undefined });
   } finally {
     wrapper.unmount();
   }
