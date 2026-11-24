@@ -1,6 +1,8 @@
 package com.cretas.aims.integration;
 
 import com.cretas.aims.dto.ProductProcessWorkflowDTO;
+import com.cretas.aims.dto.inventory.CreateDeliveryRequest;
+import com.cretas.aims.dto.inventory.CreateDeliveryShipmentRequest;
 import com.cretas.aims.dto.processentry.ProcessSheetRowRequest;
 import com.cretas.aims.dto.production.ProductionSettlementRequest;
 import com.cretas.aims.dto.production.ProductionWarehouseReceiptRequest;
@@ -21,10 +23,13 @@ import com.cretas.aims.entity.bom.BomRecipe;
 import com.cretas.aims.entity.bom.BomRecipeItem;
 import com.cretas.aims.entity.enums.ProductionPlanStatus;
 import com.cretas.aims.entity.enums.SalesDeliveryStatus;
+import com.cretas.aims.entity.enums.SalesOrderStatus;
 import com.cretas.aims.entity.factory.FactoryWarehouse;
 import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
 import com.cretas.aims.entity.inventory.SalesDeliveryItem;
 import com.cretas.aims.entity.inventory.SalesDeliveryRecord;
+import com.cretas.aims.entity.inventory.SalesOrder;
+import com.cretas.aims.entity.inventory.SalesOrderItem;
 import com.cretas.aims.entity.product.ProductPackagingSpec;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.mapper.ProductionPlanMapper;
@@ -41,6 +46,8 @@ import com.cretas.aims.repository.factory.FactoryWarehouseRepository;
 import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
 import com.cretas.aims.repository.inventory.SalesDeliveryItemRepository;
 import com.cretas.aims.repository.inventory.SalesDeliveryRecordRepository;
+import com.cretas.aims.repository.inventory.SalesOrderItemRepository;
+import com.cretas.aims.repository.inventory.SalesOrderRepository;
 import com.cretas.aims.repository.product.ProductPackagingSpecRepository;
 import com.cretas.aims.service.PermissionService;
 import com.cretas.aims.service.ProductionPlanService;
@@ -64,6 +71,7 @@ import com.cretas.aims.service.lineage.LineageEdgeOutbox;
 import com.cretas.aims.service.lineage.LineageEdgeRecorder;
 import com.cretas.aims.service.lineage.LineageEdgeWriter;
 import com.cretas.aims.service.lineage.LineageGraphAssembler;
+import com.cretas.aims.service.orchestration.InventoryMatchingService;
 import com.cretas.aims.service.processentry.IntermediateOwnershipGuard;
 import com.cretas.aims.service.processentry.ProcessSheetService;
 import com.cretas.aims.service.processentry.impl.ClerkProcessEntryServiceImpl;
@@ -169,7 +177,7 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
             SettlementSemiStockingService.class,
             LineageEdgeRecorder.class, LineageEdgeWriter.class, LineageEdgeOutbox.class,
             FinishedBatchProductionAligner.class, LineageGraphAssembler.class, TraceabilityServiceImpl.class,
-            SupplyImpactBoxExposureService.class})
+            SupplyImpactBoxExposureService.class, InventoryMatchingService.class})
     static class Runtime { }
 
     @DynamicPropertySource
@@ -231,10 +239,13 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
     @Autowired FinishedGoodsBatchRepository goods;
     @Autowired SalesDeliveryRecordRepository deliveries;
     @Autowired SalesDeliveryItemRepository deliveryItems;
+    @Autowired SalesOrderRepository orders;
+    @Autowired SalesOrderItemRepository orderItems;
     @Autowired ProcessSheetService reports;
     @Autowired ProductionPlanService production;
     @Autowired SalesService sales;
     @Autowired SalesDeliveryBatchAllocationService allocations;
+    @Autowired InventoryMatchingService inventoryMatching;
     @Autowired TraceabilityService traceability;
 
     @BeforeAll
@@ -361,7 +372,7 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
 
     @Test
     void incompatibleDefaultIsNotFrozenAndLaterReceiptDoesNotRetrofitTheBatch() {
-        Setup setup = setup();
+        Setup setup = singleCaseSetup();
         assertThat(jdbc.update("update product_packaging_specs set base_unit = '袋' where id = ?",
                 setup.packagingId())).isEqualTo(1);
         String batchNumber = reportAndSettle(setup);
@@ -378,59 +389,173 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
     }
 
     @Test
-    void alternateCaseSpecRequiresConfirmationAndUsesItsOwnFactorForPhysicalDeduction() {
+    void alternateCaseSpecAutoAllocatesAndShipsWithoutConfirmation() {
         Setup setup = setup();
         String factoryId = setup.factoryId();
         String batchNumber = reportAndSettle(setup);
         FinishedGoodsBatch batch = receive(setup, batchNumber, TEN, "alternate");
         ProductPackagingSpec alternate = packaging.findById(setup.alternatePackagingId()).orElseThrow();
         Delivery draft = delivery(setup, alternate);
-        String lineId = draft.lineId().toString();
-        BatchAllocationDTO allocation = new BatchAllocationDTO();
-        allocation.setFinishedGoodsBatchId(batch.getId());
-        allocation.setAllocatedQty(BigDecimal.ONE);
+        assertThat(allocations.listByDeliveryItem(factoryId, draft.lineId().toString())).isEmpty();
+        assertThat(sales.shipDelivery(factoryId, draft.id(), setup.operatorId()).getStatus())
+                .isEqualTo(SalesDeliveryStatus.SHIPPED);
+        assertThat(allocations.listByDeliveryItem(factoryId, draft.lineId().toString())).hasSize(1);
+        assertThat(batch.getPackagingFactor()).as("multiple enabled case specs").isNull();
+        assertThat(goods.findById(batch.getId()).orElseThrow().getShippedQuantity()).isEqualByComparingTo("8");
+        assertThat(jdbc.queryForObject("select count(*) from sales_packaging_conversion_confirmations"
+                + " where factory_id = ? and delivery_item_id = ?", Long.class,
+                factoryId, draft.lineId().toString())).isZero();
 
+        var exposure = traceability.getImpact(factoryId, "FINISHED_BATCH", batch.getId(), 0).getBoxExposure();
+        assertThat(exposure.getStock().isComplete()).isFalse();
+        assertThat(exposure.getStock().getTotalBoxQuantity()).isNull();
+        assertThat(exposure.getShipped().getTotalBoxQuantity()).isEqualTo("1");
+    }
+
+    @Test
+    void productionReceiptAfterCaseFactorChangeShipsUsingOrderSnapshot() {
+        Setup setup = singleCaseSetup();
+        String batchNumber = reportAndSettle(setup);
+        Customer customer = customer(setup);
+        SalesOrderItem ordered = confirmedOrderLine(setup, customer, packaging.findById(setup.packagingId()).orElseThrow());
+        changeCaseFactorToSix(setup);
+        FinishedGoodsBatch batch = receive(setup, batchNumber, TEN, "changed-factor");
+        assertThat(batch.getProductionPlanId()).isEqualTo(setup.planId());
+        assertThat(batch.getPackagingFactor()).isEqualByComparingTo("6");
+
+        var request = new CreateDeliveryRequest();
+        request.setCustomerId(customer.getId());
+        request.setSalesOrderId(ordered.getSalesOrderId());
+        request.setDeliveryDate(LocalDate.now());
+        request.setDeliveryAddress("本地测试收货地址");
+        var row = new CreateDeliveryRequest.DeliveryItemDTO();
+        row.setSalesOrderItemId(ordered.getId());
+        row.setProductTypeId(setup.productId());
+        row.setDeliveredQuantity(BigDecimal.ONE);
+        row.setUnit("箱");
+        row.setUnitPrice(BigDecimal.ONE);
+        request.setItems(List.of(row));
+        SalesDeliveryRecord master = sales.createDeliveryRecord(setup.factoryId(), request, setup.operatorId());
+        var shipment = new CreateDeliveryShipmentRequest();
+        shipment.setPlannedShipmentDate(LocalDate.now());
+        shipment.setActualShipmentDate(LocalDate.now());
+        shipment.setDeliveryMethod("SELF_PICKUP");
+        shipment.setDeliveryMode("FULL");
+        var shipmentRow = new CreateDeliveryShipmentRequest.Item();
+        shipmentRow.setParentDeliveryItemId(master.getItems().getFirst().getId());
+        shipmentRow.setQuantity(BigDecimal.ONE);
+        shipment.setItems(List.of(shipmentRow));
+        SalesDeliveryRecord draft = sales.createDeliveryShipment(
+                setup.factoryId(), master.getId(), shipment, setup.operatorId());
+        Long lineId = draft.getItems().getFirst().getId();
+        assertThat(deliveryItems.findById(lineId).orElseThrow().getPackagingFactor()).isEqualByComparingTo(FIVE);
+        boolean prefilled = allocations.isFullyAllocated(setup.factoryId(), lineId.toString());
+        allocations.clearAllocations(setup.factoryId(), lineId.toString());
+        allocations.allocateBatchesAsUser(setup.factoryId(), lineId.toString(),
+                List.of(allocationFor(batch)), setup.operatorId());
+        assertThat(prefilled).isTrue();
+        assertThat(draft.getAllocationNotices()).isEmpty();
+        assertThat(sales.shipDelivery(setup.factoryId(), draft.getId(), setup.operatorId()).getStatus())
+                .isEqualTo(SalesDeliveryStatus.SHIPPED);
+        assertThat(goods.findById(batch.getId()).orElseThrow().getShippedQuantity()).isEqualByComparingTo(FIVE);
+    }
+
+    @Test
+    void openingBatchStillRequiresConfirmationWhenCaseFactorsDiffer() {
+        Setup setup = singleCaseSetup();
+        ProductPackagingSpec original = packaging.findById(setup.packagingId()).orElseThrow();
+        Delivery draft = delivery(setup, original);
+        changeCaseFactorToSix(setup);
+        FinishedGoodsBatch opening = new FinishedGoodsBatch();
+        opening.setProductTypeId(setup.productId());
+        opening.setBatchNumber("OPENING-" + setup.suffix());
+        opening.setProductionDate(LocalDate.now());
+        opening.setProducedQuantity(TEN);
+        opening.setUnit("盒");
+        opening.setPackagingSpecId(original.getId());
+        opening.setPackagingSpecName(original.getName());
+        opening.setPackagingUnit("箱");
+        opening.setPackagingBaseUnit("盒");
+        opening.setPackagingFactor(new BigDecimal("6"));
+        FinishedGoodsBatch batch = sales.createOpeningFinishedGoodsBatch(setup.factoryId(), opening, setup.operatorId());
+        assertThat(batch.getProductionPlanId()).isNull();
+        BatchAllocationDTO allocation = allocationFor(batch);
+        String lineId = draft.lineId().toString();
+        assertRequiresPackagingConfirmation(setup, lineId, allocation);
+
+        allocation.setPackagingConversionConfirmed(true);
+        allocations.allocateBatchesAsUser(setup.factoryId(), lineId, List.of(allocation), setup.operatorId());
+        assertThat(jdbc.queryForObject("select confirmed_by from sales_packaging_conversion_confirmations"
+                + " where factory_id = ? and delivery_item_id = ? and finished_goods_batch_id = ?",
+                Long.class, setup.factoryId(), lineId, batch.getId())).isEqualTo(setup.operatorId());
+        assertThat(sales.shipDelivery(setup.factoryId(), draft.id(), setup.operatorId()).getStatus())
+                .isEqualTo(SalesDeliveryStatus.SHIPPED);
+        assertThat(goods.findById(batch.getId()).orElseThrow().getShippedQuantity()).isEqualByComparingTo(FIVE);
+    }
+
+    @Test
+    void historicalProductionCaseBatchWithSnapshotStillRequiresConfirmation() {
+        BigDecimal cases = new BigDecimal("2");
+        Setup setup = setup("箱", cases, new BigDecimal("500"));
+        disableAlternate(setup);
+        ProductPackagingSpec original = packaging.findById(setup.packagingId()).orElseThrow();
+        Delivery draft = delivery(setup, original);
+        changeCaseFactorToSix(setup);
+        FinishedGoodsBatch batch = receive(setup, reportAndSettle(setup), cases, "historical-case");
+        assertThat(batch.getProductionPlanId()).isEqualTo(setup.planId());
+        // Simulate an existing carton batch with an explicit snapshot and a legacy unit alias.
+        batch.setUnit("case");
+        batch.setPackagingSpecId(original.getId());
+        batch.setPackagingSpecName(original.getName());
+        batch.setPackagingUnit("箱");
+        batch.setPackagingBaseUnit("盒");
+        batch.setPackagingFactor(new BigDecimal("6"));
+        goods.save(batch);
+
+        assertRequiresPackagingConfirmation(setup, draft.lineId().toString(), allocationFor(batch));
+    }
+
+    private void assertRequiresPackagingConfirmation(Setup setup, String lineId, BatchAllocationDTO allocation) {
         assertThatThrownBy(() -> allocations.allocateBatchesAsUser(
-                factoryId, lineId, List.of(allocation), setup.operatorId()))
+                setup.factoryId(), lineId, List.of(allocation), setup.operatorId()))
                 .as("different case spec requires confirmation")
                 .isInstanceOfSatisfying(BusinessException.class, error -> {
                     assertThat(error.getCode()).isEqualTo(409);
                     assertThat(error.getErrorCode()).isEqualTo("BATCH_PACKAGING_SPEC_MISMATCH");
                     assertThat(error.getActionHint()).isNotBlank();
                 });
-        assertThat(allocations.listByDeliveryItem(factoryId, lineId)).isEmpty();
-
-        allocation.setPackagingConversionConfirmed(true);
-        allocations.allocateBatchesAsUser(factoryId, lineId, List.of(allocation), setup.operatorId());
-        assertThat(jdbc.queryForObject("select confirmed_by from sales_packaging_conversion_confirmations"
-                + " where factory_id = ? and delivery_item_id = ? and finished_goods_batch_id = ?",
-                Long.class, factoryId, lineId, batch.getId())).isEqualTo(setup.operatorId());
-        assertThat(sales.shipDelivery(factoryId, draft.id(), setup.operatorId()).getStatus())
-                .isEqualTo(SalesDeliveryStatus.SHIPPED);
-        assertThat(goods.findById(batch.getId()).orElseThrow().getShippedQuantity()).isEqualByComparingTo("8");
-
-        var exposure = traceability.getImpact(factoryId, "FINISHED_BATCH", batch.getId(), 0).getBoxExposure();
-        assertThat(exposure.getStock().getTotalBoxQuantity()).isEqualTo("0.4");
-        assertThat(exposure.getShipped().getTotalBoxQuantity()).isEqualTo("1");
+        assertThat(allocations.listByDeliveryItem(setup.factoryId(), lineId)).isEmpty();
     }
 
     @Test
-    void historicallyPinnedCaseUnitOnlyFreezesAnUnambiguousSpec() {
+    void historicallyPinnedCaseUnitShipsWithoutSnapshotAndCountsAsAvailable() {
         BigDecimal cases = new BigDecimal("2");
         // A historical plan can still be pinned to cartons after the SKU moved to retail boxes.
-        Setup multiple = setup("箱", cases, new BigDecimal("500"));
-        String multipleBatch = reportAndSettle(multiple);
-        FinishedGoodsBatch ambiguous = receive(multiple, multipleBatch, cases, "ambiguous");
-        assertThat(ambiguous.getUnit()).isEqualTo("箱");
-        assertThat(ambiguous.getProducedQuantity()).isEqualByComparingTo(cases);
-        assertThat(ambiguous.getPackagingFactor()).as("ambiguous native carton spec").isNull();
+        Setup setup = setup("箱", cases, new BigDecimal("500"));
+        disableAlternate(setup);
+        FinishedGoodsBatch batch = receive(setup, reportAndSettle(setup), cases, "native-case");
+        assertThat(batch.getUnit()).isEqualTo("箱");
+        assertThat(batch.getProducedQuantity()).isEqualByComparingTo(cases);
+        // Stock matching reads the logistics warehouse. Move the fixture there before checking availability.
+        assertThat(jdbc.update("update finished_goods_batches set warehouse_id = "
+                + "(select id from factory_warehouses where factory_id = ? and code = 'WH-LOG') where id = ?",
+                setup.factoryId(), batch.getId())).isEqualTo(1);
+        SalesOrderItem orderLine = confirmedOrderLine(setup, customer(setup), null);
+        var stock = inventoryMatching.checkAvailability(setup.factoryId(), orderLine.getSalesOrderId());
+        assertThat(stock.getLineItems()).singleElement().satisfies(line -> {
+            assertThat(line.getAvailableQuantity()).as("available native cases").isEqualByComparingTo(cases);
+            assertThat(line.getShortfallQuantity()).isZero();
+        });
+        assertThat(stock.isAllSatisfied()).isTrue();
 
-        Setup single = setup("箱", cases, new BigDecimal("500"));
-        assertThat(jdbc.update("update product_packaging_specs set is_active = false where id = ?",
-                single.alternatePackagingId())).isEqualTo(1);
-        String singleBatch = reportAndSettle(single);
-        FinishedGoodsBatch unambiguous = receive(single, singleBatch, cases, "unambiguous");
-        assertThat(unambiguous.getPackagingFactor()).as("unique native carton spec").isEqualByComparingTo("5");
+        Delivery draft = delivery(setup, null);
+        assertThat(deliveryItems.findById(draft.lineId()).orElseThrow().getPackagingFactor()).isNull();
+        allocations.allocateBatchesAsUser(setup.factoryId(), draft.lineId().toString(),
+                List.of(allocationFor(batch)), setup.operatorId());
+        assertThat(sales.shipDelivery(setup.factoryId(), draft.id(), setup.operatorId()).getStatus())
+                .isEqualTo(SalesDeliveryStatus.SHIPPED);
+        assertThat(batch.getPackagingFactor()).as("native case receipt snapshot").isNull();
+        assertThat(goods.findById(batch.getId()).orElseThrow().getShippedQuantity()).isEqualByComparingTo("1");
     }
 
     @Test
@@ -497,7 +622,7 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
     }
 
     private Shipment receiveAndShip() {
-        Setup setup = setup();
+        Setup setup = singleCaseSetup();
         String factory = setup.factoryId();
         String batchNumber = reportAndSettle(setup);
         Long productionId = jdbc.queryForObject(
@@ -554,6 +679,24 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
 
     private Setup setup() {
         return setup("盒", TEN, GRAMS_PER_BOX);
+    }
+
+    private Setup singleCaseSetup() {
+        Setup setup = setup();
+        disableAlternate(setup);
+        return setup;
+    }
+
+    private void disableAlternate(Setup setup) {
+        assertThat(jdbc.update("update product_packaging_specs set is_active = false where id = ?",
+                setup.alternatePackagingId())).isEqualTo(1);
+    }
+
+    private void changeCaseFactorToSix(Setup setup) {
+        assertThat(jdbc.update("update product_packaging_specs set conversion_factor = 6 where id = ?",
+                setup.packagingId())).isEqualTo(1);
+        assertThat(jdbc.update("update product_types set box_conversion_coefficient = 6 where id = ?",
+                setup.productId())).isEqualTo(1);
     }
 
     private Setup setup(String outputUnit, BigDecimal outputQuantity, BigDecimal gramsPerOutputUnit) {
@@ -684,19 +827,55 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
         return spec;
     }
 
+    private Customer customer(Setup setup) {
+        Customer customer = new Customer();
+        customer.setFactoryId(setup.factoryId());
+        customer.setCode("C-" + UUID.randomUUID().toString().substring(0, 8));
+        customer.setCustomerCode(customer.getCode());
+        customer.setName("本厂客户");
+        customer.setCreatedBy(setup.operatorId());
+        return customers.save(customer);
+    }
+
+    private SalesOrderItem confirmedOrderLine(Setup setup, Customer customer, ProductPackagingSpec spec) {
+        SalesOrder order = new SalesOrder();
+        order.setFactoryId(setup.factoryId());
+        order.setOrderNumber("SO-" + setup.suffix());
+        order.setCustomerId(customer.getId());
+        order.setOrderDate(LocalDate.now());
+        order.setStatus(SalesOrderStatus.FINANCE_APPROVED);
+        order.setCreatedBy(setup.operatorId());
+        SalesOrderItem item = new SalesOrderItem();
+        item.setSalesOrderId(orders.save(order).getId());
+        item.setProductTypeId(setup.productId());
+        item.setProductName("盒装成品");
+        item.setQuantity(BigDecimal.ONE);
+        item.setUnit("箱");
+        item.setUnitPrice(BigDecimal.ONE);
+        if (spec != null) {
+            item.setPackagingSpecId(spec.getId());
+            item.setPackagingSpecName(spec.getName());
+            item.setPackagingUnit(spec.getPackageUnit());
+            item.setPackagingBaseUnit(spec.getBaseUnit());
+            item.setPackagingFactor(spec.getConversionFactor());
+        }
+        return orderItems.save(item);
+    }
+
+    private BatchAllocationDTO allocationFor(FinishedGoodsBatch batch) {
+        BatchAllocationDTO allocation = new BatchAllocationDTO();
+        allocation.setFinishedGoodsBatchId(batch.getId());
+        allocation.setAllocatedQty(BigDecimal.ONE);
+        return allocation;
+    }
+
     private Delivery delivery(Setup setup, ProductPackagingSpec packagingSpec) {
+        Customer customer = customer(setup);
         return new TransactionTemplate(transactions).execute(status -> {
-            Customer customer = new Customer();
-            customer.setFactoryId(setup.factoryId());
-            customer.setCode("C-" + setup.suffix());
-            customer.setCustomerCode(customer.getCode());
-            customer.setName("本厂客户");
-            customer.setCreatedBy(setup.operatorId());
-            String customerId = customers.save(customer).getId();
             SalesDeliveryRecord draft = new SalesDeliveryRecord();
             draft.setFactoryId(setup.factoryId());
             draft.setDeliveryNumber("DLV-" + setup.suffix());
-            draft.setCustomerId(customerId);
+            draft.setCustomerId(customer.getId());
             draft.setDeliveryDate(LocalDate.now());
             draft.setDeliveryMethod("SELF_PICKUP");
             draft.setShippedBy(setup.operatorId());
@@ -706,11 +885,14 @@ class SupplyImpactWorkflowBoxPostgresContractTest {
             item.setDeliveryRecordId(deliveryId);
             item.setProductTypeId(setup.productId());
             item.setDeliveredQuantity(BigDecimal.ONE);
-            item.setUnit(packagingSpec.getPackageUnit());
-            item.setPackagingSpecId(packagingSpec.getId());
-            item.setPackagingUnit(packagingSpec.getPackageUnit());
-            item.setPackagingBaseUnit(packagingSpec.getBaseUnit());
-            item.setPackagingFactor(packagingSpec.getConversionFactor());
+            item.setUnit("箱");
+            if (packagingSpec != null) {
+                item.setUnit(packagingSpec.getPackageUnit());
+                item.setPackagingSpecId(packagingSpec.getId());
+                item.setPackagingUnit(packagingSpec.getPackageUnit());
+                item.setPackagingBaseUnit(packagingSpec.getBaseUnit());
+                item.setPackagingFactor(packagingSpec.getConversionFactor());
+            }
             return new Delivery(deliveryId, deliveryItems.save(item).getId());
         });
     }

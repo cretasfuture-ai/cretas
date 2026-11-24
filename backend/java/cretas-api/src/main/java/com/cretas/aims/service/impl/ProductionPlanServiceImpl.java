@@ -135,6 +135,9 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
     private final MaterialConsumptionRepository materialConsumptionRepository;
     private final ProductionPlanBatchUsageRepository planBatchUsageRepository;
     private final ProductTypeRepository productTypeRepository;
+    @Autowired(required = false)
+    private ProductPackagingSpecRepository productPackagingSpecRepository;
+
     private final ProductionPlanMapper productionPlanMapper;
     private final ConversionRepository conversionRepository;
     private final SchedulingService schedulingService;
@@ -6224,9 +6227,6 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         }
     }
 
-    @Autowired(required = false)
-    private ProductPackagingSpecRepository productPackagingSpecRepository;
-
     private ProductionWarehouseReceiptResponse confirmWorkflowOutputReceipt(
             String factoryId,
             ProductionPlan plan,
@@ -8996,17 +8996,22 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         if (productPackagingSpecRepository == null) {
             return;
         }
-        // The receipt has no packaging selection. Freeze the SKU's compatible default carton spec when
-        // the batch is first created. Existing batches keep their original snapshot, even if absent.
-        List<ProductPackagingSpec> activeSpecs = productPackagingSpecRepository
+        // 实收没有箱规选择。只有唯一启用的默认箱规才能给基础单位实收提供确定的折算。
+        // 追加实收沿用原库存批次，保留当时的快照或空值。
+        List<ProductPackagingSpec> activeCaseSpecs = productPackagingSpecRepository
                 .findByFactoryIdAndProductTypeIdAndActiveTrueOrderBySortOrderAscCreatedAtAsc(
-                        batch.getFactoryId(), batch.getProductTypeId());
-        activeSpecs.stream()
-                .filter(spec -> Boolean.TRUE.equals(spec.getDefaultSpec()))
+                        batch.getFactoryId(), batch.getProductTypeId()).stream()
                 .filter(spec -> isCartonUnit(spec.getPackageUnit()))
+                .toList();
+        if (activeCaseSpecs.size() != 1) {
+            return;
+        }
+        activeCaseSpecs.stream()
+                .filter(spec -> Boolean.TRUE.equals(spec.getDefaultSpec()))
                 .filter(spec -> FgQuantityUnitConverter.hasPackagingSpec(
                         spec.getPackageUnit(), spec.getBaseUnit(), spec.getConversionFactor()))
-                .filter(spec -> canSnapshotReceiptPackaging(batch.getUnit(), spec, activeSpecs))
+                .filter(spec -> !isCartonUnit(batch.getUnit())
+                        && FgQuantityUnitConverter.convert(BigDecimal.ONE, batch.getUnit(), spec.getBaseUnit(), null) != null)
                 .findFirst()
                 .ifPresent(spec -> {
                     batch.setPackagingSpecId(spec.getId());
@@ -9017,19 +9022,7 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
                 });
     }
 
-    private boolean canSnapshotReceiptPackaging(
-            String receiptUnit, ProductPackagingSpec spec, List<ProductPackagingSpec> activeSpecs) {
-        if (!isCartonUnit(receiptUnit)) {
-            return FgQuantityUnitConverter.convert(BigDecimal.ONE, receiptUnit, spec.getBaseUnit(), null) != null;
-        }
-        // A base-unit count can use the default ratio. A receipt already counted in the
-        // packaging unit identifies a physical spec only when that unit has a single choice.
-        return activeSpecs.stream()
-                .filter(candidate -> isCartonUnit(candidate.getPackageUnit()))
-                .count() == 1;
-    }
-
-    private boolean isCartonUnit(String unit) {
+    private static boolean isCartonUnit(String unit) {
         return "箱".equals(canonicalReceiptUnit(unit));
     }
 
