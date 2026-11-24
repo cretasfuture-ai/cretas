@@ -59,6 +59,7 @@ import com.cretas.aims.entity.enums.SalesOrderStatus;
 import com.cretas.aims.service.LinkArrayService;
 import com.cretas.aims.service.ProductionPlanService;
 import com.cretas.aims.service.SchedulingService;
+import com.cretas.aims.service.UserModuleAccessService;
 import com.cretas.aims.service.scheduling.PendingForceInsertSlotRelease;
 import com.cretas.aims.service.alerts.InventoryLowStockEventPublisher;
 import com.cretas.aims.service.factory.WarehouseResolver;
@@ -501,6 +502,12 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
     /** Optional so existing non-HTTP jobs and unit tests retain their original contract. */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BusinessRowScope businessRowScope;
+
+    @Autowired
+    private com.cretas.aims.service.config.FactoryConfigService productionPlanFactoryConfig;
+
+    @Autowired
+    private UserModuleAccessService userModuleAccessService;
 
     private List<Long> visiblePlanCreators(String factoryId) {
         return BusinessRowScope.creators(businessRowScope, factoryId);
@@ -3354,6 +3361,32 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
                 .stream()
                 .map(this::toDTOWithConversionInfo)
                 .collect(Collectors.toList());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<PlanStatusSummary> getProductionPlansByStatusForExecution(String factoryId,
+            Collection<ProductionPlanStatus> statuses, Long userId, String userRole) {
+        List<Long> creatorIds = businessRowScope.creatorIdsForExecution(factoryId, userId, userRole);
+        if (!productionPlanFactoryConfig.isModuleEnabled(factoryId, "production_plan")) {
+            throw new BusinessException(403, "本厂未启用生产计划模块");
+        }
+        boolean factoryBypass = com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution()
+                .map(com.cretas.aims.security.AuthenticatedActor::hasFactoryBypass).orElse(false);
+        if (!factoryBypass && userRepository.findByIdAndFactoryId(userId, factoryId)
+                .filter(user -> Boolean.TRUE.equals(user.getIsActive()))
+                .filter(user -> userModuleAccessService.canAccessModule(user, "production_plan")).isEmpty()) {
+            throw new BusinessException(403, "当前账号无权查看生产计划");
+        }
+        Specification<ProductionPlan> status = (root, query, cb) -> root.get("status").in(statuses);
+        var builder = entityManager.getCriteriaBuilder();
+        var query = builder.createQuery(PlanStatusSummary.class);
+        var plan = query.from(ProductionPlan.class);
+        query.select(builder.construct(PlanStatusSummary.class, plan.get("planNumber"),
+                        plan.get("plannedDate"), plan.get("status")))
+                .where(planScope(factoryId, creatorIds).and(status).toPredicate(plan, query, builder))
+                .orderBy(builder.asc(plan.get("plannedDate")), builder.asc(plan.get("planNumber")));
+        return entityManager.createQuery(query).getResultList();
     }
 
     @Override

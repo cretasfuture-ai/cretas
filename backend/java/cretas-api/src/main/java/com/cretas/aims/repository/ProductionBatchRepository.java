@@ -29,6 +29,55 @@ import java.util.Optional;
 @Repository
 public interface ProductionBatchRepository extends JpaRepository<ProductionBatch, Long> {
 
+    @Query(value = """
+            SELECT count(DISTINCT b.id)
+            FROM production_batches b
+            WHERE b.factory_id = :factoryId AND b.deleted_at IS NULL
+              AND b.status <> 'CANCELLED' AND b.batch_type <> 'CLERK_WIP'
+              AND b.created_at >= :from AND b.created_at < :until
+            """, nativeQuery = true)
+    long countVisibleCreatedBatches(@Param("factoryId") String factoryId, @Param("from") LocalDateTime from,
+                                    @Param("until") LocalDateTime until);
+
+    @Query(value = """
+            WITH output AS (
+                SELECT b.id, b.production_plan_id, trim(b.unit) AS unit, b.good_quantity, b.start_time, b.end_time
+                FROM production_batches b
+                WHERE b.factory_id = :factoryId AND b.deleted_at IS NULL AND b.status = 'COMPLETED'
+                  AND b.batch_type <> 'CLERK_WIP' AND b.good_quantity > 0 AND trim(b.unit) <> ''
+                  AND b.end_time >= :from AND b.end_time < :until
+                  AND b.product_type_id NOT IN (:hiddenProducts)
+                  AND (b.production_plan_id IS NULL OR b.production_plan_id NOT IN (:hiddenPlans))
+            ), attribution AS (
+                SELECT o.id, min(s.production_line_id) AS line_id
+                FROM output o
+                JOIN line_schedules s ON (s.batch_id = o.id OR
+                    (s.batch_id IS NULL AND s.production_plan_id = o.production_plan_id
+                        AND (o.start_time IS NULL OR s.actual_end_time IS NULL OR s.actual_end_time >= o.start_time)))
+                JOIN scheduling_plans p ON p.id = s.plan_id AND p.factory_id = :factoryId
+                    AND p.deleted_at IS NULL AND p.status NOT IN ('draft', 'cancelled')
+                WHERE s.status <> 'cancelled' AND s.actual_start_time <= o.end_time
+                GROUP BY o.id
+                HAVING count(DISTINCT s.production_line_id) = 1
+            )
+            SELECT l.id AS "lineId", l.name AS "lineName", o.unit AS unit, sum(o.good_quantity) AS quantity
+            FROM output o
+            JOIN attribution a ON a.id = o.id
+            JOIN production_lines l ON l.id = a.line_id AND l.factory_id = :factoryId AND l.deleted_at IS NULL
+            GROUP BY l.id, l.name, o.unit
+            ORDER BY o.unit, quantity DESC, l.id
+            """, nativeQuery = true)
+    List<LineOutput> rankCompletedLineOutput(@Param("factoryId") String factoryId, @Param("from") LocalDateTime from,
+            @Param("until") LocalDateTime until, @Param("hiddenProducts") List<String> hiddenProducts,
+            @Param("hiddenPlans") List<String> hiddenPlans);
+
+    interface LineOutput {
+        String getLineId();
+        String getLineName();
+        String getUnit();
+        BigDecimal getQuantity();
+    }
+
     /**
      * 根据工厂ID和批次号查找
      */
