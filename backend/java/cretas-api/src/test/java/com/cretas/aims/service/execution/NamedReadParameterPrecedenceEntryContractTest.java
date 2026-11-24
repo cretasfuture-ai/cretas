@@ -8,6 +8,7 @@ import com.cretas.aims.config.IntentKnowledgeBase.QuestionType;
 import com.cretas.aims.controller.AIIntentConfigController;
 import com.cretas.aims.dto.common.PageRequest;
 import com.cretas.aims.dto.common.PageResponse;
+import com.cretas.aims.dto.customer.CustomerDTO;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.dto.material.MaterialBatchDTO;
 import com.cretas.aims.dto.material.MaterialBatchListFilter;
@@ -106,22 +107,30 @@ class NamedReadParameterPrecedenceEntryContractTest {
     }
 
     @Test
-    void unnamedArchivesClarifyBeforeEitherDirectoryRead() throws Exception {
+    void unnamedMaterialArchivesKeepMainListBehavior() throws Exception {
         var batches = materialTool();
-        bothEntries("查询这个物料的档案", Map.of(), () -> clearInvocations(batches), "NEED_CLARIFICATION", wire -> {
-            assertThat(wire).contains("物料名称");
-            verifyNoInteractions(batches);
+        bothEntries("查询物料档案", Map.of(), () -> clearInvocations(batches), wire -> {
+            assertThat(wire).contains("SYN-BEAN-1", "SYN-NUT-1").doesNotContain("NEED_CLARIFICATION");
+            verify(batches).getMaterialBatchList(eq(actor.factoryId()), argThat(request ->
+                            request.getKeyword() == null && request.getStatus() == null),
+                    eq(new MaterialBatchListFilter(null, null, null)));
         });
+    }
 
+    @Test
+    void unnamedCustomerProfilesKeepMainListBehavior() throws Exception {
         var service = mock(com.cretas.aims.service.CustomerService.class);
+        when(service.searchCustomersInActorScope(actor.factoryId(), null)).thenReturn(List.of(
+                CustomerDTO.builder().id("C1").name("海桐食品").customerCode("SYN-ARCHIVE-C1").build(),
+                CustomerDTO.builder().id("C2").name("远航贸易").customerCode("SYN-ARCHIVE-C2").build()));
         var tool = new CustomerSearchTool();
         ReflectionTestUtils.setField(tool, "customerService", service);
         ReflectionTestUtils.setField(tool, "entityResolver", new FactoryEntityResolver(
                 mock(FactoryEntityDirectoryRepository.class), mock(FlywheelMasterDataRepository.class)));
         register("CUSTOMER_SEARCH", tool);
-        bothEntries("查询这家客户的档案", Map.of(), () -> clearInvocations(service), "NEED_CLARIFICATION", wire -> {
-            assertThat(wire).contains("客户名称");
-            verifyNoInteractions(service);
+        bothEntries("查询客户资料", Map.of(), () -> clearInvocations(service), wire -> {
+            assertThat(wire).contains("海桐食品", "远航贸易").doesNotContain("NEED_CLARIFICATION");
+            verify(service, atLeastOnce()).searchCustomersInActorScope(actor.factoryId(), null);
         });
     }
 

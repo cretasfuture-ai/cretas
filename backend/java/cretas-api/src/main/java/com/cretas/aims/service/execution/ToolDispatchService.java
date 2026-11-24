@@ -87,10 +87,6 @@ public class ToolDispatchService {
     static final String PARAM_EGRESS_SITE = "tool-param-extraction";
     private static final java.util.Set<String> VOUCHER_REPORT_TOOLS = java.util.Set.of(
             "income_statement_query", "balance_sheet_query", "cashflow_statement_query");
-    private static final java.util.regex.Pattern UNNAMED_ARCHIVE = java.util.regex.Pattern.compile(
-            "^(?:(?:查一下|查询|查看|看一下|查|看|请问)\\h*)?"
-                    + "(?:(?:这|那|某|该)(?:一)?(?:个|家|种|项)?)?"
-                    + "(?<type>物料|原材料|原料|客户)(?:的)?(?:档案|资料)[？?。！!]*$");
     private java.time.Clock receiptClock = java.time.Clock.systemDefaultZone();
     private final ToolCallRedundancyService redundancyService;
     private final SelfCorrectionService selfCorrectionService;
@@ -225,19 +221,6 @@ public class ToolDispatchService {
         }
         if (com.cretas.aims.ai.tool.OwnFactoryDataOnlyGuard.refuses(tool.getToolName(), request.getUserInput())) {
             return readTurnRefusal(intent, com.cretas.aims.ai.tool.OwnFactoryDataOnlyGuard.STATUS, com.cretas.aims.ai.tool.OwnFactoryDataOnlyGuard.MESSAGE);
-        }
-        if (request.getUserInput() != null) {
-            var archive = UNNAMED_ARCHIVE.matcher(request.getUserInput().strip());
-            if (archive.matches()) {
-                boolean customer = "客户".equals(archive.group("type"));
-                if (customer && "customer_search".equals(tool.getToolName()) && blank(params.get("keyword"))) {
-                    return readTurnRefusal(intent, "NEED_CLARIFICATION", "请说清要查询的客户名称。");
-                }
-                if (!customer && "material_batch_query".equals(tool.getToolName())
-                        && blank(params.get("materialName")) && blank(params.get("materialTypeId"))) {
-                    return readTurnRefusal(intent, "NEED_CLARIFICATION", "请说清要查询的物料名称。");
-                }
-            }
         }
         if (request.getContext() != null) {
             request.getContext().keySet().forEach(key -> {
