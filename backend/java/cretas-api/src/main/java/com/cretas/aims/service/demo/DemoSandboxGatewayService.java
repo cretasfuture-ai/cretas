@@ -2,6 +2,7 @@ package com.cretas.aims.service.demo;
 
 import com.cretas.aims.entity.User;
 import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.i18n.ErrorMessages;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import okhttp3.MediaType;
@@ -123,7 +124,12 @@ public class DemoSandboxGatewayService {
             throw new BusinessException(413, "演示沙盒请求体不能超过 16 MiB")
                     .withCode("DEMO_SANDBOX_REQUEST_TOO_LARGE");
         }
-        String path = "/sessions/" + checkedSessionId(sessionId) + "/proxy" + targetPath;
+        String checkedId = checkedSessionId(sessionId);
+        if (DemoSandboxUnavailableRoutes.matches(method, targetPath)) {
+            throw new BusinessException(409, ErrorMessages.text("demoSandbox.analysisUnavailable"))
+                    .withCode("DEMO_SANDBOX_ANALYSIS_UNAVAILABLE");
+        }
+        String path = "/sessions/" + checkedId + "/proxy" + targetPath;
         String url = managerUrl(path, query);
         Request.Builder request = new Request.Builder().url(url).method(
                 method == null || method.isBlank() ? "GET" : method.toUpperCase(),
