@@ -224,6 +224,7 @@
   "common.ask.welcomeSource": "Fonte dati corrente: {label}",
   "common.ask.welcomeNoSource": "Per fare domande su un foglio di calcolo, caricalo nella pagina Analisi dati.",
   "common.ask.noWrite": "Non è stata applicata alcuna modifica",
+  "common.ask.noWriteSuffix": " ({note})",
   "common.ask.timeout": "La connessione è scaduta. Non è stata applicata alcuna modifica. Seleziona Chiedi di nuovo per riprovare.",
   "common.report.title": "Report aziendali IA",
   "common.report.description": "Consulta vendite, utile lordo, crediti e scorte per giorno, settimana o mese, con orari di rilevazione e note sui dati mancanti.",

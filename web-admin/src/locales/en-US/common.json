@@ -224,6 +224,7 @@
   "common.ask.welcomeSource": "Current data source: {label}",
   "common.ask.welcomeNoSource": "To ask about a spreadsheet, upload it on the Data Analysis page.",
   "common.ask.noWrite": "No changes were made",
+  "common.ask.noWriteSuffix": " ({note})",
   "common.ask.timeout": "The connection timed out. No changes were made. Select Ask again to retry.",
   "common.report.title": "AI business reports",
   "common.report.description": "Review daily, weekly and monthly sales, gross profit, receivables and inventory, with data timestamps and coverage notes.",

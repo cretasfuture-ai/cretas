@@ -6,7 +6,7 @@ import zh from '../../src/locales/zh-CN/common.json' with { type: 'json' };
 import en from '../../src/locales/en-US/common.json' with { type: 'json' };
 import it from '../../src/locales/it-IT/common.json' with { type: 'json' };
 
-const [output, port = '5187', filter = '.*'] = process.argv.slice(2);
+const [output, port = '5187', filter = '.*', variant] = process.argv.slice(2);
 assert.ok(output, 'Pass an output directory.');
 const origin = 'http://127.0.0.1:' + port;
 const wanted = new RegExp(filter);
@@ -15,8 +15,10 @@ const languages = [['zh-CN', zh], ['en-US', en], ['it-IT', it]];
 const reportId = 73;
 const uploadName = 'Production.xlsx';
 const fields = ['Product ID', 'Output', 'Defect rate'];
-const categories = ['Product A12', 'Product B57', 'Product C23', 'Product D87'];
-const values = [32.4, 45.7, 38.1, 24.3];
+const categories = variant === '--six-categories'
+  ? ['Packaging A12', 'Packaging B57', 'Packaging C23', 'Packaging D87', 'Packaging E05', 'Packaging F42']
+  : ['Product A12', 'Product B57', 'Product C23', 'Product D87'];
+const values = [32.4, 45.7, 38.1, 24.3, 28.3, 36.1].slice(0, categories.length);
 const numericCell = value => ({ value, display: value.toFixed(2) });
 const event = (name, data) => 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n';
 const json = (route, data) => route.fulfill({ json: { success: true, data } });
@@ -64,7 +66,7 @@ function fixtures(lang) {
         yAxis: dual ? [left, { type: 'value', min: 0, max: 10, interval: 2, name: '%', axisLabel: { formatter: '{value}%' } }] : left,
         series: [
           { name: 'Output', type: 'bar', data: values },
-          ...(dual ? [{ name: 'Defect rate', type: 'line', yAxisIndex: 1, data: [1.2, 6.3, 2.4, 3.1] }] : []),
+          ...(dual ? [{ name: 'Defect rate', type: 'line', yAxisIndex: 1, data: [1.2, 6.3, 2.4, 3.1, 4.8, 5.1].slice(0, categories.length) }] : []),
         ],
       },
     };
@@ -72,7 +74,8 @@ function fixtures(lang) {
   const chartTable = {
     type: 'table', columns: [{ label: fields[0], kind: 'text' }, { label: fields[1], kind: 'number', unit: 'kg' }],
     rows: categories.map((category, i) => [category, numericCell(values[i])]),
-    chartRowIndices: [0, 1, 2, 3], rowCount: 4, previewRows: 4, initialView: 'chart', tableCollapsed: false,
+    chartRowIndices: categories.map((_, i) => i), rowCount: categories.length, previewRows: categories.length,
+    initialView: 'chart', tableCollapsed: false,
   };
   const metrics = [
     { label: pick('最高', 'Highest', 'Massimo'), display: '416.10 kg', context: '2026-11-04' },
@@ -233,22 +236,30 @@ async function checkChart(page, fixture, locale) {
       'Clipped chart text ' + JSON.stringify({ label, corners, canvas }));
   }
   assert.equal(titleFound, true, 'The grouped title should retain the upload field name');
-  const rect = box => [Math.min(...box.corners.map(([x]) => x)), Math.min(...box.corners.map(([, y]) => y)),
-    Math.max(...box.corners.map(([x]) => x)), Math.max(...box.corners.map(([, y]) => y))];
+  const separated = (one, other) => [one, other].some(box => [0, 1].some(i => {
+    const [x0, y0] = box.corners[i];
+    const [x1, y1] = box.corners[i + 1];
+    const length = Math.hypot(x1 - x0, y1 - y0);
+    if (!length) return true;
+    const project = item => item.corners.map(([x, y]) => ((y0 - y1) * x + (x1 - x0) * y) / length);
+    const a = project(one), b = project(other);
+    return Math.min(Math.max(...a), Math.max(...b)) - Math.max(Math.min(...a), Math.min(...b)) <= 1;
+  }));
   for (let i = 0; i < labels.length; i++) {
     for (let j = 0; j < i; j++) {
-      const a = rect(labels[i]), b = rect(labels[j]);
-      const intersection = [Math.min(a[2], b[2]) - Math.max(a[0], b[0]), Math.min(a[3], b[3]) - Math.max(a[1], b[1])];
-      assert.ok(intersection.some(span => span <= 1), 'Overlapping chart labels ' + JSON.stringify({ a: labels[i].label, b: labels[j].label, intersection }));
+      assert.ok(separated(labels[i], labels[j]), 'Overlapping chart labels ' +
+        JSON.stringify({ a: labels[i], b: labels[j] }));
     }
   }
-  assert.ok(categories.filter(category => labels.some(box => box.label.endsWith(category.slice(-3)))).length >= 2,
-    'Missing category-axis labels: ' + JSON.stringify(labels.map(box => box.label)));
+  const categoryLines = await page.evaluate(() => window.chartCategoryLabelLines());
+  assert.equal(categoryLines.length, categories.length, 'Category axis label count: ' + JSON.stringify(categoryLines));
+  assert.deepEqual(categoryLines.map(lines => lines.join(' ').replace(/\s+/gu, ' ').trim()), categories,
+    'Category labels must preserve each word and full name: ' + JSON.stringify(categoryLines));
   if (fixture.id === 'dual') {
     assert.ok(labels.some(box => box.label === 'Defect rate'), 'Missing legend entry for second series');
     assert.ok(labels.filter(box => /^[0-9]+%$/.test(box.label)).length >= 3, 'Missing right-axis tick labels');
   }
-  return labels.map(v => v.label);
+  return { labels: labels.map(v => v.label), categoryLines };
 }
 
 await mkdir(output, { recursive: true });
@@ -284,7 +295,8 @@ try {
           page.on('pageerror', e => errors.push(e.message));
           await installRoutes(page, fixture, followUpAnswer, requests);
           const surface = fixture.id === 'report' ? 'report' : 'page';
-          await page.goto(origin + '/tests/ask-format/ask-format-qa.html?surface=' + surface + '&locale=' + locale);
+          await page.goto(origin + '/tests/ask-format/ask-format-qa.html?surface=' + surface + '&locale=' + locale,
+            { waitUntil: 'domcontentloaded', timeout: 60_000 });
           await page.evaluate(() => document.fonts.ready);
           await page.waitForFunction(language => document.documentElement.lang === language, locale);
           let geometry;

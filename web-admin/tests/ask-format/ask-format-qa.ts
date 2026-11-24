@@ -24,6 +24,7 @@ import echarts from '../../src/utils/echarts';
 const fixture = window as Window & {
   fixtureAnswer?: string;
   chartLabelBoxes?: (labels: string[]) => Array<{ label: string; corners: number[][] }>;
+  chartCategoryLabelLines?: () => string[][];
   structuredChartLayout?: () => { plotHeight: number; rotation: number; titleVisible: boolean };
 };
 fixture.structuredChartLayout = () => {
@@ -37,18 +38,39 @@ fixture.structuredChartLayout = () => {
   return { plotHeight: grid.coordinateSystem.getRect().height, rotation: options.xAxis[0]!.axisLabel.rotate,
     titleVisible: options.title[0]!.show };
 };
-fixture.chartLabelBoxes = labels => {
+function chartDisplayItems() {
   const container = document.querySelector<HTMLElement>('.message-chart .chart-container');
-  const items = container && echarts.getInstanceByDom(container)?.getZr().storage.getDisplayList();
-  return (items || []).flatMap(item => {
-    const text = item as typeof item & { style?: { text?: string; opacity?: number } };
-    if (item.invisible || item.ignore || text.style?.opacity === 0
-      || !text.style?.text || (labels.length && !labels.includes(text.style.text))) return [];
+  const chart = container && echarts.getInstanceByDom(container);
+  return (chart ? chart.getZr().storage.getDisplayList() : []).flatMap(item => {
+    const { style } = item as typeof item & { style?: { text?: string; opacity?: number } };
+    return item.invisible || item.ignore || style?.opacity === 0 || !style?.text ? [] : [{ item, text: style.text }];
+  });
+}
+fixture.chartCategoryLabelLines = () => {
+  type AxisNode = { anid?: string; parent?: AxisNode; __ecComponentInfo?: { mainType?: string } };
+  const labels = new Map<number, string[]>();
+  for (const { item, text } of chartDisplayItems()) {
+    const label = (item as unknown as AxisNode).parent;
+    const tick = /^label_(\d+)$/.exec(label?.anid ?? '');
+    if (!tick) continue;
+    let axis = label?.parent;
+    while (axis && !axis.__ecComponentInfo) axis = axis.parent;
+    if (axis?.__ecComponentInfo?.mainType !== 'xAxis') continue;
+    const index = Number(tick[1]);
+    const lines = labels.get(index) ?? [];
+    lines.push(text);
+    labels.set(index, lines);
+  }
+  return [...labels].sort(([a], [b]) => a - b).map(([, lines]) => lines);
+};
+fixture.chartLabelBoxes = labels => {
+  return chartDisplayItems().flatMap(({ item, text }) => {
+    if (labels.length && !labels.includes(text)) return [];
     const { x, y, width, height } = item.getBoundingRect();
     const [a, b, c, d, e, f] = item.transform ?? [1, 0, 0, 1, 0, 0];
     const corners = [[x, y], [x + width, y], [x + width, y + height], [x, y + height]]
       .map(([u, v]) => [a * u + c * v + e, b * u + d * v + f]);
-    return [{ label: text.style.text, corners }];
+    return [{ label: text, corners }];
   });
 };
 

@@ -224,6 +224,7 @@
   "common.ask.welcomeSource": "当前数据源：{label}",
   "common.ask.welcomeNoSource": "提示：暂无上传数据，建议先在“数据分析”页面上传 Excel 文件。",
   "common.ask.noWrite": "没有执行任何写操作",
+  "common.ask.noWriteSuffix": "（{note}）",
   "common.ask.timeout": "连接超时，服务响应较慢（没有执行任何写操作）。可以点「重新提问」再试一次。",
   "common.report.title": "AI 经营报告",
   "common.report.description": "按日、周、月查看销售、毛利、应收与存货，保留取数时间和缺失说明。",

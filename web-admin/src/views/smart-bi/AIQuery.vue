@@ -78,6 +78,7 @@ import {
 } from '@element-plus/icons-vue';
 import { renderAiMarkdown } from '@/utils/aiMarkdown';
 import echarts from '@/utils/echarts';
+import { CS_TOKENS } from '@/styles/csTokens';
 import { processEChartsOptions } from '@/utils/echarts-fmt';
 import { i18n } from '@/i18n';
 import { localeDate } from '@/i18n/format';
@@ -92,7 +93,7 @@ import { sanitizeCustomerAiText } from './components/chat/customerAiText';
 import { buildJavaIntentChartOption } from './components/chat/javaIntentChartAdapter';
 import { chooseAiQueryRoute } from './components/chat/aiQueryRoute';
 import { sanitizeFactoryAiText } from './components/chat/factoryAiText';
-import { localizeAskChartTitle } from './components/chat/askChartLabels';
+import { fitCompactCategoryLabels, localizeAskChartTitle } from './components/chat/askChartLabels';
 import { askPromptLabel } from './components/chat/askPromptLabel';
 import FactoryAnalysisChat from './FactoryAnalysisChat.vue';
 import { markAnalysisUnhelpful } from '@/api/smartbi/analysis-feedback';
@@ -1003,7 +1004,7 @@ const sseRetryVisible = ref(false);
 const sseTimeoutText = computed(() => t('common.ask.timeout'));
 function withNoWriteNote(text: string): string {
   const note = t('common.ask.noWrite');
-  return text.includes(note) ? text : `${text} (${note})`;
+  return text.includes(note) ? text : text + t('common.ask.noWriteSuffix', { note });
 }
 let sseWarningTimer: ReturnType<typeof setTimeout> | null = null;
 let sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2233,6 +2234,7 @@ function normalizeChartLayout(opt: Record<string, unknown>, width: number, concl
   // Fit category labels to the plot, reserving space for both value axes when present.
   const xa = (Array.isArray(opt.xAxis) ? opt.xAxis[0] : opt.xAxis) as
     Record<string, unknown> | undefined;
+  let compactLabelBottom = 48;
   if (xa && xa.type === 'category' && Array.isArray(xa.data)) {
     const cats = xa.data as unknown[];
     const al = (typeof xa.axisLabel === 'object' && xa.axisLabel
@@ -2246,11 +2248,15 @@ function normalizeChartLayout(opt: Record<string, unknown>, width: number, concl
       hideOverlap: !structured || !horizontal, width: horizontal ? undefined : 90,
       overflow: horizontal ? undefined : 'truncate' });
     if (compact) {
-      const labelSlots = Math.min(cats.length, 6);
-      Object.assign(al, { interval: Math.max(0, Math.ceil(cats.length / 6) - 1), rotate: 0,
-        width: Math.max(20, Math.floor(labelSpace / Math.max(1, labelSlots)) - 4),
-        overflow: horizontal ? undefined : 'break', lineOverflow: 'truncate', height: 30, fontSize: 12,
-        lineHeight: 14, margin: 12, hideOverlap: !horizontal });
+      const categoryNames = cats.map(category => String(
+        category && typeof category === 'object' && 'value' in category ? category.value : category ?? '',
+      ));
+      const fontFamily = typeof al.fontFamily === 'string' ? al.fontFamily : CS_TOKENS.fontFamily;
+      const { bottom, ...fit } = fitCompactCategoryLabels(categoryNames, labelSpace,
+        (text, fontSize) => echarts.format.getTextRect(text, `${fontSize}px ${fontFamily}`).width);
+      compactLabelBottom = bottom;
+      Object.assign(al, { ...fit, fontFamily, overflow: undefined, width: undefined, hideOverlap: false,
+        ...(cats.length <= 6 && { showMinLabel: true, showMaxLabel: true }) });
     }
     if (yAxes.length <= 1 && structured) {
       Object.assign(grid, { containLabel: false, outerBoundsMode: 'none', left: 62, right: 16,
@@ -2278,7 +2284,7 @@ function normalizeChartLayout(opt: Record<string, unknown>, width: number, concl
     const bottom = (hasLegend ? 26 : 4) + (zoom.some(slider => slider.type === 'slider') ? 20 : 0);
     if (compact) {
       grid.top = hasTitle ? titleHeight : 30;
-      grid.bottom = grid.containLabel ? bottom + 6 : bottom + 48;
+      grid.bottom = grid.containLabel ? bottom + 6 : bottom + compactLabelBottom;
     } else if (hasLegend) {
       grid.bottom = Math.max(typeof grid.bottom === 'number' ? grid.bottom : 0, bottom + 6);
     }
