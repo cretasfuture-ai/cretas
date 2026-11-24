@@ -114,6 +114,7 @@ vi.mock('@/api/smartbi/materialized', () => ({
 }));
 
 import AIQuery from '../AIQuery.vue';
+import ChartInsightProvider from '../components/ChartInsightProvider.vue';
 import { usePermissionStore } from '@/store/modules/permission';
 
 const globalStubs = {
@@ -334,8 +335,8 @@ it('reopens an older structured answer after a second reply and uses the final c
     }],
   };
   replyChart = {
-    type: 'bar', title: '生产',
-    option: { title: { text: '生产', left: 'center' }, xAxis: { type: 'category', data: ['A01', 'B02', 'C03'] },
+    type: 'bar', title: '最高 3 kg',
+    option: { title: { text: '最高 3 kg', left: 'center' }, xAxis: { type: 'category', data: ['A01', 'B02', 'C03'] },
       series: [{ name: '生产', type: 'bar', data: [1, 2, 3] }] },
   } as unknown as typeof SHARE_PIE;
   const wrapper = await askShareAs('warehouse_manager');
@@ -349,11 +350,18 @@ it('reopens an older structured answer after a second reply and uses the final c
     await flushPromises();
     const first = wrapper.get('[data-testid="ai-answer-blocks"]');
     expect(first.get('.conclusion strong').text()).toBe('3 kg');
+    expect(first.findComponent(ChartInsightProvider).exists()).toBe(false);
     const [chart, table] = first.findAll('.view-switch button');
     await chart!.trigger('click');
     await flushPromises();
     expect(h.setOption.mock.lastCall?.[0].series[0].data).toEqual([1, 2, 3]);
+    expect(h.setOption.mock.lastCall?.[0].title.show).toBe(false);
+    const insight = first.findComponent(ChartInsightProvider);
+    expect(insight.exists()).toBe(true);
+    expect(insight.props('perms')).toEqual({ canViewFinance: false });
+    expect(insight.props('chart')?.config.series[0]?.data).toEqual([1, 2, 3]);
     await table!.trigger('click');
+    expect(first.findComponent(ChartInsightProvider).exists()).toBe(false);
     expect(first.findAll('tbody tr').map(row => row.findAll('td').map(cell => cell.text())))
       .toEqual([['A01', '1'], ['B02', '2'], ['C03', '3']]);
     expect(wrapper.findAll('.ai-answer-markdown').at(-1)?.text()).toContain(replyAnswer);

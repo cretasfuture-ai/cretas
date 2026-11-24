@@ -316,7 +316,7 @@ async def test_upload_answer_blocks_cannot_replay_financial_results_after_revoca
     table = permitted["blocks"]["items"][0]
     assert table["previewRows"] == 10 and table["rowCount"] == len(table["rows"]) == 24
     values = [row[1]["value"] for row in table["rows"]]
-    assert values == [96170, 70185, *range(75200, 75222)]
+    assert values == [96170, *range(75221, 75199, -1), 70185]
     assert dict(_events(await client.post(path, **args)))["done"]["cacheHit"]
     denied = await client.post(path, json=args["json"], headers=headers(OTHER_FACTORY, role="viewer", stream=True))
     assert denied.status_code == 404 and "blocks" not in denied.text
@@ -325,4 +325,4 @@ async def test_upload_answer_blocks_cannot_replay_financial_results_after_revoca
     restricted = dict(_events(response))["done"]
     assert restricted["success"] and "仅分析非金额经营数据" in restricted["answer"]
     assert "blocks" not in restricted and not restricted["charts"]
-    assert all(value not in response.text for value in ("96170", "96,170", "70185", "70,185", "75221", "75,221", "毛利"))
+    assert all(value not in response.text for value in ("96170", "96,170", "70185", "70,185", "75200", "75,200", "毛利"))

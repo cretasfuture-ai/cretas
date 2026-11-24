@@ -129,14 +129,47 @@ describe('schema 1 answers', () => {
   it('caps the chart to the same authorized rows without recalculating any points', () => {
     const source = table(501);
     const data = Array.from({ length: 501 }, (_, index) => (index + 1) * 0.375);
+    source.chartRowIndices = Array.from({ length: 500 }, (_, index) => 500 - index);
     const chart = { type: 'line' as const, title: 'Quantity', option: {
-      xAxis: { type: 'category', data: data.map((_point, index) => `P${index + 1}`) },
-      series: [{ type: 'line', data }],
+      xAxis: { type: 'category', data: data.map((_point, index) => `P${index + 1}`).reverse() },
+      series: [{ type: 'line', data: [...data].reverse() }],
     } };
     const option = chartForAnswerTable(chart, source)?.option;
     expect(option?.xAxis).toEqual({ type: 'category', axisLabel: { fontSize: 13 }, data: source.rows.map(row => row[0]) });
     expect(option?.series).toEqual([{ type: 'line', data: data.slice(0, 500) }]);
     expect(chart.option.series[0]!.data).toHaveLength(501);
     expect(chartForAnswerTable(chart, table(502))).toBeUndefined();
+    expect(parseAnswerBlocks(payload([{ ...source, chartRowIndices: Array(500).fill(1) }]))).toBeUndefined();
+
+    const duplicate = table(2);
+    duplicate.rows = [['A B', { value: 8, display: '8' }], ['A B', { value: 3, display: '3' }]];
+    duplicate.chartRowIndices = [1, 0];
+    const duplicateChart = { ...chart, option: {
+      xAxis: { type: 'category', data: ['A\nB', 'A B'] }, series: [{ type: 'line', data: [3, 8] }],
+    } };
+    expect(chartForAnswerTable(duplicateChart, duplicate)?.option.series).toEqual([{ type: 'line', data: [8, 3] }]);
+  });
+
+  it.each([
+    ['zh-CN', '13543.20', '13,543.20'],
+    ['en-US', '13543.20', '13,543.20'],
+    ['it-IT', '13543.20', '13.543,20'],
+  ] as const)('groups table, metric and clipboard values in %s while Excel stays numeric', async (locale, raw, formatted) => {
+    setExplicitLocale(locale);
+    const source = table(2);
+    source.columns.push({ label: 'Rate', kind: 'percent' });
+    source.rows = [['A', { value: 13543.2, display: raw }, { value: 13543.2, display: raw }],
+      ['B', { value: 13543.2, display: formatted }, null]];
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('ClipboardItem', undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const wrapper = show(payload([{ type: 'metrics', items: [{ label: 'Weight', display: `${raw} kg` }] }, source]));
+    expect(wrapper.get('.metric-value').text()).toBe(`${formatted} kg`);
+    expect(wrapper.findAll('tbody tr').map(row => row.findAll('td').map(cell => cell.text())))
+      .toEqual([['A', formatted, `${formatted}%`], ['B', formatted, '']]);
+    await wrapper.findAll('.data-actions button')[0]!.trigger('click');
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining(`A\t${formatted}\t${formatted}%`));
+    expect(excelTableRows(source, '')[1]).toEqual(['A', 13543.2, 13543.2]);
+    wrapper.unmount();
   });
 });

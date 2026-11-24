@@ -2164,10 +2164,14 @@ defineExpose({ setAnalysisContext, inputQuery, handleSendMessage, chatHistory, a
 // other). Applied to EVERY rendered option so both Python templates and gold
 // tools render clean inside the fixed-height chart container — no re-
 // materialization needed. Mutates `opt` in place.
-function normalizeChartLayout(opt: Record<string, unknown>): void {
+function normalizeChartLayout(opt: Record<string, unknown>, structured?: { conclusion: string; width: number }): void {
   if (!opt || typeof opt !== 'object') return;
   const titleObj = opt.title as { text?: string } | undefined;
-  const hasTitle = !!(titleObj && typeof titleObj === 'object' && titleObj.text);
+  const title = typeof titleObj?.text === 'string' ? titleObj.text.trim() : undefined;
+  if (structured && title && structured.conclusion.includes(title.replace(/[。.!?！？]+$/, ''))) {
+    opt.title = { ...titleObj, show: false };
+  }
+  const hasTitle = Boolean(title && (opt.title as { show?: boolean }).show !== false);
   if (hasTitle && Array.isArray(opt.series) && opt.series.length === 1 && opt.series[0]?.type === 'pie') {
     // 饼图不使用 grid。把整个饼图及其外侧标签的布局区域放在标题与底部图例之间。
     const pie = opt.series[0];
@@ -2212,7 +2216,16 @@ function normalizeChartLayout(opt: Record<string, unknown>): void {
     al.interval = 'auto';
     al.hideOverlap = true;
     xa.axisLabel = al;
-    if (cats.length > 4 || longest > 5) {
+    if (structured) {
+      const longestPx = Math.max(...cats.map(label => Array.from(String(label ?? ''))
+        .reduce((width, char) => width + (/[^\x00-\x7f]/.test(char) ? 13 : /[MWmw]/.test(char) ? 11 : 7), 0)), 0);
+      const slotWidth = (structured.width - 78) / Math.max(cats.length, 1);
+      const horizontal = cats.length <= 8 && longestPx + 4 <= slotWidth;
+      Object.assign(al, { interval: horizontal ? 0 : 'auto', rotate: horizontal ? 0 : 40,
+        hideOverlap: !horizontal, width: horizontal ? undefined : 90, overflow: horizontal ? undefined : 'truncate' });
+      Object.assign(grid, { containLabel: false, outerBoundsMode: 'none', left: 62, right: 16,
+        top: hasTitle ? 48 : 35, bottom: horizontal ? 42 : 76 });
+    } else if (cats.length > 4 || longest > 5) {
       if (al.rotate == null || (typeof al.rotate === 'number' && al.rotate < 35)) {
         al.rotate = (cats.length > 6 || longest > 7) ? 40 : 30;
       }
@@ -2224,11 +2237,14 @@ function normalizeChartLayout(opt: Record<string, unknown>): void {
   const ya = (Array.isArray(opt.yAxis) ? opt.yAxis[0] : opt.yAxis) as Record<string, unknown> | undefined;
   if (ya?.type === 'category') {
     ya.axisLabel = { ...(ya.axisLabel as Record<string, unknown> | undefined), interval: 'auto', hideOverlap: true };
+  } else if (structured && ya) {
+    ya.splitNumber = 4;
+    ya.axisLabel = { ...(ya.axisLabel as Record<string, unknown> | undefined), hideOverlap: true };
   }
   opt.grid = grid;
 }
 
-function renderChartFromConfig(messageId: string, chartConfig: ChartConfig) {
+function renderChartFromConfig(messageId: string, chartConfig: ChartConfig, conclusion?: string) {
   if (!chartConfig) return;
 
   // Try to get chart container — may need a small delay for Vue to render the v-if container
@@ -2258,7 +2274,7 @@ function renderChartFromConfig(messageId: string, chartConfig: ChartConfig) {
     // sentinel string as a formatter.
     if (chartConfig.option && typeof chartConfig.option === 'object') {
       const resolvedOption = processEChartsOptions(chartConfig.option as Record<string, unknown>);
-      normalizeChartLayout(resolvedOption as Record<string, unknown>);
+      normalizeChartLayout(resolvedOption, conclusion === undefined ? undefined : { conclusion, width: chartDom.clientWidth });
       chart.setOption(resolvedOption as echarts.EChartsOption);
       return;
     }
@@ -2275,7 +2291,7 @@ async function setBlockChart(message: ChatMessage, show: boolean) {
   chartInstances.delete(message.id);
   await nextTick();
   if (show && message.chartConfig && document.getElementById(`chart-${message.id}`)) {
-    renderChartFromConfig(message.id, message.chartConfig);
+    renderChartFromConfig(message.id, message.chartConfig, message.blocks?.conclusion.text);
   }
 }
 
@@ -2750,8 +2766,15 @@ function handleKeydown(event: KeyboardEvent) {
                   @follow-up="sendBlockFollowUp($event, message)"
                 >
                   <template #chart>
-                    <div class="message-chart">
+                    <div class="message-chart structured-chart">
                       <div :id="`chart-${message.id}`" class="chart-container"></div>
+                      <ChartInsightProvider
+                        :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}`"
+                        :chart="messageChartWithMeta(message)"
+                        :perms="chartInsightPerms"
+                        :factory-id="factoryId ?? ''"
+                        depth="detailed"
+                      />
                     </div>
                   </template>
                 </AnswerBlocksView>
@@ -3481,6 +3504,27 @@ function handleKeydown(event: KeyboardEvent) {
       height: 250px;
       width: 100%;
       min-width: 300px;
+    }
+
+    &.structured-chart {
+      margin-top: 0;
+
+      :deep(.chart-insight-container) {
+        border-left: 0;
+      }
+
+      :deep(:is(.chart-insight-loading, .chart-insight-implication, .chart-insight-suggestion, .feedback-ack)) {
+        font-size: 13px;
+      }
+
+      .chart-container {
+        height: 390px;
+        min-width: 0;
+
+        @container (max-width: 420px) {
+          height: 330px;
+        }
+      }
     }
   }
 

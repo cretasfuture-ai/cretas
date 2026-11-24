@@ -21,6 +21,7 @@ const total = quantities.reduce((sum, n) => sum + n, 0);
 const average = [394.77, 396.98, 395.2, 400.94];
 const months = ['2026-08', '2026-09', '2026-10', '2026-11'];
 const groupedRows = codes.map((code, i) => [code, cell(quantities[i]), cell(quantities[i] / total * 100)]);
+const ranked = codes.map((_, i) => i).sort((a, b) => quantities[b] - quantities[a]);
 const groupChart = (labels, values, title) => ({ type: 'bar', title, option: {
   title: { text: title }, tooltip: { trigger: 'axis' }, animation: false,
   xAxis: { type: 'category', data: labels }, yAxis: { type: 'value', name: 'kg' },
@@ -45,7 +46,8 @@ const cases = [
     blocks: result('C01 产量最高，为 13,543.20 kg。', ['13,543.20 kg'], [{
       type: 'table', columns: [{ label: '产品', kind: 'text' }, { label: '产量', kind: 'number', unit: 'kg' },
         { label: '占比', kind: 'percent', unit: '%' }],
-      rows: groupedRows, rowCount: groupedRows.length, previewRows: 10, initialView: 'table', tableCollapsed: false,
+      rows: ranked.map(i => groupedRows[i]), chartRowIndices: ranked,
+      rowCount: groupedRows.length, previewRows: 10, initialView: 'table', tableCollapsed: false,
     }, calculation('按组求和，再除以全部明细合计。')]),
     charts: [groupChart(codes, quantities, '按产品汇总产量')],
   },
@@ -56,10 +58,10 @@ const cases = [
       type: 'table', columns: [{ label: '月', kind: 'text' }, { label: '日均产量', kind: 'number', unit: 'kg' },
         { label: '有记录天数', kind: 'number' }],
       rows: months.map((month, i) => [month, cell(average[i]), cell([24, 30, 31, 5][i], String([24, 30, 31, 5][i]))]),
-      rowCount: 4, previewRows: 4, initialView: 'chart', tableCollapsed: false,
+      rowCount: 4, chartRowIndices: [0, 1, 2, 3], previewRows: 4, initialView: 'chart', tableCollapsed: false,
     }, { type: 'note', text: '部分周期的记录未覆盖整期，比较时请留意有记录天数。' },
     calculation('先按日期汇总，再除以当月有记录的天数。')]),
-    charts: [groupChart(months, average, '每月日均产量')],
+    charts: [groupChart(months, average, '2026-11 的日均产量最高，为 400.94 kg。')],
   },
   {
     id: 'fields', question: '蒸汽压力是多少？',
@@ -79,10 +81,13 @@ const event = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n
 const browser = await chromium.launch({ headless: false });
 const metrics = [];
 try {
-  for (const fixture of version === 'before' ? cases.slice(0, 1) : cases) {
+  const requested = version === 'before' ? cases.slice(0, 1)
+    : version === 'r1' ? cases.filter(fixture => ['table', 'series'].includes(fixture.id)) : cases;
+  for (const fixture of requested) {
     await writeFile(join(output, `${fixture.id}-answer.txt`), fixture.answer);
     for (const width of [1440, 375]) {
       const page = await browser.newPage({ viewport: { width, height: width === 375 ? 812 : 1000 }, locale: 'zh-CN' });
+      page.setDefaultTimeout(60_000);
       await page.addInitScript(() => {
         Object.defineProperty(navigator, 'clipboard', { value: {
           write: async ([item]) => {
@@ -116,7 +121,7 @@ try {
         return route.fulfill({ json: { success: true, data: [] } });
       });
       page.on('pageerror', error => errors.push(error.message));
-      await page.goto(`${origin}/tests/ask-format/ask-format-qa.html?surface=page`);
+      await page.goto(`${origin}/tests/ask-format/ask-format-qa.html?surface=page`, { waitUntil: 'domcontentloaded', timeout: 90_000 });
       await page.locator('.input-area input').fill(fixture.question);
       await page.getByTestId('aiq-input-area').getByText('发送').click();
       const structured = version !== 'before' && fixture.blocks;
@@ -139,12 +144,36 @@ try {
         assert.ok(readout.minimum >= 13 && readout.scrollWidth <= readout.width && readout.pageWidth <= width, JSON.stringify(readout));
       }
       const image = `${version}-${fixture.id}-${width}.png`;
+      let chartLayout;
+      if (fixture.id === 'series' && structured) {
+        chartLayout = await page.evaluate(() => window.structuredChartLayout());
+        assert.ok(chartLayout.plotHeight >= (width === 375 ? 200 : 260), JSON.stringify(chartLayout));
+        assert.equal(chartLayout.rotation, 0);
+        assert.equal(chartLayout.titleVisible, false);
+        const labels = await page.evaluate(names => window.chartLabelBoxes(names), months);
+        const yTicks = await page.evaluate(() => window.chartLabelBoxes(['0', '100', '200', '300', '400', '500']));
+        assert.equal(labels.length, 4, JSON.stringify(await page.evaluate(() => window.chartLabelBoxes([]))));
+        assert.ok(yTicks.length >= 3);
+        for (const [boxes, axis] of [[labels, 0], [yTicks, 1]]) {
+          const ranges = boxes.map(box => {
+            const coords = box.corners.map(corner => corner[axis]);
+            return [Math.min(...coords), Math.max(...coords)];
+          }).sort((a, b) => a[0] - b[0]);
+          assert.ok(ranges.slice(1).every((range, index) => range[0] >= ranges[index][1]),
+            `Axis ${axis} overlap: ${JSON.stringify(ranges)}`);
+        }
+        await body.locator('.chart-insight-finding').waitFor();
+      }
+      if (fixture.id === 'table' && structured) {
+        assert.match(await body.locator('tbody tr').first().innerText(), /13,543\.20/);
+        assert.equal(await body.locator('.chart-insight-finding').count(), 0);
+      }
       await page.screenshot({ path: join(output, image), animations: 'disabled' });
       if (fixture.id === 'table' && structured) {
         assert.equal(await body.locator('tbody tr').count(), 10);
         assert.equal(await body.locator('.share-track').first().isVisible(), width === 1440);
         await body.getByRole('button', { name: '复制', exact: true }).click();
-        await page.waitForFunction(() => window.copiedTable?.includes('P21'));
+        await page.waitForFunction(() => window.copiedTable?.includes('P01'));
         const pendingDownload = page.waitForEvent('download');
         await body.getByRole('button', { name: '导出 Excel' }).click();
         const download = await pendingDownload;
@@ -154,13 +183,15 @@ try {
         const [sheet] = workbook.SheetNames;
         const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheet], { header: 1 });
         assert.equal(rows.length, 25);
-        assert.deepEqual(rows.at(-1), ['P21', quantities.at(-1), groupedRows.at(-1)[2].value]);
+        const [code, amount, share] = groupedRows[ranked.at(-1)];
+        assert.deepEqual(rows.at(-1), [code, amount.value, share.value]);
         await body.getByRole('button', { name: '看全部 24 行' }).click();
         assert.equal(await body.locator('tbody tr').count(), 24);
       }
       if (fixture.id === 'series' && structured) {
         await body.getByRole('button', { name: '表', exact: true }).click();
         assert.equal(await body.locator('tbody tr').count(), 4);
+        assert.equal(await body.locator('.chart-insight-finding').count(), 0);
         assert.match(await body.locator('tbody tr').last().innerText(), /400\.94\s+5/);
         await body.getByRole('button', { name: '图', exact: true }).click();
         await body.locator('canvas').waitFor();
@@ -173,7 +204,7 @@ try {
       }
       assert.deepEqual(errors, []);
       assert.equal(requests.length, fixture.id === 'fields' && structured ? 2 : 1);
-      metrics.push({ image, case: fixture.id, width, question: fixture.question, requests, ...readout });
+      metrics.push({ image, case: fixture.id, viewport: width, question: fixture.question, requests, ...readout, chartLayout });
       await page.close();
     }
   }

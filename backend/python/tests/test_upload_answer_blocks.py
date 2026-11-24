@@ -48,7 +48,7 @@ async def test_blocks_for_fixture_answers(monkeypatch, source_rows, case):
             assert first["columns"][1]["unit"] == "kg"
             assert first["rows"] == [
                 [code, {"value": float(amount), "display": number(amount, locale)}]
-                for code, amount in FIXTURE["byCode"].items()
+                for code, amount in sorted(FIXTURE["byCode"].items(), key=lambda entry: float(entry[1]), reverse=True)
             ]
             assert all(f"{key}: {cell['display']} kg" in done["answer"] for key, cell in first["rows"])
         elif qid == "Q3":
@@ -98,7 +98,7 @@ async def test_average_blocks_use_recorded_days(monkeypatch, source_rows, locale
 async def test_time_series_table_limits(monkeypatch, days):
     rows = [{"日期": (date(2026, 8, 1) + timedelta(days=day)).isoformat(), "产量kg": day + 1}
             for day in range(days)]
-    events, done, prompts, plans = await post(monkeypatch, "按日期汇总「产量kg」", rows)
+    events, done, prompts, plans = await post(monkeypatch, "按日期汇总「产量kg」", rows[::-1])
     assert_complete(events, done)
     assert not prompts and not plans
     table = done["blocks"]["items"][0]
@@ -107,6 +107,8 @@ async def test_time_series_table_limits(monkeypatch, days):
     assert table["tableCollapsed"] is (days > 31)
     assert table["initialView"] == ("chart" if days >= 3 else "table")
     assert len(done["charts"][0]["option"]["series"][0]["data"]) == days
+    assert [row[0] for row in table["rows"]] == [row["日期"] for row in rows]
+    assert [row[1]["value"] for row in table["rows"]] == list(range(1, days + 1))
     assert f"{number(str(days), 'zh-CN')} kg" in done["answer"]
 
 
@@ -119,9 +121,34 @@ async def test_export_rows_are_capped_without_changing_the_answer(monkeypatch, c
     assert table["rowCount"] == count and table["previewRows"] == 10
     assert len(table["rows"]) == min(count, 500)
     assert table.get("truncated", False) is (count > 500)
-    assert table["rows"][-1][0] == f"P{min(count, 500) - 1:04}"
-    assert table["rows"][10][2]["value"] == pytest.approx(1100 / sum(range(1, count + 1)))
+    assert table["rows"][0][0] == f"P{count - 1:04}"
+    assert table["rows"][-1][0] == f"P{count - min(count, 500):04}"
+    assert table["chartRowIndices"] == list(range(count - 1, count - min(count, 500) - 1, -1))
+    assert table["rows"][10][2]["value"] == pytest.approx((count - 10) * 100 / sum(range(1, count + 1)))
     assert f"P{count - 1:04}: {count}.00 kg" in done["answer"]
+
+
+async def test_group_preview_ranks_a_late_larger_value_without_reordering_answer(monkeypatch):
+    amounts = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 19000, *range(11, 21)]
+    rows = [{"产品ID": f"P{i:02}", "产量kg": value} for i, value in enumerate(amounts, 1)]
+    events, done, _, _ = await post(monkeypatch, "按「产品ID」汇总「产量kg」", rows)
+    assert_complete(events, done)
+    table = done["blocks"]["items"][0]
+    assert table["previewRows"] == 10 and table["rows"][0] == ["P11", {"value": 19000, "display": "19,000.00"}]
+    assert [row[1]["value"] for row in table["rows"][:10]] == [19000, *range(20, 11, -1)]
+    assert done["answer"].index("P03: 3.00 kg") < done["answer"].index("P11: 19,000.00 kg")
+    assert table["chartRowIndices"][0] == 10
+
+
+async def test_group_chart_positions_distinguish_normalized_labels(monkeypatch):
+    rows = [{"产品ID": key, "产量kg": value} for key, value in [("A\nB", 3), ("A B", 8)]]
+    events, done, _, _ = await post(monkeypatch, "按「产品ID」汇总「产量kg」", rows)
+    assert_complete(events, done)
+    table = done["blocks"]["items"][0]
+    assert [row[0] for row in table["rows"]] == ["A B", "A B"]
+    assert table["chartRowIndices"] == [1, 0]
+    data = done["charts"][0]["option"]["series"][0]["data"]
+    assert [data[index] for index in table["chartRowIndices"]] == [8, 3]
 
 
 @pytest.mark.parametrize("position", [11, 500])
@@ -187,8 +214,8 @@ async def test_authorized_group_preserves_main_answer(monkeypatch, scenario, lab
         assert "blocks" not in done and not done.get("cacheToken")
     else:
         table = done["blocks"]["items"][0]
-        assert table["rows"] == [[key, {"display": f"{value}.00", "value": value}]
-                                 for key, value in sorted([(label, 32), ("PUBLIC", 21)])]
+        assert table["rows"] == [[label, {"display": "32.00", "value": 32}],
+                                 ["PUBLIC", {"display": "21.00", "value": 21}]]
 
 
 @pytest.mark.parametrize("scenario,field,extras,expected", TOTAL_FIELDS, ids=[case[0] for case in TOTAL_FIELDS])

@@ -132,8 +132,11 @@ class AnswerBlocks:
         if counts:
             columns.append(self.column(self.words["days"], "number"))
         row_count = len(values)
+        chart_positions = {key: index for index, key in enumerate(values)}
         rows = []
-        for key in list(values)[:MAX_TABLE_ROWS]:
+        ordered_keys = sorted(values) if time_series else sorted(values, key=values.get, reverse=True)
+        shown_keys = ordered_keys[:MAX_TABLE_ROWS]
+        for key in shown_keys:
             row = [key, self.number(values[key], percent=self.unit == "%")]
             if shares:
                 row.append(self.number(shares[key], percent=True))
@@ -142,6 +145,7 @@ class AnswerBlocks:
             rows.append(row)
         return heading, {
             "type": "table", "columns": columns, "rows": rows, "rowCount": row_count,
+            "chartRowIndices": [chart_positions[key] for key in shown_keys],
             "previewRows": 10 if row_count > 20 else row_count,
             **({"truncated": True} if row_count > MAX_TABLE_ROWS else {}),
             "initialView": "chart" if time_series and row_count >= 3 else "table",

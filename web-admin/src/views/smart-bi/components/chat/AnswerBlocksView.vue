@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { effectiveLocale } from '@/i18n/preferences';
-import { cellDisplay, columnHeading, copyAnswerTable, emphasisParts, type AnswerBlocks, type AnswerTable, type FollowUp } from './answerBlocks';
+import { cellDisplay, columnHeading, copyAnswerTable, emphasisParts, localizeNumberDisplay, type AnswerBlocks, type AnswerTable, type FollowUp } from './answerBlocks';
 
 const props = defineProps<{ blocks: AnswerBlocks; hasChart: boolean; busy: boolean }>();
 const emit = defineEmits<{
@@ -60,7 +60,7 @@ async function copy(table: AnswerTable) {
   copying.value = true;
   copyStatus.value = '';
   try {
-    await copyAnswerTable(table, words.value.truncated);
+    await copyAnswerTable(table, words.value.truncated, effectiveLocale.value);
     copyStatus.value = words.value.copied;
   } catch {
     copyStatus.value = words.value.copyFailed;
@@ -81,7 +81,7 @@ async function copy(table: AnswerTable) {
     <template v-for="(block, index) in blocks.items" :key="index">
       <dl v-if="block.type === 'metrics'" class="metrics" data-testid="answer-metrics">
         <div v-for="(metric, metricIndex) in block.items" :key="metricIndex" class="metric">
-          <dt>{{ metric.label }}</dt><dd class="metric-value">{{ metric.display }}</dd>
+          <dt>{{ metric.label }}</dt><dd class="metric-value">{{ localizeNumberDisplay(metric.display, effectiveLocale) }}</dd>
           <dd v-if="metric.context" class="subtle">{{ metric.context }}</dd>
         </div>
       </dl>
@@ -110,7 +110,7 @@ async function copy(table: AnswerTable) {
               <tbody>
                 <tr v-for="(row, r) in visibleRows(block)" :key="r">
                   <td v-for="(column, c) in block.columns" :key="c" :class="{ numeric: column.kind !== 'text' }">
-                    {{ cellDisplay(row[c] ?? null, column) }}
+                    {{ cellDisplay(row[c] ?? null, column, effectiveLocale) }}
                     <span v-if="column.kind === 'percent' && typeof row[c] === 'object' && row[c] !== null"
                       class="share-track" aria-hidden="true">
                       <span :style="{ width: `${Math.max(0, Math.min(100, Number(row[c]?.value)))}%` }"></span>
@@ -123,7 +123,7 @@ async function copy(table: AnswerTable) {
               <dl v-for="(row, r) in visibleRows(block)" :key="r" class="record">
                 <div v-for="(column, c) in block.columns" :key="c">
                   <dt>{{ columnHeading(column) }}</dt>
-                  <dd :class="{ numeric: column.kind !== 'text' }">{{ cellDisplay(row[c] ?? null, column) }}</dd>
+                  <dd :class="{ numeric: column.kind !== 'text' }">{{ cellDisplay(row[c] ?? null, column, effectiveLocale) }}</dd>
                 </div>
               </dl>
             </div>

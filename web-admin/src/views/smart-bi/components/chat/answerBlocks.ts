@@ -7,6 +7,7 @@ export interface AnswerTable {
   columns: Array<{ label: string; kind: 'text' | 'number' | 'percent'; unit?: string }>;
   rows: Cell[][];
   rowCount: number;
+  chartRowIndices?: number[];
   previewRows: number;
   initialView: 'table' | 'chart';
   tableCollapsed: boolean;
@@ -38,10 +39,13 @@ const isCell = (cell: unknown) => cell === null || text(cell)
   || (record(cell) && typeof cell.value === 'number' && Number.isFinite(cell.value) && text(cell.display));
 
 function isTable(block: Record<string, unknown>): boolean {
-  const { columns, rows, rowCount, previewRows, initialView, tableCollapsed, truncated } = block;
+  const { columns, rows, rowCount, chartRowIndices, previewRows, initialView, tableCollapsed, truncated } = block;
   if (!Array.isArray(columns) || !columns.length || !Array.isArray(rows)
     || typeof rowCount !== 'number' || !Number.isSafeInteger(rowCount) || rowCount < 2) return false;
   return rows.length === Math.min(rowCount, 500)
+    && (chartRowIndices === undefined || (Array.isArray(chartRowIndices) && chartRowIndices.length === rows.length
+      && new Set(chartRowIndices).size === rows.length
+      && chartRowIndices.every(index => Number.isSafeInteger(index) && index >= 0 && index < rowCount)))
     && previewRows === (rowCount > 20 ? 10 : rowCount)
     && (rowCount > 500 ? truncated === true : truncated === undefined || truncated === false)
     && (initialView === 'chart' || initialView === 'table') && typeof tableCollapsed === 'boolean'
@@ -88,18 +92,20 @@ export function chartForAnswerTable(chart: ChartConfig | undefined, table: Answe
     : axis;
   const { xAxis, yAxis } = chart.option;
   const option = { ...chart.option, xAxis: axisStyle(xAxis), yAxis: axisStyle(yAxis) };
-  if (!table.truncated) return { ...chart, option };
-  const axis = option?.xAxis;
+  const fallback = table.truncated ? undefined : { ...chart, option };
+  const indices = table.chartRowIndices;
+  const axis = option.xAxis;
   const series = chart.option.series;
-  // The upload contract produces categorical charts in table order.
-  if (!record(axis) || axis.type !== 'category' || !Array.isArray(axis.data) || axis.data.length !== table.rowCount
-    || !Array.isArray(series) || !series.length) return undefined;
-  const cap = table.rows.length;
-  const shown = series.flatMap(item => record(item) && Array.isArray(item.data) && item.data.length === table.rowCount
-    ? [{ ...item, data: item.data.slice(0, cap) }]
-    : []);
-  if (shown.length !== series.length) return undefined;
-  return { ...chart, option: { ...option, xAxis: { ...axis, data: axis.data.slice(0, cap) }, series: shown } };
+  if (!indices || !record(axis) || axis.type !== 'category' || !Array.isArray(axis.data) || axis.data.length !== table.rowCount
+    || !Array.isArray(series) || !series.length) return fallback;
+  const shown = series.flatMap(item => {
+    if (!record(item) || !Array.isArray(item.data) || item.data.length !== table.rowCount) return [];
+    const points = item.data;
+    return [{ ...item, data: indices.map(index => points[index]) }];
+  });
+  if (shown.length !== series.length) return fallback;
+  const labels = axis.data;
+  return { ...chart, option: { ...option, xAxis: { ...axis, data: indices.map(index => labels[index]) }, series: shown } };
 }
 
 export function emphasisParts(conclusion: AnswerBlocks['conclusion']) {
@@ -115,10 +121,33 @@ export function columnHeading(column: AnswerTable['columns'][number]): string {
   return column.unit ? `${column.label} (${column.unit})` : column.label;
 }
 
-export function cellDisplay(cell: Cell, column: AnswerTable['columns'][number]): string {
+/** Localize separators without rounding the server's digits or changing the unit. */
+export function localizeNumberDisplay(display: string, locale: string): string {
+  const group = locale.startsWith('it') ? '.' : ',';
+  const decimal = group === '.' ? ',' : '.';
+  const match = /^([+−-]?)(\d+(?:[.,]\d+)*)/.exec(display);
+  if (!match) return display;
+  const sign = match[1]!;
+  const number = match[2]!;
+  const lastSeparator = Math.max(number.lastIndexOf('.'), number.lastIndexOf(','));
+  const groups = number.split(/[.,]/);
+  const first = groups[0]!;
+  const groupsOnly = lastSeparator >= 0 && first.length <= 3
+    && groups.slice(1).every(digits => digits.length === 3)
+    && (number[first.length] === group || groups.length > 2)
+    && !(number.includes('.') && number.includes(','));
+  const fraction = lastSeparator >= 0 && !groupsOnly ? number.slice(lastSeparator + 1) : '';
+  const integer = (fraction ? number.slice(0, lastSeparator) : number).replace(/[.,]/g, '');
+  return sign + integer.replace(/\B(?=(\d{3})+(?!\d))/g, group)
+    + (fraction ? decimal + fraction : '') + display.slice(match[0].length);
+}
+
+export function cellDisplay(cell: Cell, column: AnswerTable['columns'][number], locale: string): string {
   if (cell === null) return '';
-  if (typeof cell === 'string') return cell;
-  return column.kind === 'percent' && !cell.display.endsWith('%') ? `${cell.display}%` : cell.display;
+  const display = typeof cell === 'string' ? cell : cell.display;
+  if (column.kind === 'text') return display;
+  const localized = localizeNumberDisplay(display, locale);
+  return column.kind === 'percent' && /\d$/.test(localized) ? `${localized}%` : localized;
 }
 
 export function excelTableRows(table: AnswerTable, notice: string) {
@@ -129,9 +158,9 @@ export function excelTableRows(table: AnswerTable, notice: string) {
   ];
 }
 
-export async function copyAnswerTable(table: AnswerTable, notice: string) {
+export async function copyAnswerTable(table: AnswerTable, notice: string, locale: string) {
   const rows = [table.columns.map(columnHeading), ...table.rows.map(row =>
-    row.map((cell, index) => cellDisplay(cell, table.columns[index]!)))];
+    row.map((cell, index) => cellDisplay(cell, table.columns[index]!, locale)))];
   const clipboardTable = document.createElement('table');
   rows.forEach((row, index) => {
     const tr = clipboardTable.insertRow();
