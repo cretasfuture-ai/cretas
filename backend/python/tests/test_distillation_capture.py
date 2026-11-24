@@ -668,6 +668,10 @@ async def test_chart_insight_request_upserts_own_derived_sample_without_delete(m
     monkeypatch.setattr("smartbi.config.get_cretas_pool", AsyncMock(return_value=_OneConnPool(
         SimpleNamespace(fetchrow=fetchrow),
     )))
+    from smartbi.services.insights.chart_source import ChartMeasure
+    monkeypatch.setattr(api, "resolve_upload_chart", AsyncMock(
+        return_value=ChartMeasure("quantity", "kg", "operating", "sum", False),
+    ))
     monkeypatch.setattr(api, "_get_service", AsyncMock(return_value=service))
     request = Request({"type": "http", "headers": []})
     request.state.factory_id = "F006"

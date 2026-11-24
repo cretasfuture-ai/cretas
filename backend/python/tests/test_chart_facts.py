@@ -13,7 +13,7 @@ from smartbi.services.insights.chart_insight_service import (
 def context(values, dimension="category", aggregation="sum", unit="kg", locale="zh-CN"):
     return ChartInsightContext(
         "BAR", dimension, "quantity", aggregation, "factory", "", "finance_visible", "F006",
-        values, [f"样本{i}" if locale == "zh-CN" else f"Period {i}" for i in range(len(values))],
+        values, [f"2026-01-{i+1:02}" if dimension == "time" else f"样本{i}" for i in range(len(values))],
         locale=locale, series_unit=unit,
     )
 
@@ -126,9 +126,9 @@ def test_finance_permission_projection_and_versioned_minimal_capture():
     assert "78123" not in _corpus_input_text(hidden)
     assert "78123" not in _build_insight_prompt(replace(hidden, y_metric="quantity"), hidden.permission_tier)
     assert "78123" not in _build_insight_prompt(replace(hidden, y_metric="quantity", series_unit="kg", series_metric="生产成本"), hidden.permission_tier)
-    operating = replace(context([72, 12]), permission_tier="finance_hidden")
+    operating = replace(context([72, 12]), permission_tier="finance_hidden", source_class="operating")
     assert "72" in _build_insight_prompt(operating, operating.permission_tier)
-    assert CHART_PROMPT_VERSION == "chart-insight-v5-facts"
+    assert CHART_PROMPT_VERSION == "chart-insight-v6-source"
     assert _corpus_input_text(operating).startswith(f"chart_insight:{CHART_PROMPT_VERSION}:")
 
 

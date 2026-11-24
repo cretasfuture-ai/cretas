@@ -79,6 +79,7 @@ async def _serve(channel, redis_keys, signing_key):
         return request.state.role == "finance_manager"
 
     chart_insight.can_view_insight_prices = fixture_price_grant
+    financial_dashboard.can_view_insight_prices = fixture_price_grant
     chat.can_view_insight_prices = fixture_price_grant
     synthesis.can_view_insight_prices = fixture_price_grant
 

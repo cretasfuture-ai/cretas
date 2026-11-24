@@ -391,6 +391,7 @@ class TestEndpointRBAC:
 
         api = import_module("smartbi.api.chart_insight")
         lookup = AsyncMock(return_value=None)
+        monkeypatch.setattr(api, "can_view_insight_prices", AsyncMock(return_value=True))
         monkeypatch.setattr(api, "_get_service", lookup)
         app = FastAPI()
         app.include_router(api.router)

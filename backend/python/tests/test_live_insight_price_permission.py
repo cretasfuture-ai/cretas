@@ -39,6 +39,13 @@ async def entry(monkeypatch, analysis_cache):
     monkeypatch.delenv("CHART_INSIGHT_DETERMINISTIC_FIRST", raising=False)
     budget = SimpleNamespace(check_budget=AsyncMock(return_value=SimpleNamespace(blocked=False)),
                              consume=AsyncMock())
+    from smartbi.services.insights.chart_source import ChartMeasure
+    async def registered(upload, *_):
+        return {
+            73: ChartMeasure("revenue", "元", "monetary", "sum", True),
+            74: ChartMeasure("quantity", "kg", "operating", "sum", True),
+        }.get(upload)
+    monkeypatch.setattr(chart_insight, "resolve_upload_chart", registered)
     monkeypatch.setattr(chart_insight, "_service",
                         chart_insight_service.ChartInsightService(pool=None, budget_tracker=budget))
     app = FastAPI()
@@ -59,7 +66,7 @@ def _events(response):
 async def test_live_chart_grant_and_revoke_split_cached_prompt_and_output(entry, monkeypatch, stream):
     client, policy = entry
     body = payload(chart_type="LINE", x_dim="time", y_metric="revenue", series_values=[10000, 78123],
-                   series_labels=["甲", "乙"], series_unit="元", permission_tier="finance_visible")
+                   series_labels=["2026-01", "2026-02"], series_unit="元", permission_tier="finance_visible", dataset_id=73)
     request_headers = {**headers(role="viewer", stream=stream), "X-User-Role": "finance_manager",
                        "X-User-Id": "8675309", "X-SmartBI-Price-View": "true"}
     prompts = []
@@ -90,7 +97,7 @@ async def test_live_chart_grant_and_revoke_split_cached_prompt_and_output(entry,
     assert await analyse() == hidden
     policy.available = False
     assert await analyse() == hidden
-    assert len(prompts) == 1 and len(policy.calls) == 5
+    assert len(prompts) == 1 and len(policy.calls) == 7
 
 
 async def test_live_chart_hidden_cost_never_calls_model_or_creates_cache(entry, monkeypatch):
@@ -171,7 +178,7 @@ async def test_foreign_live_amount_is_rejected_without_caching(entry, monkeypatc
 async def test_live_chart_cache_separates_language_and_configured_price_tier(entry, monkeypatch):
     client, policy = entry
     body = payload(chart_type="LINE", x_dim="time", y_metric="quantity", series_unit="kg",
-                   series_values=[10000, 78123], series_labels=["January", "February"])
+                   series_values=[10000, 78123], series_labels=["January", "February"], dataset_id=74)
     cases = [
         ("en-US", "Quantity total · February was highest at 78,123.00 kg."),
         ("it-IT", "Quantità totale · February ha il valore più alto, 78.123,00 kg."),

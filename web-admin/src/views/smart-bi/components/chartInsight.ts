@@ -79,9 +79,12 @@ export interface ChartWithMeta {
   chartType?: string;
   title?: string;
   meta?: ChartMeta | null;
+  datasetId?: number;
+  amountsHidden?: boolean;
   config?: {
     xAxis?: { data?: string[] };
-    series?: Array<{ name?: string; type?: string; stack?: string; data?: unknown[] }>;
+    series?: Array<{ name?: string; type?: string; stack?: string; data?: unknown[];
+      xAxisIndex?: number; yAxisIndex?: number; unit?: string }>;
     [key: string]: unknown;
   };
   /** 上一期同口径数据（同样的 config 形状）；不给 → 不写环比，⛔ 不编 */
@@ -299,9 +302,16 @@ function categoryLabels(config: ChartWithMeta['config']): string[] {
 
 function numericAt(d: unknown): number | null {
   if (typeof d === 'number' && isFinite(d)) return d;
+  if (typeof d === 'string') {
+    const raw = d.trim();
+    if (/^[+-]?(?:\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/.test(raw)) {
+      const value = Number(raw.replaceAll(',', ''));
+      return Number.isFinite(value) ? value : null;
+    }
+  }
   if (d !== null && typeof d === 'object' && 'value' in d) {
     const v = (d as { value?: unknown }).value;
-    if (typeof v === 'number' && isFinite(v)) return v;
+    return typeof v === 'number' || typeof v === 'string' ? numericAt(v) : null;
   }
   return null;
 }
@@ -592,13 +602,14 @@ export function extractPieSlices(config: ChartWithMeta['config'], locale = defau
   const result: Array<{ label: string; value: number }> = [];
   let idx = 0;
   for (const d of s.data) {
-    if (typeof d === 'number' && isFinite(d)) {
-      result.push({ label: t('item', { index: idx + 1 }), value: d });
+    if (typeof d === 'number' || typeof d === 'string') {
+      const value = numericAt(d);
+      if (value !== null) result.push({ label: t('item', { index: idx + 1 }), value });
     } else if (d !== null && typeof d === 'object') {
       const obj = d as { name?: unknown; value?: unknown };
-      const v = obj.value;
+      const v = numericAt(obj.value);
       const n = obj.name;
-      if (typeof v === 'number' && isFinite(v)) {
+      if (v !== null) {
         result.push({ label: String(n ?? t('item', { index: idx + 1 })), value: v });
       }
     }
@@ -617,7 +628,7 @@ export function buildProportionInsight(
   permissions: UserPermissions,
   locale = defaultLocale,
 ): InsightResult | null {
-  if (!chart?.meta) return null;
+  if (!chart?.meta || !permissions.canViewFinance) return null;
   const format = insightFormat(locale);
   const { t, pct, points, decimal } = format;
   const meta = chart.meta;
@@ -1241,6 +1252,9 @@ interface Tier2Request {
   series_unit?: string;
   series_metric?: string;
   data_version?: string;
+  dataset_id?: number;
+  projected_stack?: boolean;
+  stack_series?: Array<{ name: string; values: Array<number | null> }>;
 }
 
 interface Tier2ResponseData {
@@ -1270,10 +1284,19 @@ export function chartFactRequest(
   const chartType = (chart.chartType ?? 'bar').toUpperCase();
   const series = config?.series ?? [];
   if (!['PIE', 'LINE', 'BAR', 'COMPARISON'].includes(chartType) || !series[0]?.data?.length) return null;
-  const stacked = meta.askStack || sharedSeriesStack(series);
-  if (series.length > 1 && (chartType === 'PIE' || (stacked ? !isAdditive(meta) : !isAskChart(meta)))) return null;
+  const stackGroup = meta.askStack || sharedSeriesStack(series);
+  if (series.length > 1 && (chartType === 'PIE' || (stackGroup ? !isAdditive(meta) : !isAskChart(meta)))) return null;
+  if (stackGroup && series.some(item =>
+    (item.xAxisIndex ?? 0) !== (series[0].xAxisIndex ?? 0)
+    || (item.yAxisIndex ?? 0) !== (series[0].yAxisIndex ?? 0)
+    || (item.unit ?? meta.unit) !== (series[0].unit ?? meta.unit))) return null;
+  // An opaque chart can use the original first series, but only an upload
+  // projection that the service can independently reproduce may use a stack total.
+  const stacked = Boolean(stackGroup && chart.datasetId && series.length > 1 && series.length <= 8
+    && series.every(item => item.name && item.name.length <= 256));
   let values: Array<number | null>;
   let labels: string[];
+  let stackSeries: Tier2Request['stack_series'];
   if (chartType === 'PIE') {
     const slices = extractPieSlices(config);
     if (slices.length !== series[0].data.length || !isAdditive(meta)) return null;
@@ -1282,6 +1305,11 @@ export function chartFactRequest(
   } else {
     labels = categoryLabels(config);
     const measureSeries = stacked ? series : series.slice(0, 1);
+    if (stacked) {
+      stackSeries = measureSeries.map(item => ({
+        name: item.name!, values: labels.map((_, index) => numericAt(item.data?.[index])),
+      }));
+    }
     values = labels.map((_, index) => {
       const components = measureSeries.map(item => numericAt(item.data?.[index]));
       return components.every(value => value !== null)
@@ -1293,24 +1321,22 @@ export function chartFactRequest(
   return {
     chart_type: chartType,
     x_dim: meta.xDim,
-    y_metric: meta.yMetric,
-    aggregation: meta.factAggregation ?? meta.aggregation,
+    y_metric: 'other',
+    aggregation: 'unknown',
     domain: meta.domain,
-    data_pattern: computeDataPattern(meta, values.filter(value => value !== null), labels, chart.chartType),
+    data_pattern: 'source-required',
     permission_tier: perms.canViewFinance ? 'finance_visible' : 'finance_hidden',
     factory_id: factoryId,
     series_values: values,
     series_labels: labels,
-    ...(meta.unit && { series_unit: meta.unit }),
-    ...((meta.seriesMetric || meta.metricName) && { series_metric: meta.seriesMetric || meta.metricName }),
+    ...(chart.datasetId && { dataset_id: chart.datasetId }),
+    ...(stackSeries && { projected_stack: true, stack_series: stackSeries }),
     ...(dataVersion !== undefined && { data_version: dataVersion }),
   };
 }
 
 export function hiddenChartMetric(chart: ChartWithMeta, perms: UserPermissions): boolean {
-  const { meta } = chart;
-  return Boolean(meta && !perms.canViewFinance && (financeGated(meta, perms)
-    || /^(?:[¥￥$€£]|人民币|元(?:[\/／].*)?|万元|亿元|CNY|USD|EUR)$/i.test(meta.unit ?? '')));
+  return chart.amountsHidden === true || (!perms.canViewFinance && !chart.datasetId);
 }
 
 /**
@@ -1342,6 +1368,8 @@ export async function fetchTier2Insight(
   chart: ChartWithMeta,
   perms: UserPermissions,
   factoryId: string,
+  signal?: AbortSignal,
+  rulesOnly = false,
 ): Promise<InsightResult | { reason: string } | null> {
   if (!chart.meta) return null;
   try {
@@ -1355,7 +1383,8 @@ export async function fetchTier2Insight(
       method: 'POST',
       headers,
       credentials: 'include',
-      body: JSON.stringify(body),
+      signal,
+      body: JSON.stringify(rulesOnly ? { ...body, rules_only: true } : body),
     });
 
     if (!response.ok) {

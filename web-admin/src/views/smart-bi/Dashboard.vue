@@ -133,9 +133,10 @@ const dynamicInsights = ref<string[]>([]);
 
 // Dashboard 数据
 const dashboardData = ref<DashboardResponse | null>(null);
+const canViewPrice = computed(() => permissionStore.canViewPrice === true);
 
 // 后端按价格权限去掉了金额: 金额区不显示 (不写 0、不写「暂无数据 / 请上传」), 计数照常
-const amountsHidden = computed(() => dashboardData.value?.amountsHidden === true);
+const amountsHidden = computed(() => !canViewPrice.value || dashboardData.value?.amountsHidden === true);
 const showAmounts = computed(() => dashboardData.value !== null && !amountsHidden.value);
 
 // P1 PERF fix: AbortController to cancel pending requests on data source switch / unmount
@@ -574,10 +575,10 @@ const trendSource = (): { chart: ChartWithMeta } | null => {
  * Source getter for the revenue share pie. Keep every valid slice, including
  * zero, so the insight uses the displayed denominator.
  */
-const categorySource = (): { chart: ChartWithMeta } | null => {
+const categorySource = (option?: ChartConfig): { chart: ChartWithMeta } | null => {
   const charts = dashboardData.value?.charts as Record<string, unknown> | undefined;
-  if (!charts) return null;
-  const raw = charts['category_distribution'] || charts['产品销售占比'];
+  const raw = option ?? charts?.['category_distribution'] ?? charts?.['产品占比']
+    ?? charts?.['类别分布'] ?? charts?.['产品销售占比'] ?? charts?.['产品分布'];
   if (!raw) return null;
   // Normalize legacy {data,xaxisField,yaxisField} → {xAxis,series} parallel arrays
   const cfg = normalizeLegacyChart(raw as AnyChartConfig);
@@ -587,23 +588,18 @@ const categorySource = (): { chart: ChartWithMeta } | null => {
   const categoryValues: number[] = [];
   for (let i = 0; i < sData.length; i++) {
     const d = sData[i];
-    let name: string | null = null;
-    let val: number | null = null;
-    if (typeof d === 'number' && isFinite(d)) {
-      val = d;
-      name = labels[i] != null ? labels[i] : `类别${i + 1}`;
-    } else if (d !== null && typeof d === 'object') {
-      const obj = d as Record<string, unknown>;
-      if (typeof obj.value === 'number' && isFinite(obj.value)) {
-        val = obj.value;
-        name = obj.name != null ? String(obj.name) : (labels[i] ?? `类别${i + 1}`);
-      }
-    }
-    if (val === null || val < 0 || name === null) return null;
+    const obj = d !== null && typeof d === 'object' ? d as Record<string, unknown> : null;
+    const value = obj ? obj.value : d;
+    const text = typeof value === 'string' ? value.trim() : '';
+    const val = typeof value === 'number' ? value
+      : /^[+-]?(?:\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/.test(text) ? Number(text.replaceAll(',', '')) : NaN;
+    const name = obj?.name != null ? String(obj.name) : (labels[i] ?? `类别${i + 1}`);
+    if (!Number.isFinite(val) || val <= 0
+      || /^(合计|小计|总计|总合计|total|subtotal|grand[_ ]?total|totale|subtotale)$/i.test(name.trim())) continue;
     categoryNames.push(name);
     categoryValues.push(val);
   }
-  if (categoryValues.length < 2 || !categoryValues.some(value => value > 0)) return null;
+  if (!categoryValues.length) return null;
   const chart: ChartWithMeta = {
     chartType: 'PIE',
     meta: {
@@ -853,12 +849,17 @@ onMounted(async () => {
 // P1 PERF fix: Watch only the charts sub-object, not the entire dashboardData deeply.
 // deep:true on dashboardData caused full chart re-init when aiInsights arrived from LLM.
 watch(() => dashboardData.value?.charts, (newCharts) => {
-  if (newCharts) {
-    nextTick(() => {
-      initCharts(newCharts);
-    });
-  }
+  nextTick(() => initCharts(newCharts));
 });
+
+watch([factoryId, () => authStore.currentRole, () => authStore.user?.id,
+  () => permissionStore.currentRole, () => permissionStore.currentUserId, canViewPrice], () => {
+  abortController?.abort();
+  dashboardData.value = null;
+  streamingInsightText.value = '';
+  streamingInsightMeta.value = null;
+  if (factoryId.value) void loadDashboardData();
+}, { flush: 'sync' });
 
 // ==================== API 调用 ====================
 
@@ -870,7 +871,7 @@ watch(() => dashboardData.value?.charts, (newCharts) => {
 // the 3 ladder probes (近90天 / 上年 / 前年) via Promise.allSettled — prior
 // serial version added ~900ms on cold start. Picks non-empty in priority order
 // (closest range first).
-async function tryFallbackRanges(): Promise<boolean> {
+async function tryFallbackRanges(signal: AbortSignal): Promise<boolean> {
   if (!factoryId.value) return false;
   const y = new Date().getFullYear();
   const iso = (d: Date): string => toDateString(d);
@@ -912,6 +913,7 @@ async function tryFallbackRanges(): Promise<boolean> {
   };
 
   const applyFound = (data: DashboardResponse, s: string, e: string, label: string) => {
+    if (signal.aborted) return;
     dashboardData.value = data;
     fallbackRangeLabel.value = label;
     fallbackDateRange.value = [s, e];
@@ -979,7 +981,7 @@ async function tryFallbackRanges(): Promise<boolean> {
 // avg_bill_value/store_count key 识别) + 现有 initCharts 图表渲染管线 (sales_trend
 // key 已被 initTrendChart 识别)。rankings 留空 → 部门/区域排行区块自然不渲染
 // (无需额外制造业排行数据)。
-async function loadGoldDashboardData() {
+async function loadGoldDashboardData(signal: AbortSignal) {
   if (!factoryId.value) return;
   try {
     const range = dateRange.value;
@@ -991,6 +993,7 @@ async function loadGoldDashboardData() {
       getKpiSummary(args),
       getTrendBundle(args),
     ]);
+    if (signal.aborted) return;
 
     // Honest empty state — 无真实数据时不伪造零值, 交给 hasData/SmartBIEmptyState 处理。
     const hasRealData = kpi.dayCount > 0 && (kpi.revenue > 0 || kpi.billCount > 0);
@@ -1042,13 +1045,14 @@ async function loadGoldDashboardData() {
     // Async load LLM insights (best-effort, non-blocking — same as factory path).
     loadLLMInsights();
   } catch (error) {
+    if (signal.aborted) return;
     console.error('加载餐饮 Gold 驾驶舱数据失败:', error);
     hasError.value = true;
     errorMessage.value = error instanceof Error ? error.message : '加载数据失败，请稍后重试';
     ElMessage.error(errorMessage.value);
     dashboardData.value = null;
   } finally {
-    loading.value = false;
+    if (!signal.aborted) loading.value = false;
   }
 }
 
@@ -1070,7 +1074,7 @@ async function loadDashboardData() {
   }
 
   // Ensure AbortController exists so loadLLMInsights() can read the signal
-  getSignal();
+  const signal = getSignal();
   loading.value = true;
   hasError.value = false;
   errorMessage.value = '';
@@ -1078,7 +1082,7 @@ async function loadDashboardData() {
   // 餐饮租户: 走 Gold 层直连, 不进入下方制造业 Java executive 路径
   // (工厂租户行为完全不变 — 提前 return 之前不触碰任何既有逻辑)。
   if (isRestaurantTenant.value) {
-    await loadGoldDashboardData();
+    await loadGoldDashboardData(signal);
     return;
   }
 
@@ -1090,6 +1094,7 @@ async function loadDashboardData() {
       ? `/${factoryId.value}/smart-bi/dashboard/executive/custom?startDate=${dateRange.value[0]}&endDate=${dateRange.value[1]}`
       : `/${factoryId.value}/smart-bi/dashboard/executive?period=month`;
     const response = await get(url);
+    if (signal.aborted) return;
 
     if (response.success && response.data) {
       // Handle double-wrapped response: interceptor wraps {code,data:{...}} into {success,data:{code,data:{...}}}
@@ -1129,7 +1134,8 @@ async function loadDashboardData() {
       // state + CTA (no upload fallback).
       const chartsWithheld = (actualData as DashboardResponse).amountsHidden === true;
       if (!dateRange.value && (!hasRealKpi || (!hasCharts && !chartsWithheld))) {
-        await tryFallbackRanges();
+        await tryFallbackRanges(signal);
+        if (signal.aborted) return;
       } else {
         fallbackRangeLabel.value = '';
         fallbackDateRange.value = null;
@@ -1140,6 +1146,7 @@ async function loadDashboardData() {
       const finalCards = dashboardData.value?.kpiCards || [];
       if (!finalCards.some(c => c.rawValue != null && c.rawValue !== 0)) {
         const sysCards = await loadSystemSalesCards();
+        if (signal.aborted) return;
         if (sysCards) {
           dashboardData.value = {
             amountsHidden: dashboardData.value?.amountsHidden,
@@ -1165,6 +1172,7 @@ async function loadDashboardData() {
       throw new Error(response.message || '获取驾驶舱数据失败');
     }
   } catch (error) {
+    if (signal.aborted) return;
     console.error('加载驾驶舱数据失败:', error);
     hasError.value = true;
     errorMessage.value = error instanceof Error ? error.message : '加载数据失败，请稍后重试';
@@ -1175,7 +1183,7 @@ async function loadDashboardData() {
     // Silent override with random upload's dynamic analysis masked the real
     // failure and showed misleading KPI. Keep the error visible to the user.
   } finally {
-    loading.value = false;
+    if (!signal.aborted) loading.value = false;
   }
 }
 
@@ -1501,25 +1509,11 @@ function initPieChart(chartConfig?: ChartConfig) {
   // 如果有后端数据，使用后端数据
   hasPieData.value = !!(chartConfig && chartConfig.series && chartConfig.series.length > 0);
   if (hasPieData.value) {
-    const seriesData = chartConfig!.series[0];
-    // 假设后端返回的数据格式是 { name, data } 或 { data: [{name, value}] }
-    const pieDataRaw = Array.isArray(seriesData.data)
-      ? seriesData.data.map((value, index) => {
-          // Support multiple data formats: number, {value}, {name, value}
-          const isObj = typeof value === 'object' && value !== null;
-          const numValue = typeof value === 'number' ? value : (isObj ? Number((value as Record<string, unknown>).value || 0) : 0);
-          const nameFromData = isObj ? String((value as Record<string, unknown>).name || '') : '';
-          return {
-            value: numValue,
-            name: nameFromData || chartConfig.xAxis?.data?.[index] || seriesData.name || `产品${index + 1}`,
-            itemStyle: { color: getPieColor(index) }
-          };
-        })
-      : [];
-    // Drop zero-value and sentinel "合计/total" slices that pollute the donut with "0%" labels.
-    const pieData = pieDataRaw.filter(p =>
-      p.value > 0 && !/^(合计|总计|total|grand[_ ]?total)$/i.test(p.name || '')
-    );
+    const displayed = categorySource(chartConfig)?.chart.config?.series?.[0].data as
+      Array<{ value: number; name: string }> | undefined;
+    const pieData = (displayed ?? []).map((slice, index) => ({
+      ...slice, itemStyle: { color: getPieColor(index) },
+    }));
     // All-zero or only-sentinels => fall back to empty state instead of rendering a useless donut.
     if (pieData.length === 0) {
       hasPieData.value = false;

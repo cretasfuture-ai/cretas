@@ -15,6 +15,7 @@ import math
 from common.process_secret_harness import with_process_secret_harness
 import os
 import re
+import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
@@ -44,8 +45,9 @@ _POISON_VERB_RE = re.compile(r"复制|引流|加大|扩张|推广")
 
 # Default promote threshold (retained for test import compatibility)
 DEFAULT_PROMOTE_THRESHOLD = 3
-CHART_PROMPT_VERSION = "chart-insight-v5-facts"
+CHART_PROMPT_VERSION = "chart-insight-v6-source"
 CHART_MODEL_VERSION = "chart-insight-routing-v1"
+_FAILURE_TTL_SECONDS = 30
 
 
 class _IncompleteChartAnswer(Exception):
@@ -73,6 +75,8 @@ class ChartInsightContext:
     locale: str = DEFAULT_AI_LOCALE
     series_unit: str = ""
     series_metric: str = ""
+    source_class: str = "internal"
+    rules_only: bool = False
 
 
 @dataclass
@@ -129,7 +133,7 @@ def _is_comparison_chart(ctx: ChartInsightContext) -> bool:
         ctx.domain == "factory"
         and ctx.aggregation == "sum"
         and ctx.y_metric in {"cost", "quantity"}
-        and (ctx.chart_type, ctx.x_dim) in {("LINE", "time"), ("BAR", "time"), ("BAR", "product")}
+        and (ctx.chart_type, ctx.x_dim) in {("LINE", "time"), ("BAR", "time"), ("BAR", "product"), ("BAR", "category")}
     )
 
 
@@ -897,6 +901,8 @@ def _chart_data(ctx: ChartInsightContext) -> dict:
         "data_version": ctx.data_version,
         "series_unit": ctx.series_unit,
         "series_metric": ctx.series_metric,
+        "source_class": ctx.source_class,
+        "rules_only": ctx.rules_only,
     }
 
 
@@ -1029,20 +1035,36 @@ class ChartInsightService:
 
     async def _generate_and_store(self, key, ctx: ChartInsightContext, serve_corpus: bool) -> InsightResult | InsightUnavailable:
         async with analysis_result(key) as cached:
-            if cached.entry.hit:
-                return replace(InsightResult(**cached.entry.value), cache_hit=True, cache_token=cached.entry.token)
-            result = await self._generate_insight(ctx, serve_corpus=serve_corpus)
-            if isinstance(result, InsightResult) and result.source in {"llm", "cache", "template", "rules"}:
-                stored_result = result
-                if result.source == "rules" and cached.entry.leased:
-                    # Allow a downvote to invalidate this entry without voting on a model corpus row.
-                    rules_hash = compute_input_hash(f"rules:{_corpus_input_text(ctx)}")
-                    stored_result = replace(result, input_hash=rules_hash)
-                await cached.store(asdict(stored_result))
-                token = cached.response_fields.get("cacheToken")
-                if token:
-                    return replace(stored_result, cache_token=token)
-            return result
+            if cached.entry.hit and "retry_after" in cached.entry.value:
+                if cached.entry.value["retry_after"] > time.time():
+                    return InsightUnavailable.RESULT_UNAVAILABLE
+                try:
+                    await cached.cache.invalidate(key.scope, cached.entry.token)
+                except Exception:
+                    logger.warning("[chart-insight] expired failure invalidation unavailable")
+                    return InsightUnavailable.RESULT_UNAVAILABLE
+            else:
+                return await self._complete_generation(cached, ctx, serve_corpus)
+        async with analysis_result(key) as cached:
+            if cached.entry.hit and "retry_after" in cached.entry.value:
+                return InsightUnavailable.RESULT_UNAVAILABLE
+            return await self._complete_generation(cached, ctx, serve_corpus)
+
+    async def _complete_generation(self, cached, ctx, serve_corpus):
+        if cached.entry.hit:
+            return replace(InsightResult(**cached.entry.value), cache_hit=True, cache_token=cached.entry.token)
+        result = await self._generate_insight(ctx, serve_corpus=serve_corpus)
+        if result is InsightUnavailable.RESULT_UNAVAILABLE:
+            await cached.store({"retry_after": time.time() + _FAILURE_TTL_SECONDS})
+        elif isinstance(result, InsightResult):
+            if result.source == "rules" and cached.entry.leased:
+                rules_hash = compute_input_hash(f"rules:{_corpus_input_text(ctx)}")
+                result = replace(result, input_hash=rules_hash)
+            await cached.store(asdict(result))
+            token = cached.response_fields.get("cacheToken")
+            if token:
+                return replace(result, cache_token=token)
+        return result
 
     @staticmethod
     def _observe_generation_failure(pending: asyncio.Task) -> None:
@@ -1069,7 +1091,7 @@ class ChartInsightService:
                     selections = []
 
         budget = self._budget_tracker
-        rules_first = os.getenv("CHART_INSIGHT_DETERMINISTIC_FIRST") == "1"
+        rules_first = resolved_ctx.rules_only or os.getenv("CHART_INSIGHT_DETERMINISTIC_FIRST") == "1"
         source = "rules"
         if not rules_first:
             if budget is None:
@@ -1080,18 +1102,17 @@ class ChartInsightService:
             try:
                 llm_obj = await self._call_llm(resolved_ctx)
                 selections = select_facts(facts, llm_obj)
-            except _IncompleteChartAnswer:
+            except Exception:
                 logger.info("[chart-insight] provider did not complete a fact selection")
                 return InsightUnavailable.RESULT_UNAVAILABLE
             finally:
                 await budget.consume(resolved_ctx.factory_id, 800)
             if selections:
                 source = "llm"
-            elif not _is_comparison_chart(resolved_ctx):
-                return InsightUnavailable.RESULT_UNAVAILABLE
             else:
                 reason = "no_response" if not llm_obj else "selection_rejected"
-                logger.info("[chart-insight] using chart facts without model ordering reason=%s", reason)
+                logger.info("[chart-insight] fact selection unavailable reason=%s", reason)
+                return InsightUnavailable.RESULT_UNAVAILABLE
         if not selections:
             preferred = ("first_last_percent", "first_last_difference", "adjacent_percent", "adjacent_difference") \
                 if resolved_ctx.x_dim == "time" else ("share",)
@@ -1105,7 +1126,7 @@ class ChartInsightService:
 
         # The existing distillation policy owns authorization, desensitization and retention.
         # Keep fact IDs with the rendered result so a corpus hit is rendered again from current facts.
-        if (source == "llm" or rules_first) and resolved_ctx.domain != "restaurant" and (
+        if (source == "llm" or rules_first) and not resolved_ctx.rules_only and resolved_ctx.domain != "restaurant" and resolved_ctx.source_class != "unknown" and (
             serve_corpus or (self._pool is not None and await _may_capture_factory_chart(resolved_ctx.factory_id))
         ):
             await persist_distillation_sample(

@@ -244,11 +244,13 @@ function chartOptionTitle(opt: Record<string, unknown>, fallback = ''): string {
 }
 
 function extractChartLabels(opt: Record<string, unknown>, chartType: string): string[] {
-  const xAxis = opt['xAxis'];
+  const categoryAxis = (value: unknown) => Array.isArray(value)
+    ? value.find(axis => axis?.type === 'category' && Array.isArray(axis.data)) : value;
+  const xAxis = categoryAxis(opt['xAxis']);
   if (xAxis && typeof xAxis === 'object' && Array.isArray((xAxis as Record<string, unknown>)['data'])) {
     return ((xAxis as Record<string, unknown>)['data'] as unknown[]).map((item) => String(item));
   }
-  const yAxis = opt['yAxis'];
+  const yAxis = categoryAxis(opt['yAxis']);
   if (yAxis && typeof yAxis === 'object' && Array.isArray((yAxis as Record<string, unknown>)['data'])) {
     return ((yAxis as Record<string, unknown>)['data'] as unknown[]).map((item) => String(item));
   }
@@ -265,14 +267,15 @@ function extractChartLabels(opt: Record<string, unknown>, chartType: string): st
   return [];
 }
 
-function normalizeSeriesData(
-  opt: Record<string, unknown>,
-  chartType: string,
-): Array<{ name?: string; type?: string; data?: unknown[] }> {
+function normalizeSeriesData(opt: Record<string, unknown>, chartType: string) {
   if (!Array.isArray(opt['series'])) return [];
   return (opt['series'] as Array<Record<string, unknown>>).map(s => ({
     name: typeof s['name'] === 'string' ? s['name'] : undefined,
     type: typeof s['type'] === 'string' ? s['type'] : chartType,
+    stack: typeof s['stack'] === 'string' ? s['stack'] : undefined,
+    xAxisIndex: typeof s['xAxisIndex'] === 'number' ? s['xAxisIndex'] : undefined,
+    yAxisIndex: typeof s['yAxisIndex'] === 'number' ? s['yAxisIndex'] : undefined,
+    unit: typeof s['unit'] === 'string' ? s['unit'] : undefined,
     data: Array.isArray(s['data']) ? s['data'] : [],
   }));
 }
@@ -300,6 +303,7 @@ function messageChartWithMeta(msg: ChatMessage, cfg = msg.chartConfig): ChartWit
     chartType: ct,
     title,
     meta,
+    datasetId: msg.autoSourceUploadId ?? msg.sourceUploadId ?? undefined,
     config: { xAxis: { data: xData }, series: seriesData },
   };
   charts.set(cfg, chart);

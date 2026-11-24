@@ -324,7 +324,7 @@
                         @view-more="handleViewMoreData(sheet, originalIndex, chart)"
                       >
                         <template #insight>
-                          <ChartInsightProvider :chart="chart" :perms="userPermissions" :factory-id="factoryId ?? ''" hide-permission-denied />
+                          <ChartInsightProvider :chart="{ ...chart, datasetId: sheet.uploadId }" :perms="userPermissions" :factory-id="factoryId ?? ''" />
                         </template>
                       </ChartGridItem>
                     </template>
@@ -351,7 +351,7 @@
                     @view-more="handleViewMoreData(sheet, idx, chart)"
                   >
                     <template #insight>
-                      <ChartInsightProvider :chart="chart" :perms="userPermissions" :factory-id="factoryId ?? ''" hide-permission-denied />
+                      <ChartInsightProvider :chart="{ ...chart, datasetId: sheet.uploadId }" :perms="userPermissions" :factory-id="factoryId ?? ''" />
                     </template>
                   </ChartGridItem>
                   </template>

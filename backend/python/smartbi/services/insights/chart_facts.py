@@ -2,30 +2,70 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from datetime import date
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+import re
 from typing import TYPE_CHECKING
 
-from smartbi.services.insight_price_visibility import contains_amount_label, is_price_label
-from smartbi.services.dashboard_price_projection import names_money, names_operating
+from smartbi.services.insight_price_visibility import contains_amount_label
 
 if TYPE_CHECKING:
     from .chart_insight_service import ChartInsightContext
 
 
-OPERATING_METRICS = frozenset({"quantity", "count", "weight", "duration"})
-OPERATING_UNITS = frozenset({"", "%", "kg", "g", "t", "lb", "件", "个", "单", "笔", "箱", "盒", "袋", "包", "卷", "瓶", "桶", "吨", "千克", "克", "次", "小时", "分钟", "天"})
 CONNECTORS = {"zh-CN": "另外，", "en-US": "Also, ", "it-IT": "Inoltre, "}
+_SUMMARY_LABELS = {"合计", "小计", "总计", "总合计", "total", "subtotal", "grand total", "totale", "subtotale"}
+_GROUPED_NUMBER = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?\Z")
+_WEEKDAYS = tuple(days.casefold().split() for days in (
+    "周一 周二 周三 周四 周五 周六 周日", "Mon Tue Wed Thu Fri Sat Sun", "Lun Mar Mer Gio Ven Sab Dom",
+))
 
 
 def can_build_facts(ctx: ChartInsightContext) -> bool:
     return ctx.permission_tier == "finance_visible" or (
-        (ctx.y_metric in OPERATING_METRICS or (ctx.y_metric in {"pct", "rate"} and names_operating(ctx.series_metric)))
-        and ctx.series_unit in OPERATING_UNITS
-        and not contains_amount_label(ctx.series_metric)
-        and not names_money(ctx.series_metric)
-        and not any(contains_amount_label(label) or is_price_label(label) or names_money(label) for label in ctx.series_labels)
+        ctx.source_class == "operating"
+        and not any(contains_amount_label(label) for label in ctx.series_labels)
     )
 
+
+def detail_label(label: str) -> bool:
+    return label.strip().casefold() not in _SUMMARY_LABELS
+
+
+def chart_number(raw) -> Decimal | None:
+    value = str(raw).strip()
+    if "," in value and _GROUPED_NUMBER.fullmatch(value):
+        value = value.replace(",", "")
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() and abs(number.adjusted()) <= 308 else None
+
+
+def _calendar_key(label: str):
+    match = re.fullmatch(r"(\d{4})[-/年](\d{1,2})(?:[-/月](\d{1,2})日?)?月?", label)
+    if match:
+        try:
+            return ("date" if match[3] else "year_month", date(int(match[1]), int(match[2]), int(match[3] or 1)).toordinal())
+        except ValueError:
+            return None
+    match = re.fullmatch(r"(\d{1,2})月", label)
+    if match and 1 <= int(match[1]) <= 12:
+        return "month", int(match[1])
+    names = ("一 二 三 四 五 六 七 八 九 十 十一 十二".split(),
+             "jan feb mar apr may jun jul aug sep oct nov dec".split(),
+             "january february march april may june july august september october november december".split(),
+             "gen feb mar apr mag giu lug ago set ott nov dic".split(),
+             "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre".split())
+    for month_names in names:
+        key = label.casefold().removesuffix("月")
+        if key in month_names:
+            return "month", month_names.index(key) + 1
+    for weekdays in _WEEKDAYS:
+        if label.casefold() in weekdays:
+            return "weekday", weekdays.index(label.casefold())
+    return None
 
 @dataclass(frozen=True)
 class ChartFact:
@@ -51,24 +91,27 @@ class ChartFact:
 def build_facts(ctx: ChartInsightContext) -> list[ChartFact]:
     if not can_build_facts(ctx) or len(ctx.series_values) != len(ctx.series_labels):
         return []
-    labels = [label.strip() for label in ctx.series_labels]
+    detail = [(label.strip(), chart_number(v)) for label, v in zip(ctx.series_labels, ctx.series_values)
+              if detail_label(label)]
+    labels = [label for label, _ in detail]
     if len(set(labels)) != len(labels) or not all(labels):
         return []
 
-    points = [Decimal(str(v)) if v is not None else None for v in ctx.series_values]
-    points = [v if v is not None and v.is_finite() else None for v in points]
+    points = [point for _, point in detail]
     present = [(label, value) for label, value in zip(labels, points) if value is not None]
     if not present:
         return []
 
-    unit = ctx.series_unit or {"pct": "%", "rate": "%"}.get(ctx.y_metric, "")
-    time = ctx.x_dim == "time"
-    metric = ctx.series_metric or ctx.y_metric
+    known = ctx.source_class != "unknown"
+    unit = (ctx.series_unit or {"pct": "%", "rate": "%"}.get(ctx.y_metric, "")) if known else ""
+    time = known and ctx.x_dim == "time"
+    metric = (ctx.series_metric or ctx.y_metric) if known else "other"
+    aggregation = ctx.aggregation if known else "unknown"
     facts: list[ChartFact] = []
 
     def add(relation, names, value, display_unit=unit, precision=2, denominator=None, direction="neutral"):
         facts.append(ChartFact(
-            f"F{len(facts) + 1}", relation, metric, ctx.aggregation,
+            f"F{len(facts) + 1}", relation, metric, aggregation,
             () if time else tuple(names), tuple(names) if time else (),
             value, display_unit, precision, denominator, direction,
         ))
@@ -83,7 +126,9 @@ def build_facts(ctx: ChartInsightContext) -> list[ChartFact]:
         add(relation + "_difference", (left, right), delta, "pp" if unit == "%" else unit,
             direction=direction)
         if base > 0 and unit != "%":
-            add(relation + "_percent", (left, right), delta / base * 100, "%", 1, base, direction)
+            percent = delta / base * 100
+            pct_direction = direction if abs(percent) >= Decimal("0.05") else "flat"
+            add(relation + "_percent", (left, right), percent, "%", 1, base, pct_direction)
 
     high = max(value for _, value in present)
     low = min(value for _, value in present)
@@ -95,11 +140,23 @@ def build_facts(ctx: ChartInsightContext) -> list[ChartFact]:
     else:
         add("point", (leaders[0],), high)
 
+    if not known:
+        if complete and high != low:
+            add("lowest", (low_name,), low)
+        return facts
+
     if time:
-        if len(points) > 2:
-            change("first_last", (labels[0], points[0]), (labels[-1], points[-1]))
-        if len(points) > 1:
-            change("adjacent", (labels[-2], points[-2]), (labels[-1], points[-1]))
+        keys = [_calendar_key(label) for label in labels]
+        for weekdays in _WEEKDAYS:
+            if all(label.casefold() in weekdays for label in labels):
+                keys = [("weekday", weekdays.index(label.casefold())) for label in labels]
+                break
+        if all(key is not None for key in keys) and len({key[0] for key in keys}) == 1 and len(set(keys)) == len(keys):
+            ordered = [point for _, point in sorted(zip(keys, detail))]
+            if len(ordered) > 2:
+                change("first_last", ordered[0], ordered[-1])
+            if len(ordered) > 1:
+                change("adjacent", ordered[-2], ordered[-1])
     elif complete and high > low:
         names = (leaders[0], low_name)
         if unit == "%":
@@ -108,7 +165,7 @@ def build_facts(ctx: ChartInsightContext) -> list[ChartFact]:
             add("is_multiple", names, high / low, "multiple", 1, low, "up")
             add("more_multiple", names, (high - low) / low, "multiple", 1, low, "up")
 
-    if complete and low >= 0 and unit != "%" and ctx.aggregation in {"sum", "count", "avg", "daily_avg"}:
+    if len(detail) == len(ctx.series_values) and complete and low >= 0 and unit != "%" and aggregation in {"sum", "count", "avg", "daily_avg"}:
         total = sum(value for _, value in present)
         if total > 0 and len(present) > 1:
             relation = "average_point_share" if ctx.aggregation in {"avg", "daily_avg"} else "share"
@@ -117,7 +174,7 @@ def build_facts(ctx: ChartInsightContext) -> list[ChartFact]:
 
 
 _METRICS = {
-    "quantity": ("数量", "Quantity", "Quantità"), "count": ("计数", "Count", "Conteggio"),
+    "quantity": ("数量", "Quantity", "Quantità"), "count": ("数量", "Items", "Elementi"),
     "revenue": ("营收", "Revenue", "Ricavi"), "cost": ("成本", "Cost", "Costi"),
     "profit": ("利润", "Profit", "Utile"), "margin": ("毛利", "Margin", "Margine"),
     "pct": ("比率", "Rate", "Tasso"), "rate": ("比率", "Rate", "Tasso"),
@@ -130,6 +187,7 @@ _AGGREGATIONS = {"sum": ("合计", "total", "totale"), "avg": ("平均", "averag
 _SENTENCES = {
     "point": ("{a}为 {v}", "{a} recorded {v}", "{a} ha registrato {v}"),
     "highest": ("{a}最高，为 {v}", "{a} was highest at {v}", "{a} ha il valore più alto, {v}"),
+    "lowest": ("{a}最低，为 {v}", "{a} was lowest at {v}", "{a} ha il valore più basso, {v}"),
     "tie": ("{a}并列最高，均为 {v}", "{a} tied for highest at {v}", "{a} sono a pari merito con il valore più alto, {v}"),
     "is_multiple": ("{a}是{b}的 {v} 倍", "{a} was {v} times as high as {b}", "{a} è pari a {v} volte {b}"),
     "more_multiple": ("{a}比{b}多 {v} 倍", "{a} exceeded {b} by {v} times the value of {b}", "{a} supera {b} di {v} volte il valore di {b}"),
@@ -144,7 +202,7 @@ _DIRECTIONS = {"up": ("上升 {v}", "up {v}", "in aumento di {v}"),
                "flat": ("持平", "unchanged", "invariato")}
 
 
-def render_fact(fact: ChartFact, locale: str) -> str:
+def render_fact(fact: ChartFact, locale: str, *, prefix: bool = True) -> str:
     lang = {"zh-CN": 0, "en-US": 1, "it-IT": 2}.get(locale, 0)
     directional = fact.relation.startswith(("first_last_", "adjacent_"))
     value = abs(fact.value) if directional else fact.value
@@ -170,7 +228,7 @@ def render_fact(fact: ChartFact, locale: str) -> str:
     metric = _METRICS[fact.metric][lang] if fact.metric in _METRICS else fact.metric
     aggregation = _AGGREGATIONS.get(fact.aggregation, ("", "", ""))[lang]
     label = f"{metric}{aggregation}" if lang == 0 else " ".join(filter(None, (metric, aggregation)))
-    return f"{label} · {sentence}{'。' if lang == 0 else '.'}"
+    return f"{f'{label} · ' if prefix else ''}{sentence}{'。' if lang == 0 else '.'}"
 
 
 def select_facts(facts: list[ChartFact], answer: dict | None) -> list[tuple[ChartFact, str]]:
@@ -196,6 +254,6 @@ def select_facts(facts: list[ChartFact], answer: dict | None) -> list[tuple[Char
 
 def render_selection(selected: list[tuple[ChartFact, str]], locale: str) -> str:
     return " ".join(
-        (CONNECTORS.get(locale, "") if index and connector == "also" else "") + render_fact(fact, locale)
+        (CONNECTORS.get(locale, "") if index and connector == "also" else "") + render_fact(fact, locale, prefix=index == 0)
         for index, (fact, connector) in enumerate(selected)
     )

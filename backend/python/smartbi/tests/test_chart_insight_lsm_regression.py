@@ -29,6 +29,7 @@ def _headers(factory="LIUSHANMEN", role="factory_super_admin"):
 def _request(chart_type, x_dim, metric, values, labels, pattern):
     return {
         "factory_id": "LIUSHANMEN",
+        "dataset_id": (100 if metric == "cost" else 200) + (1 if x_dim == "time" else 0),
         "chart_type": chart_type,
         "x_dim": x_dim,
         "y_metric": metric,
@@ -76,6 +77,12 @@ def entry(monkeypatch, analysis_cache):
         return request.state.factory_id == "LIUSHANMEN" and request.state.role == "factory_super_admin"
 
     monkeypatch.setattr(chart_insight, "can_view_insight_prices", configured_prices)
+    from smartbi.services.insights.chart_source import ChartMeasure
+    async def registered(upload, *_):
+        cost = upload in {100, 101}
+        return ChartMeasure("cost" if cost else "quantity", "", "monetary" if cost else "operating",
+                            "sum", upload in {101, 201})
+    monkeypatch.setattr(chart_insight, "resolve_upload_chart", registered)
     budget = SimpleNamespace(
         check_budget=AsyncMock(return_value=SimpleNamespace(blocked=False)),
         consume=AsyncMock(),
@@ -108,25 +115,23 @@ def test_rejected_model_output_uses_chart_numbers(entry, payload, rejected_findi
 
     assert response.status_code == 200
     result = response.json()["data"]
-    assert result is not None
-    assert result["source"] == "rules"
-    assert all(part in result["finding"] for part in expected_parts)
-    assert rejected_finding not in result["finding"] and result["suggestion"] is None
-    assert result["input_hash"] and result["cacheToken"]
-    assert result["cacheHit"] is False
+    assert result is None and response.json()["code"] == "RESULT_UNAVAILABLE"
+    assert rejected_finding not in response.text
+    assert all(part not in response.text for part in expected_parts)
     assert model.await_args.args[0].permission_tier == "finance_visible"
     budget.consume.assert_awaited_once_with("LIUSHANMEN", 800)
     persist.assert_not_awaited()
 
 
-def test_model_unavailable_uses_chart_numbers(entry):
+def test_rules_only_uses_chart_numbers_without_model(entry):
     client, budget, model, _ = entry
     model.return_value = None
-    response = client.post(_PATH, json=_PRODUCTION_TREND, headers=_headers())
+    response = client.post(_PATH, json={**_PRODUCTION_TREND, "rules_only": True}, headers=_headers())
     assert response.status_code == 200
     assert response.json()["data"]["source"] == "rules"
     assert "下降 51.0%" in response.json()["data"]["finding"]
-    budget.consume.assert_awaited_once_with("LIUSHANMEN", 800)
+    budget.consume.assert_not_awaited()
+    model.assert_not_awaited()
 
 
 def test_same_name_products_keep_codes_in_both_sides_of_the_comparison(entry):
@@ -147,7 +152,7 @@ def test_same_name_products_keep_codes_in_both_sides_of_the_comparison(entry):
 def test_zero_cost_baseline_has_no_ratio(entry):
     client, _, model, _ = entry
     model.return_value = None
-    payload = {**_COST_TREND, "series_values": [0, 30], "series_labels": ["2026-10-24", "2026-10-27"]}
+    payload = {**_COST_TREND, "rules_only": True, "series_values": [0, 30], "series_labels": ["2026-10-24", "2026-10-27"]}
     response = client.post(_PATH, json=payload, headers=_headers())
 
     assert response.status_code == 200
@@ -210,10 +215,10 @@ def test_lower_role_cannot_select_finance_rules_in_body(entry):
 
 def test_other_factory_cannot_reach_lsm_budget_cache_or_model(entry):
     client, budget, model, persist = entry
-    model.return_value = None
+    model.return_value = {"selections": [{"id": "F1"}]}
     same_factory = client.post(_PATH, json=_COST_TREND, headers=_headers())
     assert same_factory.status_code == 200
-    assert same_factory.json()["data"]["source"] == "rules"
+    assert same_factory.json()["data"]["source"] == "llm"
 
     cross_factory = client.post(_PATH, json=_COST_TREND, headers=_headers(factory="F006"))
     assert cross_factory.status_code == 403

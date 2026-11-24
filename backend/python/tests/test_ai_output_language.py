@@ -60,6 +60,12 @@ async def entry(monkeypatch, analysis_cache):
         return request.state.role == "finance_manager"
 
     monkeypatch.setattr(chart_insight, "can_view_insight_prices", configured_price_grant)
+    from smartbi.services.insights.chart_source import ChartMeasure
+
+    async def registered(upload, *_):
+        return ChartMeasure("quantity", "", "operating", "sum", upload == 75)
+
+    monkeypatch.setattr(chart_insight, "resolve_upload_chart", registered)
     monkeypatch.setattr(chat, "can_view_insight_prices", configured_price_grant)
     monkeypatch.delenv("CHART_INSIGHT_DETERMINISTIC_FIRST", raising=False)
     budget = SimpleNamespace(check_budget=AsyncMock(return_value=SimpleNamespace(blocked=False)), consume=AsyncMock())
@@ -108,7 +114,7 @@ async def test_five_questions_and_charts_share_data_but_never_share_a_language_e
     client, calls, _, budget = entry
     artifact = {}
     fixtures = [
-        payload(factory_id=FACTORY, chart_type="LINE", x_dim="time",
+        payload(factory_id=FACTORY, chart_type="LINE", x_dim="time", dataset_id=75,
                 series_values=[6300, 3087], series_labels=["2026-11-16", "2026-11-17"]),
         payload(factory_id=FACTORY, series_values=[730, 270],
                 series_labels=["BCP2026100003", "BCP2026100004"]),
@@ -190,13 +196,11 @@ async def test_foreign_currency_does_not_bypass_price_visibility(entry, monkeypa
     }))
     fixture = payload(factory_id=FACTORY, series_values=[730, 270], series_labels=["P1", "P2"])
     visible = await client.post(PATH, json=fixture, headers={**headers(FACTORY), "Accept-Language": locale})
-    assert visible.json()["data"]["source"] == "rules"
+    assert visible.json()["code"] == "RESULT_UNAVAILABLE"
     hidden = await client.post(PATH, json=fixture,
                                headers={**headers(FACTORY, role="warehouse_worker"), "Accept-Language": locale})
-    restricted = hidden.json()["data"]
-    assert restricted["source"] == "rules"
-    assert text not in restricted["finding"] and text not in visible.json()["data"]["finding"]
-    assert valid_output(restricted["finding"], locale, names=["P1", "P2"])
+    assert hidden.json()["code"] == "RESULT_UNAVAILABLE"
+    assert text not in hidden.text and text not in visible.text
 
 
 async def test_italian_chart_retries_incomplete_provider_output_before_caching(entry, monkeypatch):
@@ -210,6 +214,7 @@ async def test_italian_chart_retries_incomplete_provider_output_before_caching(e
     monkeypatch.setattr(llm_router, "call_chain", model)
     fixture = payload(factory_id=FACTORY, series_values=[730, 270], series_labels=["BCP2026100003", "BCP2026100004"])
     auth = {**headers(FACTORY), "Accept-Language": "it-IT"}
+    monkeypatch.setattr(chart_insight_service, "_FAILURE_TTL_SECONDS", -1)
     partial = (await client.post(PATH, json=fixture, headers=auth)).json()
     assert partial["data"] is None and partial["code"] == "RESULT_UNAVAILABLE"
     complete = (await client.post(PATH, json=fixture, headers=auth)).json()["data"]
