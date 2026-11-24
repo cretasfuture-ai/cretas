@@ -2,7 +2,7 @@
 
 ``outcome()`` mirrors ``Orchestrator._match_merged`` + ``_result_from_probs`` for one turn
 given the recorded merged understanding and Choice distribution. The mirror is pinned to
-the real orchestrator by ``test_decision_policy.py`` (same inputs through both must give
+the real orchestrator by ``test_ai_decision_policy_mirror.py`` (same inputs through both must give
 the same outcome), so a threshold chosen here is the threshold the live code applies.
 """
 from __future__ import annotations
@@ -10,14 +10,18 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import sys
 
-NONE_KEY, CLARIFY_KEY = '__NONE__', '__CLARIFY__'
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'backend' / 'python'))
+from ai.matcher.decision import CLARIFY_KEY, NONE_KEY, is_unique_choice_winner  # noqa: E402
+
 EQUIVALENT = {'ORDER_LIST': {'ORDER_STATUS'}}
 AUTO = 0.80  # AIConfig.decision_auto_threshold
 
 
 def choice_outcome(probs, force_clarify=False, purpose='CURRENT'):
-    probs = dict(probs or {})
+    full_probs = probs or {}
+    probs = dict(full_probs)
     p_none = probs.pop(NONE_KEY, 0.0)
     p_clar = 1.0 if force_clarify else probs.pop(CLARIFY_KEY, 0.0)
     probs.pop(CLARIFY_KEY, None)
@@ -32,6 +36,8 @@ def choice_outcome(probs, force_clarify=False, purpose='CURRENT'):
         return 'CLARIFY', ranked[0][0] if can_show else None
     if top < AUTO:
         return 'CLARIFY', ranked[0][0]
+    if not is_unique_choice_winner(ranked[0][0], full_probs):
+        return 'CLARIFY', None
     return 'EXECUTE', ranked[0][0]
 
 
@@ -52,8 +58,7 @@ def outcome(u, choice, clarify_t, choice_below):
     if not choice:
         return stopped, None, True
     if not clarify and u['target']:
-        if max(choice, key=choice.get) == u['target'] and choice[u['target']] > max(
-                choice.get(NONE_KEY, 0.0), choice.get(CLARIFY_KEY, 0.0)):
+        if max(choice, key=choice.get) == u['target'] and is_unique_choice_winner(u['target'], choice):
             return 'EXECUTE', u['target'], True
     kind, intent = choice_outcome(choice, force_clarify=clarify, purpose=u['purpose'])
     return kind, intent, True

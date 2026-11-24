@@ -50,7 +50,7 @@ def _option_set_hash(rows) -> str:
 from ai.db import _is_write_row
 from ai.matcher.decision import (ASK_KEY, ASK_UNAVAILABLE_KEY, CLARIFY_KEY, DIALOGUE_ACTS,
                                  NONE_KEY, NON_INTENT_KEYS, RequestPurpose,
-                                 intent_text)
+                                 intent_text, is_unique_choice_winner)
 from ai.matcher.fallback_combo import HOPS, FallbackDecision, FallbackThresholds, run_fallback
 from ai.ask_policy import AskTier, resolve as resolve_ask_tier
 
@@ -377,9 +377,7 @@ class Orchestrator:
         winner = choice
         if merged is not None and (merged.act == "NEED_CLARIFY" or timing.get("mergedClarify")):
             winner = CLARIFY_KEY
-        unique_business_winner = winner in by_code and all(
-            code == winner or p < model_probs[winner] for code, p in model_probs.items()
-        )
+        unique_business_winner = winner in by_code and is_unique_choice_winner(winner, model_probs)
         selected = (winner if unique_business_winner and result is not None and result.bestMatch is not None
                     and result.bestMatch.intentCode == winner and result.confidence else None)
         trace = exit_metrics.get_decision_trace()

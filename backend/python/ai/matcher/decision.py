@@ -26,7 +26,7 @@ import random
 import re
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +76,11 @@ _SPECIAL_KEYS = {"NONE": NONE_KEY, "CLARIFY": CLARIFY_KEY}
 ASK_KEY = "__ASK__"
 ASK_UNAVAILABLE_KEY = "__ASK_UNAVAILABLE__"
 NON_INTENT_KEYS = frozenset({NONE_KEY, CLARIFY_KEY, ASK_KEY, ASK_UNAVAILABLE_KEY})
+
+
+def is_unique_choice_winner(winner: str, model_probs: Mapping[str, float]) -> bool:
+    """Compare a present option against every other option, including abstentions."""
+    return all(code == winner or p < model_probs[winner] for code, p in model_probs.items())
 
 
 class _PredicateStatus(Enum):
