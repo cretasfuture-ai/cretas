@@ -25,6 +25,22 @@ import static org.mockito.Mockito.when;
 
 class ResultFormatterSchedulingListContractTest {
     @Test
+    void legacyContentStillRendersItsRowsAndTotal() {
+        IntentExecuteResponse reply = IntentExecuteResponse.builder().intentCode("SCHEDULING_LIST")
+                .intentCategory("REPORT")
+                .resultData(Map.of("startDate", "2026-05-20", "endDate", "2026-05-21", "totalElements", 1,
+                        "content", List.of(Map.of("planName", "旧格式包装班", "planDate", "2026-05-20", "status", "已确认"))))
+                .build();
+        ResultFormatterServiceImpl formatter = new ResultFormatterServiceImpl();
+        ReflectionTestUtils.setField(formatter, "priceView", new PriceFieldResponseAdvice());
+
+        formatter.formatAndSet(reply, null);
+
+        assertThat(reply.getFormattedText()).contains("共 1 个排班计划", "旧格式包装班", "已确认")
+                .doesNotContain("暂无排班计划");
+    }
+
+    @Test
     void aSchedulingReplyWithPlansDoesNotBecomeAnEmptyList() throws Exception {
         String factory = "F006";
         LocalDate day = LocalDate.of(2026, 5, 20);

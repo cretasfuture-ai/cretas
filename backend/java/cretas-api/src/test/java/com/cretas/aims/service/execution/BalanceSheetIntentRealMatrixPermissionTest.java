@@ -20,6 +20,7 @@ import com.cretas.aims.service.calibration.SelfCorrectionService;
 import com.cretas.aims.service.calibration.ToolCallRedundancyService;
 import com.cretas.aims.service.calibration.ToolResultValidatorService;
 import com.cretas.aims.service.impl.PermissionServiceImpl;
+import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
 import com.cretas.aims.testutil.PermissionRepositoryFixtures;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
@@ -95,6 +96,9 @@ class BalanceSheetIntentRealMatrixPermissionTest {
     void productionManagerIsDeniedAndTheBalanceSheetIsNeverComputed() {
         IntentExecuteResponse response = run(PRODUCTION_MANAGER, "production_manager");
         assertThat(response.getStatus()).isEqualTo("PERMISSION_DENIED");
+        new ResultFormatterServiceImpl().formatAndSet(response, PRODUCTION_MANAGER);
+        assertThat(response.getFormattedText()).isNotBlank().isEqualTo(response.getMessage()).doesNotContain("¥");
+        assertThat(response.getResultData()).isNull();
         verify(balanceSheets, never()).generate(any(), any(), any());
     }
 

@@ -1,10 +1,10 @@
 package com.cretas.aims.service.impl;
 
 import com.cretas.aims.ai.tool.impl.production.ProductionDemandQueryTool;
+import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.dto.ai.IntentExecuteResponse;
 import com.cretas.aims.entity.enums.MaterialBatchStatus;
 import com.cretas.aims.security.PriceFieldResponseAdvice;
-import com.cretas.aims.security.PriceSensitive;
 import com.cretas.aims.service.ResultFormatterService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -49,14 +49,19 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
                 log.warn("ResultFormatter: 价格可见性组件未装配, 不从结果数据渲染文字 (fail closed)");
                 return response;
             }
+            Object masked = priceView.maskedViewFor(response.getResultData(), viewerUserId);
+            String message = response.getMessage();
             String statement = financialStatementName(response.getIntentCode());
-            boolean hideStatement = statement != null && !canViewStatement(response.getIntentCode(), viewerUserId);
+            if (statement != null && message != null && !message.isBlank()
+                    && statementAmountWasMasked(response.getIntentCode(), response.getResultData(), masked)) {
+                message = statement + "（金额按权限不显示）";
+            }
             view = IntentExecuteResponse.builder()
                     .intentCode(response.getIntentCode())
                     .intentCategory(response.getIntentCategory())
                     .status(response.getStatus())
-                    .message(hideStatement ? statement + "（金额按权限不显示）" : response.getMessage())
-                    .resultData(hideStatement ? null : priceView.maskedViewFor(response.getResultData(), viewerUserId))
+                    .message(message)
+                    .resultData(masked)
                     .build();
         }
         String formatted = format(view);
@@ -68,10 +73,27 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
         return response;
     }
 
-    private boolean canViewStatement(String intentCode, Long viewerUserId) {
-        return priceView.showsSpec(viewerUserId, PriceSensitive.FINANCE)
-                && (!"INCOME_STATEMENT_QUERY".equals(intentCode)
-                || priceView.showsSpec(viewerUserId, PriceFieldResponseAdvice.PRICE_VIEW_PERMISSION));
+    /** Check the existing mask on fields that can appear in the tool's statement message. */
+    private boolean statementAmountWasMasked(String intentCode, Object original, Object masked) {
+        if (original == masked) return false;
+        Map<String, Object> before = statementData(original);
+        Map<String, Object> after = statementData(masked);
+        List<String> messageFields = switch (intentCode) {
+            case "BALANCE_SHEET_QUERY" -> List.of("totalAssets", "totalLiabilities", "totalEquity");
+            case "INCOME_STATEMENT_QUERY" -> List.of("totalRevenue", "totalCost", "grossProfit",
+                    "operatingProfit", "netProfit", "netMarginPercent");
+            case "CASHFLOW_STATEMENT_QUERY" -> List.of("operatingNetCashFlow", "investingNetCashFlow",
+                    "financingNetCashFlow", "netIncreaseInCash");
+            default -> List.of();
+        };
+        return messageFields.stream().anyMatch(key -> before.get(key) instanceof Number && after.get(key) == null);
+    }
+
+    private Map<String, Object> statementData(Object resultData) {
+        Map<String, Object> envelope = asMap(TimeRangeFilter.toolResultOf(resultData));
+        if (envelope == null) return Map.of();
+        Map<String, Object> data = asMap(envelope.get("data"));
+        return data != null ? data : envelope;
     }
 
     private static String financialStatementName(String intentCode) {
@@ -79,7 +101,7 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
         return switch (intentCode) {
             case "BALANCE_SHEET_QUERY" -> "资产负债表";
             case "INCOME_STATEMENT_QUERY" -> "利润表";
-            case "CASHFLOW_STATEMENT_QUERY" -> "现金流";
+            case "CASHFLOW_STATEMENT_QUERY" -> "现金流量表";
             default -> null;
         };
     }
@@ -113,7 +135,9 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
     @Override
     public String format(IntentExecuteResponse response) {
         if (response == null || response.getResultData() == null) {
-            return response != null ? response.getMessage() : null;
+            if (response == null) return null;
+            String statement = financialStatementName(response.getIntentCode());
+            return statement != null ? formatStatementMessage(response, statement) : response.getMessage();
         }
 
         String intentCode = response.getIntentCode();
@@ -138,8 +162,9 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
                 return rest == null ? timeNotice : timeNotice + "\n" + rest;
             }
             // The statement tool already rendered the period, data scope and amounts.
-            if (financialStatementName(intentCode) != null) {
-                return response.getMessage();
+            String statement = financialStatementName(intentCode);
+            if (statement != null) {
+                return formatStatementMessage(response, statement);
             }
             // The bound scheduling Skill already rendered the approved tool result. Preserve
             // that reply through final formatting so the generic placeholder cannot trigger summarization.
@@ -664,6 +689,31 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
                     status != null ? status : "未知状态"));
         }
         return sb.toString();
+    }
+
+    private String formatStatementMessage(IntentExecuteResponse response, String statement) {
+        String message = response.getMessage();
+        if (message != null && !message.isBlank()) return message;
+
+        Map<String, Object> data = statementData(response.getResultData());
+        Integer year = getInteger(data, "year");
+        Integer month = getInteger(data, "month");
+        String period = "本期";
+        if (year != null && month != null) {
+            period = String.format("%d-%02d", year, month);
+        } else {
+            Integer startYear = getInteger(data, "startYear");
+            Integer startMonth = getInteger(data, "startMonth");
+            Integer endYear = getInteger(data, "endYear");
+            Integer endMonth = getInteger(data, "endMonth");
+            if (startYear != null && startMonth != null) {
+                period = String.format("%d-%02d", startYear, startMonth);
+                if (endYear != null && endMonth != null && (!startYear.equals(endYear) || !startMonth.equals(endMonth))) {
+                    period += String.format(" 至 %d-%02d", endYear, endMonth);
+                }
+            }
+        }
+        return period + " " + statement + "：未取得正文";
     }
 
     // ==================== 报表 格式化 ====================

@@ -2,7 +2,6 @@ package com.cretas.aims.ai.tool.impl.workdesk;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.dto.finance.report.BalanceSheetDTO;
-import com.cretas.aims.security.PriceSensitive;
 import com.cretas.aims.service.finance.BalanceSheetService;
 import com.cretas.aims.service.finance.VoucherReportScope;
 import lombok.extern.slf4j.Slf4j;
@@ -105,6 +104,14 @@ public class BalanceSheetQueryTool extends AbstractBusinessTool {
         data.put("year", dto.getYear());
         data.put("month", dto.getMonth());
         data.put("periodStatus", dto.getPeriodStatus() != null ? dto.getPeriodStatus().name() : "OPEN");
+        data.put("assets", dto.getAssets());
+        data.put("liabilities", dto.getLiabilities());
+        data.put("equity", dto.getEquity());
+        data.put("totalAssets", dto.getTotalAssets());
+        data.put("totalLiabilities", dto.getTotalLiabilities());
+        data.put("totalEquity", dto.getTotalEquity());
+        data.put("totalLiabilitiesAndEquity", dto.getTotalLiabilitiesAndEquity());
+        data.put("balanceCheck", dto.getBalanceCheck());
         data.put("generatedAt", dto.getGeneratedAt());
         data.put("scopeApplied", dto.getScopeApplied());
         data.put("scopeLabel", dto.getScopeLabel());
@@ -114,12 +121,6 @@ public class BalanceSheetQueryTool extends AbstractBusinessTool {
         data.put("actionHint", "/finance/three-statements?type=balance-sheet&year=" + year + "&month=" + month);
 
         String periodLabel = String.format("%d-%02d", year, month);
-        if (!replyShowsPriceSpec(context, PriceSensitive.FINANCE)
-                || !replyShowsAmounts(context, "totalAssets", "totalLiabilities", "totalEquity")) {
-            data.put("amountsHidden", true);
-            return buildSimpleResult("资产负债表（金额按权限不显示）", data);
-        }
-
         boolean restricted = Boolean.TRUE.equals(dto.getScopeApplied());
         boolean noRows = isEmpty(dto.getAssets()) && isEmpty(dto.getLiabilities()) && isEmpty(dto.getEquity());
         if (noRows && (restricted || (isZeroOrMissing(dto.getTotalAssets())
@@ -131,19 +132,15 @@ public class BalanceSheetQueryTool extends AbstractBusinessTool {
             return buildSimpleResult(message, data);
         }
 
-        data.put("assets", dto.getAssets());
-        data.put("liabilities", dto.getLiabilities());
-        data.put("equity", dto.getEquity());
-        data.put("totalAssets", dto.getTotalAssets());
-        data.put("totalLiabilities", dto.getTotalLiabilities());
-        data.put("totalEquity", dto.getTotalEquity());
-        data.put("totalLiabilitiesAndEquity", dto.getTotalLiabilitiesAndEquity());
-        data.put("balanceCheck", dto.getBalanceCheck());
-
-        StringBuilder msg = new StringBuilder(periodLabel).append(" 资产负债表: ")
+        StringBuilder msg = new StringBuilder(periodLabel);
+        if (replyShowsAmounts(context, "totalAssets", "totalLiabilities", "totalEquity")) {
+            msg.append(" 资产负债表: ")
                 .append("总资产").append(displayAmount(dto.getTotalAssets()))
                 .append(" / 总负债").append(displayAmount(dto.getTotalLiabilities()))
                 .append(" / 所有者权益").append(displayAmount(dto.getTotalEquity()));
+        } else {
+            msg.append(" 资产负债表 (金额按权限不显示)");
+        }
         if (dto.getBalanceCheck() != null && !dto.getBalanceCheck()) {
             msg.append(" ⚠️ 借贷不平衡 (账目缺陷)");
         }
