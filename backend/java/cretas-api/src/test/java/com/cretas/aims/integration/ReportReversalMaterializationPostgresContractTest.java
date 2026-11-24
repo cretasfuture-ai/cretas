@@ -71,6 +71,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -103,6 +104,8 @@ import static org.mockito.Mockito.when;
         "management.endpoint.health.validate-group-membership=false",
         "spring.datasource.hikari.data-source-properties.stringtype=unspecified"
 })
+// 独占 schema 的大上下文跑完即关, 不留在共用测试 JVM 里占堆。
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @EnabledIfEnvironmentVariable(named = "CRETAS_WORKFLOW_PG_VERIFY", matches = "true")
 class ReportReversalMaterializationPostgresContractTest {
     private static final String FACTORY = "B330-PG";

@@ -92,6 +92,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.orm.jpa.SharedEntityManagerCreator;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -151,6 +152,8 @@ import static org.mockito.Mockito.when;
         "spring.datasource.hikari.data-source-properties.stringtype=unspecified",
         "spring.datasource.hikari.maximum-pool-size=10"
 })
+// 独占 schema 的大上下文跑完即关, 不留在共用测试 JVM 里占堆。
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @EnabledIfEnvironmentVariable(named = "CRETAS_WORKFLOW_PG_VERIFY", matches = "true")
 class ClosedRequisitionReversalReturnPostgresContractTest {
 
