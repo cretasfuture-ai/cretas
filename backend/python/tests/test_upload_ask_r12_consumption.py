@@ -1,14 +1,59 @@
 """Final review evidence for numerals, operational binding, and group totals."""
+from datetime import date
 from decimal import Decimal
 
+import pandas as pd
 import pytest
 
 from smartbi.services.upload_ask import answer_upload
 from smartbi.services.upload_ask.entity_scan import scan
 from smartbi.services.upload_ask.executor import execute
 from smartbi.services.upload_ask.numeric_literal import parse_literal
-from smartbi.services.upload_ask.plan import Claim, Filter, Group, Rejected, Time
+from smartbi.services.upload_ask.plan import Claim, Filter, Group, Measure, Plan, Rejected, Time
 from smartbi.services.upload_ask.plan_validate import PlanError, require_consumption
+from smartbi.services.upload_ask.schema_card import build_card
+
+
+@pytest.mark.parametrize("wording", ["2025年2月4日至7日", "2025年2月4号到七号", "2025年2月4日—7"])
+def test_elided_end_day_is_part_of_the_same_executed_interval(wording):
+    frame = pd.DataFrame({"日期": ["2025-02-04", "2025-02-06", "2025-02-07", "2025-02-08"],
+                          "重量": [2, 3, 5, 101]})
+    card = build_card(frame, version="test")
+    question = f"重量合计，{wording}。"
+    entities = scan(question, card, locale="zh-CN")
+    interval, = [e for e in entities if e.kind == "date"]
+    assert interval.quote == wording
+    assert interval.value == (date(2025, 2, 4), date(2025, 2, 7))
+    assert not any(e.kind == "number" for e in entities)
+    measure, = [e for e in entities if e.kind == "column"]
+    plan = Plan(measures=[Measure(id="m1", col="重量", agg="sum", ent=[measure.id])],
+                time=Time(col="日期", ent=[interval.id]))
+    result = execute(frame, card, plan, entities, question=question, locale="zh-CN")
+    assert result.matched_rows == 3
+    assert result.rows[0].cells[0].value == 10
+
+
+def test_impossible_elided_end_cannot_execute_the_first_day():
+    frame = pd.DataFrame({"日期": ["2025-02-03"], "重量": [8]})
+    card = build_card(frame, version="test")
+    question = "重量合计，2025年2月3日至30日。"
+    entities = scan(question, card, locale="zh-CN")
+    interval, = [e for e in entities if e.kind == "date"]
+    assert interval.quote == "2025年2月3日至30日" and interval.value is None
+    plan = Plan(measures=[Measure(id="m1", col="重量", agg="sum")],
+                time=Time(col="日期", ent=[interval.id]))
+    with pytest.raises(PlanError, match="unresolved calendar interval") as error:
+        execute(frame, card, plan, entities, question=question, locale="zh-CN")
+    assert error.value.code == "date_span"
+
+
+def test_calendar_shielding_preserves_an_adjacent_real_quantity():
+    card = build_card(pd.DataFrame({"日期": ["2025-02-04"], "重量": [80]}), version="test")
+    entities = scan("2025年2月4日至7日，重量超过80公斤", card, locale="zh-CN")
+    dates = [e.quote for e in entities if e.kind == "date"]
+    quantities = [e.quote for e in entities if e.kind == "number"]
+    assert dates == ["2025年2月4日至7日"]
+    assert quantities == ["80公斤"]
 from tests.test_upload_ask_r12_rollout import plan, setup, upload
 
 

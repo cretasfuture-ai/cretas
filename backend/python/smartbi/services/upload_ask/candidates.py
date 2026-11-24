@@ -48,7 +48,12 @@ INSTRUCTIONS = (
     "an unsupported or underspecified plan. Fill unused arrays with [] and nullable fields with null. "
     "Use v=1, per=row unless required otherwise, and an empty quote for an unused quote. "
     "Follow number_uses for every listed numeric entity: use it only in the selected slot and column. "
-    "Do not bind ignore/reference entities to a calculation. Respect any supplied kind."
+    "Do not bind ignore/reference entities to a calculation. Respect any supplied kind. "
+    "Set time to null when no date filter or explicit time-column entity is supplied; a non-null time "
+    "requires a matching date or time-column entity. Each group uses either col or grain, never both. "
+    "A calendar grouping uses grain and col=null. A ranking requires both group_by and order. "
+    "For an is_null or not_null filter, quote the exact phrase from the question that requests it; "
+    "it has no value entity or candidate."
 )
 
 

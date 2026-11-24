@@ -33,12 +33,17 @@ async def decide_number_uses(decisions, cards):
     offered = [(f"o{i}", label) for i, (_, label) in enumerate(choices)]
     names = {f"span{i}": position for i, position in enumerate(sorted(spans), 1)}
     batch = {name: list(offered) for name in names}
+    containers = {(e.start, e.end, e.kind, e.quote) for d, _ in cards.values() for e in d.entities
+                  if e.kind in {"code", "value", "column"}}
     prompt = (
         "分别选择每个完整数词在原问中的用途。根据语义判断，不能因片段写法就自动忽略。"
-        "片段若不构成条件，明确选择相应选项。\n"
+        "每个问题只判对应 id 的片段。片段若不构成条件，明确选择相应选项。"
+        "contained_in 是词法候选，仍需判断片段在原问中的实际作用。\n"
         + json.dumps({"question": decisions.question, "locale": decisions.locale, "spans": [
             {"id": name, "start": a, "end": b, "quote": spans[a, b].quote,
-             "value": str(spans[a, b].value) if spans[a, b].value is not None else None}
+             "value": str(spans[a, b].value) if spans[a, b].value is not None else None,
+             "contained_in": [{"kind": kind, "quote": quote} for start, end, kind, quote in sorted(containers)
+                              if start <= a and b <= end and (start, end) != (a, b)]}
             for name, (a, b) in names.items()
         ]}, ensure_ascii=False)
     )

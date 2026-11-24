@@ -332,4 +332,6 @@ async def test_two_configurations_reach_wire_and_native_batch_is_one_post(monkey
     assert {p["model"] for p in sent} == {decision_model}
     batch = [p for p in sent if p["questions"][0]["name"].startswith("span")]
     assert len(batch) == 1 and len(batch[0]["questions"]) == 2
+    for position, question in enumerate(batch[0]["questions"], start=1):
+        assert question["instructions"].endswith(f"identified by span{position}.")
     assert sent[0] == batch[0]

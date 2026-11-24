@@ -23,6 +23,11 @@ CALENDAR = re.compile(
 INTERVAL = re.compile(r"\s*(?:" + "|".join(map(re.escape, DATE_JOINERS)) + r")\s*", re.I)
 # Entity: elided first day in a range sharing a month (1 al 3 febbraio).
 FIRST_DAY = re.compile(r"(?<!\d)(\d{1,2})\s*(?:" + "|".join(map(re.escape, ELIDED_DATE_JOINERS)) + r")\s*$", re.I)
+# Entity: the second day can inherit the month and year from the first.
+CHINESE_END_DAY = re.compile(
+    r"\s*(?:至|到|–|—|-)\s*(?P<day>[0-9零〇一二三四五六七八九十两]{1,3})"
+    r"(?:\s*[日号]|(?=\s*(?:[，。！？、,;；!?)]|$)))"
+)
 # Entity: quoted identifier or literal value.
 QUOTED = re.compile(r"""「([^」]+)」|『([^』]+)』|«([^»]+)»|“([^”]+)”|"([^"]+)"|'([^']+)'|\x60([^\x60]+)\x60""")
 # Entity: alphanumeric product or batch code with at least one letter and one digit.
@@ -106,6 +111,17 @@ def scan(question, card, *, locale="en-US"):
             b = periods[i]
         lo, hi = _period(a, years), _period(b, years)
         start = a.start()
+        end = b.end()
+        if a == b and a["zd"]:
+            suffix = CHINESE_END_DAY.match(key_question, end)
+            if suffix:
+                end = suffix.end()
+                day = parse_literal(suffix["day"], "zh-CN")
+                try:
+                    final = lo[0].replace(day=int(day)) if lo and day is not None else None
+                except ValueError:
+                    final = None
+                hi = (final, final) if final else None
         first = FIRST_DAY.search(key_question[:start]) if a == b and a["id"] else None
         if first and lo:
             start = first.start()
@@ -113,7 +129,7 @@ def scan(question, card, *, locale="en-US"):
                 lo = (lo[0].replace(day=int(first[1])), lo[1])
             except ValueError:
                 lo = None
-        add(*normalized.original(start, b.end()), -1, "date", (lo[0], hi[1]) if lo and hi and lo[0] <= hi[1] else None)
+        add(*normalized.original(start, end), -1, "date", (lo[0], hi[1]) if lo and hi and lo[0] <= hi[1] else None)
         i += 1
     calendar_spans = [(a, b) for a, b, _, kind, *_ in hits if kind == "date"]
     for a, b, value in _local_dates(normalized, locale):
@@ -181,11 +197,14 @@ def scan(question, card, *, locale="en-US"):
 
     # A calendar literal already has one entity. Numbers inside codes and
     # names remain visible so the decision layer can classify their role.
-    for match in NUMBER.finditer(key_question):
+    # Shield calendar characters before scanning. A decimal/grouping separator
+    # can otherwise pull a year outside its date span (e.g. "，2025年").
+    number_text = "".join("\0" if any(a < end and start < b for a, b in calendar_spans) else char
+                          for char, (start, end) in zip(key_question, normalized.spans))
+    for match in NUMBER.finditer(number_text):
         a, b = normalized.original(*match.span())
-        if not any(x <= a and b <= y for x, y in calendar_spans):
-            _, unit, _ = split_unit(match[0])
-            add(a, b, 0, "number", parse_literal(question[a:b], locale), unit=unit)
+        _, unit, _ = split_unit(match[0])
+        add(a, b, 0, "number", parse_literal(question[a:b], locale), unit=unit)
 
     # Retain partial value candidates without interpreting the surrounding sentence.
     partials = {}

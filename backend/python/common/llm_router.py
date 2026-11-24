@@ -3167,7 +3167,11 @@ async def _post_decisions(
             system = "\n".join(str(m.get("content") or "") for m in redacted["messages"] if m.get("role") == "system")
             user = "\n".join(str(m.get("content") or "") for m in redacted["messages"] if m.get("role") == "user")
             questions = question if isinstance(question, list) else [question]
-            body = {"model": model, "input": user, "questions": [dict(q, instructions=system) for q in questions]}
+            body = {"model": model, "input": user, "questions": [
+                dict(q, instructions=(f"{system}\nAnswer only the input item identified by {q['name']}."
+                                      if isinstance(question, list) else system))
+                for q in questions
+            ]}
             network_started = True
             return await client.post(url, headers=_auth_headers(account, api_key), json=body,
                                      timeout=httpx.Timeout(timeout, pool=min(timeout, DECISIONS_POOL_WAIT_SECONDS)))
