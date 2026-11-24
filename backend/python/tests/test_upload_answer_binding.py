@@ -80,7 +80,7 @@ async def test_equal_number_does_not_authorize_a_stale_scope(monkeypatch, mismat
 
     monkeypatch.setattr(chat, "_select_upload_facts", select)
     events, done, narrative, _ = await wire.ask(
-        monkeypatch, "What is the observed weight for A01?", {UPLOAD: (ROWS, FIELDS)}, sheet_id=str(UPLOAD),
+        monkeypatch, "Report the total observed weight for A01 alone.", {UPLOAD: (ROWS, FIELDS)}, sheet_id=str(UPLOAD),
         plans=[PLAN], answer="1234.50 kg", post=True, locale=locale,
     )
     assert not narrative and done["incompleteReason"] == "no_usable_plan"

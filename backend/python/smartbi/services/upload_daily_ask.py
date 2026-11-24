@@ -1104,7 +1104,7 @@ def answer_daily_plan(plan, question, frame, field_meta, locale, *, infer_scope=
         if operation.kind == "calendar":
             stats = {"sum": "total", "mean_day_total": "mean", "max_day_total": "high", "min_day_total": "low"}
             if _daily_stats(question) != {stats.get(operation.aggregate)}:
-                raise PlanError("日历运算与所问日级统计不同")
+                raise PlanError("日历运算不能替代所问的日合计、逐日平均或极值")
         result = execute_plan(frame, validated, field_meta=field_meta)
         if result.mode == "unsupported_calendar":
             lang = {"en-US": 1, "it-IT": 2}.get(locale, 0)
@@ -1218,7 +1218,8 @@ def upload_rollup_refusal(question, locale):
         "en-US": "Could not calculate “{question}”. Check the metric, grouping, dates or filter.",
         "it-IT": "Impossibile calcolare «{question}». Verificare l’indicatore, il gruppo, le date o il filtro.",
     }
-    return RowLevelOutcome("text_listing", patterns[locale].format(question=_display_label(question.strip())))
+    return RowLevelOutcome("text_listing", patterns[locale].format(question=_display_label(question.strip())),
+                           native_refusal=True)
 
 
 def upload_rollup_intent(question):
@@ -1506,7 +1507,7 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
     formula = _ratio_formula(metric, frame.columns) if rate else None
     if rate and not formula:
         # A declared formula that cannot be resolved belongs to the existing planner.
-        return None if "/" in metric else RowLevelOutcome("text_listing", message("no_ratio"))
+        return None if "/" in metric else RowLevelOutcome("text_listing", message("no_ratio"), native_refusal=True)
     input_fields = [metric, *(field for fields in (formula or ()) for field in fields)]
     input_fields += [field for field in (group, date_col) if field is not None]
     selected_calendar = ", ".join([
@@ -1563,13 +1564,13 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
         present = {_unit_key(str(value)) for value in source[unit_columns].to_numpy().flat
                    if pd.notna(value) and str(value).strip()}
         if present - {_unit_key(unit)}:
-            return RowLevelOutcome("text_listing", _CONFLICTING_UNITS[locale].format(unit=unit))
+            return RowLevelOutcome("text_listing", _CONFLICTING_UNITS[locale].format(unit=unit), native_refusal=True)
     elif not unit and unit_columns and (_USES_ROW_UNIT.search(metric) or good_total):
         units = source[unit_columns[0]].astype("string").str.strip()
         equivalent = units.dropna().map(_unit_key)
         if len(unit_columns) != 1 or units.isna().any() or units.eq("").any() or equivalent.nunique() != 1:
             if not good_total:
-                return RowLevelOutcome("text_listing", message("mixed"))
+                return RowLevelOutcome("text_listing", message("mixed"), native_refusal=True)
         else:
             unit = units.iloc[0]
     if re.search(r"(?<!\w)kg\b", form, re.I) and unit.casefold() not in {"kg", "公斤", "千克"}:
@@ -1613,7 +1614,7 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
     measure = _measure_values(source, metric, roles) if not rate else None
     if measure is not None and measure.issue:
         lang = {"en-US": 1, "it-IT": 2}.get(locale, 0)
-        return RowLevelOutcome("text_listing", _FACT_UNAVAILABLE[measure.issue][lang])
+        return RowLevelOutcome("text_listing", _FACT_UNAVAILABLE[measure.issue][lang], native_refusal=True)
     amounts = measure.values if measure is not None else None
     if amounts is not None and not amounts.notna().all():
         return RowLevelOutcome("text_listing", message("no_values"))
@@ -1736,7 +1737,7 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
     elif groups is not None:
         by_day = amounts.groupby(groups).sum().to_dict()
     if rate and not by_day:
-        return RowLevelOutcome("text_listing", message("no_ratio"))
+        return RowLevelOutcome("text_listing", message("no_ratio"), native_refusal=True)
 
     lines = []
     metrics = []
