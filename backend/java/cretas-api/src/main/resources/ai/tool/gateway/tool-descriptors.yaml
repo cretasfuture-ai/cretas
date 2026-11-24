@@ -2,7 +2,7 @@
 # LEGACY_INFERRED, or APPROVED metadata lacking both permissions and allowed roles, remains review debt.
 # This inventory is an independent source-audit truth and is never sufficient by itself to execute.
 schemaVersion: 1
-expectedToolCount: 504
+expectedToolCount: 505
 expectedLegacyCount: 461
 descriptors:
   - toolName: "gate_diagnose_batch"
@@ -8047,6 +8047,27 @@ descriptors:
     supportsPreview: false
     requiresPermission: false
     requiredPermissions: ["procurement:read", "procurement:read_write"]
+    version: "1.0.0"
+    domainTags: ["purchase"]
+    overrideFlags:
+      actionType: false
+      riskLevel: false
+      supportsPreview: false
+      requiresPermission: false
+      hasPermission: false
+      requiredPermissions: true
+      version: false
+      domainTags: false
+    governanceStatus: REVIEW_REQUIRED
+  - toolName: "purchase_order_period_summary"
+    implementationClass: "com.cretas.aims.ai.tool.impl.purchase.PurchaseOrderPeriodSummaryTool"
+    provenance: EXPLICIT
+    actionType: READ
+    riskLevel: LOW
+    supportsPreview: false
+    requiresPermission: false
+    requiredPermissions: ["procurement:read", "procurement:read_write"]
+    allowedRoles: []
     version: "1.0.0"
     domainTags: ["purchase"]
     overrideFlags:

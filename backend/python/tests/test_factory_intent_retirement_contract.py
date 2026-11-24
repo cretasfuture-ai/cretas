@@ -17,7 +17,7 @@ if str(FINETUNE) not in sys.path:
 def test_reviewed_catalog_counts_and_alias_are_stable():
     cat = catalog.load_catalog()
     # 2026-11-18 v3 复核缺口 +4: CUSTOMER_CREATE / HR_MY_WAGE_QUERY / HR_EMPLOYEE_WORK_LOCATION_QUERY / SSOP_SCHEDULE_PLAN_CREATE
-    assert len(cat["canonical"]) == 275
+    assert len(cat["canonical"]) == 276
     assert len(cat["retired"]) == 81
     assert len(cat["retired_tools"]) == 56
     assert len(cat["reclassified"]) == 29
@@ -27,6 +27,13 @@ def test_reviewed_catalog_counts_and_alias_are_stable():
 
 def test_packaged_catalog_matches_java_source_snapshot():
     assert catalog.PACKAGED_CATALOG_PATH.read_bytes() == catalog.JAVA_CATALOG_PATH.read_bytes()
+
+
+def test_purchase_order_description_overrides_only_platform_rows():
+    row = {"intent_code": "PURCHASE_ORDER_LIST", "description": "旧描述"}
+    assert catalog.project_reclassified_row(row)["description"] == "旧描述"
+    assert catalog.project_reclassified_row(dict(row, factory_id="F006"))["description"] == "旧描述"
+    assert "orderDate" in catalog.project_reclassified_row(dict(row, factory_id=None))["description"]
 
 
 def test_generated_migration_does_not_accidentally_open_a_flyway_placeholder():

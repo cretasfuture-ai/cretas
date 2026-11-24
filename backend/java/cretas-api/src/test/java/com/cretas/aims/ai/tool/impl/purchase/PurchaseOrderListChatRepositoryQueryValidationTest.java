@@ -101,6 +101,10 @@ class PurchaseOrderListChatRepositoryQueryValidationTest {
                 null, null);
         tool = new PurchaseOrderListTool();
         ReflectionTestUtils.setField(tool, "purchaseService", service);
+        var rowScope = mock(com.cretas.aims.security.BusinessRowScope.class);
+        org.mockito.Mockito.lenient().when(rowScope.recordAccessForExecution(anyString(), any(), any()))
+                .thenAnswer(call -> new com.cretas.aims.security.BusinessRowScope.RecordAccess(null, call.getArgument(2), true));
+        ReflectionTestUtils.setField(tool, "rowScope", rowScope);
         ReflectionTestUtils.setField(tool, "objectMapper", mapper);
 
         ToolRegistry registry = mock(ToolRegistry.class);
@@ -123,6 +127,10 @@ class PurchaseOrderListChatRepositoryQueryValidationTest {
         PermissionService permissions = mock(PermissionService.class);
         when(permissions.hasConfiguredPermission(eq(buyer), anyString(), any())).thenReturn(true);
         when(permissions.hasPermission(eq(buyer), anyString())).thenReturn(true);
+        var advice = new com.cretas.aims.security.PriceFieldResponseAdvice();
+        ReflectionTestUtils.setField(advice, "userRepository", users);
+        ReflectionTestUtils.setField(advice, "permissionService", permissions);
+        ReflectionTestUtils.setField(tool, "priceView", advice);
         ReflectionTestUtils.setField(dispatch, "priceUserRepository", users);
         ReflectionTestUtils.setField(dispatch, "pricePermissionService", permissions);
     }

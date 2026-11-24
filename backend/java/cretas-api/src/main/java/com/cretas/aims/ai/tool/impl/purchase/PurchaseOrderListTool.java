@@ -1,17 +1,28 @@
 package com.cretas.aims.ai.tool.impl.purchase;
 
+import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.ai.tool.FinanceReviewStatusGuard;
 import com.cretas.aims.ai.tool.StatusFilter;
-import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.ai.tool.TimeRangeFilter;
 import com.cretas.aims.dto.common.PageResponse;
-import com.cretas.aims.entity.inventory.PurchaseOrder;
 import com.cretas.aims.entity.enums.PurchaseOrderStatus;
+import com.cretas.aims.entity.inventory.PurchaseOrder;
+import com.cretas.aims.security.BusinessRowScope;
+import com.cretas.aims.security.PriceSensitive;
+import com.cretas.aims.security.PriceSensitiveContext;
+import com.cretas.aims.service.impl.PermissionServiceImpl;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.cretas.aims.service.inventory.PurchaseService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.util.*;
+import java.time.LocalDate;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 @Slf4j
 @Component
@@ -20,6 +31,9 @@ public class PurchaseOrderListTool extends AbstractBusinessTool {
     @Autowired
     private PurchaseService purchaseService;
 
+    @Autowired
+    private BusinessRowScope rowScope;
+
     @Override
     public String getToolName() {
         return "purchase_order_list";
@@ -27,8 +41,9 @@ public class PurchaseOrderListTool extends AbstractBusinessTool {
 
     @Override
     public String getDescription() {
-        return "查询采购订单列表。支持分页和按状态筛选。" +
-                "适用场景：查看采购订单、采购单列表、待审核采购单。";
+        return "列出本厂向供应商下的采购订单，或查询采购订单单数（筛选后总数）。"
+                + "可按下单日期 orderDate（含首尾日）和状态筛选，按下单日期倒序分页。"
+                + "期间下单金额使用采购订单期间汇总。";
     }
 
     @Override
@@ -45,6 +60,8 @@ public class PurchaseOrderListTool extends AbstractBusinessTool {
                         PurchaseOrderStatus.APPROVED, List.of("已批准", "审批通过"),
                         PurchaseOrderStatus.PARTIAL_RECEIVED, List.of("收货中", "到货中"))));
         properties.put("status", status);
+        properties.put("startDate", TimeRangeFilter.dateProperty("下单日期开始（含）"));
+        properties.put("endDate", TimeRangeFilter.dateProperty("下单日期结束（含）"));
 
         Map<String, Object> page = new HashMap<>();
         page.put("type", "integer");
@@ -75,18 +92,27 @@ public class PurchaseOrderListTool extends AbstractBusinessTool {
         Integer size = getInteger(params, "size", 10);
         String statusStr = getString(params, "status");
 
-        // 待财务审核: 与 PurchaseController 同一道二次拦截 (#736), 工具路径上 controller 不运行
-        FinanceReviewStatusGuard.check(statusStr, getUserRole(context), "采购单");
-        PageResponse<PurchaseOrder> result;
-        if (statusStr != null && !statusStr.trim().isEmpty()) {
-            PurchaseOrderStatus status = PurchaseOrderStatus.valueOf(statusStr);
-            // 服务的 page 从 1 开始 (与 PurchaseController 一样直接传): 以前这里先减 1、服务里再减 1, 每次都 400
-            result = purchaseService.getPurchaseOrdersByStatus(factoryId, status, page, size);
-        } else {
-            result = purchaseService.getPurchaseOrders(factoryId, page, size);
+        var access = rowScope.recordAccessForExecution(factoryId, getUserId(context), getUserRole(context));
+        // 与采购台账一样按当前在册角色拦截待财审，覆盖显式状态和普通列表。
+        FinanceReviewStatusGuard.check(statusStr, access.role(), "采购单");
+        PurchaseOrderStatus status = statusStr == null || statusStr.isBlank()
+                ? null : PurchaseOrderStatus.valueOf(statusStr);
+        LocalDate from = TimeRangeFilter.parseDate(params.get("startDate"), "startDate");
+        LocalDate to = TimeRangeFilter.parseDate(params.get("endDate"), "endDate");
+        PageResponse<PurchaseOrder> result = purchaseService.searchPurchaseOrdersForChat(factoryId, status, from, to,
+                access.creatorIds(), !PermissionServiceImpl.canViewFinanceReview(access.role()), page, size);
+        List<?> rows = result.getContent() != null ? result.getContent() : List.of();
+        if (!rows.isEmpty() && (!access.factoryUser() || !replyShowsPriceSpec(context, PriceSensitive.PURCHASE))) {
+            // MCP can invoke this executor directly. Apply the same Jackson annotations before rows leave the tool.
+            try (var ignored = PriceSensitiveContext.scoped(true)) {
+                rows = objectMapper.convertValue(rows, new TypeReference<List<Map<String, Object>>>() {});
+            }
         }
-
-        return buildPageResult(result.getContent() != null ? result.getContent() : Collections.emptyList(), result);
+        Map<String, Object> data = buildPageResult(rows, result);
+        if (from != null && to != null) {
+            data.put(TimeRangeFilter.APPLIED, Map.of("from", from.toString(), "to", to.toString()));
+        }
+        return data;
     }
 
     /** spec §8.2 只读查询, 无副作用 */
@@ -100,7 +126,7 @@ public class PurchaseOrderListTool extends AbstractBusinessTool {
      * for the same data; pinned by GatedDataToolAiPathPermissionTest.
      */
     @Override
-    public java.util.Set<String> getRequiredPermissions() {
-        return java.util.Set.of("procurement:read", "procurement:read_write");
+    public Set<String> getRequiredPermissions() {
+        return Set.of("procurement:read", "procurement:read_write");
     }
 }

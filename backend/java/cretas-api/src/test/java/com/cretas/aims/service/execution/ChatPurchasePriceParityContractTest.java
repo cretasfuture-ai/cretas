@@ -57,6 +57,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -129,11 +130,17 @@ class ChatPurchasePriceParityContractTest {
         ReflectionTestUtils.setField(advice, "userRepository", users);
 
         PurchaseService purchases = mock(PurchaseService.class);
-        when(purchases.getPurchaseOrders(anyString(), anyInt(), anyInt()))
+        when(purchases.searchPurchaseOrdersForChat(anyString(), isNull(), isNull(), isNull(), isNull(),
+                org.mockito.ArgumentMatchers.anyBoolean(), anyInt(), anyInt()))
                 .thenAnswer(inv -> PageResponse.of(List.of(order()), 1, 10, 1L));
         tool = new PurchaseOrderListTool();
         ReflectionTestUtils.setField(tool, "purchaseService", purchases);
+        var rowScope = mock(com.cretas.aims.security.BusinessRowScope.class);
+        org.mockito.Mockito.lenient().when(rowScope.recordAccessForExecution(anyString(), any(), any()))
+                .thenAnswer(call -> new com.cretas.aims.security.BusinessRowScope.RecordAccess(null, call.getArgument(2), true));
+        ReflectionTestUtils.setField(tool, "rowScope", rowScope);
         ReflectionTestUtils.setField(tool, "objectMapper", mapper);
+        ReflectionTestUtils.setField(tool, "priceView", advice);
 
         ToolRegistry registry = mock(ToolRegistry.class);
         when(registry.isToolEnabledForFactory(anyString(), anyString())).thenReturn(true);

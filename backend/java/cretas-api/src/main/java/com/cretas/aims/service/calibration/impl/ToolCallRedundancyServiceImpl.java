@@ -73,7 +73,8 @@ public class ToolCallRedundancyServiceImpl implements ToolCallRedundancyService 
         Object rawInput = parameters.get("originalUserInput");
         String input = rawInput instanceof String text ? text : null;
         return switch (toolName) {
-            case "customer_search" -> true; // Every lookup must reapply the current actor's customer scope.
+            // Recheck current row scope and price visibility even within the same session.
+            case "customer_search", "purchase_order_list", "purchase_order_period_summary" -> true;
             case "material_batch_query" -> input != null && !input.isBlank(); // Spoken names use the current catalog.
             case "order_list" -> TimeRangeFilter.mentionsOrderTime(input);
             default -> false;

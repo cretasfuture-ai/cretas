@@ -1,5 +1,24 @@
 package com.cretas.aims.repository;
 
+import com.cretas.aims.ai.dto.ToolCall;
+import com.cretas.aims.ai.tool.impl.purchase.PurchaseOrderListTool;
+import com.cretas.aims.ai.tool.impl.purchase.PurchaseOrderPeriodSummaryTool;
+import com.cretas.aims.service.impl.PermissionServiceImpl;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.cretas.aims.entity.enums.DataScope;
+import com.cretas.aims.security.AuthenticatedActor;
+import com.cretas.aims.security.AuthenticatedActorType;
+import com.cretas.aims.security.BusinessRowScope;
+import com.cretas.aims.security.DataScopeContext;
+import com.cretas.aims.security.DataScopeResolver;
+import com.cretas.aims.utils.SecurityUtils;
+import org.springframework.test.util.ReflectionTestUtils;
+import java.math.BigDecimal;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
 import com.cretas.aims.entity.Customer;
 import com.cretas.aims.entity.Supplier;
 import com.cretas.aims.entity.enums.PurchaseOrderStatus;
@@ -30,6 +49,7 @@ import org.springframework.test.context.DynamicPropertySource;
 import java.sql.DriverManager;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -91,6 +111,7 @@ class OrderListServerSearchPostgresRepositoryQueryValidationTest {
         registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
         registry.add("spring.datasource.hikari.connection-init-sql", () -> "SET search_path TO \"" + SCHEMA + "\"");
         registry.add("spring.jpa.database-platform", () -> "org.hibernate.dialect.PostgreSQLDialect");
+        registry.add("spring.jpa.properties.hibernate.dialect", () -> "org.hibernate.dialect.PostgreSQLDialect");
         registry.add("spring.jpa.properties.hibernate.default_schema", () -> SCHEMA);
     }
 
@@ -221,6 +242,111 @@ class OrderListServerSearchPostgresRepositoryQueryValidationTest {
                 .extracting(PurchaseOrder::getId).containsExactly("PO-PG-TARGET");
         assertThat(purchases.searchListPage(FACTORY, List.of(), null, null, null, null, PAGE1).getTotalElements())
                 .isZero();
+    }
+
+
+    @Test
+    void purchaseChatWindowMatchesTheLedgerAcrossPagesAndScopes() throws Exception {
+        jdbc.update("DELETE FROM purchase_orders");
+        LocalDate from = LocalDate.of(2026, 11, 1);
+        LocalDate to = LocalDate.of(2026, 11, 30);
+        for (int i = 1; i <= 15; i++) {
+            PurchaseOrderStatus status = switch (i) {
+                case 1 -> PurchaseOrderStatus.DRAFT;
+                case 14 -> PurchaseOrderStatus.PENDING_FINANCE_REVIEW;
+                case 15 -> PurchaseOrderStatus.CANCELLED;
+                default -> PurchaseOrderStatus.COMPLETED;
+            };
+            LocalDate day = i == 1 ? from : i >= 14 ? to : from.plusDays(i);
+            purchase("B413-%02d".formatted(i), FACTORY, "S-ALPHA", status, day, i <= 8 ? 7L : 8L);
+        }
+        for (int i = 0; i < 88; i++) {
+            LocalDate day = i % 2 == 0 ? from.minusDays(1) : to.plusDays(1);
+            purchase("B413-OUT-" + i, FACTORY, "S-ALPHA", PurchaseOrderStatus.COMPLETED, day, 7L);
+        }
+        purchase("B413-DELETED", FACTORY, "S-ALPHA", PurchaseOrderStatus.COMPLETED, from, 7L);
+        purchase("B413-OTHER", OTHER, "S-OTHER", PurchaseOrderStatus.COMPLETED, to, 7L);
+        em.flush();
+        jdbc.update("UPDATE purchase_orders SET created_at = TIMESTAMP '2020-01-01', total_amount = 10.10");
+        jdbc.update("UPDATE purchase_orders SET deleted_at = NOW() WHERE id = 'B413-DELETED'");
+        em.clear();
+
+        var scopeResolver = mock(DataScopeResolver.class);
+        var service = new com.cretas.aims.service.inventory.impl.PurchaseServiceImpl(
+                purchases, null, null, null, null, null, null, null, null, null);
+        var ledger = new com.cretas.aims.service.listsummary.impl.ListSummaryServiceImpl(null, scopeResolver);
+        ReflectionTestUtils.setField(ledger, "em", em);
+        assertThat(service.getPurchaseOrders(FACTORY, 1, 5).getTotalElements()).isEqualTo(103);
+        var first = service.searchPurchaseOrdersForChat(FACTORY, null, from, to, null, false, 1, 5);
+        var last = service.searchPurchaseOrdersForChat(FACTORY, null, from, to, null, false, 3, 5);
+        assertThat(first.getTotalElements()).isEqualTo(15);
+        assertThat(first.getContent()).extracting(PurchaseOrder::getId)
+                .containsExactly("B413-15", "B413-14", "B413-13", "B413-12", "B413-11");
+        assertThat(last.getContent()).extracting(PurchaseOrder::getId)
+                .containsExactly("B413-05", "B413-04", "B413-03", "B413-02", "B413-01");
+        assertThat(first.getContent().getFirst().getSupplierName()).isEqualTo("阿尔法供应");
+        assertThat(service.searchPurchaseOrdersForChat(FACTORY, PurchaseOrderStatus.CANCELLED, from, to, null, false, 1, 5)
+                .getTotalElements()).isEqualTo(1);
+
+        var totals = ledger.summarizePurchaseOrders(FACTORY, from, to, null, false, true);
+        assertThat(totals.count()).isEqualTo(15);
+        assertThat(totals.totalAmount()).isEqualByComparingTo("151.50");
+        var footer = ledger.computeSummary(FACTORY, "purchaseOrder", new com.cretas.aims.dto.listsummary.ListSummaryRequest(
+                java.util.Map.of(), null, from, to));
+        assertThat((BigDecimal) footer.getStats().get(1).getValue()).isEqualByComparingTo(totals.totalAmount());
+
+        var scope = DataScopeContext.builder().factoryId(FACTORY).userId(8L).roleCode("viewer").scope(DataScope.SELF).build();
+        when(scopeResolver.resolve(8L)).thenReturn(scope);
+        when(scopeResolver.resolveCreatedByChain(scope)).thenReturn(List.of(8L));
+        var actor = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, 8L, FACTORY, "procurement_manager");
+        // The same worker identity binding used by SSE, with no Servlet request.
+        try (var identity = AuthenticatedActor.trustedAsyncScope(actor);
+             var userId = SecurityUtils.trustedUserIdScope(actor.id())) {
+            var rowPolicy = new BusinessRowScope(scopeResolver, jdbc);
+            var access = rowPolicy.recordAccessForExecution(FACTORY, actor.id(), actor.role());
+            assertThat(access.role()).isEqualTo("viewer");
+            var owners = access.creatorIds();
+            assertThat(owners).containsExactly(8L);
+            boolean exclude = !PermissionServiceImpl.canViewFinanceReview(access.role());
+            var own = service.searchPurchaseOrdersForChat(FACTORY, null, from, to, owners, exclude, 1, 10);
+            assertThat(own.getTotalElements()).isEqualTo(6);
+            assertThat(own.getContent()).allSatisfy(order -> {
+                assertThat(order.getCreatedBy()).isEqualTo(8L);
+                assertThat(order.getStatus()).isNotEqualTo(PurchaseOrderStatus.PENDING_FINANCE_REVIEW);
+            });
+            assertThat(service.searchPurchaseOrdersForChat(FACTORY, null, null, null, owners, true, 1, 10)
+                    .getTotalElements()).isEqualTo(6);
+            var scopedTotals = ledger.summarizePurchaseOrders(FACTORY, from, to, owners, true, true);
+            assertThat(scopedTotals.count()).isEqualTo(6);
+            assertThat(scopedTotals.totalAmount()).isEqualByComparingTo("60.60");
+            var hidden = ledger.summarizePurchaseOrders(FACTORY, from, to, owners, true, false);
+            assertThat(hidden.count()).isEqualTo(6);
+            assertThat(hidden.totalAmount()).isNull();
+
+            var mapper = new ObjectMapper().findAndRegisterModules()
+                    .registerModule(new com.cretas.aims.config.PriceSensitiveJacksonConfig().priceSensitiveJacksonModule())
+                    .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+            var list = new PurchaseOrderListTool();
+            ReflectionTestUtils.setField(list, "rowScope", rowPolicy);
+            ReflectionTestUtils.setField(list, "purchaseService", service);
+            ReflectionTestUtils.setField(list, "objectMapper", mapper);
+            var summary = new PurchaseOrderPeriodSummaryTool(ledger, rowPolicy);
+            ReflectionTestUtils.setField(summary, "objectMapper", mapper);
+            var context = Map.<String, Object>of("factoryId", FACTORY, "userId", actor.id(), "userRole", actor.role());
+            var withoutDates = mapper.readTree(list.execute(ToolCall.of("b413-list", list.getToolName(), "{}"), context));
+            assertThat(withoutDates.at("/data/totalElements").asInt()).isEqualTo(6);
+            assertThat(withoutDates.toString()).doesNotContain("B413-14", "B413-01", "B413-OTHER");
+            assertThat(withoutDates.at("/data/content/0/totalAmount").isNull()).isTrue();
+            var forbidden = mapper.readTree(list.execute(ToolCall.of("b413-pending", list.getToolName(),
+                    "{\"status\":\"PENDING_FINANCE_REVIEW\"}"), context));
+            assertThat(forbidden.path("success").asBoolean()).isFalse();
+            assertThat(forbidden.toString()).contains("无权查看待财审采购单");
+            var summaryResult = mapper.readTree(summary.execute(ToolCall.of("b413-sum", summary.getToolName(),
+                    "{\"startDate\":\"2026-11-01\",\"endDate\":\"2026-11-30\"}"), context));
+            assertThat(summaryResult.at("/data/totalElements").asInt()).isEqualTo(6);
+            assertThat(summaryResult.at("/data/appliedTimeRange/from").asText()).isEqualTo("2026-11-01");
+            assertThat(summaryResult.at("/data/orderAmount").isMissingNode()).isTrue();
+        }
     }
 
     // ---------------- seed helpers ----------------
