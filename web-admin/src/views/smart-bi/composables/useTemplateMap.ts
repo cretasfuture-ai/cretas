@@ -44,7 +44,6 @@ export const TEMPLATE_TITLES: Record<string, string> = {
   // W1 generic
   monthly_trend: '时间趋势',
   top_n_by_dim: '排名前几',
-  defect_rate_top_n: '不良率最高的几项',
   category_distribution: '分类占比',
   anomaly_detection: '异常值检测',
   pareto_analysis: '哪些项目贡献最多',
@@ -79,7 +78,7 @@ export const TEMPLATE_TITLES: Record<string, string> = {
   // 进销存
   purchase_inventory_inflow: '采购入库分析',
   // 制造
-  defect_rate_top_n: '不良率 Top N',
+  defect_rate_top_n: '不良率最高的几项',
 };
 
 /** What fields must be present in the source Excel for this template to match.

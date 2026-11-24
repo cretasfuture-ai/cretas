@@ -2849,6 +2849,10 @@ function handleKeydown(event: KeyboardEvent) {
                   <div :id="`chart-${message.id}`" class="chart-container"></div>
                 </div>
                 <!-- Chart Insight for single-chart message (bar/line/pie wired; exotic→null→renders nothing) -->
+                <p v-if="isCompleteAnswer(message) && !answerTable(message.blocks) && message.chartConfig?.template_scope"
+                   class="chart-template-scope">
+                  {{ t('common.ask.templateScope', message.chartConfig.template_scope) }}
+                </p>
                 <ChartInsightProvider
                   v-if="isCompleteAnswer(message) && !answerTable(message.blocks) && message.chartConfig?.option"
                   :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}`"
@@ -2875,19 +2879,15 @@ function handleKeydown(event: KeyboardEvent) {
                   <strong>{{ t('common.ask.chartGuideMany') }}</strong>{{ message.chartGuide }}
                 </div>
                 <template v-if="isCompleteAnswer(message) && message.charts && message.charts.length">
-                  <template
+                  <ChartInsightProvider
                     v-for="(c, ci) in message.charts"
                     :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}__${ci}`"
-                  >
-                    <p v-if="c.template_scope">{{ t('common.ask.templateScope', c.template_scope) }}</p>
-                    <ChartInsightProvider
-                      :chart="messageChartWithMeta(message, c)"
-                      :perms="chartInsightPerms"
-                      :factory-id="factoryId ?? ''"
-                      hide-permission-denied
-                      depth="detailed"
-                    />
-                  </template>
+                    :chart="messageChartWithMeta(message, c)"
+                    :perms="chartInsightPerms"
+                    :factory-id="factoryId ?? ''"
+                    hide-permission-denied
+                    depth="detailed"
+                  />
                 </template>
 
                 <!-- P1 (2026-06-02): expandable 字段说明 / 怎么看这张图 (zero extra call). -->
