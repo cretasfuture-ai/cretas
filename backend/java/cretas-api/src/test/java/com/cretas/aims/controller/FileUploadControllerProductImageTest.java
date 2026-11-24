@@ -53,7 +53,7 @@ class FileUploadControllerProductImageTest {
         String stored = "https://media.example.com/F006/images/wastage-evidence/uploader/42/2026/07/16/proof.jpg";
         when(ossService.uploadImage(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq("wastage-evidence/uploader/42"),
                 org.mockito.ArgumentMatchers.eq("F006"))).thenReturn(stored);
-        when(ossService.signBusinessRead("F006", stored, "images/wastage-evidence", "videos/yield-evidence"))
+        when(ossService.signBusinessRead("F006", stored, "images/wastage-evidence/uploader", "videos/yield-evidence/uploader"))
                 .thenReturn(stored + "?sig=fresh");
         var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
                 .standaloneSetup(new FileUploadController(ossService)).build();

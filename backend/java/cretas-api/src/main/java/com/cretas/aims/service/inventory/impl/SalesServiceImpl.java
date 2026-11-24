@@ -4577,11 +4577,26 @@ public class SalesServiceImpl implements SalesService {
     public SalesDeliveryRecord uploadDeliverySignature(String factoryId, String deliveryId,
                                                         List<String> photoUrls, String signedByName, String remark) {
         SalesDeliveryRecord record = getDeliveryRecordById(factoryId, deliveryId);
+        var jsonMapper = new com.fasterxml.jackson.databind.ObjectMapper();
         if (photoUrls != null) {
             Long actorId = com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution()
                     .map(com.cretas.aims.security.AuthenticatedActor::id).orElse(null);
-            photoUrls.forEach(url -> com.cretas.aims.service.attachment.AttachmentObjectScope
-                    .requireUploadedFileOwner(factoryId, "signatures", actorId, url));
+            java.util.Set<String> previous = new java.util.HashSet<>();
+            if (record.getSignaturePhotoUrls() != null) {
+                try {
+                    var stored = jsonMapper.readTree(record.getSignaturePhotoUrls());
+                    if (stored != null && stored.isArray()) {
+                        stored.forEach(photo -> {
+                            if (photo.isTextual()) previous.add(photo.textValue());
+                        });
+                    }
+                } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+                    log.warn("无法读取已有签收照片，按新照片校验: deliveryId={}", deliveryId);
+                }
+            }
+            photoUrls.stream().filter(url -> !previous.contains(url))
+                    .forEach(url -> com.cretas.aims.service.attachment.AttachmentObjectScope
+                            .requireUploadedFileOwner(factoryId, "signatures", actorId, url));
         }
         // 将 photoUrls 存为简单 JSON 数组字符串 (避免注入 ObjectMapper)
         String json = "[]";

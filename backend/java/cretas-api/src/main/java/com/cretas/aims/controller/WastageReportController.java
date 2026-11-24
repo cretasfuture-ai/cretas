@@ -104,7 +104,7 @@ public class WastageReportController {
         if (photos == null || !photos.isArray() || index < 0 || index >= photos.size()) throw missing;
         String url = ossService.signBusinessRead(factoryId, photos.path(index).textValue(),
                 com.cretas.aims.service.attachment.AttachmentObjectScope.Purpose.WASTAGE.directory(),
-                "images/wastage-evidence");
+                "images/wastage-evidence", "attachments");
         return org.springframework.http.ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
                 .body(ApiResponse.success(java.util.Map.of("url", url)));
     }

@@ -60,7 +60,7 @@ public class InvoiceController {
                     .withHint("请到销售订单的开票记录核对审核、出具状态；已出具但缺少PDF时请联系财务核对附件")
                     .withHintTarget("销售订单");
         }
-        String url = ossService.signBusinessRead(factoryId, record.getInvoicePdfUrl(), "files/invoices");
+        String url = ossService.signBusinessRead(factoryId, record.getInvoicePdfUrl(), "files/invoices", "images/invoices");
         return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
                 .body(Map.of("success", true, "data", Map.of("url", url)));
     }

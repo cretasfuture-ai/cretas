@@ -209,7 +209,8 @@ public class FileUploadController {
         try {
             // Images use images/yield-evidence; videos use the existing videos path from OssService.uploadVideo.
             // evidenceImages legacy field now stores both image and video evidence URLs.
-            // Older App builds send warehouse proof images to this endpoint using this filename shape.
+            // Remove this filename check once all supported App versions send wastage uploads
+            // through the purpose-scoped attachment upload endpoint.
             boolean warehouseProof = file.getOriginalFilename() != null
                     && file.getOriginalFilename().matches("wastage_[0-9]+\\.jpg");
             String category = warehouseProof ? "wastage-evidence" : "yield-evidence";
@@ -219,7 +220,8 @@ public class FileUploadController {
                             com.cretas.aims.service.attachment.AttachmentObjectScope.uploadedFileDirectory(category, userId),
                             factoryId);
             log.info("报工证据上传成功: factoryId={}", factoryId);
-            return uploadResponse(factoryId, Map.of("url", url), "images/" + category, "videos/yield-evidence");
+            return uploadResponse(factoryId, Map.of("url", url),
+                    "images/" + category + "/uploader", "videos/yield-evidence/uploader");
         } catch (IllegalArgumentException e) {
             log.warn("逐道报工图片/视频证据上传失败(参数错误): {}", e.getMessage());
             throw new BusinessException(400, ErrorSanitizer.sanitize(e), e);

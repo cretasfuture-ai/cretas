@@ -52,6 +52,9 @@ class RegulatoryReportGenerateToolTest {
     private RegulatoryReportPdfService regulatoryReportPdfService;
 
     @Mock
+    private com.cretas.aims.security.PriceFieldResponseAdvice priceView;
+
+    @Mock
     private OssService ossService;
     @Mock
     private com.cretas.aims.service.attachment.AttachmentService attachmentService;
@@ -62,6 +65,9 @@ class RegulatoryReportGenerateToolTest {
     @BeforeEach
     void setUp() throws Exception {
         injectField(tool, "objectMapper", objectMapper);
+        injectField(tool, "priceView", priceView);
+        org.mockito.Mockito.lenient().when(priceView.showsKey(anyLong(), org.mockito.ArgumentMatchers.eq("estimatedLoss")))
+                .thenReturn(true);
         injectField(tool, "reportAttachment",
                 new com.cretas.aims.service.foodsafety.RegulatoryReportAttachment(attachmentService, ossService));
     }
@@ -71,6 +77,33 @@ class RegulatoryReportGenerateToolTest {
     void metadata() {
         assertEquals("regulatory_report_generate", tool.getToolName());
         assertEquals(com.cretas.aims.ai.tool.ToolExecutor.ActionType.GENERATE, tool.getActionType());
+    }
+
+    @Test
+    void generationDeclaresTheSameQualityPermissionsAndRolesAsDownload() throws Exception {
+        var download = com.cretas.aims.controller.FactoryRecallController.class.getMethod(
+                "regulatoryReportDownloadUrl", String.class, Long.class, Long.class);
+        assertEquals(java.util.Set.of(download.getAnnotation(com.cretas.aims.annotation.RequirePermission.class).value()),
+                tool.getRequiredPermissions());
+        assertEquals(java.util.Set.of(download.getAnnotation(com.cretas.aims.config.RequireRole.class).value()),
+                tool.getRequiredRoles());
+    }
+
+    @Test
+    void callerWithoutEstimatedLossAccessCannotGenerateAnUndownloadableReport() {
+        var event = RecallEvent.builder().id(EVENT_ID).factoryId(FACTORY_ID)
+                .eventCode("RECALL-RESTRICTED").status("INVESTIGATING")
+                .triggerTime(LocalDateTime.now()).triggeredByUserId(1L).build();
+        when(recallEventRepository.findById(EVENT_ID)).thenReturn(Optional.of(event));
+        org.mockito.Mockito.lenient().when(priceView.showsKey(anyLong(), org.mockito.ArgumentMatchers.eq("estimatedLoss")))
+                .thenReturn(false);
+
+        var denied = assertThrows(BusinessException.class,
+                () -> invoke("doExecute", FACTORY_ID, Map.of("recallEventId", EVENT_ID), ctx()));
+
+        assertEquals(403, denied.getCode());
+        assertEquals("INVESTIGATING", event.getStatus());
+        org.mockito.Mockito.verifyNoInteractions(regulatoryReportPdfService, attachmentService, recallActionRepository);
     }
 
     @Test

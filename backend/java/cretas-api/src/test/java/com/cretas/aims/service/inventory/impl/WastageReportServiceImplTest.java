@@ -123,6 +123,24 @@ class WastageReportServiceImplTest {
     // 3. create 正常: 有照片 → DRAFT
     // -------------------------------------------------------
     @Test
+    void createRejectsProofFromAnotherUploaderBeforeSaving() {
+        var request = buildReq(WastageReport.TrackType.WAREHOUSE);
+        request.setWarehouseId("WH-001");
+        request.setPhotoUrls("[\"F006/attachments/proof/wastage/uploader/43/2026/11/24/proof.jpg\"]");
+        var batch = new MaterialBatch();
+        batch.setId(BATCH_ID);
+        batch.setFactoryId(FACTORY_ID);
+        batch.setMaterialTypeId("MT-001");
+        org.mockito.Mockito.lenient().when(materialBatchRepo.findById(BATCH_ID)).thenReturn(Optional.of(batch));
+        org.mockito.Mockito.lenient().when(wastageReportRepo.save(any())).thenAnswer(call -> call.getArgument(0));
+
+        assertThatThrownBy(() -> service.create(FACTORY_ID, request, USER_ID))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        denied -> assertThat(denied.getErrorCode()).isEqualTo("OSS_BINDING_DENIED"));
+        verify(wastageReportRepo, never()).save(any());
+    }
+
+    @Test
     @DisplayName("T3: 有照片 + 有效数据 → 创建 DRAFT 报损单")
     void create_validRequest_returnsDraft() {
         CreateWastageReportRequest req = buildReq(WastageReport.TrackType.WAREHOUSE);

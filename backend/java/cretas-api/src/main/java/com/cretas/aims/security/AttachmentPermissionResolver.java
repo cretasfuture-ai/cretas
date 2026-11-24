@@ -246,6 +246,8 @@ public class AttachmentPermissionResolver {
                     ? new String[]{"warehouse:read_write", "inventory:write"}
                     : new String[]{"warehouse:read", "warehouse:read_write",
                             "sales:read", "sales:read_write"};
+        } else if (entityType == EntityType.WASTAGE_RECORD && write) {
+            perms = new String[]{"inventory:read_write", "warehouse:read_write"};
         } else {
             perms = write
                     ? new String[]{module + ":read_write"}

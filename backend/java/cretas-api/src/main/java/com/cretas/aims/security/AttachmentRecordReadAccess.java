@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
 import java.util.EnumSet;
+import java.util.Objects;
 
 /** Record visibility in addition to the entity-type permission on the attachment itself. */
 @Component
@@ -38,6 +39,7 @@ public class AttachmentRecordReadAccess {
     }
 
     public void require(String factoryId, Attachment attachment) {
+        if (!factoryId.equals(attachment.getFactoryId())) throw missingReference();
         String id = attachment.getEntityId();
         switch (attachment.getEntityType()) {
             case CUSTOMER -> requireCustomer(factoryId, id);
@@ -49,11 +51,19 @@ public class AttachmentRecordReadAccess {
                 var requirement = suppliedMaterialRequirements.findById(id)
                         .filter(value -> factoryId.equals(value.getFactoryId()))
                         .orElseThrow(this::missingReference);
-                requireOrder(factoryId, requirement.getSalesOrderId());
+                if (!isReceiptUploader(factoryId, attachment)) requireOrder(factoryId, requirement.getSalesOrderId());
             }
             case PURCHASE_ORDER -> requirePurchaseOrder(factoryId, id);
-            case PURCHASE_RECEIPT -> requirePurchaseOrder(factoryId,
-                    purchaseService.getReceiveRecordById(factoryId, id).getPurchaseOrderId());
+            case PURCHASE_RECEIPT -> {
+                var receipt = purchaseService.getReceiveRecordById(factoryId, id);
+                if (isReceiptUploader(factoryId, attachment)) return;
+                String orderId = receipt.getPurchaseOrderId();
+                if (orderId == null || orderId.isBlank()) {
+                    dataScopeResolver.assertCanAccess(factoryId, receipt.getReceivedBy());
+                } else {
+                    requirePurchaseOrder(factoryId, orderId);
+                }
+            }
             case CUSTOMER_TRACKING -> {
                 long trackingId;
                 try {
@@ -68,6 +78,14 @@ public class AttachmentRecordReadAccess {
             }
             default -> { }
         }
+    }
+
+    private boolean isReceiptUploader(String factoryId, Attachment attachment) {
+        return AuthenticatedActor.fromCurrentExecution()
+                .filter(actor -> actor.type() == AuthenticatedActorType.FACTORY_USER)
+                .filter(actor -> factoryId.equals(actor.factoryId()))
+                .filter(actor -> Objects.equals(actor.id(), attachment.getUploadedBy()))
+                .isPresent();
     }
 
     public void requireShipment(String factoryId, SalesDeliveryRecord shipment) {

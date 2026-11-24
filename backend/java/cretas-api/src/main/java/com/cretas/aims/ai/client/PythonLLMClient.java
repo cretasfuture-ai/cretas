@@ -970,7 +970,14 @@ public class PythonLLMClient {
 
         private boolean hasMedia() {
             return messages != null && messages.stream().anyMatch(message ->
-                    message instanceof Map<?, ?> fields && fields.get("content") instanceof List<?>);
+                    message instanceof Map<?, ?> fields && fields.get("content") instanceof List<?> parts
+                            && parts.stream().anyMatch(part -> part instanceof Map<?, ?> content
+                                    && content.get("type") instanceof String type
+                                    && switch (type) {
+                                        case "image_url", "video_url", "audio_url", "input_audio",
+                                                "input_image", "input_video", "file", "input_file" -> true;
+                                        default -> false;
+                                    }));
         }
         public String slot = "chat";
         public Double temperature;

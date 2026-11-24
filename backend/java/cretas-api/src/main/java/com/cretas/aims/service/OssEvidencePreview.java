@@ -53,7 +53,8 @@ public class OssEvidencePreview {
                         Attachment binding = bindings.get(value);
                         String signed = binding != null ? attachmentService.generateDownloadUrl(binding)
                                 : ossService.signBusinessRead(factoryId, value,
-                                        "images/yield-evidence/uploader", "videos/yield-evidence/uploader");
+                                        "images/yield-evidence/uploader", "videos/yield-evidence/uploader",
+                                        "images/yield-evidence", "videos/yield-evidence");
                         links.put(value, new Link(signed, null));
                     } catch (BusinessException failure) {
                         links.put(value, new Link(null, failure.getMessage()));

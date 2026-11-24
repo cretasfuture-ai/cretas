@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Linking, RefreshControl, ScrollView, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { appAlert } from '../../../components/ui/AppDialog';
 import i18n from '../../../i18n';
 import {
   ActivityIndicator,
@@ -658,7 +659,7 @@ export function SupplierDeliveryDetailScreen() {
                           throw new Error(i18n.t('common:attachment.openFailed'));
                         }))
                         .catch((failure: unknown) => {
-                          Alert.alert(i18n.t('common:hint'), failure instanceof Error
+                          appAlert(i18n.t('common:hint'), failure instanceof Error
                             ? failure.message : i18n.t('common:attachment.openFailed'));
                         });
                     }}

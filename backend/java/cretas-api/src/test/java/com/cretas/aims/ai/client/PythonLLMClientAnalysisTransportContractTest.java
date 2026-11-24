@@ -37,6 +37,23 @@ class PythonLLMClientAnalysisTransportContractTest {
             """;
 
     @Test
+    void textPartsKeepTheChatSlotAndErrorDetails() throws Exception {
+        try (var server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setBody("{\"error\":{\"message\":\"text request rejected\"}}"));
+            var request = new ChatCompletionRequest();
+            request.setMessages(List.of(ChatMessage.builder().role("user")
+                    .content(List.of(ChatMessage.ContentPart.text("Read this text"))).build()));
+            var response = client(server.url("/").toString().replaceFirst("/$", "")).chatCompletion(request);
+            var sent = server.takeRequest(1, TimeUnit.SECONDS);
+
+            assertThat(sent).isNotNull();
+            var body = new ObjectMapper().readTree(sent.getBody().readUtf8());
+            assertThat(body.path("slot").asText()).isEqualTo("chat");
+            assertThat(response.getErrorMessage()).contains("text request rejected");
+        }
+    }
+
+    @Test
     void visionGetsTheLinkButRequestAndErrorLogsDoNotContainItsQuery() throws Exception {
         String image = "https://oss.example/document.png?test-signature=temporary";
         var logger = (Logger) LoggerFactory.getLogger(PythonLLMClient.class);

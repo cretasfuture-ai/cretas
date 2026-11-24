@@ -232,7 +232,7 @@ public class OssServiceImpl implements OssService {
     @Override
     public String signBusinessRead(String factoryId, String storedValue, String... directories) {
         var actor = com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution().orElse(null);
-        if (actor != null && !Objects.equals(factoryId, actor.factoryId())) {
+        if (actor != null && !actor.hasFactoryBypass() && !Objects.equals(factoryId, actor.factoryId())) {
             throw new BusinessException(403, ErrorMessages.text("auth.factoryDenied"));
         }
         if (factoryId == null || factoryId.isBlank() || storedValue == null || storedValue.isBlank()
@@ -282,10 +282,10 @@ public class OssServiceImpl implements OssService {
     }
 
     private boolean matchesDirectory(String key, String directory) {
-        // The legacy shared attachment directory starts with a date. SOP
-        // objects live alongside it in record-bound directories.
-        if ("attachments".equals(directory)) {
-            return key.matches("attachments/\\d{4}/\\d{2}/\\d{2}/.+");
+        // Legacy uploads used dated directories. Exclude the new uploader and record namespaces.
+        if ("attachments".equals(directory) || "images/yield-evidence".equals(directory)
+                || "videos/yield-evidence".equals(directory)) {
+            return key.matches(java.util.regex.Pattern.quote(directory) + "/\\d{4}/\\d{2}/\\d{2}/[^/]+");
         }
         return key.startsWith(directory + "/");
     }

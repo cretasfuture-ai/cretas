@@ -99,6 +99,36 @@ class DisposalRecordServiceCrossTenantTest {
     private static final String FINANCE_ROLE = "finance_manager";
 
     @Test
+    void createRejectsProofFromAnotherUploaderBeforeSaving() {
+        var request = record(501L, "F006");
+        request.setApplicantId(42);
+        request.setEvidenceImages("F006/attachments/proof/disposal/uploader/43/2026/11/24/proof.jpg");
+        when(repo.save(any())).thenAnswer(call -> call.getArgument(0));
+
+        assertThatThrownBy(() -> service.createDisposalRecord(request))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        denied -> assertThat(denied.getErrorCode()).isEqualTo("OSS_BINDING_DENIED"));
+        verify(repo, never()).save(any());
+    }
+
+    @Test
+    void updateRejectsUnboundProofBeforeSaving() {
+        var existing = record(501L, "F006");
+        String bound = "F006/attachments/proof/disposal/uploader/43/2026/11/24/registered.jpg";
+        existing.setEvidenceImages(bound);
+        when(repo.findById(501L)).thenReturn(Optional.of(existing));
+        when(repo.save(any())).thenReturn(existing);
+        var update = new DisposalRecord();
+        update.setEvidenceImages(bound + ",F006/attachments/proof/disposal/uploader/43/2026/11/24/unbound.jpg");
+
+        assertThatThrownBy(() -> service.updateDisposalRecord("F006", 501L, update))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        denied -> assertThat(denied.getErrorCode()).isEqualTo("OSS_BINDING_DENIED"));
+        assertThat(existing.getEvidenceImages()).isEqualTo(bound);
+        verify(repo, never()).save(any());
+    }
+
+    @Test
     void filteredDisposalsDelegateAllPredicatesBeforePagination() {
         DisposalRecord record = record(501L, "F006");
         record.setFinishedGoodsBatchId("FG-9");

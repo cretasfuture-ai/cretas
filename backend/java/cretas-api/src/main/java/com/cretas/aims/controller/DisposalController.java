@@ -160,7 +160,7 @@ public class DisposalController {
         String[] urls = stored == null ? new String[0] : stored.split(",");
         if (index < 0 || index >= urls.length) throw missing;
         String url = ossService.signBusinessRead(factoryId, urls[index].trim(),
-                com.cretas.aims.service.attachment.AttachmentObjectScope.Purpose.DISPOSAL.directory());
+                com.cretas.aims.service.attachment.AttachmentObjectScope.Purpose.DISPOSAL.directory(), "attachments");
         return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
                 .body(Map.of("success", true, "data", Map.of("url", url)));
     }
