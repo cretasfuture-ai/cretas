@@ -3124,7 +3124,10 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
     @Override
     @Transactional
     public void deleteProductionPlan(String factoryId, String planId) {
-        ProductionPlan plan = productionPlanRepository.findById(planId)
+        if (pendingForceInsertSlotRelease != null) {
+            pendingForceInsertSlotRelease.lockBeforeCancelling(factoryId, planId);
+        }
+        ProductionPlan plan = productionPlanRepository.findByIdForUpdate(planId)
                 .orElseThrow(() -> new ResourceNotFoundException("生产计划", "id", planId));
         requireVisiblePlan(factoryId, plan);
 
@@ -3132,6 +3135,11 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         if (!plan.getFactoryId().equals(factoryId)) {
             throw new BusinessException(403, "无权操作该生产计划")
                     .withHint("当前生产计划不属于该工厂, 无法操作");
+        }
+
+        if (Boolean.TRUE.equals(plan.getIsForceInserted()) && plan.isPendingApproval()) {
+            throw new BusinessException(409, "待审批的强制插单无法删除，请用取消")
+                    .withCode("FORCE_INSERT_CANCEL_REQUIRED");
         }
 
         // M-PREP-1: 草稿态 (PREPARED) 也允许删除 (丢弃草稿)

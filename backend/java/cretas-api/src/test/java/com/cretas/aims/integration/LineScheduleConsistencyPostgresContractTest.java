@@ -266,7 +266,7 @@ class LineScheduleConsistencyPostgresContractTest {
                 org.mockito.Mockito.mock(com.cretas.aims.service.LinUCBService.class));
         var response = controller.cancelPlan(factory, planId, "取消未执行排程");
 
-        assertThat(response.getMessage()).contains("作废 1 条", "保留 0 条");
+        assertThat(response.getMessage()).contains("作废 1 条").doesNotContain("保留");
         assertThat(scheduleStatus(rowId)).isEqualTo("cancelled");
         assertThat(totalBatches(planId)).isZero();
     }
@@ -328,7 +328,7 @@ class LineScheduleConsistencyPostgresContractTest {
                 () -> crud.cancelPlan(factory, planId, "先取消"),
                 () -> schedules.startSchedule(factory, rowId).getId());
 
-        assertThat(result.get(0)).contains("作废 1 条", "保留 0 条");
+        assertThat(result.get(0)).contains("作废 1 条").doesNotContain("保留");
         assertThat(result.get(1)).isEqualTo("409");
         assertThat(scheduleStatus(rowId)).isEqualTo("cancelled");
         assertThat(totalBatches(planId)).isZero();

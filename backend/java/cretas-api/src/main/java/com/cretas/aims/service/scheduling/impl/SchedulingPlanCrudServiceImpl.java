@@ -574,8 +574,8 @@ public class SchedulingPlanCrudServiceImpl implements SchedulingPlanCrudService 
         plan.setTotalBatches(totals.batches());
         plan.setTotalWorkers(totals.workers());
         planRepository.save(plan);
-        return "调度计划已取消，已作废 " + voided + " 条未开工排程，保留 "
-                + totals.batches() + " 条已开工或已完成排程";
+        return "调度计划已取消，已作废 " + voided + " 条未开工排程"
+                + (totals.batches() > 0 ? "，保留 " + totals.batches() + " 条已开工或已完成排程" : "");
     }
 
     // ==================== 产线管理 ====================

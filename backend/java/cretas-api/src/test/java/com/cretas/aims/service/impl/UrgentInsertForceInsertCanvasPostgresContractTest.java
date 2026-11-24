@@ -243,6 +243,7 @@ class UrgentInsertForceInsertCanvasPostgresContractTest {
                 Map.entry(UserRepository.class, users),
                 Map.entry(SchedulingResourceWriteLock.class, factoryLock),
                 Map.entry(PendingForceInsertSlotRelease.class, slotRelease),
+                Map.entry(com.cretas.aims.service.DecisionAuditService.class, new DecisionAuditServiceImpl(audits, om)),
                 Map.entry(WorkflowEngineService.class, engine),
                 Map.entry(FactorySelfApprovalGate.class, new FactorySelfApprovalGate(null)),
                 Map.entry(UrgentInsertScheduleService.class, scheduler),
@@ -346,6 +347,62 @@ class UrgentInsertForceInsertCanvasPostgresContractTest {
     private int decisionRows(String instanceId) {
         return jdbc.queryForObject("SELECT count(*) FROM approval_history WHERE instance_id = ? AND action IN ('APPROVE','REJECT')",
                 Integer.class, instanceId);
+    }
+
+    @Test
+    void deletingPendingInsertRequiresCancellationAndKeepsAllThreeRecords() {
+        String[] f = pendingForceInsert();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> tx(() -> {
+            productionPlans.deleteProductionPlan(factory, f[0]);
+            return null;
+        })).isInstanceOfSatisfying(BusinessException.class, error -> {
+            assertThat(error.getCode()).isEqualTo(409);
+            assertThat(error.getErrorCode()).isEqualTo("FORCE_INSERT_CANCEL_REQUIRED");
+            assertThat(error.getMessage()).contains("请用取消");
+        });
+        assertThat(jdbc.queryForObject("""
+                select count(*) from production_plans where id = ? and deleted_at is null
+                """, Integer.class, f[0])).isEqualTo(1);
+        assertThat(planStatus(f[0])).isEqualTo("PENDING");
+        assertThat(planApproval(f[0])).isEqualTo("PENDING");
+        assertThat(instanceStatus(f[2])).isEqualTo("RUNNING");
+        assertThat(slotStatus(f[1])).isEqualTo("selected");
+
+        cancelProductionPlan(factory, f[0]);
+        assertThat(planStatus(f[0])).isEqualTo("CANCELLED");
+        assertThat(instanceStatus(f[2])).isEqualTo("CANCELLED");
+        assertThat(slotStatus(f[1])).isEqualTo("available");
+    }
+
+    @Test
+    void deletingPendingInsertWaitsForTheFactoryLockBeforeReadingItsStatus() throws Exception {
+        String[] f = pendingForceInsert();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch factoryLocked = new CountDownLatch(1);
+        var releaseFactory = new java.util.concurrent.CompletableFuture<Void>();
+        try {
+            Future<?> lockHolder = pool.submit(() -> tx(() -> {
+                factoryLock.lockFactory(factory);
+                factoryLocked.countDown();
+                releaseFactory.orTimeout(45, TimeUnit.SECONDS).join();
+                return null;
+            }));
+            assertThat(factoryLocked.await(40, TimeUnit.SECONDS)).isTrue();
+            Future<?> deletion = pool.submit(() -> tx(() -> {
+                productionPlans.deleteProductionPlan(factory, f[0]);
+                return null;
+            }));
+            // Read pg_stat_activity outside the holding transaction so each poll observes a fresh snapshot.
+            assertThat(awaitFactoryLockWaiter(deletion)).as("删除先等待工厂锁").isPositive();
+            releaseFactory.complete(null);
+            lockHolder.get(40, TimeUnit.SECONDS);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> deletion.get(40, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(BusinessException.class)
+                    .hasStackTraceContaining("请用取消");
+        } finally {
+            releaseFactory.complete(null);
+            pool.shutdownNow();
+        }
     }
 
     @Test
@@ -455,11 +512,29 @@ class UrgentInsertForceInsertCanvasPostgresContractTest {
         canvas.setNodesJson(canvas.getNodesJson().replace(
                 "\"outcome\":\"REJECTED\"", "\"outcome\":\"" + result.name() + "\""));
         String[] f = pendingForceInsert();
-        tx(() -> service.applyWorkflowAction(factory, f[0], f[2], approverA, "production_manager",
-                APPROVAL_NODE, HistoryAction.REJECT, "仍有缺料"));
+        String notes = "仍有缺料".repeat(125);
+        org.assertj.core.api.Assertions.assertThatCode(() -> tx(() -> service.applyWorkflowAction(
+                        factory, f[0], f[2], approverA, "production_manager", APPROVAL_NODE,
+                        HistoryAction.REJECT, notes)))
+                .doesNotThrowAnyException();
 
         assertThat(instanceStatus(f[2])).isEqualTo(result.name());
         assertThat(planStatus(f[0])).isEqualTo("CANCELLED");
+        assertThat(planApproval(f[0])).isEqualTo("REJECTED");
+        assertThat(jdbc.queryForObject("select approval_comment from production_plans where id = ?",
+                String.class, f[0])).isEqualTo(notes);
+        if (result != InstanceStatus.REJECTED) {
+            assertThat(jdbc.queryForObject("select cancel_reason from production_plans where id = ?",
+                    String.class, f[0])).contains(result.name());
+        }
+        assertThat(audits.findByFactoryIdAndEntityTypeAndEntityId(factory, "ProductionPlan", f[0]))
+                .filteredOn(entry -> entry.getDecisionType() == com.cretas.aims.entity.DecisionAuditLog.DecisionType.APPROVAL)
+                .singleElement()
+                .satisfies(entry -> {
+                    assertThat(entry.getApprovalStatus().name()).isEqualTo("REJECTED");
+                    assertThat(entry.getApproverId()).isEqualTo(approverA);
+                    assertThat(entry.getApprovalComment()).isEqualTo(notes);
+                });
         assertThat(slotStatus(f[1])).isEqualTo("available");
         assertThat(scheduleApplies.get()).isZero();
     }
@@ -531,18 +606,8 @@ class UrgentInsertForceInsertCanvasPostgresContractTest {
             }));
             assertThat(approvedInTransaction.await(40, TimeUnit.SECONDS)).isTrue();
             Future<?> cancellation = pool.submit(() -> cancelProductionPlan(factory, f[0]));
-            int factoryWaiters = 0;
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            while (factoryWaiters == 0 && !cancellation.isDone() && System.nanoTime() < deadline) {
-                factoryWaiters = jdbc.queryForObject("""
-                        select count(*) from pg_stat_activity where datname = current_database()
-                            and wait_event_type = 'Lock' and lower(query) like '%from factories%'
-                        """, Integer.class);
-                if (factoryWaiters == 0) {
-                    Thread.sleep(50);
-                }
-            }
-            assertThat(factoryWaiters).as("取消确实在等待同厂审批持有的工厂锁").isPositive();
+            assertThat(awaitFactoryLockWaiter(cancellation))
+                    .as("取消确实在等待同厂审批持有的工厂锁").isPositive();
             finishApproval.countDown();
             approval.get(40, TimeUnit.SECONDS);
             cancellation.get(40, TimeUnit.SECONDS);
@@ -553,6 +618,21 @@ class UrgentInsertForceInsertCanvasPostgresContractTest {
             finishApproval.countDown();
             pool.shutdownNow();
         }
+    }
+
+    private int awaitFactoryLockWaiter(Future<?> operation) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!operation.isDone() && System.nanoTime() < deadline) {
+            int waiters = jdbc.queryForObject("""
+                    select count(*) from pg_stat_activity where datname = current_database()
+                        and wait_event_type = 'Lock' and lower(query) like '%from factories%'
+                    """, Integer.class);
+            if (waiters > 0) {
+                return waiters;
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
+        }
+        return 0;
     }
 
     private com.cretas.aims.entity.DecisionAuditLog recordSlotClaim(String planId, String slotId) {
