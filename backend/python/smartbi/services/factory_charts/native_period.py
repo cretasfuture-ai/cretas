@@ -45,20 +45,23 @@ _UNSUPPORTED = re.compile(
 # lets the exit guard distinguish a parsed month from an unread modifier.
 YEAR = re.compile(r"(?<!\d)(20\d{2})(?:年度|年)")
 MONTH = re.compile(r"(?<!\d)(1[0-2]|[1-9])\s*月")
-LEGACY_RELATIVE = re.compile(r"今年|去年|前年|本月|上月|上个月|(?:最近|近)[一二两三四五六七八九十\d]+个月")
+LEGACY_RELATIVE = re.compile(r"今年|去年|(?<![目当以之])前年|本月|上月|上个月|(?:最近|近)[一二两三四五六七八九十\d]+个月")
 _DAY_PART = r"\d{1,2}\s*[日号]"
 _SHORT_DATE = r"(?:0?[1-9]|1[0-2])[./-](?:0?[1-9]|[12]\d|3[01])"
 _DATE_JOIN = r"\s*(?:至|到|[-–—~～])\s*"
+_SHORT_DATE_RANGE = re.compile(rf"(?<![\d.-]){_SHORT_DATE}{_DATE_JOIN}{_SHORT_DATE}(?![\d.-])")
+_SPEC_SUFFIX = re.compile(r"\s*(?:(?:kg|mg|g)(?![A-Za-z])|公斤|千克|克|袋|盒|箱|包|件|瓶|规格|包装|装)", re.I)
+_CN_PERIOD_COUNT = r"[一二两三四五六七八九十百\d]+"
 _CALENDAR_DATE = re.compile(r"(?<![\w-])(20\d{2})-(\d{2})-(\d{2})(?![\w-])", re.ASCII)
 _QUARTER = re.compile(r"(?<![A-Za-z0-9_])Q([1-4])(?![A-Za-z0-9_]|\s*产品)", re.I)
 _PERIOD_PHRASE = re.compile(
-    rf"(?<![\d.-]){_SHORT_DATE}{_DATE_JOIN}{_SHORT_DATE}(?![\d.-])"
-    rf"|{_DAY_PART}{_DATE_JOIN}(?:\d{{1,2}}月)?{_DAY_PART}"
+    rf"{_DAY_PART}{_DATE_JOIN}(?:\d{{1,2}}月)?{_DAY_PART}"
     rf"|(?:{MONTH.pattern})\s*(?:{_DAY_PART}(?!\s*\d+\s*[件盒袋箱包瓶个])|(?:上|中|下)旬|(?:前|后|上|下)半月|以来|起至今)"
-    r"|(?:过去|此前|前|未来|近|最近)\s*(?:[一二两三四五六七八九十百\d]+\s*)?(?:个)?(?:年|月|周|星期|天)"
+    rf"|(?:过去|此前|未来|最近|近|(?<![目当以之])前(?=\s*{_CN_PERIOD_COUNT}))"
+    rf"\s*(?:{_CN_PERIOD_COUNT}\s*)?个?(?:年|月|周(?!转|期)|星期|天)"
     r"|(?:上|下|前|后)半月|(?:月|年)(?:初|末|底)|[上下本这近]半年"
     r"|\b(?:year|month|quarter|week)\s+to\s+date\b"
-    r"|\bquest’anno\b"
+    r"|\b(?:(?:quest|quell)['’]anno|(?:dell|l)['’]anno scorso)\b"
     r"|\b(?:the\s+)?(?:season|week|month|quarter|year)\s+(?:before|after)\s+(?:the\s+)?"
     r"(?:(?:last|previous|next)\s+)?(?:holiday|season|week|month|quarter|year)\b"
     r"|\b(?:last|previous|past|current|this|next|recent)\s+(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
@@ -197,12 +200,18 @@ _OBJECT_SOURCES = {
 }
 _OBJECT_FAMILIES = {"cost": ("cost.", "production.fused", "production.inspection_fused"),
                     "sales": ("sales.", "finance.margin"), "purchase": ("purchase.",)}
+_OBJECT_ALIASES = {
+    "cost": re.compile(r"\bcost[oi]\b", re.I),
+    "sales": re.compile(r"毛利|\b(?:gross margin|vendite|fatturato|margine lordo)\b", re.I),
+    "purchase": re.compile(r"\bacquist[oi]\b", re.I),
+}
 
 
 def business_objects(question: str) -> set[str]:
     from .conversation import _joint_axes
 
     objects = _joint_axes(question) & (_OBJECT_SOURCES.keys() - {"production"})
+    objects.update(name for name, pattern in _OBJECT_ALIASES.items() if pattern.search(question))
     if _INBOUND.search(question):
         objects.add("inbound")
     if _OUTBOUND.search(question):
@@ -295,11 +304,13 @@ def selected_quarter_spans(question: str, start_month: int, end_month: int) -> l
 def unconsumed_period(question: str, consumed: Iterable[tuple[int, int]], *, bounded: bool) -> str | None:
     """Return the original unparsed slice of a period, using parser offsets."""
     spans = list(consumed) if bounded else []
-    patterns = (_PERIOD_PHRASE, _QUARTER, _UNSUPPORTED, _RECENT, FOREIGN_RECENT, FOREIGN_PERIOD, _TOKEN,
+    patterns = (_PERIOD_PHRASE, _SHORT_DATE_RANGE, _QUARTER, _UNSUPPORTED, _RECENT, FOREIGN_RECENT, FOREIGN_PERIOD, _TOKEN,
                 YEAR, LEGACY_RELATIVE, _CALENDAR_DATE)
     candidates = sorted((match for pattern in patterns for match in pattern.finditer(question)),
                         key=lambda match: (match.start(), -len(match[0])))
     for match in candidates:
+        if match.re is _SHORT_DATE_RANGE and _SPEC_SUFFIX.match(question, match.end()):
+            continue
         if match.re is _CALENDAR_DATE:
             try:
                 date(*map(int, match.groups()))
@@ -544,10 +555,14 @@ def inbound_quantity_question(question: str, objects: set[str]) -> bool:
             and not production_question(question) and not _OTHER_STOCK_METRIC.search(question))
 
 
-def inbound_totals(datasets: Iterable[Any]) -> list[dict[str, Any]]:
+def inbound_totals(datasets: Iterable[Any], question: str) -> list[dict[str, Any]]:
     from .metrics import number
 
-    inbound = [dataset for dataset in datasets if _source_head(dataset) == "purchase" and not dataset.frame.empty]
+    nonempty = [dataset for dataset in datasets if not dataset.frame.empty]
+    purchase_question = "purchase" in business_objects(question) or stock_sources(question) == {"inventory"}
+    if not purchase_question and any(_source_head(dataset) == "finished-goods-inbound" for dataset in nonempty):
+        return []
+    inbound = [dataset for dataset in nonempty if _source_head(dataset) == "purchase"]
     if len(inbound) != 1:
         return []
     dataset = inbound[0]

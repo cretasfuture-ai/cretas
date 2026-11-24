@@ -696,10 +696,8 @@ def render_answer(question: str, selected: Sequence[Mapping[str, Any]], facts: S
 def _joint_axes(question: str) -> set[str]:
     patterns = {"production": r"生产|产量|\b(?:production|outputs?)\b",
                 "quality": r"质量|质检|检验|良品|\b(?:quality|qc|good|yields?|inspections?)\b",
-                "cost": r"成本|\b(?:costs?|cost[oi])\b",
-                "sales": r"销售|发货|毛利|\b(?:sales|shipments?|gross margin|vendite|fatturato|margine lordo)\b",
-                "inventory": r"库存|\b(?:stocks?|inventory)\b",
-                "purchase": r"采购|供应商收货|采购收货|采购入库|\b(?:acquist[oi]|purchases?|purchase\s+receipts?|supplier\s+(?:receipts?|inbound))\b",
+                "cost": r"成本|\bcosts?\b", "sales": r"销售|发货|\b(?:sales|shipments?)\b",
+                "inventory": r"库存|\b(?:stocks?|inventory)\b", "purchase": r"采购|供应商收货|采购收货|采购入库|\b(?:purchases?|purchase\s+receipts?|supplier\s+(?:receipts?|inbound))\b",
                 "customer": r"客户|\bcustomers?\b",
                 "channel": r"渠道|\bchannels?\b"}
     return {axis for axis, pattern in patterns.items() if re.search(pattern, question, re.I)}

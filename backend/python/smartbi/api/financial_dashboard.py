@@ -278,7 +278,7 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
             # A daily trend needs two dates. For a one-day inbound question,
             # the same authorized, period-filtered receipts can support a
             # quantity fact without fabricating a second chart point.
-            http_request.state.native_inbound_totals = native_period.inbound_totals(scoped_datasets)
+            http_request.state.native_inbound_totals = native_period.inbound_totals(scoped_datasets, inbound_question)
     stock_readings = None
     if request.include_current_stock:
         balances, failed_stock = native_period.stock_totals(stock_datasets)
@@ -507,7 +507,7 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
 
     factory_id = require_same_factory(http_request, request.factory_id)
     if native_period.inbound_quantity_question(request.question, native_period.business_objects(request.question)):
-        http_request.state.native_inbound_question = True
+        http_request.state.native_inbound_question = request.question
     if native_period.stock_topic(request.question):
         http_request.state.native_stock_question = request
     owner = conversation._owner(http_request)
@@ -1047,7 +1047,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         objects.difference_update({'inventory', 'production'})
     inbound = getattr(http_request.state, 'native_inbound_totals', [])
     if inbound and not period_phrase and window:
-        label = {'en-US': 'Inbound receipt quantity', 'it-IT': 'Quantità entrata in magazzino'}.get(locale, '入库数量')
+        label = {'en-US': 'Purchase receipt quantity', 'it-IT': 'Quantità ricevuta da acquisti'}.get(locale, '采购入库数量')
         facts = [conversation.quantity_fact(label, row['source'], row, '') for row in inbound]
         readings = [f"{label}: {conversation.render_quantity(fact['value'], fact['unit'], locale)}" for fact in facts]
         answer = '\n'.join([native_period.opening(*window, locale), *readings])
