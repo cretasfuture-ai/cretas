@@ -1,4 +1,5 @@
 {
+  "common.chartinsight.rules.metricFinding": "{metric}：{finding}",
   "common.chartinsight.rules.comma": "，",
   "common.chartinsight.rules.context.cleaned.finding": "这张慢销榜已经排除了测试商品、无需餐具这类系统行，重点看真实菜品里谁长期卖不动。",
   "common.chartinsight.rules.context.cleaned.implication": "老板不要只看销量低，还要看它是不是占备货、占厨房工位、或者造成损耗。",

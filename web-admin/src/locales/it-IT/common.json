@@ -1,4 +1,5 @@
 {
+  "common.chartinsight.rules.metricFinding": "{metric}: {finding}",
   "common.chartinsight.rules.comma": ", ",
   "common.chartinsight.rules.context.cleaned.finding": "La classifica dei prodotti a bassa rotazione esclude righe di sistema come articoli di prova e opzioni senza posate. Cerca i piatti con vendite persistentemente basse.",
   "common.chartinsight.rules.context.cleaned.implication": "Verifica se i piatti meno venduti occupano scorte o postazioni di cucina oppure generano sprechi.",
