@@ -387,7 +387,7 @@ public class SseStreamingService {
             // Stateless platform execution still requires a server-resolved principal ID.
             // A missing principal must not be forwarded to a model/provider selector.
             if (userId == null) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             if (com.cretas.aims.util.RetiredAnalysisContext.isRetiredIdentity(factoryId, userRole)
@@ -416,8 +416,13 @@ public class SseStreamingService {
             boolean trustedFactoryActor = hasBoundFactoryActor(factoryId, userId);
             boolean requestNamesSession = request != null && request.getSessionId() != null
                     && !request.getSessionId().isBlank();
+            if (request != null && request.getPageAction() != null && !requestNamesSession) {
+                streamTerminalResponse(emitter, ReadPaginationSupport.refusal(isPreviousPaginationRequest(request),
+                        "当前会话没有可继续的成功列表查询。"), startTime);
+                return;
+            }
             if (requestNamesSession && !trustedFactoryActor) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             // Platform/stateless callers may still use unrelated no-session routes. They must
@@ -434,7 +439,7 @@ public class SseStreamingService {
                     || !java.util.Objects.equals(factoryId, sessionContext.getFactoryId())
                     || !java.util.Objects.equals(userId, sessionContext.getUserId())
                     || sessionContext.getSessionId() == null || sessionContext.getSessionId().isBlank())) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             // 识别用最近对话: 与普通入口同一个解析器 (App 的 recentTurns 优先, 否则本人会话记忆里的用户话)
@@ -453,6 +458,11 @@ public class SseStreamingService {
 
             String userInput = request.getUserInput();
 
+            if (isPaginationRequest(request)) {
+                executePaginationRequest(emitter, factoryId, request, userId, userRole, startTime);
+                return;
+            }
+
             FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute =
                     evaluateFactoryPackRoute(factoryId, request, userRole);
             if (factoryPackRoute.shouldBlock()) {
@@ -463,12 +473,6 @@ public class SseStreamingService {
                 return;
             }
             boolean factoryPackConstrained = factoryPackRoute.isConstrained();
-
-            if (isPaginationRequest(request)) {
-                executePaginationRequest(emitter, factoryId, request, userId, userRole,
-                        startTime, factoryPackRoute);
-                return;
-            }
 
             // The stream historically ignored explicit intent codes. A constrained Factory Pack
             // must converge explicit and recognized intents before any Restaurant/general/skill
@@ -1154,7 +1158,13 @@ public class SseStreamingService {
     }
 
     private IntentExecuteResponse sessionOwnershipFailureResponse() {
-        String message = "当前 AI 会话身份已失效或不属于当前工厂，未执行查询。请重新发起会话。";
+        return sessionOwnershipFailureResponse(null);
+    }
+
+    private IntentExecuteResponse sessionOwnershipFailureResponse(IntentExecuteRequest request) {
+        String message = isPaginationRequest(request)
+                ? ReadPaginationSupport.publicRefusalMessage("翻页会话身份核验失败")
+                : "当前 AI 会话身份已失效或不属于当前工厂，未执行查询。请重新发起会话。";
         return IntentExecuteResponse.builder()
                 .intentRecognized(false)
                 .status("SESSION_OWNERSHIP_DENIED")
@@ -1166,6 +1176,7 @@ public class SseStreamingService {
 
     private boolean isPaginationRequest(IntentExecuteRequest request) {
         if (request == null) return false;
+        if (request.getPageAction() != null) return true;
         if ("PAGINATION_NEXT".equalsIgnoreCase(request.getIntentCode())
                 || "NAVIGATION_NEXT_PAGE".equalsIgnoreCase(request.getIntentCode())) return true;
         if ("PAGINATION_PREVIOUS".equalsIgnoreCase(request.getIntentCode())
@@ -1176,8 +1187,7 @@ public class SseStreamingService {
 
     private void executePaginationRequest(SseEmitter emitter, String factoryId,
                                           IntentExecuteRequest request, Long userId, String userRole,
-                                          long startTime,
-                                          FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute)
+                                          long startTime)
             throws IOException {
         boolean previous = isPreviousPaginationRequest(request);
         // 页码与条件的唯一一份规则, 普通入口用同一个 (INTENT-DISTILL D1)
@@ -1186,6 +1196,13 @@ public class SseStreamingService {
                 factoryId, userId, request);
         if (plan.refused()) {
             streamTerminalResponse(emitter, plan.refusal(), startTime);
+            return;
+        }
+        // Reauthorize the stored query using the current role and tenant. The button label is presentation text.
+        FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute =
+                evaluateFactoryPackRoute(factoryId, plan.replay(), userRole);
+        if (factoryPackRoute.shouldBlock()) {
+            streamTerminalResponse(emitter, buildFactoryPackNoMatch(factoryPackRoute, factoryPackRoute.reason()), startTime);
             return;
         }
         AIIntentConfig intent = plan.intent();
@@ -1215,6 +1232,9 @@ public class SseStreamingService {
 
     private boolean isPreviousPaginationRequest(IntentExecuteRequest request) {
         if (request == null) return false;
+        if (request.getPageAction() != null) {
+            return request.getPageAction() == IntentExecuteRequest.PageAction.PREVIOUS;
+        }
         if ("PAGINATION_PREVIOUS".equalsIgnoreCase(request.getIntentCode())
                 || "NAVIGATION_PREVIOUS_PAGE".equalsIgnoreCase(request.getIntentCode())) return true;
         String input = request.getUserInput() == null ? "" : request.getUserInput().trim();
@@ -1374,8 +1394,12 @@ public class SseStreamingService {
         // NEED_MORE_INFO 补问 (追问问题 + 参数收集会话) —— PR-3 起 App 流式也补 (C 类 #11)
         response = enrichNeedMoreInfo(response, request, intent, factoryId, userId);
 
-        java.util.function.Consumer<IntentExecuteResponse> prepare =
-                result -> applySharedResultSteps(result, intent, toolName, factoryId, userId);
+        java.util.function.Consumer<IntentExecuteResponse> prepare = result -> {
+            if (turnSteps != null) {
+                turnSteps.captureReadMemory(request, result, intent);
+            }
+            applySharedResultSteps(result, intent, toolName, factoryId, userId);
+        };
         prepare.accept(response);
 
         if (factoryFollowUpService != null
@@ -1394,12 +1418,11 @@ public class SseStreamingService {
         if (request.getSessionId() != null && !request.getSessionId().isBlank()) {
             response.setSessionId(request.getSessionId());
         }
-        sendSseEvent(emitter, "result", response);
-
         // Record only the answer selected by the publication check.
         if (turnSteps != null) {
             turnSteps.recordExecutedTurnMemory(factoryId, request, response, matchResult, userId);
         }
+        sendSseEvent(emitter, "result", response);
 
         // Cache recognition only; business responses belong to the current actor.
         if (("COMPLETED".equals(response.getStatus()) || "SUCCESS".equals(response.getStatus()))

@@ -198,7 +198,7 @@ public class ToolDispatchService {
             IntentExecuteResponse response = executeWithToolInScope(
                     tool, factoryId, request, intent, userId, userRole, matchResult, replayPrice);
             attachReadQuery(request, response);
-            attachReadNotices(request, response);
+            attachReadNotices(request, response, tool);
             return response;
         }
     }
@@ -417,14 +417,14 @@ public class ToolDispatchService {
     /**
      * 成功的只读执行: 本轮用的默认 / 替换的口径 / 多于一页时的总条数, 进 metadata.readNotices 并加在回复开头。
      */
-    private static void attachReadNotices(IntentExecuteRequest request, IntentExecuteResponse response) {
+    private static void attachReadNotices(IntentExecuteRequest request, IntentExecuteResponse response, ToolExecutor tool) {
         if (request == null || response == null || request.getReadTurnSnapshot() == null
                 || !("SUCCESS".equals(response.getStatus()) || "COMPLETED".equals(response.getStatus()))) {
             return;
         }
         List<Map<String, Object>> notices = new java.util.ArrayList<>();
         if (request.getReadTurnNotices() != null) notices.addAll(request.getReadTurnNotices());
-        Map<String, Object> paged = pagedNotice(request.getReadTurnSnapshot(), response.getResultData());
+        Map<String, Object> paged = pagedNotice(response, ReadPaginationSupport.pageBase(tool));
         if (paged != null) notices.add(paged);
         if (notices.isEmpty()) return;
         Map<String, Object> metadata = response.getMetadata() == null
@@ -437,12 +437,14 @@ public class ToolDispatchService {
     }
 
     /** Steve 口径 7: 结果多于一页时写明总条数与本页范围; 工具结果里拿不到总数时不写 (不猜)。 */
-    private static Map<String, Object> pagedNotice(Map<String, Object> snapshot, Object resultData) {
-        Object inner = com.cretas.aims.ai.tool.TimeRangeFilter.toolResultOf(resultData);
+    private static Map<String, Object> pagedNotice(IntentExecuteResponse response, Integer base) {
+        var pageInfo = response.getReadPage();
+        if (pageInfo == null || base == null) return null;
+        Object inner = TimeRangeFilter.toolResultOf(response.getResultData());
         if (inner instanceof Map<?, ?> map && !hasTotal(map) && map.get("data") instanceof Map<?, ?> nested) {
             inner = nested;
         }
-        if (!(inner instanceof Map<?, ?> data) || !(snapshot.get("params") instanceof Map<?, ?> params)) return null;
+        if (!(inner instanceof Map<?, ?> data)) return null;
         Long total = null;
         for (String key : List.of("total", "totalElements", "totalCount")) {
             if (data.get(key) instanceof Number n) {
@@ -450,21 +452,14 @@ public class ToolDispatchService {
                 break;
             }
         }
-        Integer size = null;
-        int page = 1;
-        for (Map.Entry<?, ?> e : params.entrySet()) {
-            if (!(e.getKey() instanceof String key) || !(e.getValue() instanceof Number n)) continue;
-            if (!ReadTurnParameters.isPagingKey(key)) continue;
-            if ("size".equals(key) || "pageSize".equals(key)) size = n.intValue();
-            else page = Math.max(1, n.intValue());
-        }
-        if (total == null || size == null || size <= 0 || total <= (long) page * size) return null;
-        long first = (long) (page - 1) * size + 1;
-        long last = Math.min(total, (long) page * size);
+        int size = pageInfo.size();
+        long page = (long) pageInfo.page() - base + 1;
+        if (total == null || page < 1 || total <= page * size) return null;
+        long first = (page - 1) * size + 1;
+        long last = Math.min(total, page * size);
         return com.cretas.aims.ai.tool.ReadReplyNotices.notice(
                 com.cretas.aims.ai.tool.ReadReplyNotices.PAGED_RESULT,
-                "共 " + total + " 条，这里是第 " + first + "–" + last + " 条（每页 " + size
-                        + " 条）；可以说「下一页」，或加上时间、状态缩小范围。",
+                com.cretas.aims.i18n.ChatReadMessages.text("page.rows", total, first, last, size),
                 Map.of("total", total, "page", page, "size", size));
     }
 
@@ -484,6 +479,7 @@ public class ToolDispatchService {
     }
 
     private static IntentExecuteResponse readTurnRefusal(AIIntentConfig intent, String status, String message) {
+        if ("PAGINATION_REFUSED".equals(status)) message = ReadPaginationSupport.publicRefusalMessage(message);
         return IntentExecuteResponse.builder()
                 .intentRecognized(true)
                 .intentCode(intent != null ? intent.getIntentCode() : null)
@@ -644,15 +640,13 @@ public class ToolDispatchService {
             // extract new parameters from the synthetic confirmation text after this boundary.
             boolean writeOperation = writeGuardService.isWriteTool(tool)
                     || writeGuardService.isWriteIntent(intent);
-            if (replayPrice != null && writeOperation) {
-                return IntentExecuteResponse.builder().intentCode(intent.getIntentCode()).status("NO_PERMISSION")
-                        .message("当前查询无法按已更新的金额权限重新读取。").build();
-            }
-
             // 2. 构建 ToolCall
-            if (com.cretas.aims.service.intent.PurchaseTaskGrantService.CANONICAL_TOOL.equals(tool.getToolName())) {
+            boolean writeOnPriceReplay = replayPrice != null && writeOperation;
+            if (writeOnPriceReplay
+                    || com.cretas.aims.service.intent.PurchaseTaskGrantService.CANONICAL_TOOL.equals(tool.getToolName())) {
                 return IntentExecuteResponse.builder().status("WRITE_CONFIRM_REQUIRED")
-                        .message("采购草稿必须通过预览卡的服务端确认入口执行，未创建采购单")
+                        .message(writeOnPriceReplay ? "当前查询无法按已更新的金额权限重新读取。"
+                                : "采购草稿必须通过预览卡的服务端确认入口执行，未创建采购单")
                         .intentCode(intent.getIntentCode()).aiMode("WRITE").build();
             }
             Map<String, Object> params = TrustedExecutionContext.merge(
@@ -682,9 +676,21 @@ public class ToolDispatchService {
                     : matchResult != null && matchResult.getPreprocessedQuery() != null
                     ? matchResult.getPreprocessedQuery()
                     : shortcutPreprocess(request, factoryId, userId);
+            String normalizedPeriod = null;
             boolean expiryWindowBound = !boundConfirmation && tool instanceof MaterialExpiringAlertTool
                     && MaterialExpiringAlertTool.applyFutureExpiryWindow(params, request.getUserInput(), LocalDate.now());
             String originalInput = request.getUserInput();
+            Map<String, Object> parametersSchema = tool.getParametersSchema();
+            if (!boundConfirmation && !writeOperation) {
+                try {
+                    var explicitPeriod = TimeRangeFilter.explicitDeclaredPeriod(parametersSchema, originalInput, LocalDate.now());
+                    if (explicitPeriod != null) {
+                        normalizedPeriod = explicitPeriod.getStartDate() + "~" + explicitPeriod.getEndDate();
+                    }
+                } catch (java.time.format.DateTimeParseException invalidPeriod) {
+                    return readTurnRefusal(intent, "FAILED", com.cretas.aims.i18n.ChatReadMessages.text("period.invalid"));
+                }
+            }
             ReportBatchYieldRankTool lossAnomalyTool = !writeOperation && !boundConfirmation
                     && "REPORT_BATCH_YIELD_RANK".equals(intent.getIntentCode())
                     && tool instanceof ReportBatchYieldRankTool candidate ? candidate : null;
@@ -796,7 +802,7 @@ public class ToolDispatchService {
 
                 // 2.6. 从预处理结果中提取时间范围
                 // 用户原话里根本没说时间 (预处理按上下文补出的日期不算「你说的」): 不带时间参数, 也不出「不能按时间筛选」提示
-                if (traceDay == null && !expiryWindowBound && explicitLossWindow == null && orderWindow == null
+                if (normalizedPeriod == null && traceDay == null && !expiryWindowBound && explicitLossWindow == null && orderWindow == null
                         && !datedBatch && pq.hasTimeRange()
                         && com.cretas.aims.ai.tool.TimeRangeFilter.mentionsTime(request.getUserInput())) {
                     TimeNormalizationRules.TimeRange timeRange = pq.getPrimaryTimeRange();
@@ -804,8 +810,8 @@ public class ToolDispatchService {
                         params.put("startDate", timeRange.getStart().toLocalDate().toString());
                         params.put("endDate", timeRange.getEnd().toLocalDate().toString());
                         // 标记这是用户说的时间: 工具不支持按时间筛时, 回复要说出来 (见 TimeRangeFilter)
-                        params.put(com.cretas.aims.ai.tool.TimeRangeFilter.SAID,
-                                params.get("startDate") + "~" + params.get("endDate"));
+                        normalizedPeriod = params.get("startDate") + "~" + params.get("endDate");
+                        params.put(TimeRangeFilter.SAID, normalizedPeriod);
                         log.info("从预处理结果提取时间范围: {} ~ {}", timeRange.getStart(), timeRange.getEnd());
                     }
                 }
@@ -827,7 +833,6 @@ public class ToolDispatchService {
             }
 
             // 2.7. 优先使用已学习的规则提取参数
-            Map<String, Object> parametersSchema = tool.getParametersSchema();
             @SuppressWarnings("unchecked")
             List<String> requiredParams = parametersSchema != null ?
                     (List<String>) parametersSchema.get("required") : null;
@@ -880,6 +885,12 @@ public class ToolDispatchService {
             // 2.95. INTENT-DISTILL D1: 本轮来源都已就位, 再按同一目标补本轮没说的已确认条件; 默认值只记来源,
             // 由工具在缺参时补 (合并之后补缺, 不会盖掉本轮或沿用的值)
             if (readTurn) {
+                Map<String, Object> declaredPeriod = TimeRangeFilter.declaredPeriodParameters(parametersSchema, normalizedPeriod);
+                if (!declaredPeriod.isEmpty()) {
+                    params.putAll(declaredPeriod);
+                    params.put(TimeRangeFilter.SAID, normalizedPeriod);
+                    declaredPeriod.keySet().forEach(key -> readSources.put(key, ReadTurnParameters.Source.CURRENT_TURN));
+                }
                 completeReadTurn(tool, intent, factoryId, userId, request, params, readSources, readDoNotInherit);
             }
 
@@ -960,6 +971,7 @@ public class ToolDispatchService {
                             .status(parsed.getStatus())
                             .message(parsedMsg)
                             .resultData(parsed.getResultData())
+                            .readPage(parsed.getReadPage())
                             .formattedText(parsed.getFormattedText())
                             .metadata(cachedMetadata)
                             .toolReadPriceGuard(publicationGuard)
@@ -1251,6 +1263,11 @@ public class ToolDispatchService {
 
             // 6. 解析 Tool 结果
             IntentExecuteResponse response = parseToolResultToResponse(resultJson, intent);
+            // The legacy reply keeps its original field mask; pagination uses the parsed ReadPage.
+            if (priceDecision == null && response.getReadPage() != null && visiblePriceKeys.contains("currentPage")) {
+                visiblePriceKeys = new java.util.HashSet<>(visiblePriceKeys);
+                visiblePriceKeys.remove("currentPage");
+            }
             com.cretas.aims.security.PriceSensitiveContext.approveKeys(response.getResultData(), visiblePriceKeys);
 
             // 统一填充 metadata.toolName (P5.6) - 下游 SmartBI chat 适配器读取此字段
@@ -1455,11 +1472,38 @@ public class ToolDispatchService {
         return executeToolPreviewBody(tool, factoryId, request, intent, userId, userRole);
     }
 
-    /** 预览本体 (门已在调用方判过)。 */
+    /** 「全厂写」工具须全工厂数据范围; 其它工具返回 null。判定只有一份, 在 ToolRbacEnforcer。 */
+    private IntentExecuteResponse factoryWideWriteDeniedResponse(ToolExecutor tool, String factoryId,
+                                                                 AIIntentConfig intent, Long userId, String userRole) {
+        if (!tool.isFactoryWideWrite()) {
+            return null;
+        }
+        ToolRbacEnforcer.Decision scope = toolRbacEnforcer.checkFactoryWideWrite(
+                tool, TrustedExecutionContext.merge(null, factoryId, userId, userRole));
+        if (scope.isAllowed()) {
+            return null;
+        }
+        return IntentExecuteResponse.builder()
+                .intentRecognized(true)
+                .intentCode(intent == null ? null : intent.getIntentCode())
+                .intentName(intent == null ? null : intent.getIntentName())
+                .intentCategory(intent == null ? null : intent.getIntentCategory())
+                .status("PERMISSION_DENIED")
+                .message(scope.getMessage())
+                .formattedText(scope.getMessage())
+                .executedAt(LocalDateTime.now())
+                .build();
+    }
+
+    /** 预览本体 (角色类的门已在调用方判过; 全厂数据范围在这里判, 两条预览路径都经过)。 */
     private IntentExecuteResponse executeToolPreviewBody(ToolExecutor tool, String factoryId,
                                                      IntentExecuteRequest request,
                                                      AIIntentConfig intent,
                                                      Long userId, String userRole) {
+        IntentExecuteResponse scopeDenied = factoryWideWriteDeniedResponse(tool, factoryId, intent, userId, userRole);
+        if (scopeDenied != null) {
+            return scopeDenied;
+        }
         try {
             Map<String, Object> params = TrustedExecutionContext.merge(
                     request.getContext(), factoryId, userId, userRole);
@@ -1926,6 +1970,11 @@ public class ToolDispatchService {
                                                               String factoryId, Long userId, String userRole) {
         return PreviewStateRecheck.recheck(tool, storedCurrentValuesJson, claimedParameters, params -> {
             TrustedExecutionContext.enforcePrincipal(params, factoryId, userId, userRole);
+            // 出卡之后数据范围被收窄: 确认前的重读同样不返回全厂汇总数
+            IntentExecuteResponse scopeDenied = factoryWideWriteDeniedResponse(tool, factoryId, intent, userId, userRole);
+            if (scopeDenied != null) {
+                throw new com.cretas.aims.exception.BusinessException(403, scopeDenied.getMessage());
+            }
             try {
                 return runReadOnlyPreview(tool, intent, params, factoryId, userId, userRole);
             } catch (Exception e) {
@@ -2266,6 +2315,7 @@ public class ToolDispatchService {
                     .status(status)
                     .message(message)
                     .resultData(data)
+                    .readPage("SUCCESS".equals(status) ? ReadPaginationSupport.readPageFromResult(data) : null)
                     .executedAt(LocalDateTime.now())
                     .build();
 

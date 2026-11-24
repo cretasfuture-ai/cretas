@@ -346,7 +346,7 @@ class ReviewedToolListShapeContractTest {
         when(registry.isToolEnabledForFactory(FACTORY,tool.getToolName())).thenReturn(true);
         String key = "synthetic-local-review-key";
         var server = new MCPServerAdapter(registry,mapper,
-            mock(WriteGuardService.class),key,FACTORY,
+            mock(WriteGuardService.class),users,key,FACTORY,
             actor.id().toString(),actor.role(),tool.getToolName());
         var chain = chain();
         inject(server,"toolPermissionChain",chain);

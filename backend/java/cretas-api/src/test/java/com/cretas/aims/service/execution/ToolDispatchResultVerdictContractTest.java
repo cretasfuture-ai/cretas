@@ -71,13 +71,12 @@ class ToolDispatchResultVerdictContractTest {
                 anyString(), anyString(), anyMap(), anyString(), any(), anyInt());
     }
 
-    @ParameterizedTest(name = "cached malformed or negative result remains failed: {0}")
-    @MethodSource("cachedNegativeResults")
-    void cachedMalformedOrNegativeResultCannotBecomeSuccessOrExecuteLive(String label, String cachedResult) {
-        DispatchFixture fixture = newDispatch(true, Optional.ofNullable(cachedResult));
+    @Test
+    void cachedNegativeResultCannotBecomeSuccessOrExecuteLive() {
+        DispatchFixture fixture = newDispatch(true, Optional.of("{\"success\":false,\"error\":\"REAL_FAILURE\"}"));
         ScriptedReadTool tool = spy(new ScriptedReadTool(SUCCESS_RESULT));
 
-        IntentExecuteResponse response = execute(fixture.dispatch, tool, "cached " + label);
+        IntentExecuteResponse response = execute(fixture.dispatch, tool, "cached negative");
 
         assertThat(response.getStatus()).isEqualTo("FAILED");
         assertThat(response.getMetadata()).containsEntry("cached", true)
@@ -86,6 +85,22 @@ class ToolDispatchResultVerdictContractTest {
         verify(tool, never()).execute(any(), anyMap());
         verify(fixture.redundancy, never()).recordToolCall(any(ToolCallRecord.class));
         verify(fixture.redundancy, never()).cacheResult(anyString(), anyString(), anyMap(), anyString(), any());
+    }
+
+    @Test
+    void malformedCachedPayloadIsRecomputedAndOverwritten() {
+        DispatchFixture fixture = newDispatch(true, Optional.of("{"));
+        ScriptedReadTool tool = spy(new ScriptedReadTool(SUCCESS_RESULT));
+
+        IntentExecuteResponse response = execute(fixture.dispatch, tool, "cached malformed");
+
+        assertThat(response.getStatus()).isEqualTo("SUCCESS");
+        assertThat(response.getMetadata()).doesNotContainKey("cached");
+        assertThat(fixture.records).singleElement()
+                .extracting(ToolCallRecord::getExecutionStatus)
+                .isEqualTo(ToolCallRecord.ExecutionStatus.SUCCESS);
+        verify(tool).execute(any(), anyMap());
+        verify(fixture.redundancy).cacheResult(anyString(), anyString(), anyMap(), anyString(), any());
     }
 
     @Test
@@ -131,12 +146,6 @@ class ToolDispatchResultVerdictContractTest {
                 Arguments.of("success string true", "{\"success\":\"true\"}"),
                 Arguments.of("success string false", "{\"success\":\"false\"}"),
                 Arguments.of("success numeric one", "{\"success\":1}"),
-                Arguments.of("explicit false", "{\"success\":false,\"error\":\"REAL_FAILURE\"}"));
-    }
-
-    private static Stream<Arguments> cachedNegativeResults() {
-        return Stream.of(
-                Arguments.of("malformed", "{"),
                 Arguments.of("explicit false", "{\"success\":false,\"error\":\"REAL_FAILURE\"}"));
     }
 
