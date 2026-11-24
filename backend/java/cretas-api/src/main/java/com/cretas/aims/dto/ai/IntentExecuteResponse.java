@@ -138,7 +138,7 @@ public class IntentExecuteResponse {
     private Object resultData;
 
     /** Numeric pagination from the executed read, independent of result-data masking. */
-    public record ReadPage(int page, Integer size, Long totalPages, Boolean hasMore) {}
+    public record ReadPage(int page, int size, Long totalPages, Boolean hasMore) {}
 
     public record Pagination(ReadPage pageInfo, long displayPage, String token,
                              boolean canGoNext, boolean canGoPrevious) {}

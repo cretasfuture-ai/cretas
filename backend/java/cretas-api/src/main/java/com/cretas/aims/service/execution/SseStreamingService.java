@@ -387,7 +387,7 @@ public class SseStreamingService {
             // Stateless platform execution still requires a server-resolved principal ID.
             // A missing principal must not be forwarded to a model/provider selector.
             if (userId == null) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             if (com.cretas.aims.util.RetiredAnalysisContext.isRetiredIdentity(factoryId, userRole)
@@ -422,7 +422,7 @@ public class SseStreamingService {
                 return;
             }
             if (requestNamesSession && !trustedFactoryActor) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             // Platform/stateless callers may still use unrelated no-session routes. They must
@@ -439,7 +439,7 @@ public class SseStreamingService {
                     || !java.util.Objects.equals(factoryId, sessionContext.getFactoryId())
                     || !java.util.Objects.equals(userId, sessionContext.getUserId())
                     || sessionContext.getSessionId() == null || sessionContext.getSessionId().isBlank())) {
-                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(), startTime);
+                streamTerminalResponse(emitter, sessionOwnershipFailureResponse(request), startTime);
                 return;
             }
             // 识别用最近对话: 与普通入口同一个解析器 (App 的 recentTurns 优先, 否则本人会话记忆里的用户话)
@@ -1149,7 +1149,13 @@ public class SseStreamingService {
     }
 
     private IntentExecuteResponse sessionOwnershipFailureResponse() {
-        String message = "当前 AI 会话身份已失效或不属于当前工厂，未执行查询。请重新发起会话。";
+        return sessionOwnershipFailureResponse(null);
+    }
+
+    private IntentExecuteResponse sessionOwnershipFailureResponse(IntentExecuteRequest request) {
+        String message = isPaginationRequest(request)
+                ? ReadPaginationSupport.publicRefusalMessage("翻页会话身份核验失败")
+                : "当前 AI 会话身份已失效或不属于当前工厂，未执行查询。请重新发起会话。";
         return IntentExecuteResponse.builder()
                 .intentRecognized(false)
                 .status("SESSION_OWNERSHIP_DENIED")

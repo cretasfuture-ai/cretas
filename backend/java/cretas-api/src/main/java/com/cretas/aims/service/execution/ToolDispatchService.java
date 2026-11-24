@@ -188,7 +188,7 @@ public class ToolDispatchService {
             }
             IntentExecuteResponse response = executeWithToolInScope(tool, factoryId, request, intent, userId, userRole, matchResult);
             attachReadQuery(request, response);
-            attachReadNotices(request, response);
+            attachReadNotices(request, response, tool);
             return response;
         }
     }
@@ -407,14 +407,14 @@ public class ToolDispatchService {
     /**
      * 成功的只读执行: 本轮用的默认 / 替换的口径 / 多于一页时的总条数, 进 metadata.readNotices 并加在回复开头。
      */
-    private static void attachReadNotices(IntentExecuteRequest request, IntentExecuteResponse response) {
+    private static void attachReadNotices(IntentExecuteRequest request, IntentExecuteResponse response, ToolExecutor tool) {
         if (request == null || response == null || request.getReadTurnSnapshot() == null
                 || !("SUCCESS".equals(response.getStatus()) || "COMPLETED".equals(response.getStatus()))) {
             return;
         }
         List<Map<String, Object>> notices = new java.util.ArrayList<>();
         if (request.getReadTurnNotices() != null) notices.addAll(request.getReadTurnNotices());
-        Map<String, Object> paged = pagedNotice(request.getReadTurnSnapshot(), response.getResultData());
+        Map<String, Object> paged = pagedNotice(response, ReadPaginationSupport.pageBase(tool));
         if (paged != null) notices.add(paged);
         if (notices.isEmpty()) return;
         Map<String, Object> metadata = response.getMetadata() == null
@@ -427,12 +427,14 @@ public class ToolDispatchService {
     }
 
     /** Steve 口径 7: 结果多于一页时写明总条数与本页范围; 工具结果里拿不到总数时不写 (不猜)。 */
-    private static Map<String, Object> pagedNotice(Map<String, Object> snapshot, Object resultData) {
-        Object inner = com.cretas.aims.ai.tool.TimeRangeFilter.toolResultOf(resultData);
+    private static Map<String, Object> pagedNotice(IntentExecuteResponse response, Integer base) {
+        var pageInfo = response.getReadPage();
+        if (pageInfo == null || base == null) return null;
+        Object inner = TimeRangeFilter.toolResultOf(response.getResultData());
         if (inner instanceof Map<?, ?> map && !hasTotal(map) && map.get("data") instanceof Map<?, ?> nested) {
             inner = nested;
         }
-        if (!(inner instanceof Map<?, ?> data) || !(snapshot.get("params") instanceof Map<?, ?> params)) return null;
+        if (!(inner instanceof Map<?, ?> data)) return null;
         Long total = null;
         for (String key : List.of("total", "totalElements", "totalCount")) {
             if (data.get(key) instanceof Number n) {
@@ -440,17 +442,11 @@ public class ToolDispatchService {
                 break;
             }
         }
-        Integer size = null;
-        int page = 1;
-        for (Map.Entry<?, ?> e : params.entrySet()) {
-            if (!(e.getKey() instanceof String key) || !(e.getValue() instanceof Number n)) continue;
-            if (!ReadTurnParameters.isPagingKey(key)) continue;
-            if ("size".equals(key) || "pageSize".equals(key)) size = n.intValue();
-            else page = Math.max(1, n.intValue());
-        }
-        if (total == null || size == null || size <= 0 || total <= (long) page * size) return null;
-        long first = (long) (page - 1) * size + 1;
-        long last = Math.min(total, (long) page * size);
+        int size = pageInfo.size();
+        long page = (long) pageInfo.page() - base + 1;
+        if (total == null || page < 1 || total <= page * size) return null;
+        long first = (page - 1) * size + 1;
+        long last = Math.min(total, page * size);
         return com.cretas.aims.ai.tool.ReadReplyNotices.notice(
                 com.cretas.aims.ai.tool.ReadReplyNotices.PAGED_RESULT,
                 com.cretas.aims.i18n.ChatReadMessages.text("page.rows", total, first, last, size),
@@ -473,6 +469,7 @@ public class ToolDispatchService {
     }
 
     private static IntentExecuteResponse readTurnRefusal(AIIntentConfig intent, String status, String message) {
+        if ("PAGINATION_REFUSED".equals(status)) message = ReadPaginationSupport.publicRefusalMessage(message);
         return IntentExecuteResponse.builder()
                 .intentRecognized(true)
                 .intentCode(intent != null ? intent.getIntentCode() : null)
@@ -951,6 +948,7 @@ public class ToolDispatchService {
                             .status(parsed.getStatus())
                             .message(parsedMsg)
                             .resultData(parsed.getResultData())
+                            .readPage(parsed.getReadPage())
                             .formattedText(parsed.getFormattedText())
                             .metadata(cachedMetadata)
                             .executedAt(LocalDateTime.now())
@@ -2259,6 +2257,7 @@ public class ToolDispatchService {
                     .status(status)
                     .message(message)
                     .resultData(data)
+                    .readPage("SUCCESS".equals(status) ? ReadPaginationSupport.readPageFromResult(data) : null)
                     .executedAt(LocalDateTime.now())
                     .build();
 

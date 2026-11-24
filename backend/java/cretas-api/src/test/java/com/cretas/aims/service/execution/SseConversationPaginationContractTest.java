@@ -84,6 +84,43 @@ import static org.mockito.Mockito.when;
  * returns distinct rows per page so a source-only test cannot satisfy this gate.
  */
 class SseConversationPaginationContractTest {
+    private static final String PUBLIC_REFUSAL = "这页数据翻不了，请重新问一次。";
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void executedWidthIsRequiredAndWinsOverTheRequestedWidth(boolean ordinary) throws Exception {
+        var h = new Harness(true);
+        h.readIntent();
+        var request = IntentExecuteRequest.builder().userInput("今天入库的物料批次")
+                .intentCode("MATERIAL_BATCH_QUERY").sessionId(Harness.SESSION).mode("READ")
+                .context(Map.of("size", 7, "startDate", h.receiptDay.toString(), "endDate", h.receiptDay.toString()))
+                .build();
+        try {
+            h.omitExecutedWidth = true;
+            var withoutWidth = h.readResult(request, ordinary, Harness.USER);
+            assertThat(withoutWidth.getStatus()).isEqualTo("SUCCESS");
+            assertThat(withoutWidth.getPagination()).isNull();
+            assertThat(ReadPaginationSupport.latestPaginationMetadata(h.context)).isNull();
+
+            h.omitExecutedWidth = false;
+            var page = h.readResult(request, ordinary, Harness.USER);
+            assertThat(page.getPagination().pageInfo().size()).isEqualTo(20);
+            var metadata = ReadPaginationSupport.latestPaginationMetadata(h.context);
+            assertThat(metadata).containsEntry("size", 20);
+            metadata.put("hasMore", "invalid persisted fixture");
+            h.context.getRecentMessages().getLast().setMetadata(Map.of(ReadPaginationSupport.METADATA_KEY, metadata));
+            var action = pageAction(page, IntentExecuteRequest.PageAction.NEXT, "下一页");
+            var refused = h.readResult(action, ordinary, Harness.USER);
+            assertThat(refused.getStatus()).isEqualTo("PAGINATION_REFUSED");
+            assertThat(refused.getMessage()).isEqualTo(PUBLIC_REFUSAL);
+            assertThat(refused.getFormattedText()).isEqualTo(PUBLIC_REFUSAL);
+            var batchCalls = ArgumentCaptor.forClass(PageRequest.class);
+            verify(h.batches, times(2)).getMaterialBatchList(anyString(), batchCalls.capture(), any(MaterialBatchListFilter.class));
+            assertThat(batchCalls.getAllValues()).extracting(PageRequest::getSize).containsExactly(7, 7);
+        } finally {
+            h.service.destroy();
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -97,7 +134,7 @@ class SseConversationPaginationContractTest {
         try {
             var empty = IntentExecuteRequest.builder().userInput("Next page").sessionId(Harness.SESSION)
                     .pageAction(IntentExecuteRequest.PageAction.NEXT).paginationToken("no-stored-page").build();
-            assertThat(h.readResult(empty, ordinary, Harness.USER).getMessage()).contains("没有可继续的成功列表查询");
+            assertThat(h.readResult(empty, ordinary, Harness.USER).getMessage()).isEqualTo(PUBLIC_REFUSAL);
             var pageOne = h.readResult(first, ordinary, Harness.USER);
             assertThat(ids(pageOne, 1)).hasSize(20);
             assertThat(pageOne.getPagination().canGoNext()).isTrue();
@@ -123,7 +160,7 @@ class SseConversationPaginationContractTest {
             assertThat(pageTwo.getPagination().canGoNext()).isFalse();
             assertThat(pageTwo.getPagination().canGoPrevious()).isTrue();
             assertThat(h.readResult(pageAction(pageTwo, IntentExecuteRequest.PageAction.NEXT, "Next page"),
-                    ordinary, Harness.USER).getMessage()).contains("最后一页");
+                    ordinary, Harness.USER).getMessage()).isEqualTo(PUBLIC_REFUSAL);
             var back = h.readResult(pageAction(pageTwo, IntentExecuteRequest.PageAction.PREVIOUS, ordinary ? "上一页" : "Previous page"),
                     ordinary, Harness.USER);
             assertThat(ids(back, 1)).containsExactlyElementsOf(firstIds);
@@ -309,7 +346,7 @@ class SseConversationPaginationContractTest {
         IntentExecuteResponse refusal = (IntentExecuteResponse) results.getAllValues().get(1);
         assertThat(refusal.getStatus()).isEqualTo("PAGINATION_REFUSED");
         assertThat(refusal.getIntentCode()).isEqualTo("PAGINATION_PREVIOUS");
-        assertThat(refusal.getMessage()).contains("第一页");
+        assertThat(refusal.getMessage()).isEqualTo(PUBLIC_REFUSAL);
     }
 
     @Test
@@ -407,6 +444,14 @@ class SseConversationPaginationContractTest {
                 eq(h.intent), eq(Harness.USER), eq(Harness.ROLE), any());
         assertThat(requests.getAllValues().stream().map(r -> r.getContext().get("page")).toList())
                 .containsExactly(1, 2, 1);
+        var answers = ArgumentCaptor.forClass(Object.class);
+        verify(h.service, times(4)).sendSseEvent(eq(h.emitter), eq("result"), answers.capture());
+        var first = (IntentExecuteResponse) answers.getAllValues().get(0);
+        var tail = (IntentExecuteResponse) answers.getAllValues().get(1);
+        assertThat(first.getPagination().pageInfo().totalPages()).isNull();
+        assertThat(first.getPagination().canGoNext()).isTrue();
+        assertThat(tail.getPagination().canGoPrevious()).isTrue();
+        assertThat(tail.getPagination().canGoNext()).isFalse();
     }
 
     @Test
@@ -424,7 +469,7 @@ class SseConversationPaginationContractTest {
         IntentExecuteResponse firstRefusal = (IntentExecuteResponse) firstResults.getAllValues().get(1);
         assertThat(firstRefusal.getStatus()).isEqualTo("PAGINATION_REFUSED");
         assertThat(firstRefusal.getIntentCode()).isEqualTo("PAGINATION_PREVIOUS");
-        assertThat(firstRefusal.getMessage()).contains("第一页");
+        assertThat(firstRefusal.getMessage()).isEqualTo(PUBLIC_REFUSAL);
 
         h.execute(h.nextPageRequest(), Harness.USER);
         h.execute(h.nextPageRequest(), Harness.USER);
@@ -460,8 +505,8 @@ class SseConversationPaginationContractTest {
                 .containsExactly(1, 2);
         ArgumentCaptor<Object> results = ArgumentCaptor.forClass(Object.class);
         verify(h.service, times(4)).sendSseEvent(eq(h.emitter), eq("result"), results.capture());
-        assertThat(((IntentExecuteResponse) results.getAllValues().get(1)).getMessage()).contains("基准未知");
-        assertThat(((IntentExecuteResponse) results.getAllValues().get(3)).getMessage()).contains("基准未知");
+        assertThat(((IntentExecuteResponse) results.getAllValues().get(1)).getMessage()).isEqualTo(PUBLIC_REFUSAL);
+        assertThat(((IntentExecuteResponse) results.getAllValues().get(3)).getMessage()).isEqualTo(PUBLIC_REFUSAL);
     }
 
     @Test
@@ -566,7 +611,7 @@ class SseConversationPaginationContractTest {
         IntentExecuteResponse refusal = (IntentExecuteResponse) results.getAllValues().get(1);
         assertThat(refusal.getStatus()).isEqualTo("PAGINATION_REFUSED");
         assertThat(refusal.getIntentCode()).isEqualTo("PAGINATION_PREVIOUS");
-        assertThat(refusal.getMessage()).contains("基准未知");
+        assertThat(refusal.getMessage()).isEqualTo(PUBLIC_REFUSAL);
     }
 
     private static void assertPaginationRefusal(Harness h, String message, String intentCode) throws Exception {
@@ -576,7 +621,7 @@ class SseConversationPaginationContractTest {
         IntentExecuteResponse refusal = (IntentExecuteResponse) results.getAllValues().get(1);
         assertThat(refusal.getStatus()).isEqualTo("PAGINATION_REFUSED");
         assertThat(refusal.getIntentCode()).isEqualTo(intentCode);
-        assertThat(refusal.getMessage()).contains(message);
+        assertThat(refusal.getMessage()).as(message).isEqualTo(PUBLIC_REFUSAL);
     }
 
     @Test
@@ -594,7 +639,7 @@ class SseConversationPaginationContractTest {
         verify(h.toolDispatchService, times(1)).executeWithTool(any(), anyString(), any(), any(), any(), anyString(), any());
         ArgumentCaptor<Object> results = ArgumentCaptor.forClass(Object.class);
         verify(h.service, times(2)).sendSseEvent(eq(h.emitter), eq("result"), results.capture());
-        assertThat(((IntentExecuteResponse) results.getAllValues().get(1)).getMessage()).contains("基准未知");
+        assertThat(((IntentExecuteResponse) results.getAllValues().get(1)).getMessage()).isEqualTo(PUBLIC_REFUSAL);
     }
 
     @Test
@@ -635,7 +680,7 @@ class SseConversationPaginationContractTest {
         verify(h.service, times(2)).sendSseEvent(eq(h.emitter), eq("result"), results.capture());
         IntentExecuteResponse refusal = (IntentExecuteResponse) results.getAllValues().get(1);
         assertThat(refusal.getStatus()).isEqualTo("PAGINATION_REFUSED");
-        assertThat(refusal.getMessage()).contains("超出");
+        assertThat(refusal.getMessage()).isEqualTo(PUBLIC_REFUSAL);
     }
 
     private static IntentExecuteRequest hRequestWithSession(String sessionId) {
@@ -667,6 +712,7 @@ class SseConversationPaginationContractTest {
         private final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
         private final LocalDate receiptDay = LocalDate.now();
         private final boolean realTools;
+        private boolean omitExecutedWidth;
         private final MaterialBatchService batches = mock(MaterialBatchService.class);
         private final ConversationContext context = ConversationContext.builder()
                 .sessionId(SESSION).factoryId(FACTORY).userId(USER)
@@ -811,9 +857,12 @@ class SseConversationPaginationContractTest {
                 when(batches.getMaterialBatchList(eq(FACTORY), any(), any(MaterialBatchListFilter.class)))
                         .thenAnswer(call -> {
                             PageRequest page = call.getArgument(1);
-                            int start = (page.getPage() - 1) * page.getSize();
-                            return PageResponse.of(rows.subList(start, Math.min(start + page.getSize(), rows.size())),
-                                    page.getPage(), page.getSize(), (long) rows.size());
+                            int executedWidth = 20;
+                            int start = (page.getPage() - 1) * executedWidth;
+                            var result = PageResponse.of(rows.subList(start, Math.min(start + executedWidth, rows.size())),
+                                    page.getPage(), executedWidth, (long) rows.size());
+                            if (omitExecutedWidth) result.setSize(null);
+                            return result;
                         });
                 when(toolRegistry.getExecutor(materialTool.getToolName())).thenReturn(Optional.of(materialTool));
                 executor = materialTool;
@@ -887,6 +936,7 @@ class SseConversationPaginationContractTest {
                 result.put("totalPages", responseTotalPages == null ? totalPages : responseTotalPages);
             }
             result.put("currentPage", responseCurrentPage == null ? page : responseCurrentPage);
+            result.put("size", 2);
             long nextPage = (long) page + 1L;
             boolean schemaHasMore = schemaPageBase != null && schemaPageBase == 0
                     ? nextPage < totalPages : page < totalPages;
@@ -897,7 +947,8 @@ class SseConversationPaginationContractTest {
             result.put("queryConditions", Map.of("status", "AVAILABLE"));
             return IntentExecuteResponse.builder().intentRecognized(true)
                     .intentCode("MATERIAL_BATCH_QUERY").status("COMPLETED")
-                    .message("原料批次查询完成").resultData(result).build();
+                    .message("原料批次查询完成").resultData(result)
+                    .readPage(ReadPaginationSupport.readPageFromResult(result)).build();
         }
 
         private static Map<String, Object> pageSchema(Integer pageBase,

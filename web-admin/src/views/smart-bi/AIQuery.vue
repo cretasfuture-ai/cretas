@@ -81,7 +81,6 @@ import { CS_TOKENS } from '@/styles/csTokens';
 import { processEChartsOptions } from '@/utils/echarts-fmt';
 import { i18n } from '@/i18n';
 import { localeDate } from '@/i18n/format';
-import { defaultLocale } from '@/i18n/preferences';
 import { AIInsightPanel } from '@/components/smartbi';
 import SmartBIEmptyState from '@/components/smartbi/SmartBIEmptyState.vue';
 import MaterializedAnalysisPanel from '@/components/smart-bi/MaterializedAnalysisPanel.vue';
@@ -1309,9 +1308,9 @@ async function tryJavaIntentChat(
     if (i === -1) return 'handled';
     const msg = chatHistory.value[i];
     const responseStatus = String(res.status || '').toUpperCase();
-    if (pageRequest && responseStatus !== 'SUCCESS' && responseStatus !== 'COMPLETED') {
-      const detail = locale.value === defaultLocale ? res.formattedText || res.message : undefined;
-      msg.content = withNoWriteNote(customerSafeAnswer(detail || t('common.ask.pageFailed')));
+    if (responseStatus === 'PAGINATION_REFUSED' ||
+        (pageRequest && responseStatus !== 'SUCCESS' && responseStatus !== 'COMPLETED')) {
+      msg.content = t('common.ask.pageFailed');
       msg.loading = false;
       return 'handled';
     }
@@ -1666,7 +1665,7 @@ async function tryJavaIntentChat(
     if (pageRequest) {
       const msg = chatHistory.value[idx()];
       if (msg) {
-        msg.content = withNoWriteNote(t('common.ask.pageFailed'));
+        msg.content = t('common.ask.pageFailed');
         msg.loading = false;
       }
       return 'handled';
@@ -2985,7 +2984,9 @@ function handleKeydown(event: KeyboardEvent) {
                   class="message-related-followups"
                 >
                   <span class="related-label">
-                    {{ t('common.ask.pageOf', { page: message.pagination.displayPage, total: message.pagination.pageInfo.totalPages }) }}
+                    {{ message.pagination.pageInfo.totalPages == null
+                      ? t('common.ask.pageNumber', { page: message.pagination.displayPage })
+                      : t('common.ask.pageOf', { page: message.pagination.displayPage, total: message.pagination.pageInfo.totalPages }) }}
                   </span>
                   <el-button v-if="message.pagination.canGoPrevious" :disabled="isTyping" plain @click="sendPage(message, 'PREVIOUS')">
                     {{ t('common.ask.previousPage') }}

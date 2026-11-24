@@ -21,7 +21,7 @@ export interface IntentExecuteResponse {
   suggestedActions?: Array<{ actionCode?: string; actionName?: string }> | null;
   sessionId?: string | null;
   pagination?: {
-    pageInfo: { totalPages: number };
+    pageInfo: { totalPages: number | null };
     displayPage: number;
     token: string;
     canGoNext: boolean;

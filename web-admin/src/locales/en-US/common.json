@@ -192,6 +192,7 @@
   "common.ask.followUp": "Follow-up questions",
   "common.ask.previousPage": "Previous page",
   "common.ask.pageOf": "Page {page} of {total}",
+  "common.ask.pageNumber": "Page {page}",
   "common.ask.nextPage": "Next page",
   "common.ask.pageFailed": "Could not change pages. Run the query again and retry.",
   "common.ask.feedback": "Was this answer helpful?",
