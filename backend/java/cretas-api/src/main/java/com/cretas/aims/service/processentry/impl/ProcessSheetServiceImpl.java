@@ -234,6 +234,7 @@ public class ProcessSheetServiceImpl implements ProcessSheetService {
     public ProcessSheetRowResult saveDraft(String factoryId, String planId,
                                             ProcessSheetRowRequest req, Long userId) {
         assertAuthenticatedPlan(factoryId, planId, userId);
+        clearOutputGroupIdentity(req);
         // Drafts may be intentionally incomplete. Formal submission validates the
         // Workflow ports and derives every authoritative unit/weight before writing stock.
         validateCustomFields(factoryId, req);
@@ -1186,6 +1187,12 @@ public class ProcessSheetServiceImpl implements ProcessSheetService {
         assertMaxLength("批次号 batchNumber", req.getBatchNumber(), 64);
     }
 
+    private static void clearOutputGroupIdentity(ProcessSheetRowRequest req) {
+        // 组成员和组号只由多产出分解流程写入。单行请求不能凭这些字段归入已有报工组。
+        req.setMultiOutputMember(null);
+        req.setMultiOutputBaseRowId(null);
+    }
+
     private static void assertMaxLength(String label, String value, int max) {
         if (value != null && value.length() > max) {
             throw new BusinessException(400,
@@ -1232,6 +1239,7 @@ public class ProcessSheetServiceImpl implements ProcessSheetService {
 
         // 1a. 列长前置校验 —— 事先拦住, 而不是等数据库拒绝后包成一句误导的话。
         assertColumnLimits(req);
+        clearOutputGroupIdentity(req);
 
         // 1b. 缺口 04: 按工艺图解锁。有正数产出的行会把这道工序记成已报 (WorkflowTaskProgressWriter),
         //     所以上游产出的料还没到时在这里拒绝; 草稿 (saveDraft) 不走本方法, 照常可存。
