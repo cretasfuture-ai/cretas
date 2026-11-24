@@ -351,7 +351,9 @@ class ArApAmountScopePostgresContractTest {
     @Test
     void monthlyYearlyAndExcelKeepTheProjection() throws Exception {
         for (AuthenticatedActor actor : List.of(finance, priceHidden)) {
-            try (var actorScope = AuthenticatedActor.trustedAsyncScope(actor)) {
+            var decision = amountAccess.forActor(FACTORY, actor);
+            try (var actorScope = AuthenticatedActor.trustedAsyncScope(actor);
+                 var readScope = ArApAmountAccess.bind(decision)) {
                 boolean visible = actor == finance;
                 JsonNode month = mapper.valueToTree(reports.getMonthlyReport(FACTORY, TODAY.getYear(), TODAY.getMonthValue()));
                 assertBalances(month.path("finance"), visible);
