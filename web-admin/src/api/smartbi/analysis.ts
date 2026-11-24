@@ -142,6 +142,8 @@ export function exportReport(params: {
 /**
  * Chat analysis (supports tool calling)
  */
+type AskHistory = Array<{ role: 'user' | 'assistant'; content: string; upload_id?: number }>;
+
 export async function chatAnalysis(params: {
   query: string;
   data?: unknown[];
@@ -149,6 +151,7 @@ export async function chatAnalysis(params: {
   table_type?: string;
   uploadId?: string;
   uploadExplicitlySelected?: boolean;
+  history?: AskHistory;
 }): Promise<AnalysisResult> {
   try {
     return await pythonFetch('/api/chat/general-analysis', {
@@ -161,6 +164,7 @@ export async function chatAnalysis(params: {
         table_type: params.table_type,
         sheet_id: params.uploadId || undefined,
         upload_explicitly_selected: params.uploadExplicitlySelected,
+        context: params.uploadExplicitlySelected && params.history?.length ? { history: params.history } : undefined,
       })
     }) as AnalysisResult;
   } catch (error) {
@@ -199,7 +203,7 @@ export function chatAnalysisStream(
     // Fix 2 (Apr 23 2026): conversation history for pronominal/temporal
     // reference resolution. Send last 3 Q+A (6 messages) so backend LLM
     // can resolve "这个月" / "它" / "那家" from previous turns.
-    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    history?: AskHistory;
     // v2 conversation memory (Apr 26 2026): server-side session id so the
     // parent answer summary survives page reload and template-cache paths.
     // Caller manages lifecycle via sessionStorage + reset button.

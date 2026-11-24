@@ -1,7 +1,9 @@
 """Keep selected Ask uploads isolated at the authenticated HTTP entry points."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -13,12 +15,14 @@ from smartbi.api import chat, synthesis
 from smartbi.services import chat_session_service, llm_answer_cache, upload_auto_select
 from tests.analysis_cache_fixtures import analysis_cache, configured_price_grant  # noqa: F401
 from tests.test_chart_insight_answer_cache import SECRET, headers
+from tests.test_chat_session_service import _IdentityContractPool
 from tests.test_general_analysis_answer_grounding import fields
 from tests.test_weimei_retest_r4 import FakeConn, _Pool, _clean_agg_cache, _parse_sse  # noqa: F401
 
 
 QUESTION = "结合八款产品的销售收入、销量和毛利，详细分析各产品贡献差异及潜在风险，并说明数据限制"
 UPLOAD = 5246
+SELECTED = {"sheet_id": str(UPLOAD), "upload_explicitly_selected": True}
 ROWS = [
     {"产品": name, "销售收入": 1619 - 79 * index, "销量": 217 - 2 * index, "毛利": 473 - 31 * index}
     for index, name in enumerate(("酱牛肉", "卤鸭脖", "卤鸡爪", "酱鸭翅", "香辣鸭锁骨", "五香豆干", "卤鸭掌", "卤猪蹄"))
@@ -30,7 +34,7 @@ ALTERNATE = {"产品": "其他表的菜品", "销售收入": 79123, "销量": 83
 
 @pytest.fixture
 async def route(monkeypatch, analysis_cache):
-    state = SimpleNamespace(rows=ROWS, reads=[], prompts=[], insight_rows=[])
+    state = SimpleNamespace(rows=ROWS, reads=[], prompts=[], insight_rows=[], insight_contexts=[])
 
     class Connection(FakeConn):
         async def fetchrow(self, sql, *args):
@@ -61,6 +65,7 @@ async def route(monkeypatch, analysis_cache):
 
     async def insights(_self, rows, *args, **kwargs):
         state.insight_rows.extend(rows)
+        state.insight_contexts.append(kwargs["analysis_context"])
         return {"summary": UPLOAD_ANSWER, "insights": []}
 
     synthesize = AsyncMock(return_value=SimpleNamespace(
@@ -100,17 +105,19 @@ async def post(client, body, *, factory="F006", stream=True, status=200):
     return dict(_parse_sse(response.text))["done"]
 
 
-@pytest.mark.parametrize("source", ["selected", "selected-with-inline-rows", "system", "page-default"])
+@pytest.mark.parametrize("source", ["selected", "selected-with-inline-rows", "system", "page-default", "missing-marker"])
 async def test_original_question_preserves_system_and_default_routes(route, source):
     client, state, synthesize, auto_pick, legacy_cache = route
     selected = source.startswith("selected")
-    body = {"sheet_id": str(UPLOAD)} if selected else {}
+    body = SELECTED.copy() if selected else {}
     if source == "selected-with-inline-rows":
         body["data"] = [ALTERNATE]
     factory = "F006"
-    if source == "page-default":
+    if source in {"page-default", "missing-marker"}:
         factory = "RESTAURANT-DEFAULT"
-        body = {"sheet_id": str(UPLOAD), "upload_explicitly_selected": False}
+        body = {"sheet_id": str(UPLOAD)}
+        if source == "page-default":
+            body["upload_explicitly_selected"] = False
 
     result = await post(client, body, factory=factory)
     assert result["success"]
@@ -135,9 +142,9 @@ async def test_original_question_preserves_system_and_default_routes(route, sour
 
 async def test_answer_cache_isolated_between_owned_uploads(route):
     client, state, *_ = route
-    other = await post(client, {"sheet_id": "5555"})
-    chosen = await post(client, {"sheet_id": str(UPLOAD)})
-    reused = await post(client, {"sheet_id": str(UPLOAD)})
+    other = await post(client, {**SELECTED, "sheet_id": "5555"})
+    chosen = await post(client, SELECTED)
+    reused = await post(client, SELECTED)
     assert "79123" in other["answer"] and not other["cacheHit"]
     assert chosen["answer"] == reused["answer"] == UPLOAD_ANSWER
     assert not chosen["cacheHit"] and reused["cacheHit"]
@@ -145,27 +152,73 @@ async def test_answer_cache_isolated_between_owned_uploads(route):
     assert len(state.prompts) == 2
 
 
-@pytest.mark.parametrize("parent_upload", [None, 5555, UPLOAD])
-async def test_selected_session_accepts_only_last_answer_from_same_upload(route, monkeypatch, parent_upload):
+@pytest.mark.parametrize("interruption", ["none", "other-upload", "system"])
+async def test_selected_session_keeps_first_turn_excluding_interleaved_sources(route, monkeypatch, interruption):
+    client, state, synthesize, *_ = route
+    synthesize.return_value.answer = "系统口径金额为980001。"
+    db = _IdentityContractPool()
+    fetchval = db.conn.fetchval
+
+    async def find_previous(sql, *args):
+        if "FOR UPDATE" in sql:
+            return None  # Each POST below has a new turn ID.
+        return await fetchval(sql, *args)
+
+    monkeypatch.setattr(db.conn, "fetchval", find_previous)
+    init = chat_session_service.ChatSessionService.__init__
+    monkeypatch.setattr(chat_session_service.ChatSessionService, "__init__", lambda self, _: init(self, db))
+    row_key = ("F006", 42, "selected-source")
+    db.conn.rows[row_key] = {
+        "parent_upload_id": UPLOAD, "parent_query": "旧问题", "parent_answer_summary": "旧数字702389。",
+        "turns_history": json.dumps([{"q": "旧问题", "a_summary": "旧数字702389。"}]), "turn_count": 1,
+    }
+
+    async def ask(question, source):
+        result = await post(client, {**source, "query": question, "session_id": row_key[-1], "turn_id": str(uuid4())})
+        assert result["success"] and not result.get("incompleteReason"), result
+
+    await ask("概述首轮产品记录", SELECTED)
+    await ask("看看第二轮产品记录", SELECTED)
+    if interruption == "other-upload":
+        await ask("概述其他表记录", {**SELECTED, "sheet_id": "5555"})
+    elif interruption == "system":
+        await ask("综合分析生产", {})
+    await ask("回到第一轮那个产品", SELECTED)
+
+    latest = state.prompts[-1]
+    assert "第 1 轮提问**: 概述首轮产品记录" in latest and "1619" in latest
+    assert "第 2 轮提问**: 看看第二轮产品记录" in latest
+    assert all(marker not in latest for marker in ("79123", "980001", "702389"))
+    turns = json.loads(db.conn.rows[row_key]["turns_history"])
+    assert "upload_id" not in turns[0]  # Legacy row is retained but excluded from the prompt.
+    assert [turn["upload_id"] for turn in turns[1:]] == {
+        "none": [UPLOAD, UPLOAD, UPLOAD],
+        "other-upload": [UPLOAD, UPLOAD, 5555, UPLOAD],
+        "system": [UPLOAD, UPLOAD, None, UPLOAD],
+    }[interruption]
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["sse", "json"])
+async def test_selected_browser_history_is_checked_per_message(route, stream):
     client, state, *_ = route
-    latest_answer = "酱牛肉本期售出217。" if parent_upload == UPLOAD else "别的数据源金额790015。"
-    parent = {"parent_upload_id": parent_upload, "parent_query": "上一题", "parent_answer_summary": latest_answer,
-              "turns_history": [{"q": "更早的问题", "a_summary": "别的数据源数字702389。"}]}
-    monkeypatch.setattr(chat_session_service.ChatSessionService, "lookup", AsyncMock(return_value=parent))
-    monkeypatch.setattr(chat_session_service.ChatSessionService, "upsert", AsyncMock())
-    result = await post(client, {"sheet_id": str(UPLOAD), "session_id": "selected-source",
-                                 "context": {"history": [{"role": "assistant", "content": "浏览器旧数字702985。"}]}})
+    history = [
+        {"role": "assistant", "content": "同表上一轮销量217。", "upload_id": UPLOAD},
+        {"role": "assistant", "content": "另一张表的数字702985。", "upload_id": 5555},
+        {"role": "assistant", "content": "未标注的旧数字702389。"},
+        {"role": "assistant", "content": "系统数据790015。", "upload_id": None},
+    ]
+    result = await post(client, {**SELECTED, "context": {"history": history}}, stream=stream)
     assert result["success"]
-    [prompt] = state.prompts
+    [prompt] = state.prompts if stream else state.insight_contexts
     assert "790015" not in prompt and "702389" not in prompt and "702985" not in prompt
-    assert (latest_answer in prompt) == (parent_upload == UPLOAD)
+    assert "同表上一轮销量217。" in prompt
 
 
 @pytest.mark.parametrize("stream", [True, False], ids=["sse", "json"])
 async def test_empty_selected_table_cannot_use_other_rows_or_query_only_model(route, stream):
     client, state, synthesize, auto_pick, legacy_cache = route
     state.rows = []
-    result = await post(client, {"sheet_id": str(UPLOAD), "data": [ALTERNATE]}, stream=stream)
+    result = await post(client, {**SELECTED, "data": [ALTERNATE]}, stream=stream)
     assert "暂无可分析的数据" in result["answer"]
     assert not state.prompts and not state.insight_rows
     assert state.reads and set(state.reads) == {(UPLOAD, "F006")}
@@ -176,7 +229,7 @@ async def test_empty_selected_table_cannot_use_other_rows_or_query_only_model(ro
 
 async def test_non_stream_fallback_reads_selected_upload_even_if_inline_rows_are_present(route):
     client, state, *_ = route
-    result = await post(client, {"sheet_id": str(UPLOAD), "data": [ALTERNATE]}, stream=False)
+    result = await post(client, {**SELECTED, "data": [ALTERNATE]}, stream=False)
     assert result["success"] and result["answer"] == UPLOAD_ANSWER
     assert state.insight_rows == ROWS and state.reads == [(UPLOAD, "F006")]
 

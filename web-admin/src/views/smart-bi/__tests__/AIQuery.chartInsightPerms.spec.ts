@@ -160,7 +160,8 @@ interface Vm {
 it.each([false, true])('marks an upload as explicit only after user selection (restaurant default: %s)', async restaurant => {
   h.authState.user = { id: 1, factoryType: restaurant ? 'RESTAURANT' : 'FACTORY' };
   vi.mocked(getUploadHistory).mockResolvedValueOnce({ success: true, data: [
-    { id: 5246, fileName: '八款产品.xlsx', rowCount: 8, status: 'COMPLETED' } as UploadHistoryItem,
+    { id: 5246, fileName: '八款产品.xlsx', rowCount: 8, status: 'COMPLETED', createdAt: '2026-11-01' } as UploadHistoryItem,
+    { id: 5555, fileName: '对照表.xlsx', rowCount: 2, status: 'COMPLETED', createdAt: '2026-10-01' } as UploadHistoryItem,
   ] });
   vi.mocked(executeIntent).mockClear();
   usePermissionStore().setRole('factory_super_admin', 'F006', 'FACTORY', 1, { skipDbLoad: true });
@@ -179,15 +180,35 @@ it.each([false, true])('marks an upload as explicit only after user selection (r
       uploadExplicitlySelected: restaurant ? false : undefined,
     }), expect.any(Object));
 
-    const select = w.get<HTMLSelectElement>('select.data-source-select');
-    select.element.value = '5246';
-    await select.trigger('change');
-    await flushPromises();
+    const select = async (id: string) => {
+      const picker = w.get<HTMLSelectElement>('select.data-source-select');
+      picker.element.value = id;
+      await picker.trigger('change');
+      await flushPromises();
+    };
+    await select('5246');
+    replyAnswer = '本表第一轮读数1619。';
     await send('请修改上述图表为可按销量比较的图');
     expect(chatAnalysisStreamMock).toHaveBeenLastCalledWith(expect.objectContaining({
       uploadId: '5246', uploadExplicitlySelected: true, history: undefined,
     }), expect.any(Object));
     expect(executeIntent).not.toHaveBeenCalled();
+
+    replyAnswer = '本表第二轮读数217。';
+    await send('再看销量');
+    await select('5555');
+    replyAnswer = '其他表读数790015。';
+    await send('对照表数据');
+    await select('5246');
+    await send('请沿用第一轮的数');
+    expect(chatAnalysisStreamMock.mock.lastCall?.[0]).toEqual(expect.objectContaining({
+      history: [
+        { role: 'user', content: '请修改上述图表为可按销量比较的图', upload_id: 5246 },
+        { role: 'assistant', content: '本表第一轮读数1619。', upload_id: 5246 },
+        { role: 'user', content: '再看销量', upload_id: 5246 },
+        { role: 'assistant', content: '本表第二轮读数217。', upload_id: 5246 },
+      ],
+    }));
   } finally {
     w.unmount();
     h.authState.user = { id: 1 };

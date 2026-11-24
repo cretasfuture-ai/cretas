@@ -142,6 +142,7 @@ interface ChatMessage {
   timestamp: Date;
   /** 发出这条消息时选中的上传数据源 (null=未选); 历史上下文与洞察页脚按它隔离, 切源不串 (A7/A8) */
   sourceUploadId?: number | null;
+  historyUploadId?: number;
   chart?: {
     type: 'line' | 'bar' | 'pie';
     data: Record<string, unknown>;
@@ -1035,6 +1036,7 @@ function handleIncompleteRetry(message: ChatMessage) {
     content: '',
     loading: true,
     sourceUploadId: message.sourceUploadId,
+    historyUploadId: message.historyUploadId,
     userMessageId: message.userMessageId,
     analysisRequest: request,
   };
@@ -1831,6 +1833,7 @@ async function sendMessage(
     query: displayLabel ? query : undefined,
     timestamp: new Date(),
     sourceUploadId: effectiveUploadId.value,
+    historyUploadId: explicitlySelected ? uploadId ?? undefined : undefined,
   };
   chatHistory.value.push(userMessage);
 
@@ -1846,6 +1849,7 @@ async function sendMessage(
     timestamp: new Date(),
     loading: true,
     sourceUploadId: effectiveUploadId.value,
+    historyUploadId: explicitlySelected ? uploadId ?? undefined : undefined,
     userMessageId: userMessage.id,
   };
   chatHistory.value.push(loadingMessage);
@@ -1872,10 +1876,12 @@ async function sendMessage(
   // backend LLM can resolve pronominal/temporal references ("这个月"/"它"/
   // "那家") from previous turns. Exclude the welcome message, loading
   // placeholder, and the current user message just pushed above.
-  const historyForContext = explicitlySelected ? [] : historyForSource(
+  const historyForContext = historyForSource(
     chatHistory.value,
     uploadId,
     ['welcome', assistantId, userMessage.id],
+    undefined,
+    explicitlySelected,
   );
 
   const requestParams = {
@@ -2107,6 +2113,8 @@ function startAnalysisStream(assistantId: string, requestParams: NonNullable<Cha
               table: response.table as ChatMessage['table'],
               loading: false,
               sourceUploadId: requestParams.uploadId ? Number(requestParams.uploadId) : null,
+              historyUploadId: chatHistory.value[idx].historyUploadId,
+              userMessageId: chatHistory.value[idx].userMessageId,
             };
             await nextTick();
             if (chart) {
