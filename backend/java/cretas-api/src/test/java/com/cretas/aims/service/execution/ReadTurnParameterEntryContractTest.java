@@ -315,6 +315,104 @@ class ReadTurnParameterEntryContractTest {
                 .map(role -> org.junit.jupiter.params.provider.Arguments.of(entry, role.getKey(), role.getValue())));
     }
 
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> priceCacheOrders() {
+        return java.util.Arrays.stream(Entry.values()).flatMap(entry ->
+                java.util.stream.Stream.of(true, false).map(firstCanView ->
+                        org.junit.jupiter.params.provider.Arguments.of(entry, firstCanView)));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("priceCacheOrders")
+    void bomCostCacheUsesTheSameScopeForLookupAndWrite(Entry entry, boolean firstCanView) throws Exception {
+        var h = new Harness(entry);
+        var tool = org.mockito.Mockito.spy(new com.cretas.aims.ai.tool.impl.report.ReportBomCostRankTool());
+        String name = tool.getToolName();
+        var products = mock(com.cretas.aims.repository.ProductTypeRepository.class);
+        var bom = mock(com.cretas.aims.service.BomService.class);
+        var product = new com.cretas.aims.entity.ProductType();
+        product.setId("BOM-PRODUCT");
+        product.setName("合成预制菜");
+        when(products.findByFactoryIdAndIsActiveTrue(FACTORY)).thenReturn(List.of(product));
+        var amount = new BigDecimal("41235.67");
+        when(bom.getProductTypesWithBom(FACTORY)).thenReturn(List.of(product.getId()));
+        when(bom.calculateProductCost(FACTORY, product.getId())).thenReturn(
+                com.cretas.aims.dto.bom.BomCostSummaryDTO.builder().totalCost(amount).costUnit("元/盒")
+                        .materialCosts(List.of(com.cretas.aims.dto.bom.BomCostSummaryDTO.MaterialCostItem.builder()
+                                .materialName("合成包材").unitPrice(amount).subtotal(amount).build())).build());
+        ReflectionTestUtils.setField(tool, "productTypeRepository", products);
+        ReflectionTestUtils.setField(tool, "bomService", bom);
+        ReflectionTestUtils.setField(tool, "objectMapper", h.mapper);
+        String question = "查询本厂包材成本明细排行";
+        h.recognize(question, Harness.intent("REPORT_BOM_COST_RANK", "BOM 成本排行", name));
+        when(h.registry.getExecutor(name)).thenReturn(Optional.of(tool));
+        var entries = new HashMap<Map<String, Object>, String>();
+        when(h.redundancy.isRedundant(eq(SESSION), eq(name), anyMap()))
+                .thenAnswer(call -> entries.containsKey(call.getArgument(2)));
+        when(h.redundancy.getCachedResult(eq(SESSION), eq(name), anyMap()))
+                .thenAnswer(call -> Optional.ofNullable(entries.get(call.getArgument(2))));
+        when(h.redundancy.recordToolCall(any(com.cretas.aims.entity.calibration.ToolCallRecord.class)))
+                .thenAnswer(call -> {
+                    com.cretas.aims.entity.calibration.ToolCallRecord record = call.getArgument(0);
+                    record.setId(1L);
+                    return record;
+                });
+        org.mockito.Mockito.doAnswer(call -> {
+            entries.put(new HashMap<>(call.getArgument(2)), call.getArgument(3));
+            return null;
+        }).when(h.redundancy).cacheResult(eq(SESSION), eq(name), anyMap(), anyString(), eq(1L));
+
+        for (boolean canView : List.of(firstCanView, !firstCanView)) {
+            h.bindPriceActor(canView ? ROLE : "viewer");
+            ReflectionTestUtils.setField(tool, "priceView", ReflectionTestUtils.getField(h.materialTool, "priceView"));
+            for (int i = 0; i < 2; i++) {
+                var response = h.say(question);
+                assertThat(response.getStatus()).isEqualTo("SUCCESS");
+                var wire = h.mapper.readTree(h.mapper.writeValueAsString(response));
+                var table = wire.at("/resultData/data/rows");
+                var chart = wire.at("/resultData/data/charts/0/option/series/0/data");
+                if (canView) {
+                    assertThat(response.getMessage()).contains(amount.toPlainString());
+                    assertThat(response.getFormattedText()).contains(amount.toPlainString());
+                    assertThat(chart.path(0).decimalValue()).isEqualByComparingTo(amount);
+                    assertThat(table.at("/0/totalCost").decimalValue()).isEqualByComparingTo(amount);
+                } else {
+                    assertThat(response.getMessage()).contains("按当前账号权限不显示").doesNotContain(amount.toPlainString());
+                    assertThat(response.getFormattedText()).contains("按当前账号权限不显示").doesNotContain(amount.toPlainString());
+                    assertThat(chart.isMissingNode()).isTrue();
+                    assertThat(table.isMissingNode()).isTrue();
+                }
+            }
+        }
+        assertThat(entries).hasSize(2);
+        verify(tool, times(2)).execute(any(), anyMap());
+        verify(bom).calculateProductCost(FACTORY, product.getId());
+        if (h.sse != null) h.sse.destroy();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void realReturnOrderEmptyPageKeepsItsMessageAndShape(Entry entry) throws Exception {
+        var h = new Harness(entry);
+        h.bindPriceActor("viewer");
+        var tool = new com.cretas.aims.ai.tool.impl.returnorder.ReturnOrderListTool();
+        var service = mock(com.cretas.aims.service.inventory.ReturnOrderService.class);
+        when(service.getReturnOrders(eq(FACTORY), any(), any(), anyInt(), anyInt()))
+                .thenReturn(PageResponse.of(List.of(), 1, 10, 0L));
+        ReflectionTestUtils.setField(tool, "returnOrderService", service);
+        ReflectionTestUtils.setField(tool, "objectMapper", h.mapper);
+        ReflectionTestUtils.setField(tool, "priceView", ReflectionTestUtils.getField(h.materialTool, "priceView"));
+        String question = "查询退货记录";
+        h.recognize(question, Harness.intent("RETURN_ORDER_LIST", "退货列表", tool.getToolName()));
+        when(h.registry.getExecutor(tool.getToolName())).thenReturn(Optional.of(tool));
+        var result = h.say(question);
+        assertThat(result.getStatus()).isEqualTo("SUCCESS");
+        assertThat(result.getMessage()).contains("当前没有退货单记录");
+        com.fasterxml.jackson.databind.JsonNode body = h.mapper.valueToTree(result.getResultData());
+        assertThat(body.path("data")).isEqualTo(h.mapper.readTree("{\"content\":[],\"totalElements\":0}"));
+        verify(service).getReturnOrders(eq(FACTORY), any(), any(), anyInt(), anyInt());
+        if (h.sse != null) h.sse.destroy();
+    }
+
     @ParameterizedTest(name = "{0}")
     @EnumSource(Entry.class)
     @DisplayName("「查上个月已确认的销售订单」→「时间改成本月」: 只改时间, 状态沿用, 页码回到默认")
@@ -802,6 +900,9 @@ class ReadTurnParameterEntryContractTest {
             byUtterance.put(utterance, intent);
         }
 
+        private final com.cretas.aims.security.PriceFieldResponseAdvice activePriceAdvice =
+                new com.cretas.aims.security.PriceFieldResponseAdvice();
+
         void bindPriceActor(String role) {
             var users = mock(com.cretas.aims.repository.UserRepository.class);
             var permissions = new com.cretas.aims.service.impl.PermissionServiceImpl();
@@ -831,13 +932,14 @@ class ReadTurnParameterEntryContractTest {
                     USER, user.getFactoryId(), executionRole);
             when(recognizer.hasPermission(anyString(), eq(executionRole))).thenReturn(true);
             when(recognizer.hasPermission(eq(FACTORY), anyString(), eq(executionRole))).thenReturn(true);
-            var advice = new com.cretas.aims.security.PriceFieldResponseAdvice();
+            var advice = activePriceAdvice;
             ReflectionTestUtils.setField(advice, "userRepository", users);
             ReflectionTestUtils.setField(advice, "permissionService", permissions);
             ReflectionTestUtils.setField(advice, "objectMapper", mapper);
             ReflectionTestUtils.setField(materialTool, "priceView", advice);
             ReflectionTestUtils.setField(dispatch, "priceUserRepository", users);
             ReflectionTestUtils.setField(dispatch, "pricePermissionService", permissions);
+            ReflectionTestUtils.setField(dispatch, "toolPriceAdvice", advice);
             ReflectionTestUtils.setField(formatter, "priceView", advice);
             ReflectionTestUtils.setField(sse == null ? orchestrator : sse, "priceView", advice);
             if (sse != null) ReflectionTestUtils.setField(

@@ -46,8 +46,8 @@ class ToolResultPriceMaskContractTest {
         assertThat(row.path("quantity").intValue()).isEqualTo(7);
         assertThat(mapper.readTree(hidden).at("/data/statistics/reported").intValue()).isEqualTo(3);
         assertThat(mapper.readTree(shown).at("/data/rows/0/reported").decimalValue()).isEqualByComparingTo("91423.16");
-        assertThat(ToolResultPriceMask.replayableCache(mapper, hidden)).isNull();
-        assertThat(ToolResultPriceMask.replayableCache(mapper, shown)).isNull();
+        assertThat(mapper.readTree(hidden).size()).isEqualTo(2);
+        assertThat(mapper.readTree(shown).size()).isEqualTo(2);
     }
 
     @Test
@@ -184,15 +184,27 @@ class ToolResultPriceMaskContractTest {
     }
 
     @Test
-    void onlyProvenPriceIndependentSuccessCanBeReplayed() throws Exception {
-        assertThat(ToolResultPriceMask.replayableCache(mapper, "{\"success\":true,\"data\":{\"totalValue\":900}}")).isNull();
-        assertThat(ToolResultPriceMask.replayableCache(mapper, "{\"success\":true,\"error\":\"987654.31\"}")).isNull();
-        assertThat(ToolResultPriceMask.replayableCache(mapper, "{\"_truncated\":true,\"preview\":\"900\"}")).isNull();
-        assertThat(mapper.readTree(ToolResultPriceMask.replayableCache(mapper, "{")).path("success").asBoolean()).isFalse();
-        var oldControl = "{\"success\":true,\"data\":{\"source\":\"REAL_READ\"}}";
-        assertThat(ToolResultPriceMask.replayableCache(mapper, oldControl)).isEqualTo(oldControl);
-        var safe = ToolResultPriceMask.writeSuccess(mapper, "quantity_tool", Map.of("count", 3), null);
-        assertThat(ToolResultPriceMask.replayableCache(mapper, safe)).isEqualTo(safe);
+    void sameActorGrantChangeProducesADifferentCacheFingerprint() {
+        var users = org.mockito.Mockito.mock(com.cretas.aims.repository.UserRepository.class);
+        var permissions = org.mockito.Mockito.mock(com.cretas.aims.service.PermissionService.class);
+        var user = new com.cretas.aims.entity.User();
+        user.setId(31L);
+        user.setFactoryId("TEST-FACTORY");
+        user.setRoleCode("viewer");
+        user.setIsActive(true);
+        org.mockito.Mockito.when(users.findById(31L)).thenReturn(java.util.Optional.of(user));
+        var advice = new PriceFieldResponseAdvice();
+        org.springframework.test.util.ReflectionTestUtils.setField(advice, "userRepository", users);
+        org.springframework.test.util.ReflectionTestUtils.setField(advice, "permissionService", permissions);
+        var actor = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, 31L, "TEST-FACTORY", "viewer");
+        var before = advice.toolPriceDecision(actor);
+        org.mockito.Mockito.when(permissions.hasConfiguredPermission(
+                org.mockito.ArgumentMatchers.eq(user), org.mockito.ArgumentMatchers.eq(PriceSensitive.PURCHASE),
+                org.mockito.ArgumentMatchers.anySet())).thenReturn(true);
+        var after = advice.toolPriceDecision(actor);
+        assertThat(before.canView(PriceSensitive.PURCHASE_OR_FINANCE)).isFalse();
+        assertThat(after.canView(PriceSensitive.PURCHASE_OR_FINANCE)).isTrue();
+        assertThat(before.cacheFingerprint()).isNotEmpty().isNotEqualTo(after.cacheFingerprint());
     }
 
     @Test

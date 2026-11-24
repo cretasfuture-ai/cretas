@@ -155,7 +155,7 @@ public abstract class AbstractTool implements ToolExecutor {
     }
 
     private java.util.function.Predicate<String> toolPriceVisibility(Long actorId) {
-        return priceView == null ? null : priceView.toolPriceVisibility(actorId);
+        return priceView == null ? null : priceView.toolPriceVisibility(actorId, getToolName());
     }
 
     /**

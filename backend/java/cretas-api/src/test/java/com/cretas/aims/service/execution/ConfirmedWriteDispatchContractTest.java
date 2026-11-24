@@ -95,9 +95,17 @@ class ConfirmedWriteDispatchContractTest {
         when(tool.getAccessMode()).thenReturn(ToolExecutor.AccessMode.READ);
         when(registry.isToolEnabledForFactory("F006", "material_list")).thenReturn(true);
         intent.setIntentCode("MATERIAL_LIST");
+        var advice = mock(com.cretas.aims.security.PriceFieldResponseAdvice.class);
+        when(advice.toolPriceDecision(isNull()))
+                .thenReturn(new com.cretas.aims.security.PriceFieldResponseAdvice.ToolPriceDecision(
+                        new com.cretas.aims.security.AuthenticatedActor(
+                                com.cretas.aims.security.AuthenticatedActorType.FACTORY_USER,
+                                42L, "F006", "factory_super_admin"), java.util.Set.of()));
+        ReflectionTestUtils.setField(dispatch, "toolPriceAdvice", advice);
         when(redundancy.isRedundant(anyString(), anyString(), anyMap())).thenReturn(true);
         when(redundancy.getCachedResult(anyString(), anyString(), anyMap()))
-                .thenReturn(Optional.of("{\"success\":true,\"message\":\"库存查询\"}"));
+                .thenReturn(Optional.of(mapper.writeValueAsString(
+                        new PriceScopedToolResult("{\"success\":true,\"message\":\"库存查询\"}", java.util.Set.of()))));
         assertThat(execute().getMetadata()).containsEntry("cached", true);
         verify(tool, never()).execute(any(), anyMap());
     }

@@ -6,6 +6,7 @@ import com.cretas.aims.dto.equipment.EquipmentDTO;
 import com.cretas.aims.dto.material.MaterialBatchDTO;
 import com.cretas.aims.dto.supplier.SupplierDTO;
 import com.cretas.aims.entity.ProductionBatch;
+import com.cretas.aims.entity.ShipmentRecord;
 import com.cretas.aims.entity.finance.Voucher;
 import com.cretas.aims.entity.finance.VoucherEntry;
 import com.cretas.aims.entity.inventory.InternalTransfer;
@@ -17,7 +18,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition;
-import com.fasterxml.jackson.databind.node.BooleanNode;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
@@ -29,17 +29,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
 /** Projects tool results while their DTO types and the authenticated caller are still available. */
 @Slf4j
 public final class ToolResultPriceMask {
 
-    private static final String REPLAYABLE = "_priceIndependentToolResult";
     private static final TypeReference<Map<String, Object>> MAP = new TypeReference<>() {};
     private static final Map<ObjectMapper, ObjectMapper> TOOL_MAPPERS = new WeakHashMap<>();
-    private static final Set<String> LEGACY_CONTROL_KEYS = Set.of("success", "message", "data");
 
     // Raw rows are only interpreted within the tool and slot that own the DTO contract.
     private record ListSlot(String name, Class<?> dto) {}
@@ -51,8 +48,9 @@ public final class ToolResultPriceMask {
             "equipment_list", new ListSlot("content", EquipmentDTO.class),
             "purchase_order_list", new ListSlot("content", PurchaseOrder.class),
             "return_order_list", new ListSlot("content", ReturnOrder.class),
-            "transfer_list", new ListSlot("content", InternalTransfer.class));
-    private static final String INVALID_CACHE = "{\"success\":false,\"error\":\"缓存结果无法使用，请重新查询。\"}";
+            "transfer_list", new ListSlot("content", InternalTransfer.class),
+            "shipment_query", new ListSlot("content", ShipmentRecord.class),
+            "shipment_by_customer", new ListSlot("content", ShipmentRecord.class));
     private static final Set<String> LIST_COUNTS = Set.of(
             "total", "totalElements", "totalPages", "currentPage", "size", "page", "hasMore");
 
@@ -61,47 +59,17 @@ public final class ToolResultPriceMask {
     public static String writeSuccess(ObjectMapper mapper, String tool, Object data,
                                       Predicate<String> visibility) throws IOException {
         ObjectMapper writer = toolMapper(mapper);
-        AtomicBoolean sensitive = new AtomicBoolean();
-        try (var scope = PriceSensitiveContext.scopedToolSerialization(visibility, () -> sensitive.set(true))) {
-            Object body = projectKnownMaps(writer, tool, data, sensitive);
+        try (var scope = PriceSensitiveContext.scopedToolSerialization(visibility)) {
+            Object body = projectKnownMaps(writer, tool, data);
             StringWriter buffer = new StringWriter();
             try (JsonGenerator json = writer.getFactory().createGenerator(buffer)) {
                 json.writeStartObject();
                 json.writeBooleanField("success", true);
                 json.writeFieldName("data");
                 writer.writeValue(json, body);
-                // The cache has no caller/price scope. Legacy entries and annotation-bearing
-                // results must execute again so the current actor's Web permission is evaluated.
-                json.writeBooleanField(REPLAYABLE, !sensitive.get());
                 json.writeEndObject();
             }
             return buffer.toString();
-        }
-    }
-
-    /** Retain cached verdicts and empty control replies. Data without permission provenance is re-read. */
-    public static String replayableCache(ObjectMapper mapper, String json) {
-        try {
-            JsonNode result = mapper.readTree(json);
-            if (result == null || result.isNull()) return INVALID_CACHE;
-            if (result.path("_truncated").asBoolean()) return null;
-            if (!BooleanNode.TRUE.equals(result.path("success"))) return INVALID_CACHE;
-            if (result.has(REPLAYABLE)) {
-                return BooleanNode.TRUE.equals(result.path(REPLAYABLE)) ? json : null;
-            }
-            var keys = result.fieldNames();
-            while (keys.hasNext()) {
-                if (!LEGACY_CONTROL_KEYS.contains(keys.next())) return null;
-            }
-            JsonNode message = result.path("message");
-            if (!message.isMissingNode() && !message.isNull() && !message.isTextual()) return null;
-            JsonNode data = result.path("data");
-            boolean controlOnly = data.isMissingNode() || data.isNull()
-                    || (data.isObject() && data.size() == 1 && data.path("source").isTextual()
-                        && data.path("source").asText().matches("[A-Z_]+"));
-            return controlOnly && !message.asText().matches("(?s).*\\p{N}.*") ? json : null;
-        } catch (IOException ignored) {
-            return INVALID_CACHE;
         }
     }
 
@@ -117,18 +85,16 @@ public final class ToolResultPriceMask {
         }
     }
 
-    private static Object projectKnownMaps(ObjectMapper mapper, String tool, Object data, AtomicBoolean sensitive) {
+    private static Object projectKnownMaps(ObjectMapper mapper, String tool, Object data) {
         if (tool == null) return data;
         ListSlot slot = RESULT_LISTS.get(tool);
         if (slot != null) {
-            sensitive.set(true);
             return projectList(mapper, tool, slot, data);
         }
         if (!(data instanceof Map<?, ?> body)) {
             return data;
         }
         if ("processing_batch_detail".equals(tool) && body.get("costData") instanceof Map<?, ?> object) {
-            sensitive.set(true);
             Map<Object, Object> result = new LinkedHashMap<>(body);
             result.put("costData", projectRow(mapper, object, properties(mapper, ProductionBatch.class), false, false));
             return result;
@@ -136,7 +102,6 @@ public final class ToolResultPriceMask {
         // This tool intentionally returns a hand-written projection. Match it by tool and
         // payload position so other uses of debit/credit keep their own meaning.
         if ("voucher_generate".equals(tool) && body.get("data") instanceof Map<?, ?> voucher) {
-            sensitive.set(true);
             Map<Object, Object> result = new LinkedHashMap<>(body);
             Map<Object, Object> projected = projectRow(mapper, voucher, properties(mapper, Voucher.class), false, false);
             if (voucher.get("entries") instanceof Collection<?> entries) {
@@ -169,16 +134,33 @@ public final class ToolResultPriceMask {
                         properties, restricted, hasDynamicScope));
                 return result;
             }
+            if ("shipment_query".equals(tool) && body.get("found") instanceof Boolean found) {
+                Map<Object, Object> detail = new LinkedHashMap<>();
+                detail.put("found", found);
+                if (body.get("message") instanceof String message) detail.put("message", message);
+                if (found && body.get("shipment") instanceof Map<?, ?> row) {
+                    detail.put("shipment", projectRow(mapper, row, properties, restricted, false));
+                }
+                return detail;
+            }
             // These tools also return a structured name disambiguation or an empty result.
             if (!restricted) return data;
             Map<Object, Object> counts = new LinkedHashMap<>();
             String marker = com.cretas.aims.ai.tool.SameNameMatches.KEY;
             boolean clarification = body.get(marker) instanceof Map<?, ?>;
-            boolean emptyResult = body.get("data") instanceof Collection<?> empty && empty.isEmpty();
-            if (clarification || emptyResult) {
+            Object nestedData = body.get("data");
+            boolean emptyResult = nestedData instanceof Collection<?> empty && empty.isEmpty();
+            boolean emptyPage = nestedData instanceof Map<?, ?> page
+                    && page.get("content") instanceof Collection<?> rows && rows.isEmpty()
+                    && page.get("totalElements") instanceof Number total && total.doubleValue() == 0d
+                    && page.entrySet().stream().allMatch(entry -> "content".equals(entry.getKey())
+                            || entry.getKey() instanceof String key && LIST_COUNTS.contains(key)
+                            && (entry.getValue() instanceof Number || entry.getValue() instanceof Boolean));
+            if (clarification || emptyResult || emptyPage) {
                 if (body.get("archiveLookup") instanceof Boolean flag) counts.put("archiveLookup", flag);
                 if (body.get("message") instanceof String message) counts.put("message", message);
                 if (emptyResult) counts.put("data", List.of());
+                if (emptyPage) counts.put("data", nestedData);
                 if (clarification) {
                     counts.put(marker, projectNameMatch((Map<?, ?>) body.get(marker)));
                     if ("material_batch_query".equals(tool) && body.get("data") instanceof Map<?, ?> named) {
@@ -220,7 +202,8 @@ public final class ToolResultPriceMask {
     private static Map<String, Object> copyScalars(Map<?, ?> source, Set<String> textKeys, Set<String> numericKeys) {
         Map<String, Object> result = new LinkedHashMap<>();
         textKeys.forEach(key -> {
-            if (source.get(key) instanceof String text) result.put(key, text);
+            Object value = source.get(key);
+            if (value instanceof String || (value == null && source.containsKey(key))) result.put(key, value);
         });
         numericKeys.forEach(key -> {
             if (source.get(key) instanceof Number number) result.put(key, number);
@@ -254,7 +237,11 @@ public final class ToolResultPriceMask {
                 if (slot.dto() == MaterialBatchDTO.class && map.get("currentQuantity") instanceof Number) {
                     PriceSensitiveContext.recordVisible("currentQuantity");
                 }
-                result.add(projectRow(mapper, map, properties, restricted, hasDynamicScope));
+                var projected = projectRow(mapper, map, properties, restricted, hasDynamicScope);
+                if (slot.dto() == ShipmentRecord.class && map.get("statusDesc") instanceof String status) {
+                    projected.put("statusDesc", status);
+                }
+                result.add(projected);
             } else {
                 unresolved = true;
                 result.add(restricted ? null : row);

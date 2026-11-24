@@ -113,7 +113,6 @@ public class PriceSensitiveSerializerModifier extends BeanSerializerModifier {
         @Override
         public void serializeAsField(Object bean, JsonGenerator gen,
                                      SerializerProvider prov) throws Exception {
-            PriceSensitiveContext.recordSensitiveProperty();
             if (PriceSensitiveContext.shouldHide(effectivePermission(bean))) {
                 // Emit field name with null value (parallels Jackson default for null fields).
                 // Skipping entirely would yield omitted key — to keep response schema
@@ -130,7 +129,6 @@ public class PriceSensitiveSerializerModifier extends BeanSerializerModifier {
         @Override
         public void serializeAsElement(Object bean, JsonGenerator gen,
                                        SerializerProvider prov) throws Exception {
-            PriceSensitiveContext.recordSensitiveProperty();
             if (PriceSensitiveContext.shouldHide(effectivePermission(bean))) {
                 gen.writeNull();
                 return;
