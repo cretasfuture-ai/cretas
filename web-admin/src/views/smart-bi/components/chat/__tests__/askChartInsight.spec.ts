@@ -44,13 +44,18 @@ describe('Ask chart rule insight', () => {
     }).format(gap)}%`);
   });
 
-  it('does not rank products from repeated row labels', () => {
+  it.each([
+    ['zh-CN', '产量', '产量共50条，最高154.48kg，最低109.52kg。'],
+    ['en-US', 'Production', 'Production: 50 records, highest 154.48 kg, lowest 109.52 kg.'],
+    ['it-IT', 'Produzione', 'Produzione: 50 rilevazioni, massimo 154,48 kg, minimo 109,52 kg.'],
+  ])('describes repeated row labels without ranking products in %s', (locale, metric, text) => {
     const sample = rows.slice(0, 50);
     const detail = result(sample.map(row => row.code), [
-      { name: '产量', data: sample.map(row => row.kg) },
+      { name: metric, data: sample.map(row => row.kg) },
       { name: '良品数', data: sample.map(row => row.good) },
-    ]);
-    expect(detail).toBeNull();
+    ], locale);
+    expect(detail?.finding).toBe(text);
+    expect(detail?.suggestion).toBeUndefined();
   });
 
   it.each(['良品率', 'Yield rate', 'Tasso di resa', '平均单价', '均价', 'Unit price', 'Prezzo medio'])(

@@ -184,17 +184,39 @@ def is_rate_column(name: str) -> bool:
     return "%" in name or bool(_RATE_COLUMN.search(words))
 
 
-def normalize_grouped_total_question(question: str, columns: Iterable[str]) -> str:
-    """Route product-group total paraphrases to the verified upload rollup."""
-    match = re.fullmatch(
-        r"按\s*(?P<group>产品\s*ID|产品编号|产品编码|产品名称|产品)\s*分组\s*[,，]\s*"
-        r"各产品(?:的)?\s*(?P<metric>[^\s,，。？?]+?)\s*(?:合计|总计)\s*(?:分别)?\s*是?多少\s*[？?]?",
-        question.strip(), re.I,
+def normalize_grouped_total_question(
+    question: str, columns: Iterable[str], field_meta: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Route explicit grouping of a source column to the verified upload rollup."""
+    matches = (
+        r"按\s*(?P<group>.+?)\s*(?P<grouped>分组)\s*[,，]\s*各\s*(?P<detail>.+?)\s*(?:合计|总计|总和)"
+        r"\s*(?:分别)?\s*是?多少\s*[？?]?",
+        r"按\s*(?P<group>.+?)\s*统计\s*(?P<detail>.+?)\s*(?:合计|总计|总和)"
+        r"(?:\s*(?:分别)?\s*是?多少)?\s*[？?]?",
     )
-    if match is None or match["group"] not in columns:
+    match = next((found for pattern in matches if (found := re.fullmatch(pattern, question.strip()))), None)
+    if match is None:
         return question
-    # The rollup still validates the exact fields, operation, units and full source.
-    return f"按{match['group']}汇总{match['metric']}"
+    fields = {str(column) for column in columns}
+    group = match["group"].strip().removeprefix("「").removesuffix("」")
+    if group not in fields or "「" in group or "」" in group:
+        return question
+    role = next((field for field in field_meta or [] if field.get("original_name") == group), {})
+    if role.get("is_measure") and not role.get("is_dimension"):
+        return question
+    detail = match["detail"].strip()
+    if match.groupdict().get("grouped"):
+        base = re.sub(r"(?:名称|编号|编码|代码|ID)$", "", group, flags=re.I)
+        prefixes = {group, base, f"「{group}」", f"「{base}」", "组", "分组"}
+        metric = next((detail[len(prefix):].strip().removeprefix("的").strip()
+                       for prefix in sorted(prefixes - {""}, key=len, reverse=True)
+                       if detail.startswith(prefix)), "")
+    else:
+        metric = detail
+    metric = metric.removeprefix("「").removesuffix("」")
+    if metric not in fields or metric == group or "「" in metric or "」" in metric:
+        return question
+    return f"按「{group}」汇总「{metric}」"
 
 
 def with_ask_chart_title_fit(chart: dict) -> dict:
@@ -257,6 +279,9 @@ def format_ask_chart_annotations(option: dict, locale: str) -> None:
         option.setdefault("grid", {})["top"] = 66
 
     count = len((option.get("xAxis") or {}).get("data") or [])
+    if count > 6:
+        for item in series:
+            item.pop("markPoint", None)
     if count * len(series) > 6 or any(item.get("markPoint") for item in series):
         for item in series:
             if item.get("type") == "bar":

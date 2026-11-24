@@ -1,4 +1,5 @@
 {
+  "common.chartinsight.rules.repeatedCategories": "{metric}: {count} record, highest {max}, lowest {min}. | {metric}: {count} records, highest {max}, lowest {min}.",
   "common.chartinsight.rules.metricFinding": "{metric}: {finding}",
   "common.chartinsight.rules.comma": ", ",
   "common.chartinsight.rules.context.cleaned.finding": "This slow-seller list excludes system rows such as test items and no-cutlery options. Look for actual dishes with persistently low sales.",

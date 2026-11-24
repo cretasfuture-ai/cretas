@@ -930,3 +930,9 @@ body[style*="col-resize"],
 .ai-query-page .chat-message .message-content .message-chart .chart-container {
   min-width: 0;
 }
+
+@media (max-width: 768px) {
+  .ai-query-page .chat-message .message-content .message-chart .chart-container {
+    height: 380px;
+  }
+}

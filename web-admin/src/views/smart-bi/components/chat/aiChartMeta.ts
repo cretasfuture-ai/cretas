@@ -14,6 +14,7 @@
  *   5. 完全没线索时才回退到回答文字, 且只用来判断餐饮的营收/评价口径, 不产出百分比和单位。
  */
 import type { ChartMeta } from '../chartInsight';
+import { sharedSeriesStack } from '../chartInsight';
 
 export interface AiChartMetaInput {
   chartType: string;
@@ -24,6 +25,7 @@ export interface AiChartMetaInput {
   axisNames?: string[];
   /** 主系列的数值点，用于判断百分比口径。 */
   values?: number[];
+  stack?: string;
   /** 回答正文; 仅在图本身没有任何指标线索时用来判断餐饮营收/评价口径 */
   content?: string;
 }
@@ -68,10 +70,10 @@ function looksLikePercentValues(values: number[] | undefined): boolean {
 
 export function inferAiChartMeta(input: AiChartMetaInput): NonNullable<ChartMeta> {
   const { chartType, title } = input;
-  const names = input.seriesNames?.[0]?.trim() ?? '';
+  const names = input.stack ? (input.seriesNames ?? []).join(' ') : input.seriesNames?.[0]?.trim() ?? '';
   const axes = (input.axisNames ?? []).filter(Boolean).join(' ');
   // 系列名优先; 没有系列名才看标题
-  const metricText = names || axes || title;
+  const metricText = (input.stack ? `${names} ${axes}`.trim() : names || axes) || title;
   const allText = `${title} ${names} ${axes}`;
   const hasClue = RATE_WORDS.test(metricText) || MONEY_WORDS.test(metricText) || detectUnit(metricText) !== undefined;
 
@@ -108,6 +110,7 @@ export function inferAiChartMeta(input: AiChartMetaInput): NonNullable<ChartMeta
         : 'quantity';
 
   const meta: ChartMeta = {
+    askChart: true,
     xDim,
     yMetric,
     aggregation: RATE_WORDS.test(metricText) || NON_ADDITIVE.test(metricText) ? 'avg'
@@ -116,16 +119,18 @@ export function inferAiChartMeta(input: AiChartMetaInput): NonNullable<ChartMeta
   };
   // 万元等显式金额单位照原样传递，无显式单位的金额仍走 ¥。
   if (unit && yMetric !== 'pct') meta.unit = unit;
-  if (names) meta.metricName = names;
+  if (input.stack) meta.askStack = input.stack;
+  else if (names) meta.metricName = names;
   return meta;
 }
 
 /** ECharts option 里取系列名 / 坐标轴名 / 数值点, 喂给 inferAiChartMeta。 */
-export function chartSignalsFromOption(option: Record<string, unknown>): Pick<AiChartMetaInput, 'seriesNames' | 'axisNames' | 'values'> {
+export function chartSignalsFromOption(option: Record<string, unknown>): Pick<AiChartMetaInput, 'seriesNames' | 'axisNames' | 'values' | 'stack'> {
   const seriesNames: string[] = [];
   const values: number[] = [];
   const series = Array.isArray(option['series']) ? (option['series'] as Array<Record<string, unknown>>) : [];
-  for (const s of series.slice(0, 1)) {
+  const stack = sharedSeriesStack(series);
+  for (const s of stack ? series : series.slice(0, 1)) {
     if (typeof s['name'] === 'string') seriesNames.push(s['name']);
     const data = Array.isArray(s['data']) ? (s['data'] as unknown[]) : [];
     for (const d of data) {
@@ -144,5 +149,5 @@ export function chartSignalsFromOption(option: Record<string, unknown>): Pick<Ai
     if (!axis || typeof axis !== 'object' || ('data' in axis && Array.isArray(axis.data))) continue;
     if ('name' in axis && typeof axis.name === 'string') axisNames.push(axis.name);
   }
-  return { seriesNames, axisNames, values };
+  return { seriesNames, axisNames, values, stack };
 }

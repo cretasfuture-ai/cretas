@@ -3291,7 +3291,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             )
             from smartbi.services.question_chart import normalize_grouped_total_question, with_ask_chart_title_fit
 
-            grouped_query = normalize_grouped_total_question(request.effective_query or "", df.columns)
+            grouped_query = normalize_grouped_total_question(request.effective_query or "", df.columns, _rl_fm)
             explicit_grouped_total = upload_grounding and grouped_query != (request.effective_query or "")
 
             daily_question = None

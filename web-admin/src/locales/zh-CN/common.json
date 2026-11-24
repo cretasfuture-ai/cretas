@@ -1,4 +1,5 @@
 {
+  "common.chartinsight.rules.repeatedCategories": "{metric}共{count}条，最高{max}，最低{min}。",
   "common.chartinsight.rules.metricFinding": "{metric}：{finding}",
   "common.chartinsight.rules.comma": "，",
   "common.chartinsight.rules.context.cleaned.finding": "这张慢销榜已经排除了测试商品、无需餐具这类系统行，重点看真实菜品里谁长期卖不动。",

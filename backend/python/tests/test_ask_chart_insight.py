@@ -6,10 +6,50 @@ import pandas as pd
 import pytest
 
 from smartbi.api.chat import _build_charts_for_query
+from smartbi.services.question_chart import normalize_grouped_total_question
 from tests.test_upload_daily_ask import assert_complete, post, source_rows  # noqa: F401
 
 
 QUESTION = "按产品ID分组，各产品产量合计是多少？"
+
+
+@pytest.mark.parametrize("query,group,metric", [
+    (QUESTION, "产品ID", "产量"),
+    ("按班组分组，各班组的产量总计分别是多少？", "班组", "产量"),
+    ("按「产线2」分组，各组的「产量」总和是多少？", "产线2", "产量"),
+    ("按区域统计销售额合计", "区域", "销售额"),
+    ("按「客户名称」统计「销售额」总计是多少？", "客户名称", "销售额"),
+    ("按客户名称分组，各「客户」的销售额合计是多少？", "客户名称", "销售额"),
+])
+def test_grouped_total_paraphrases_follow_the_source_columns(query, group, metric):
+    columns = ["产品ID", "产量", "班组", "产线2", "区域", "销售额", "客户名称"]
+    assert normalize_grouped_total_question(query, columns) == f"按「{group}」汇总「{metric}」"
+
+
+@pytest.mark.parametrize("query", [
+    "按门店分组，各门店的产量合计是多少？",
+    "按班组分组，各客户的产量总计是多少？",
+    "按班组统计去年产量合计",
+    "按班组统计产量和良品数合计",
+    "按班组逐行查看产量明细",
+    "按产量统计良品数合计",
+])
+def test_unrecognized_or_noncategory_grouping_keeps_the_original_question(query):
+    assert normalize_grouped_total_question(query, ["班组", "产量", "良品数"],
+                                            [{"original_name": "产量", "is_measure": True}]) == query
+
+
+async def test_nonproduct_grouped_total_uses_the_full_source(monkeypatch, source_rows):
+    for row in source_rows:
+        row["班组"] = "夜班" if row["产品ID"] == "C01" else "日班"
+    events, done, prompts, planner = await post(monkeypatch, "按班组统计产量合计", source_rows)
+    assert_complete(events, done)
+    assert not prompts and not planner
+    [chart] = done["charts"]
+    option = chart["option"]
+    assert dict(zip(option["xAxis"]["data"], option["series"][0]["data"])) == {
+        "夜班": 13543.2, "日班": 22096.8,
+    }
 
 
 async def test_grouped_total_uses_full_upload_in_the_post_sse_chart(monkeypatch, source_rows):
@@ -61,5 +101,5 @@ def test_detail_chart_retains_row_values_and_only_primary_average(source_rows, l
     assert "markLine" not in secondary
     average = f"{sum(primary['data']) / len(primary['data']):.2f}".rstrip("0").rstrip(".")
     assert option["title"]["subtext"] == f"产量(kg) · {caption} {average.replace('.', ',') if locale == 'it-IT' else average}"
-    assert primary["markPoint"]["data"]
+    assert all("markPoint" not in item for item in option["series"])
     assert not any(item["label"]["show"] for item in option["series"])
