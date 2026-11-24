@@ -181,7 +181,6 @@ backend/java/cretas-api/src/test/java/com/cretas/aims/config/SpecificPhraseShort
 backend/java/cretas-api/src/test/java/com/cretas/aims/config/agent/AgentOpsRuntimeShadowRolloutPolicyTest.java
 backend/java/cretas-api/src/test/java/com/cretas/aims/controller/AIIntentConfigControllerTest.java
 backend/java/cretas-api/src/test/java/com/cretas/aims/controller/AIIntentLogTruncationTest.java
-backend/java/cretas-api/src/test/java/com/cretas/aims/controller/AIIntentRecognizeUserIdWireTest.java
 backend/java/cretas-api/src/test/java/com/cretas/aims/controller/AiAgentRuleControllerCreateTest.java
 backend/java/cretas-api/src/test/java/com/cretas/aims/controller/AiAgentRuleControllerTest.java
 backend/java/cretas-api/src/test/java/com/cretas/aims/controller/AiAgentRuleControllerUpdateTest.java

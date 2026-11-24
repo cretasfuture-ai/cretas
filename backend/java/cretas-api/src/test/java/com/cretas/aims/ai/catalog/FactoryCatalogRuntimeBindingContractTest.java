@@ -3,10 +3,13 @@ package com.cretas.aims.ai.catalog;
 import com.cretas.aims.ai.tool.ToolAccessModes;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolRegistry;
+import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.dto.skill.SkillDefinition;
 import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.repository.smartbi.SmartBiSkillRepository;
 import com.cretas.aims.service.governance.ToolSimilarityService;
+import com.cretas.aims.service.intent.IntentAccessModeFilter;
+import com.cretas.aims.service.intent.IntentConfigManagementService;
 import com.cretas.aims.service.skill.impl.SkillRegistryImpl;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -31,6 +34,7 @@ import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /**
@@ -83,6 +87,7 @@ class FactoryCatalogRuntimeBindingContractTest {
 
         assertThat(catalog.skillTools).hasSize(11);
         SkillRegistryImpl skillRegistry = loadSkillsWithEmptyDatabase();
+        List<AIIntentConfig> matcherConfigs = new ArrayList<>();
 
         for (Map.Entry<String, List<String>> entry : catalog.skillTools.entrySet()) {
             SkillDefinition skill = skillRegistry.getSkill(entry.getKey())
@@ -94,12 +99,25 @@ class FactoryCatalogRuntimeBindingContractTest {
                     skill, name -> toolRegistry.getExecutor(name).orElse(null)))
                     .as("catalog Skill access mode: %s", entry.getKey())
                     .isEqualTo(ToolExecutor.AccessMode.READ);
+            String intentCode = FactoryIntentCatalog.intentCodeForSkill(skill.getName());
+            matcherConfigs.add(AIIntentConfig.builder().id(intentCode).intentCode(intentCode)
+                    .sensitivityLevel("HIGH").configVersion(1).build());
             for (String toolName : entry.getValue()) {
                 assertThat(toolRegistry.hasExecutor(toolName))
                         .as("Skill tool must be registered: %s", toolName)
                         .isTrue();
             }
         }
+        matcherConfigs.add(AIIntentConfig.builder().id("approval-required").intentCode("FOOD_SAFETY_RECALL")
+                .sensitivityLevel("HIGH").requiresApproval(true).configVersion(1).build());
+        IntentConfigManagementService configService = mock(IntentConfigManagementService.class);
+        when(configService.getAllIntents("F-LOCAL")).thenReturn(matcherConfigs);
+        var modes = new IntentAccessModeFilter(configService, new WriteGuardService(), toolRegistry)
+                .matcherConfirmationModes("F-LOCAL");
+        assertThat(modes).hasSize(12);
+        assertThat(modes).containsEntry("FOOD_SAFETY_RECALL:1", ToolExecutor.AccessMode.READ)
+                .containsEntry("approval-required:1", ToolExecutor.AccessMode.WRITE);
+        assertThat(modes.values()).filteredOn(mode -> mode == ToolExecutor.AccessMode.READ).hasSize(11);
     }
 
     @Test

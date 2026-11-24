@@ -52,6 +52,7 @@ from ai.matcher.decision import (ASK_KEY, ASK_UNAVAILABLE_KEY, CLARIFY_KEY, DIAL
                                  NONE_KEY, NON_INTENT_KEYS, RequestPurpose,
                                  intent_text)
 from ai.matcher.fallback_combo import HOPS, FallbackDecision, FallbackThresholds, run_fallback
+from ai.matcher.read_direction import READ_DIRECTION, guard_read_direction
 from ai.ask_policy import AskTier, resolve as resolve_ask_tier
 
 # 判「以上都不是」时给用户的话: 不执行, 并告诉他怎么继续 (说「帮助」走 SYSTEM_HELP)。
@@ -345,9 +346,10 @@ class Orchestrator:
                     probs = {code: p for code, p in probs.items() if code != ASK_UNAVAILABLE_KEY} or None
             if probs is None:
                 luna_reason = exit_metrics.get_luna_failure_reason()  # None = 没启用 Luna
-                modes = {c: ("WRITE" if _is_write_row(by_code[c]) else "READ") for c in codes}
+                modes = {c: self._fallback_mode(by_code[c]) for c in codes}
                 fallback = await run_fallback(self.decision_matcher, query, role, options, history, modes,
                                               FallbackThresholds.from_env())
+                fallback = guard_read_direction(fallback, query, by_code, contextual=bool(history))
                 exit_metrics.record_fallback(fallback.hop, fallback.outcome, fallback.failures)
                 if luna_reason is not None:
                     exit_metrics.record_luna_outcome(luna_reason, "fallback_" + fallback.hop)
@@ -579,6 +581,11 @@ class Orchestrator:
                                   min_confidence=min_confidence,
                                   timing=timing)
 
+    @staticmethod
+    def _fallback_mode(row: Dict[str, Any]) -> str:
+        # Older callers and unresolved bindings keep the pre-gate fallback policy.
+        return row.get("confirmation_mode") or ("WRITE" if _is_write_row(row) else "READ")
+
     def _result_from_fallback(self, fb: FallbackDecision, query: str, by_code: Dict[str, Any],
                               visible_intents: List[Dict[str, Any]], timing: Dict[str, int],
                               t0: float) -> IntentMatchResultDto:
@@ -597,7 +604,9 @@ class Orchestrator:
             timing["fallbackAct"] = DIALOGUE_ACTS.index(fb.act)
         if fb.outcome == "NONE":
             return self._none_result(query, timing, t0, CANCEL_REPLY if fb.reason == "act_cancel" else NONE_REPLY)
-        if fb.outcome == "EXECUTE" and fb.intent in by_code and not _is_write_row(by_code[fb.intent]):
+        if fb.reason == READ_DIRECTION:
+            timing["fallbackReadDirection"] = 1
+        if fb.outcome == "EXECUTE" and fb.intent in by_code and self._fallback_mode(by_code[fb.intent]) == "READ":
             row = by_code[fb.intent]
             cand = CandidateIntentDto(
                 intentCode=fb.intent, intentName=row.get("intent_name") or fb.intent,
@@ -612,12 +621,8 @@ class Orchestrator:
             timing["fallbackWriteHeld"] = 1
         if fb.hop == "buttons":
             timing["fallbackNoSignal"] = 1  # 置信度一律 0: 没有任何模型给出概率, ⛔ 不编
-        codes: List[str] = []
-        for c in ([fb.intent] if fb.intent else []) + list(fb.top):
-            if c in by_code and c not in codes:
-                codes.append(c)
         candidates = []
-        for c in codes[:5]:
+        for c in fb.button_codes(by_code):
             row = by_code[c]
             candidates.append(CandidateIntentDto(
                 intentCode=c, intentName=row.get("intent_name") or c, intentCategory=row.get("intent_category"),

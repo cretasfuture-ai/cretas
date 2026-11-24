@@ -24,7 +24,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from ai.matcher.decision import (
     CLARIFY_KEY, LETTERS, NONE_KEY, SPECIAL_OPTIONS, STRICT_SYSTEM, history_block, intent_text, letter_probs,
@@ -145,6 +145,10 @@ class FallbackDecision:
     failures: Dict[str, str] = field(default_factory=dict)         # 哪一边、为什么失败 (计数用)
     timing: Dict[str, int] = field(default_factory=dict)
 
+    def button_codes(self, by_code: Mapping[str, Any]) -> List[str]:
+        ordered = ([self.intent] if self.intent else []) + list(self.top)
+        return list(dict.fromkeys(code for code in ordered if code in by_code))[:5]
+
 
 def _state_text(query: str, role: Optional[str], history, options: List[Dict[str, Any]], notes: str = '') -> str:
     """与 E 线评测 ``nogen_pipeline._input_text`` 同形 (身份行 + 上文 + 原话 + 候选清单 + 须知)。"""
@@ -206,7 +210,7 @@ async def run_fallback(matcher, query: str, role: Optional[str], options: List[D
                        prev_intent: Optional[str] = None, notes: str = '') -> FallbackDecision:
     """跑完退路链, 一定返回一个结论 (最差是 buttons)。⛔ 从不返回 None 让调用方回落旧出口。
 
-    ``modes``: 意图码 -> READ / WRITE (线上用 ``ai.db._is_write_row``, 执行期写闸仍在 Java)。
+    ``modes``: 意图码 -> READ / WRITE (优先用 Java 写确认口径, 执行期写闸仍在 Java)。
     ``prev_intent``: 上一轮执行的意图; 线上 Python 拿不到 (Java 只传 role/content 的上文) ⇒ None,
     续句交给意图选择 + Java 的翻页/续句意图; 评测可传入以对齐离线读数。
     """

@@ -31,6 +31,7 @@ from common.sample_text_rules import (  # 训练规则常量: 与 Java TrainingS
     _GAP as GAP,
 )
 
+from common.chinese_read_signals import READ_VERBS
 from common.process_secret_sql import MIN_NAME_LENGTH, java_strip, java_trim  # noqa: E402
 
 # 种类与代号里的类别名 (顺序与 Java Kind 枚举一致: 正则里的候选顺序也一致)
@@ -54,7 +55,7 @@ ORG_LEAD_IN = re.compile(r"^.*(?:一下|我们是|我们|是|给|向|从|找|查
 GENERIC_INDUSTRY_PHRASE = re.compile(
     r"(?:本周|上周|下周|本月|上月|下月|今年|去年|本年|今天|昨天|明天|本季度|上季度|近期|最近|当前|目前|"
     r"这批|那批|这些|那些|所有|全部|整体|总体|各个|各|我们的|我们|我方|我司|公司|工厂|本厂|"
-    r"查看|查询|查一下|看看|看一下|统计|分析|对比|汇总)+" + _INDUSTRY)
+    rf"{READ_VERBS})+" + _INDUSTRY)
 SINGLE_CHAR_ORG_LEAD_INS = "给让请把往"
 PERSON_LEAD_IN = re.compile(rf"^(?:{PERSON_ROLE}|联系|找|通知|叫|告诉){GAP}*[:：|]?{GAP}*", _A)
 CARD_GROUPED = re.compile(r"(?<![0-9])\d{4}(?:[ -]\d{4}){3}(?:[ -]?\d{1,3})?(?![0-9])", _A)
