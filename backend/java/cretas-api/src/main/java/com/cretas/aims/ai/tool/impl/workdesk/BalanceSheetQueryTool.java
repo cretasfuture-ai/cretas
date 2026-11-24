@@ -2,12 +2,14 @@ package com.cretas.aims.ai.tool.impl.workdesk;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.dto.finance.report.BalanceSheetDTO;
+import com.cretas.aims.security.PriceSensitive;
 import com.cretas.aims.service.finance.BalanceSheetService;
 import com.cretas.aims.service.finance.VoucherReportScope;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -103,14 +105,6 @@ public class BalanceSheetQueryTool extends AbstractBusinessTool {
         data.put("year", dto.getYear());
         data.put("month", dto.getMonth());
         data.put("periodStatus", dto.getPeriodStatus() != null ? dto.getPeriodStatus().name() : "OPEN");
-        data.put("assets", dto.getAssets());
-        data.put("liabilities", dto.getLiabilities());
-        data.put("equity", dto.getEquity());
-        data.put("totalAssets", dto.getTotalAssets());
-        data.put("totalLiabilities", dto.getTotalLiabilities());
-        data.put("totalEquity", dto.getTotalEquity());
-        data.put("totalLiabilitiesAndEquity", dto.getTotalLiabilitiesAndEquity());
-        data.put("balanceCheck", dto.getBalanceCheck());
         data.put("generatedAt", dto.getGeneratedAt());
         data.put("scopeApplied", dto.getScopeApplied());
         data.put("scopeLabel", dto.getScopeLabel());
@@ -119,22 +113,37 @@ public class BalanceSheetQueryTool extends AbstractBusinessTool {
         // R5 dead-end nav → 三表页 (P0.1 修复后真页)
         data.put("actionHint", "/finance/three-statements?type=balance-sheet&year=" + year + "&month=" + month);
 
-        if (Boolean.TRUE.equals(dto.getScopeApplied()) && isEmpty(dto.getAssets())
-                && isEmpty(dto.getLiabilities()) && isEmpty(dto.getEquity())) {
-            data.put("noPostedData", true);
-            return buildSimpleResult(VoucherReportScope.emptyInScopeMessage(
-                    String.format("%d-%02d", year, month), "资产负债表"), data);
+        String periodLabel = String.format("%d-%02d", year, month);
+        if (!replyShowsPriceSpec(context, PriceSensitive.FINANCE)
+                || !replyShowsAmounts(context, "totalAssets", "totalLiabilities", "totalEquity")) {
+            data.put("amountsHidden", true);
+            return buildSimpleResult("资产负债表（金额按权限不显示）", data);
         }
 
-        StringBuilder msg = new StringBuilder();
-        // 文字与 totalAssets / totalLiabilities / totalEquity 字段同进同出 (ERP-S6-MSG-TEXT-PRICE-LEAK-001)
-        msg.append(replyShowsAmounts(context, "totalAssets", "totalLiabilities", "totalEquity")
-                ? String.format("%d-%02d 资产负债表: 总资产 ¥%s / 总负债 ¥%s / 所有者权益 ¥%s",
-                year, month,
-                dto.getTotalAssets(),
-                dto.getTotalLiabilities(),
-                dto.getTotalEquity())
-                : String.format("%d-%02d 资产负债表 (金额按权限不显示)", year, month));
+        boolean restricted = Boolean.TRUE.equals(dto.getScopeApplied());
+        boolean noRows = isEmpty(dto.getAssets()) && isEmpty(dto.getLiabilities()) && isEmpty(dto.getEquity());
+        if (noRows && (restricted || (isZeroOrMissing(dto.getTotalAssets())
+                && isZeroOrMissing(dto.getTotalLiabilities()) && isZeroOrMissing(dto.getTotalEquity())))) {
+            data.put("noPostedData", true);
+            String message = restricted
+                    ? VoucherReportScope.emptyInScopeMessage(periodLabel, "资产负债表")
+                    : periodLabel + " 暂无资产负债表数据，截至该期末的已过账凭证未生成资产、负债或所有者权益科目行。";
+            return buildSimpleResult(message, data);
+        }
+
+        data.put("assets", dto.getAssets());
+        data.put("liabilities", dto.getLiabilities());
+        data.put("equity", dto.getEquity());
+        data.put("totalAssets", dto.getTotalAssets());
+        data.put("totalLiabilities", dto.getTotalLiabilities());
+        data.put("totalEquity", dto.getTotalEquity());
+        data.put("totalLiabilitiesAndEquity", dto.getTotalLiabilitiesAndEquity());
+        data.put("balanceCheck", dto.getBalanceCheck());
+
+        StringBuilder msg = new StringBuilder(periodLabel).append(" 资产负债表: ")
+                .append("总资产").append(displayAmount(dto.getTotalAssets()))
+                .append(" / 总负债").append(displayAmount(dto.getTotalLiabilities()))
+                .append(" / 所有者权益").append(displayAmount(dto.getTotalEquity()));
         if (dto.getBalanceCheck() != null && !dto.getBalanceCheck()) {
             msg.append(" ⚠️ 借贷不平衡 (账目缺陷)");
         }
@@ -147,6 +156,14 @@ public class BalanceSheetQueryTool extends AbstractBusinessTool {
 
     private static boolean isEmpty(List<?> rows) {
         return rows == null || rows.isEmpty();
+    }
+
+    private static boolean isZeroOrMissing(BigDecimal amount) {
+        return amount == null || amount.signum() == 0;
+    }
+
+    private static String displayAmount(BigDecimal amount) {
+        return amount == null ? "无金额" : " ¥" + amount.toPlainString();
     }
 
     /** spec §8.2 只读查询, 无副作用 */

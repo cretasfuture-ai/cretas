@@ -42,6 +42,7 @@ class BalanceSheetQueryToolTest {
     void setUp() throws Exception {
         injectField(tool, "objectMapper", objectMapper);
         com.cretas.aims.service.finance.VoucherReportScopeTestSupport.callerSeesWholeFactory(tool);
+        com.cretas.aims.ai.tool.ToolPriceViewTestSupport.callerSeesAllAmounts(tool);
     }
 
     @Test
