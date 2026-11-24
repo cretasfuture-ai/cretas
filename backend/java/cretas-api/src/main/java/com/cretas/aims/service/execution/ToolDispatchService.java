@@ -917,7 +917,7 @@ public class ToolDispatchService {
             if (cacheableRead
                     && redundancyService.isRedundant(sessionId, tool.getToolName(), params)) {
                 log.info("检测到冗余调用，跳过执行: tool={}, session={}", tool.getToolName(), sessionId);
-                Optional<String> cachedResult = redundancyService.getCachedResult(sessionId, tool.getToolName(), params);
+                Optional<String> cachedResult = redundancyService.getCachedResult(sessionId, tool.getToolName(), params).map(json -> com.cretas.aims.security.ToolResultPriceMask.replayableCache(objectMapper, json));
                 if (cachedResult.isPresent()) {
                     // Sprint 12: parse cached JSON to extract message + data, don't leak raw JSON as message text.
                     IntentExecuteResponse parsed = parseToolResultToResponse(cachedResult.get(), intent);

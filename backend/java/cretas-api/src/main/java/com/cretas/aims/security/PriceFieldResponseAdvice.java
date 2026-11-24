@@ -593,6 +593,34 @@ public class PriceFieldResponseAdvice implements ResponseBodyAdvice<Object> {
         }
     }
 
+    /** Resolve the trusted actor once and memoize the Web permission check per annotation spec. */
+    public java.util.function.Predicate<String> toolPriceVisibility(Long userId) {
+        var visibility = org.springframework.util.function.SingletonSupplier.of(() -> loadToolPriceVisibility(userId));
+        return permission -> visibility.obtain().test(permission);
+    }
+
+    private java.util.function.Predicate<String> loadToolPriceVisibility(Long userId) {
+        AuthenticatedActor actor = AuthenticatedActor.fromCurrentExecution().orElse(null);
+        // Platform factory-view is masked on Web. Platform and factory user ids can collide.
+        if (userId == null || (actor != null && (actor.isPlatformAdmin() || !userId.equals(actor.id())))
+                || (actor == null && !userId.equals(com.cretas.aims.utils.SecurityUtils.currentUserId()))) {
+            return spec -> false;
+        }
+        try {
+            User user = userRepository.findById(userId).orElse(null);
+            if (user == null || user.getFactoryId() == null
+                    || (actor != null && !user.getFactoryId().equals(actor.factoryId()))) {
+                return spec -> false;
+            }
+            PriceVisibility checker = visibility();
+            Map<String, Boolean> decisions = new java.util.HashMap<>();
+            return spec -> decisions.computeIfAbsent(spec, permission -> checker.canView(user, permission));
+        } catch (Exception e) {
+            log.warn("Tool price visibility unavailable for userId={}, hiding amounts", userId);
+            return spec -> false;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private Object copyForView(Object value, java.util.Set<String> hiddenSpecs, IdentityHashMap<Object, Object> copies) {
         if (value == null || isJdkLeaf(value)) {

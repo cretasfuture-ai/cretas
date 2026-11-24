@@ -223,6 +223,98 @@ class ReadTurnParameterEntryContractTest {
 
     // ------------------------------------------------------------------ 只改时间, 状态沿用
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("priceRoles")
+    void materialBatchAmountsFollowWebPermissionAcrossFirstPageAndFollowUp(
+            Entry entry, String role, boolean allowed) throws Exception {
+        Harness h = new Harness(entry);
+        h.mapper.disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        h.bindPriceActor(role);
+        String question = "今天入库的原料批次";
+        h.recognize(question, h.materialBatches);
+        h.recognize("下一页", h.paginationNext);
+        when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
+                any(MaterialBatchListFilter.class))).thenAnswer(call -> {
+            PageRequest page = call.getArgument(1);
+            var row = MaterialBatchDTO.builder().batchNumber("PRICE-PAGE-" + page.getPage())
+                    .receiptQuantity(new BigDecimal("27.5")).currentQuantity(new BigDecimal("13.5"))
+                    .receiptDate(LocalDate.of(2026, 1, 10))
+                    .unitPrice(new BigDecimal("43210.29")).totalValue(new BigDecimal("987654.31"))
+                    .totalPrice(new BigDecimal("456783.42")).build();
+            return PageResponse.of(List.of(row), page.getPage(), page.getSize(), page.getSize() + 1L);
+        });
+        var first = h.say(question);
+        var next = h.say("下一页");
+        if ("platform_admin".equals(role) || "no_factory".equals(role)) {
+            assertThat(List.of(first, next)).allSatisfy(response -> {
+                assertThat(response.getStatus()).isEqualTo("SESSION_OWNERSHIP_DENIED");
+                assertThat(response.getResultData()).isNull();
+            });
+            verify(h.materials, never()).getMaterialBatchList(eq(FACTORY), any(PageRequest.class),
+                    any(MaterialBatchListFilter.class));
+            if (h.sse != null) h.sse.destroy();
+            return;
+        }
+        for (var response : List.of(first, next)) {
+            int page = response == first ? 1 : 2;
+            assertThat(response.getStatus()).as("page=%s: %s", page, response.getMessage()).isEqualTo("SUCCESS");
+            var wire = h.mapper.readTree(h.mapper.writeValueAsString(response));
+            assertThat(wire.at("/resultData/currentPage").intValue()).isEqualTo(page);
+            var row = wire.at("/resultData/content/0");
+            assertThat(row.path("batchNumber").asText()).isEqualTo("PRICE-PAGE-" + page);
+            assertThat(row.path("receiptQuantity").decimalValue()).isEqualByComparingTo("27.5");
+            assertThat(row.path("currentQuantity").decimalValue()).isEqualByComparingTo("13.5");
+            com.fasterxml.jackson.databind.JsonNode expectedDate = h.mapper.valueToTree(LocalDate.of(2026, 1, 10));
+            assertThat(row.path("receiptDate")).isEqualTo(expectedDate);
+            if (allowed) {
+                assertThat(row.path("unitPrice").decimalValue()).isEqualByComparingTo("43210.29");
+                assertThat(row.path("totalValue").decimalValue()).isEqualByComparingTo("987654.31");
+                assertThat(row.path("totalPrice").decimalValue()).isEqualByComparingTo("456783.42");
+            } else {
+                assertThat(row.path("unitPrice").isNull()).isTrue();
+                assertThat(row.path("totalValue").isNull()).isTrue();
+                assertThat(row.path("totalPrice").isNull()).isTrue();
+                assertThat(wire.toString()).doesNotContain("43210.29", "987654.31", "456783.42");
+            }
+            if (("viewer".equals(role) || "factory_super_admin".equals(role)) && page == 2) {
+                System.out.printf("TOOL_PRICE_WEB_FIXTURE %s %s %s%n", entry, role, row);
+            }
+        }
+        if (!allowed) {
+            assertThat(h.mapper.writeValueAsString(h.memory.getContext(SESSION)))
+                    .contains("PRICE-PAGE-2").doesNotContain("43210.29", "987654.31", "456783.42");
+        }
+        if (h.sse != null) h.sse.destroy();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void oldUnscopedBatchCacheIsNeverReturned(Entry entry) throws Exception {
+        Harness h = new Harness(entry);
+        h.bindPriceActor("viewer");
+        String question = "查询原料批次";
+        h.recognize(question, h.materialBatches);
+        when(h.redundancy.isRedundant(eq(SESSION), eq("material_batch_query"), anyMap())).thenReturn(true);
+        when(h.redundancy.getCachedResult(eq(SESSION), eq("material_batch_query"), anyMap()))
+                .thenReturn(Optional.of("{\"success\":true,\"data\":{\"content\":[{\"totalValue\":998877.11}]}}"));
+        when(h.materials.getMaterialBatchList(eq(FACTORY), any(PageRequest.class), any(MaterialBatchListFilter.class)))
+                .thenReturn(PageResponse.of(List.of(MaterialBatchDTO.builder().batchNumber("LIVE-BATCH")
+                        .totalValue(new BigDecimal("887766.11")).build()), 1, 20, 1L));
+        var response = h.say(question);
+        assertThat(h.mapper.writeValueAsString(response)).contains("LIVE-BATCH")
+                .doesNotContain("998877.11", "887766.11");
+        verify(h.redundancy).getCachedResult(eq(SESSION), eq("material_batch_query"), anyMap());
+        verify(h.materials).getMaterialBatchList(eq(FACTORY), any(PageRequest.class), any(MaterialBatchListFilter.class));
+        if (h.sse != null) h.sse.destroy();
+    }
+
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> priceRoles() {
+        var roles = Map.of("factory_super_admin", true, "finance_manager", true, "warehouse_manager", false,
+                "viewer", false, "no_factory", false, "platform_admin", false);
+        return java.util.Arrays.stream(Entry.values()).flatMap(entry -> roles.entrySet().stream()
+                .map(role -> org.junit.jupiter.params.provider.Arguments.of(entry, role.getKey(), role.getValue())));
+    }
+
     @ParameterizedTest(name = "{0}")
     @EnumSource(Entry.class)
     @DisplayName("「查上个月已确认的销售订单」→「时间改成本月」: 只改时间, 状态沿用, 页码回到默认")
@@ -539,6 +631,11 @@ class ReadTurnParameterEntryContractTest {
                 org.mockito.Mockito.spy(new com.cretas.aims.ai.tool.impl.report.ReportCostQueryTool());
         private IntentExecutionOrchestrator orchestrator;
         private SseStreamingService sse;
+        private String executionRole = ROLE;
+        private AuthenticatedActor currentActor = new AuthenticatedActor(
+                AuthenticatedActorType.FACTORY_USER, USER, FACTORY, ROLE);
+        private final com.cretas.aims.service.impl.ResultFormatterServiceImpl formatter =
+                new com.cretas.aims.service.impl.ResultFormatterServiceImpl();
         private final SseEmitter emitter = mock(SseEmitter.class);
         private int sseResults;
 
@@ -621,8 +718,6 @@ class ReadTurnParameterEntryContractTest {
             ReflectionTestUtils.setField(dispatch, "queryPreprocessorService", new QueryPreprocessorServiceImpl(
                     new TimeNormalizationRules(), new ColloquialMappings(), null, null, mapper, null, null));
             ReflectionTestUtils.setField(dispatch, "conversationMemoryService", memory);
-            com.cretas.aims.service.impl.ResultFormatterServiceImpl formatter =
-                    new com.cretas.aims.service.impl.ResultFormatterServiceImpl();
             com.cretas.aims.security.PriceFieldResponseAdvice priceView =
                     mock(com.cretas.aims.security.PriceFieldResponseAdvice.class);
             when(priceView.maskedViewFor(any(), any())).thenAnswer(call -> call.getArgument(0));
@@ -707,6 +802,48 @@ class ReadTurnParameterEntryContractTest {
             byUtterance.put(utterance, intent);
         }
 
+        void bindPriceActor(String role) {
+            var users = mock(com.cretas.aims.repository.UserRepository.class);
+            var permissions = new com.cretas.aims.service.impl.PermissionServiceImpl();
+            var platform = mock(com.cretas.aims.repository.permission.PlatformRolePermissionRepository.class);
+            ReflectionTestUtils.setField(permissions, "platformRepo", platform);
+            ReflectionTestUtils.setField(permissions, "factoryConfigRepo",
+                    mock(com.cretas.aims.repository.config.FactoryModuleConfigRepository.class));
+            when(platform.findByRoleCodeAndModuleCodeAndDeletedAtIsNull(anyString(), anyString())).thenAnswer(call -> {
+                String module = call.getArgument(1);
+                if (!List.of("warehouse", "inventory").contains(module)) return Optional.empty();
+                var row = new com.cretas.aims.entity.permission.PlatformRolePermission();
+                row.setRoleCode(call.getArgument(0));
+                row.setModuleCode(module);
+                row.setPermissionLevel("r");
+                return Optional.of(row);
+            });
+            var user = new com.cretas.aims.entity.User();
+            user.setId(USER);
+            user.setFactoryId("no_factory".equals(role) ? null : FACTORY);
+            user.setIsActive(true);
+            executionRole = "no_factory".equals(role) ? "finance_manager" : role;
+            // A platform id can coincide with that of a factory director.
+            user.setRoleCode("platform_admin".equals(role) ? ROLE : executionRole);
+            when(users.findById(USER)).thenReturn(Optional.of(user));
+            currentActor = new AuthenticatedActor("platform_admin".equals(role)
+                    ? AuthenticatedActorType.PLATFORM_ADMIN : AuthenticatedActorType.FACTORY_USER,
+                    USER, user.getFactoryId(), executionRole);
+            when(recognizer.hasPermission(anyString(), eq(executionRole))).thenReturn(true);
+            when(recognizer.hasPermission(eq(FACTORY), anyString(), eq(executionRole))).thenReturn(true);
+            var advice = new com.cretas.aims.security.PriceFieldResponseAdvice();
+            ReflectionTestUtils.setField(advice, "userRepository", users);
+            ReflectionTestUtils.setField(advice, "permissionService", permissions);
+            ReflectionTestUtils.setField(advice, "objectMapper", mapper);
+            ReflectionTestUtils.setField(materialTool, "priceView", advice);
+            ReflectionTestUtils.setField(dispatch, "priceUserRepository", users);
+            ReflectionTestUtils.setField(dispatch, "pricePermissionService", permissions);
+            ReflectionTestUtils.setField(formatter, "priceView", advice);
+            ReflectionTestUtils.setField(sse == null ? orchestrator : sse, "priceView", advice);
+            if (sse != null) ReflectionTestUtils.setField(
+                    ReflectionTestUtils.getField(sse, "turnSteps"), "priceView", advice);
+        }
+
         private IntentMatchResult matched(String utterance) {
             AIIntentConfig intent = byUtterance.get(utterance);
             if (intent == null) return IntentMatchResult.empty(utterance);
@@ -717,13 +854,12 @@ class ReadTurnParameterEntryContractTest {
 
         IntentExecuteResponse say(String utterance) throws Exception {
             IntentExecuteRequest request = IntentExecuteRequest.builder().userInput(utterance).sessionId(SESSION).build();
-            try (AuthenticatedActor.ActorScope ignored = AuthenticatedActor.trustedAsyncScope(
-                    new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, USER, FACTORY, ROLE))) {
+            try (AuthenticatedActor.ActorScope ignored = AuthenticatedActor.trustedAsyncScope(currentActor)) {
                 if (entry == Entry.ORDINARY) {
-                    return OrdinaryEntryPipeline.execute(orchestrator, FACTORY, request, USER, ROLE,
+                    return OrdinaryEntryPipeline.execute(orchestrator, FACTORY, request, USER, executionRole,
                             new RecognitionHistoryResolver(memory));
                 }
-                ReflectionTestUtils.invokeMethod(sse, "executeStreamAsync", emitter, FACTORY, request, USER, ROLE);
+                ReflectionTestUtils.invokeMethod(sse, "executeStreamAsync", emitter, FACTORY, request, USER, executionRole);
             }
             Object result = null;
             for (int i = sseResults; i < events.size(); i++) {

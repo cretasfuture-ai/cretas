@@ -101,8 +101,41 @@ public final class PriceSensitiveContext {
         if (Boolean.TRUE.equals(HIDE_PRICES.get())) {
             return true;
         }
+        java.util.function.Predicate<String> visibility = TOOL_VISIBILITY.get();
         java.util.Set<String> hidden = HIDDEN_SPECS.get();
-        return hidden != null && hidden.contains(permission);
+        return (hidden != null && hidden.contains(permission)) || (visibility != null && !visibility.test(permission));
+    }
+
+    private static final ThreadLocal<java.util.function.Predicate<String>> TOOL_VISIBILITY = new ThreadLocal<>();
+    private static final ThreadLocal<Runnable> SENSITIVE_PROPERTY = new ThreadLocal<>();
+
+    public static Scope scopedToolVisibility(java.util.function.Predicate<String> visibility) {
+        if (visibility == null) return () -> {};
+        var previous = TOOL_VISIBILITY.get();
+        TOOL_VISIBILITY.set(visibility);
+        return () -> {
+            if (previous == null) TOOL_VISIBILITY.remove(); else TOOL_VISIBILITY.set(previous);
+        };
+    }
+
+    static Scope scopedToolSerialization(java.util.function.Predicate<String> visibility, Runnable onSensitive) {
+        var previousVisibility = TOOL_VISIBILITY.get();
+        var previousObserver = SENSITIVE_PROPERTY.get();
+        if (previousVisibility == null && visibility != null) {
+            TOOL_VISIBILITY.set(visibility);
+        } else if (previousVisibility == null && HIDE_PRICES.get() == null && HIDDEN_SPECS.get() == null) {
+            TOOL_VISIBILITY.set(spec -> false);
+        }
+        SENSITIVE_PROPERTY.set(onSensitive);
+        return () -> {
+            if (previousVisibility == null) TOOL_VISIBILITY.remove(); else TOOL_VISIBILITY.set(previousVisibility);
+            if (previousObserver == null) SENSITIVE_PROPERTY.remove(); else SENSITIVE_PROPERTY.set(previousObserver);
+        };
+    }
+
+    static void recordSensitiveProperty() {
+        Runnable observer = SENSITIVE_PROPERTY.get();
+        if (observer != null) observer.run();
     }
 
     /** 只隐藏这些口径 ({@link PriceSensitive#permission()} 的取值)。与 {@link #hide()} 一样须在 finally 里 {@link #clear()}。 */
@@ -119,6 +152,8 @@ public final class PriceSensitiveContext {
     public static void clear() {
         HIDE_PRICES.remove();
         HIDDEN_SPECS.remove();
+        TOOL_VISIBILITY.remove();
+        SENSITIVE_PROPERTY.remove();
         RECORDED_VISIBLE.remove();
         APPROVED_PAYLOADS.remove();
     }
