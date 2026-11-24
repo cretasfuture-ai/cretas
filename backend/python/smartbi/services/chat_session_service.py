@@ -453,6 +453,14 @@ class ChatSessionService:
     def __init__(self, pool: asyncpg.Pool):
         self._pool = pool
 
+    @staticmethod
+    def _level_session_id(session_id: str) -> str:
+        from common.ai_level_context import cache_identity
+        from uuid import NAMESPACE_OID, uuid5
+
+        partition = cache_identity()
+        return str(uuid5(NAMESPACE_OID, repr((partition, session_id)))) if partition else session_id
+
     async def lookup(
         self, session_id: str, factory_id: str,
         user_id: Optional[int] = None,
@@ -473,6 +481,7 @@ class ChatSessionService:
         if not session_id or not factory_id or trusted_user_id is None:
             CHAT_SESSION_LOOKUP.labels(outcome='miss_no_session').inc()
             return None
+        session_id = self._level_session_id(session_id)
         try:
             async with self._pool.acquire() as conn:
                 row = await conn.fetchrow(
@@ -509,12 +518,15 @@ class ChatSessionService:
         parent_upload_id: Optional[int] = None,
         user_id: Optional[int] = None,
         structured_context: Optional[Dict[str, Any]] = None,
+        turn_id: Optional[str] = None,
+        attempt_started_ns: Optional[int] = None,
     ) -> None:
         """Write back the parent context after this turn finishes.
 
         On conflict (existing factory/user/session identity), refreshes
         expires_at, increments turn_count, and APPENDS turn to turns_history
-        (last 20 kept).
+        (last 20 kept). A newer successful attempt for a retained turn ID
+        replaces that entry in place, without incrementing the turn count.
 
         Jul 25 2026 v4: turns_history JSONB array stores the latest 20
         (q, a_summary) pairs. Build_context_block uses the bounded array to
@@ -528,6 +540,7 @@ class ChatSessionService:
         trusted_user_id = parse_trusted_user_id(user_id)
         if not session_id or not factory_id or trusted_user_id is None:
             return
+        session_id = self._level_session_id(session_id)
         summary = truncate_summary(parent_answer_summary)
         # v3: build new turn entry. Truncate sub-fields conservatively to
         # keep each turn bounded so 20 retained turns remain predictable.
@@ -535,11 +548,16 @@ class ChatSessionService:
         new_turn = {
             "q": (parent_query or "")[:200],
             "a_summary": summary[:500],
+            "upload_id": parent_upload_id,
             "ts": datetime.utcnow().isoformat() + "Z",
         }
         safe_context = compact_structured_context(structured_context)
         if safe_context:
             new_turn["context"] = safe_context
+        if turn_id:
+            new_turn["turn_id"] = turn_id
+            if attempt_started_ns is not None:
+                new_turn["attempt_started_ns"] = attempt_started_ns
         new_turn_json = _json.dumps([new_turn], ensure_ascii=False)
         wrote_turn = False
         try:
@@ -566,7 +584,46 @@ class ChatSessionService:
                         new_turn_json,
                     )
 
-                    if insert_result != "INSERT 0 1":
+                    update_result = None
+                    if insert_result != "INSERT 0 1" and turn_id and attempt_started_ns is not None:
+                        identity = (factory_id, trusted_user_id, session_id)
+                        index = await conn.fetchval(
+                            """
+                            SELECT (
+                                SELECT (ordinality - 1)::int
+                                FROM jsonb_array_elements(turns_history) WITH ORDINALITY AS t(elem, ordinality)
+                                WHERE elem ->> 'turn_id' = $4
+                                LIMIT 1
+                            )
+                            FROM smart_bi_chat_session
+                            WHERE factory_id = $1 AND user_id = $2 AND session_id = $3
+                            FOR UPDATE
+                            """,
+                            *identity, turn_id,
+                        )
+                        if index is not None:
+                            update_result = await conn.execute(
+                                """
+                                UPDATE smart_bi_chat_session
+                                SET turns_history = jsonb_set(turns_history, ARRAY[$4::int::text], $5::jsonb),
+                                    parent_query = CASE WHEN $4 = jsonb_array_length(turns_history) - 1
+                                                        THEN $6 ELSE parent_query END,
+                                    parent_answer_summary = CASE WHEN $4 = jsonb_array_length(turns_history) - 1
+                                                                 THEN $7 ELSE parent_answer_summary END,
+                                    parent_template_code = CASE WHEN $4 = jsonb_array_length(turns_history) - 1
+                                                                THEN $8 ELSE parent_template_code END,
+                                    parent_upload_id = CASE WHEN $4 = jsonb_array_length(turns_history) - 1
+                                                            THEN $9 ELSE parent_upload_id END,
+                                    updated_at = NOW(),
+                                    expires_at = NOW() + INTERVAL '1 hour'
+                                WHERE factory_id = $1 AND user_id = $2 AND session_id = $3
+                                  AND turns_history -> $4::int ->> 'turn_id' = $10
+                                  AND COALESCE((turns_history -> $4::int ->> 'attempt_started_ns')::bigint, -1) < $11
+                                """,
+                                *identity, index, _json.dumps(new_turn, ensure_ascii=False),
+                                parent_query, summary, parent_template_code, parent_upload_id, turn_id, attempt_started_ns,
+                            )
+                    if insert_result != "INSERT 0 1" and update_result is None:
                         update_result = await conn.execute(
                             """
                             UPDATE smart_bi_chat_session
@@ -578,31 +635,24 @@ class ChatSessionService:
                                 turn_count            = turn_count + 1,
                                 updated_at            = NOW(),
                                 expires_at            = NOW() + INTERVAL '1 hour',
-                                -- A7: 换了数据源就从新历史开始, 旧表的问答不再喂给下一轮
-                                turns_history = (
-                                    CASE
-                                        WHEN parent_upload_id <> $7
-                                        THEN '[]'::jsonb
-                                        ELSE COALESCE(turns_history, '[]'::jsonb)
-                                    END
-                                ) || $8::jsonb
+                                turns_history         = COALESCE(turns_history, '[]'::jsonb) || $8::jsonb
                             WHERE factory_id = $1
                               AND user_id = $2
                               AND session_id = $3
+                              AND ($9::text IS NULL OR NOT COALESCE(turns_history, '[]'::jsonb)
+                                  @> jsonb_build_array(jsonb_build_object('turn_id', $9::text)))
                             """,
                             factory_id, trusted_user_id, session_id,
                             parent_query, summary,
                             parent_template_code, parent_upload_id,
-                            new_turn_json,
+                            new_turn_json, turn_id,
                         )
-                        # Under the legacy global UNIQUE(session_id), another
-                        # user can own the conflicting sid. Never overwrite it.
-                        if update_result != "UPDATE 1":
-                            logger.info(
-                                "[chat-session] write skipped: "
-                                "error_code=SESSION_IDENTITY_CONFLICT"
-                            )
-                            return
+                    if insert_result != "INSERT 0 1" and update_result != "UPDATE 1":
+                        logger.info(
+                            "[chat-session] write skipped: error_code=%s",
+                            "SESSION_WRITE_NOT_APPLIED" if turn_id else "SESSION_IDENTITY_CONFLICT",
+                        )
+                        return
 
                     # v4: prune to the latest 20 turns (chronological order).
                     await conn.execute(
@@ -659,17 +709,19 @@ class ChatSessionService:
                     factory_id, trusted_user_id, session_id,
                 )
                 summary = build_session_state_summary(turns_history) or None
-                await conn.execute(
+                status = await conn.execute(
                     """
                     UPDATE smart_bi_chat_session
                     SET session_state_summary = $4
                     WHERE factory_id = $1
                       AND user_id = $2
                       AND session_id = $3
+                      AND turns_history IS NOT DISTINCT FROM $5::jsonb
                     """,
                     factory_id, trusted_user_id, session_id, summary,
+                    turns_history if isinstance(turns_history, str) else _json.dumps(coerce_turns_history(turns_history)),
                 )
-                return summary
+                return summary if status == "UPDATE 1" else None
         except Exception as e:
             logger.warning(
                 f"[chat-session] state summary refresh failed (non-fatal): {e}"
@@ -692,27 +744,43 @@ class ChatSessionService:
             return 0
 
 
+def turns_for_upload(history: Any, upload_id: Optional[int], *, include_legacy: bool = False) -> list:
+    """Filter individual turns by the source recorded when each answer was written."""
+    return [turn for turn in coerce_turns_history(history) if (
+        turn["upload_id"] == upload_id if "upload_id" in turn else include_legacy
+    )]
+
+
 def parent_for_upload(
-    parent: Optional[Dict[str, Any]], upload_id: Optional[int],
+    parent: Optional[Dict[str, Any]], upload_id: Optional[int], *, require_same_source: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Drop the session parent when it was produced on a different data source.
 
     A7 (2026-11-19): in one conversation the user switched the data source and the
     next question came back as a verbatim repeat of the previous answer, because
     the previous turn (a different upload) was injected as "延续上一轮的实体和数字".
-    The parent is only valid on the upload it was written for. When either side
-    does not know its upload (factory-wide synthesis turns write None) we keep it.
+    A selected upload uses only tagged turns, even when the most recent answer
+    came from a different source. Older untagged turns are ambiguous.
     """
-    if not parent or upload_id is None:
-        return parent
+    if not parent:
+        return None
+    if require_same_source:
+        if upload_id is None:
+            return None
+        turns = turns_for_upload(parent.get("turns_history"), upload_id)
+        if not turns:
+            return None
+        latest = turns[-1]
+        return {"turns_history": turns, "parent_query": latest.get("q"), "parent_answer_summary": latest.get("a_summary")}
     parent_upload = parent.get("parent_upload_id")
-    if parent_upload is None:
-        return parent
-    try:
-        same = int(parent_upload) == int(upload_id)
-    except (TypeError, ValueError):
-        return parent
-    return parent if same else None
+    if upload_id is not None and parent_upload is not None:
+        try:
+            if int(parent_upload) != int(upload_id):
+                return None
+        except (TypeError, ValueError):
+            pass
+    history = turns_for_upload(parent.get("turns_history"), parent_upload, include_legacy=True)
+    return {**parent, "turns_history": history} if history != coerce_turns_history(parent.get("turns_history")) else parent
 
 
 def build_context_block(parent: Dict[str, Any]) -> str:

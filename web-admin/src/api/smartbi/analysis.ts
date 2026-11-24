@@ -100,6 +100,7 @@ export function attachMetaToCharts(
       { xField: chart.xField, yFields: [], chartType: chart.chartType, title: chart.title };
 
     chart.meta = deriveChartMeta(plan, monthlyColumns, dataInfoText);
+
   }
 }
 
@@ -141,12 +142,16 @@ export function exportReport(params: {
 /**
  * Chat analysis (supports tool calling)
  */
+type AskHistory = Array<{ role: 'user' | 'assistant'; content: string; upload_id?: number }>;
+
 export async function chatAnalysis(params: {
   query: string;
   data?: unknown[];
   fields?: Array<{ original: string; standard: string }>;
   table_type?: string;
   uploadId?: string;
+  uploadExplicitlySelected?: boolean;
+  history?: AskHistory;
 }): Promise<AnalysisResult> {
   try {
     return await pythonFetch('/api/chat/general-analysis', {
@@ -158,6 +163,8 @@ export async function chatAnalysis(params: {
         fields: params.fields,
         table_type: params.table_type,
         sheet_id: params.uploadId || undefined,
+        upload_explicitly_selected: params.uploadExplicitlySelected,
+        context: params.uploadExplicitlySelected && params.history?.length ? { history: params.history } : undefined,
       })
     }) as AnalysisResult;
   } catch (error) {
@@ -182,6 +189,7 @@ export interface ChatStreamCallbacks {
   onDataSource?: (info: { uploadId: number; label: string; autoSelected?: boolean }) => void;
   onDone?: (result: AnalysisResult) => void;
   onError?: (error: string) => void;
+  onInterrupted?: () => void;
 }
 
 export function chatAnalysisStream(
@@ -191,14 +199,17 @@ export function chatAnalysisStream(
     fields?: Array<{ original: string; standard: string }>;
     table_type?: string;
     uploadId?: string;
+    uploadExplicitlySelected?: boolean;
     // Fix 2 (Apr 23 2026): conversation history for pronominal/temporal
     // reference resolution. Send last 3 Q+A (6 messages) so backend LLM
     // can resolve "这个月" / "它" / "那家" from previous turns.
-    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    history?: AskHistory;
     // v2 conversation memory (Apr 26 2026): server-side session id so the
     // parent answer summary survives page reload and template-cache paths.
     // Caller manages lifecycle via sessionStorage + reset button.
     sessionId?: string;
+    turnId?: string;
+    templateCode?: string;
   },
   callbacks: ChatStreamCallbacks,
 ): AbortController {
@@ -211,7 +222,10 @@ export function chatAnalysisStream(
     fields: params.fields,
     table_type: params.table_type,
     sheet_id: params.uploadId || undefined,
+    upload_explicitly_selected: params.uploadExplicitlySelected,
     session_id: params.sessionId || undefined,
+    turn_id: params.turnId,
+    template_code: params.templateCode,
     context: params.history && params.history.length > 0
       ? { history: params.history }
       : undefined,
@@ -241,9 +255,28 @@ export function chatAnalysisStream(
       let buffer = '';
       let currentEvent = '';
       let currentData = '';
+      let terminal = false;
+
+      const dispatch = () => {
+        if (currentEvent && currentData && !terminal) {
+          terminal = _dispatchSSEEvent(currentEvent, currentData, callbacks);
+          currentEvent = '';
+          currentData = '';
+        }
+      };
+      const consumeLine = (line: string) => {
+        if (line.startsWith('event: ')) {
+          currentEvent = line.slice(7).trim();
+        } else if (line.startsWith('data: ')) {
+          currentData = line.slice(6);
+        } else if (line.trim() === '') {
+          dispatch();
+        }
+      };
 
       while (true) {
         const { done, value } = await reader.read();
+        if (controller.signal.aborted) return;
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -252,24 +285,13 @@ export function chatAnalysisStream(
         const lines = buffer.split('\n');
         buffer = lines.pop() || ''; // Keep incomplete line in buffer
 
-        for (const line of lines) {
-          if (line.startsWith('event: ')) {
-            currentEvent = line.slice(7).trim();
-          } else if (line.startsWith('data: ')) {
-            currentData = line.slice(6);
-          } else if (line.trim() === '' && currentEvent && currentData) {
-            // End of event — dispatch
-            _dispatchSSEEvent(currentEvent, currentData, callbacks);
-            currentEvent = '';
-            currentData = '';
-          }
-        }
+        for (const line of lines) consumeLine(line);
       }
 
       // Dispatch any remaining event
-      if (currentEvent && currentData) {
-        _dispatchSSEEvent(currentEvent, currentData, callbacks);
-      }
+      consumeLine(buffer + decoder.decode());
+      dispatch();
+      if (!terminal && !controller.signal.aborted) callbacks.onInterrupted?.();
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
         return; // User cancelled
@@ -282,7 +304,7 @@ export function chatAnalysisStream(
   return controller;
 }
 
-function _dispatchSSEEvent(event: string, data: string, callbacks: ChatStreamCallbacks) {
+function _dispatchSSEEvent(event: string, data: string, callbacks: ChatStreamCallbacks): boolean {
   try {
     switch (event) {
       case 'status':
@@ -302,15 +324,16 @@ function _dispatchSSEEvent(event: string, data: string, callbacks: ChatStreamCal
       case 'done': {
         const result = JSON.parse(data) as AnalysisResult;
         callbacks.onDone?.(result);
-        break;
+        return true;
       }
       case 'error':
         callbacks.onError?.(JSON.parse(data));
-        break;
+        return true;
     }
   } catch (e) {
     console.warn('Failed to parse SSE event:', event, data, e);
   }
+  return false;
 }
 
 /**

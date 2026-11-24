@@ -20,6 +20,7 @@ import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -74,6 +75,9 @@ public class IntentFlywheelRecorder {
     @Autowired(required = false)
     private MeterRegistry meterRegistry;
 
+    @Autowired(required = false)
+    private com.cretas.aims.service.consent.TrainingConsentService trainingConsent;
+
     public IntentFlywheelRecorder(IntentFlywheelTurnRepository repository, FlywheelTextProtector protector,
                                   ObjectMapper objectMapper) {
         this.repository = repository;
@@ -125,7 +129,7 @@ public class IntentFlywheelRecorder {
             if (sessionId == null && response != null) sessionId = blankToNull(response.getSessionId());
             String digest = response == null || response.getConfirmableAction() == null ? null
                     : blankToNull(response.getConfirmableAction().getCommandDigest());
-            FlywheelDecisionAnalysis.Decision decision = FlywheelDecisionAnalysis.analyse(turn, requested);
+            FlywheelDecisionAnalysis.Decision decision = FlywheelDecisionAnalysis.analyse(turn, requested, response);
             if (kind == InputKind.FOLLOWUP) {
                 decision = new FlywheelDecisionAnalysis.Decision(FOLLOWUP_SOURCE, decision.path(), decision.action(),
                         decision.intentCode(), decision.confidence(), decision.candidates(), decision.optionSetHash());
@@ -214,7 +218,7 @@ public class IntentFlywheelRecorder {
         }
         t.setRequestedIntentCode(clip(d.requestedIntentCode(), 100));
         t.setDecisionSource(d.decision().source());
-        t.setDecisionPath(json(d.decision().path()));
+        t.setDecisionPath(json(corpusDecisionPath(d)));
         t.setDecisionAction(d.decision().action());
         t.setDecidedIntentCode(clip(d.decision().intentCode(), 100));
         t.setConfidence(d.decision().confidence() == null || d.decision().confidence().isNaN() ? null
@@ -252,6 +256,19 @@ public class IntentFlywheelRecorder {
                 }
             }
         }
+    }
+
+    private Map<String, Object> corpusDecisionPath(Draft draft) {
+        Map<String, Object> path = draft.decision().path();
+        if (!(path.get("python") instanceof Map<?, ?> trace) || !trace.containsKey("aiLevel")
+                || (trainingConsent != null && trainingConsent.isAuthorized(draft.factoryId()))) {
+            return path;
+        }
+        var permitted = new LinkedHashMap<>(trace);
+        permitted.remove("aiLevel");
+        var filtered = new LinkedHashMap<>(path);
+        filtered.put("python", permitted);
+        return filtered;
     }
 
     /** 最近两轮 (旧的在前): 「[意图|状态] 话」。导出版用各轮的导出文本, 原文版用原文。 */

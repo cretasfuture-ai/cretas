@@ -217,6 +217,7 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
         List<Map<String, Object>> content = getList(data, "content");
         Integer total = getInteger(data, "totalElements");
         Integer currentPage = getInteger(data, "currentPage");
+        if (currentPage == null) currentPage = getInteger(data, "page");
         Integer totalPages = getInteger(data, "totalPages");
 
         if (content == null || content.isEmpty()) {
@@ -671,7 +672,8 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
 
         return switch (intentCode) {
             case "REPORT_INVENTORY" -> formatInventoryReport(data, periodLabel);
-            case "REPORT_PRODUCTION" -> formatProductionReport(data, periodLabel);
+            case "REPORT_PRODUCTION" -> formatProductionReport(data,
+                    startDate != null && endDate != null ? startDate + " ~ " + endDate : periodLabel);
             case "REPORT_FINANCE" -> formatFinanceReport(data, periodLabel);
             case "REPORT_QUALITY" -> formatQualityReport(data, periodLabel);
             case "REPORT_EFFICIENCY" -> formatEfficiencyReport(data, periodLabel);

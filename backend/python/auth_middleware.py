@@ -365,10 +365,19 @@ class JWTAuthMiddleware:
                 })
             return
 
+        factory_id = claims.get("factoryId")
+        if factory_id is not None and not isinstance(factory_id, str):
+            await self._send_json_response(send, 400, {
+                "success": False,
+                "data": None,
+                "message": "factoryId claim must be a string",
+                "code": "INVALID_FACTORY_ID",
+            })
+            return
+
         # Inject claims into scope state for downstream access via request.state
         if "state" not in scope:
             scope["state"] = {}
-        factory_id = claims.get("factoryId")
         scope["state"]["factory_id"] = factory_id
         scope["state"]["user_id"] = claims.get("userId")
         scope["state"]["username"] = claims.get("sub")
@@ -432,7 +441,7 @@ class JWTAuthMiddleware:
         except Exception:
             llm_token = None
         platform_token = None
-        if factory_id and str(factory_id).strip().upper() == "PLATFORM":
+        if factory_id and factory_id.strip().upper() == "PLATFORM":
             try:
                 from common.llm_client import _egress_platform_caller
                 platform_token = _egress_platform_caller.set(True)  # 只影响拒绝说明 (复审 M2)
@@ -482,9 +491,14 @@ class JWTAuthMiddleware:
             claims = self._verify_token(auth_header[7:])
             if claims:
                 raw = claims.get("factoryId")
-                if raw and str(raw).strip() and str(raw).strip().upper() != "PLATFORM":
-                    factory_id = str(raw)
-                    if path.startswith("/api/insight/") or path in {
+                if isinstance(raw, str) and raw.strip() and raw.strip().upper() != "PLATFORM":
+                    factory_id = raw
+                    from smartbi.services.ai_levels import enrollments, route_template
+                    from smartbi.services.ai_level_routes import ROUTES
+                    enrolled = factory_id in enrollments.factories
+                    if enrolled:
+                        scope.setdefault("state", {})["ai_verified_factory"] = factory_id
+                    if (enrolled and route_template(scope) in ROUTES) or path.startswith("/api/insight/") or path in {
                         "/api/excel/analyze-structure",
                         "/api/excel/smart-analyze",
                         "/api/excel/analyze-workbook",
@@ -497,7 +511,7 @@ class JWTAuthMiddleware:
                             factory_id=factory_id, role=claims.get("role"),
                             user_id=claims.get("userId"), auth_method="jwt",
                         )
-                elif raw and str(raw).strip().upper() == "PLATFORM":
+                elif isinstance(raw, str) and raw.strip().upper() == "PLATFORM":
                     platform_caller = True
         llm_token = all_token = tenant_token = platform_token = None
         try:

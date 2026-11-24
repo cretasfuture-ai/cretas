@@ -1,4 +1,7 @@
-"""Product-share scope and cache parity with origin/main 253b32390d."""
+"""Product-share scope and cache parity with origin/main 253b32390d.
+
+B392 bumped the prompt version, so the SSE keys differ from that commit. Payload and legacy keys stay identical.
+"""
 import hashlib
 import json
 import os
@@ -129,7 +132,7 @@ async def test_existing_nonempty_blocks_and_chart_are_replayed_from_the_main_key
     def seed_main(scope, surface, data, **kwargs):
         if surface == "chat-general-sse":
             main_data = data[:-1] if data[-1] == "share-v2" else data
-            key = original_key(scope, surface, main_data, **{**kwargs, "prompt_version": "chat-general-sse-v3"})
+            key = original_key(scope, surface, main_data, **{**kwargs, "prompt_version": "chat-general-sse-v4"})
             cache.values[key.field] = ("from-main", payload)
         return original_key(scope, surface, data, **kwargs)
 
@@ -146,7 +149,7 @@ async def test_exact_share_adds_only_the_sse_key_suffix(monkeypatch, locale, que
     _, _, sse = await _ask_with_sse_key(monkeypatch, locale, query)
     (actual, scope, data, kwargs), = sse
     assert data[-1] == "share-v2"
-    assert kwargs["prompt_version"] == "chat-general-sse-v3"
+    assert kwargs["prompt_version"] == "chat-general-sse-v4"
     assert actual != chat.result_key(scope, "chat-general-sse", data[:-1], **kwargs).field
 
 
@@ -194,16 +197,18 @@ async def test_nonstream_legacy_adds_marker_only_for_exact_share(monkeypatch, qu
     result = await chat._general_analysis(request, web_request, "zh-CN", "TEST", None, {})
     assert result.answer == "cached"
     (name, parts, actual), = calls
-    assert name == ("general_analysis_v3" if fallback else "general_analysis")
+    assert name == "general_analysis_v4"
     assert parts.pop("share_version", None) == ("share-v2" if exact else None)
     assert (actual != make_key(name, **parts)) is exact
 
 
-@pytest.mark.parametrize("locale, unit, include", [
-    ("zh-CN", "万元", False), ("en-US", "", False), ("it-IT", "元", False),
-    ("en-US", "万元", True), ("it-IT", "万元", True),
+@pytest.mark.parametrize("locale, unit", [
+    ("zh-CN", "万元"), ("en-US", ""), ("it-IT", "元"),
+    ("en-US", "万元"), ("it-IT", "万元"),
 ])
-def test_chart_insight_key_keeps_v4_unless_foreign_wan_data_changes(locale, unit, include):
+def test_chart_insight_key_isolates_legacy_entries_and_preserves_currency_units(locale, unit):
+    from dataclasses import replace
+
     ctx = insight.ChartInsightContext("PIE", "product", "revenue", "sum", "factory", "share",
                                      "finance_visible", "TEST", [123.45, 76.55], ["A", "C"],
                                      series_unit=unit, locale=locale)
@@ -216,5 +221,7 @@ def test_chart_insight_key_keeps_v4_unless_foreign_wan_data_changes(locale, unit
                                model_version=insight.CHART_MODEL_VERSION)
     actual = chat.result_key(scope, "chart-insight", insight._chart_data(ctx),
                              prompt_version=insight.CHART_PROMPT_VERSION, model_version=insight.CHART_MODEL_VERSION)
-    assert insight.CHART_PROMPT_VERSION == "chart-insight-v4"
-    assert (actual != main_key) is include
+    assert actual != main_key
+    different = replace(ctx, series_unit="USD")
+    assert actual != chat.result_key(scope, "chart-insight", insight._chart_data(different),
+                                     prompt_version=insight.CHART_PROMPT_VERSION, model_version=insight.CHART_MODEL_VERSION)

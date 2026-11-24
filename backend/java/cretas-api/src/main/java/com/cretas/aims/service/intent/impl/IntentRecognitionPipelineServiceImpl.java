@@ -41,6 +41,7 @@ import com.cretas.aims.service.ClassifierIntentMatcher;
 import com.cretas.aims.service.IntentDisambiguationService;
 import com.cretas.aims.service.impl.IntentConfigRollbackService;
 import com.cretas.aims.service.intent.IntentConfigManagementService;
+import com.cretas.aims.service.intent.IntentRecognitionSource;
 import com.cretas.aims.service.intent.IntentRecognitionPipelineService;
 import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.ai.tool.NegationTwinPolicy;
@@ -359,7 +360,7 @@ public class IntentRecognitionPipelineServiceImpl implements IntentRecognitionPi
         if (userInput == null || userInput.trim().isEmpty()) {
             return Optional.empty();
         }
-        List<AIIntentConfig> allIntents = configService.getAllIntents();
+        List<AIIntentConfig> allIntents = platformRoutingIntents();
         String normalizedInput = userInput.toLowerCase().trim();
         for (AIIntentConfig intent : allIntents) {
             if (matchesByRegex(intent, normalizedInput)) {
@@ -424,7 +425,7 @@ public class IntentRecognitionPipelineServiceImpl implements IntentRecognitionPi
         if (userInput == null || userInput.trim().isEmpty()) {
             return Collections.emptyList();
         }
-        List<AIIntentConfig> allIntents = configService.getAllIntents();
+        List<AIIntentConfig> allIntents = platformRoutingIntents();
         String normalizedInput = userInput.toLowerCase().trim();
         return allIntents.stream()
                 .filter(intent -> matchesByRegex(intent, normalizedInput) ||
@@ -445,6 +446,12 @@ public class IntentRecognitionPipelineServiceImpl implements IntentRecognitionPi
                                   calculateKeywordMatchScore(intent, normalizedInput) > 0)
                 .sorted(Comparator.comparing(AIIntentConfig::getPriority).reversed())
                 .collect(Collectors.toList());
+    }
+
+    private List<AIIntentConfig> platformRoutingIntents() {
+        return configService.getAllIntents().stream()
+                .filter(intent -> intent.getFactoryId() == null)
+                .toList();
     }
 
     @Override
@@ -4768,7 +4775,7 @@ public class IntentRecognitionPipelineServiceImpl implements IntentRecognitionPi
      */
     private void saveIntentMatchRecord(IntentMatchResult result, String factoryId,
                                          Long userId, String sessionId, boolean llmCalled) {
-        if (!matchingConfig.isRecordingEnabled()) {
+        if (IntentRecognitionSource.isDiagnostic() || !matchingConfig.isRecordingEnabled()) {
             return;
         }
 
@@ -4928,7 +4935,8 @@ public class IntentRecognitionPipelineServiceImpl implements IntentRecognitionPi
             try {
                 var factoryKeywords = keywordEffectivenessService.getEffectiveKeywords(
                         factoryId, intentCode, new BigDecimal("0.3"));
-                factoryKeywords.forEach(k -> allKeywords.add(k.getKeyword()));
+                factoryKeywords.stream().filter(k -> isReviewedEffectivenessKeyword(k, factoryId))
+                        .forEach(k -> allKeywords.add(k.getKeyword()));
                 if (!factoryKeywords.isEmpty()) {
                     log.debug("Added {} factory-level keywords for intent {} in factory {}",
                             factoryKeywords.size(), intentCode, factoryId);
@@ -4943,7 +4951,8 @@ public class IntentRecognitionPipelineServiceImpl implements IntentRecognitionPi
         try {
             var globalKeywords = keywordEffectivenessService.getEffectiveKeywords(
                     "GLOBAL", intentCode, new BigDecimal("0.3"));
-            globalKeywords.forEach(k -> allKeywords.add(k.getKeyword()));
+            globalKeywords.stream().filter(k -> isReviewedEffectivenessKeyword(k, "GLOBAL"))
+                    .forEach(k -> allKeywords.add(k.getKeyword()));
             if (!globalKeywords.isEmpty()) {
                 log.debug("Added {} global keywords for intent {}", globalKeywords.size(), intentCode);
             }
@@ -4952,6 +4961,13 @@ public class IntentRecognitionPipelineServiceImpl implements IntentRecognitionPi
         }
 
         return new ArrayList<>(allKeywords);
+    }
+
+    private boolean isReviewedEffectivenessKeyword(
+            com.cretas.aims.entity.intent.KeywordEffectiveness keyword, String scope) {
+        return scope.equals(keyword.getFactoryId())
+                && !Boolean.TRUE.equals(keyword.getIsAutoLearned())
+                && com.cretas.aims.entity.intent.KeywordEffectiveness.Source.MANUAL.equals(keyword.getSource());
     }
 
     /**
