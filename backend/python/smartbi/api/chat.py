@@ -80,6 +80,7 @@ from smartbi.services.llm_guard import (
 
 logger = logging.getLogger(__name__)
 _INCOMPLETE_ANALYSIS_NOTICE = "AI 分析未完整生成，请重试。"
+_CHINESE_ANSWER_UNAVAILABLE = "暂时无法提供可核实的中文答复，请重试。"
 _UPLOAD_LLM_SOFT_TIMEOUT_S = 25.0
 router = APIRouter(tags=["Chat"])
 
@@ -1296,7 +1297,7 @@ async def _restricted_general_analysis(
         query = ""
     scope = None if _no_capture_requested(http_request) else restricted_chat_scope(http_request)
     key = result_key(scope, "chat-general-restricted", (upload_id, rows),
-                     prompt_version="v1", model_version="insights-routing-v1", question=query)
+                     prompt_version="v2", model_version="insights-routing-v1", question=query)
     rule_answer = {
         "zh-CN": (f"本次按价格权限仅分析非金额经营数据。可用样本共 {len(rows)} 条。"
                   if rows else "当前价格权限下暂无可分析的非金额经营数据。"),
@@ -1323,13 +1324,20 @@ async def _restricted_general_analysis(
                             generator.generate_text_analysis(f"{instructions}\n{prompt}"),
                         )
                         complete = is_complete_finish_reason(reason)
+                        if generated:
+                            _require_chinese_model_answer(generated, business_names(rows))
                     else:
                         generated = await collect_plain_answer(
                             generator._call_llm_stream_text, prompt, output_prompt(instructions, locale), max_tokens=1500,
                         )
                         require_language(generated, locale, names=business_names(rows))
                         complete = True
-                except (AnswerLanguageError, EgressRedactionError):
+                except AnswerLanguageError:
+                    if locale == DEFAULT_AI_LOCALE:
+                        return GeneralAnalysisResponse(success=False, answer=_CHINESE_ANSWER_UNAVAILABLE,
+                                                       error=_CHINESE_ANSWER_UNAVAILABLE)
+                    generated, complete = None, False
+                except EgressRedactionError:
                     generated, complete = None, False
                 if (complete and generated and generated.strip() and not contains_amount_label(generated)
                         and not contains_amount(generated, include_unqualified=True)):
@@ -1407,7 +1415,7 @@ async def _general_analysis(
     use_legacy_cache = (locale == DEFAULT_AI_LOCALE and not no_capture
                         and not getattr(http_request.state, "auth_method", None))
     cache_key = _make_chat_cache_key(
-        "general_analysis_v3" if request.allow_tenant_data_fallback and not request.data else "general_analysis",
+        "general_analysis_v4",
         factory_id=trusted_factory_id,
         trusted_user_id=trusted_user_key,
         trusted_role=trusted_role or "__LEAST_PRIVILEGE__",
@@ -1453,6 +1461,8 @@ async def _general_analysis(
                         if locale == DEFAULT_AI_LOCALE:
                             answer, reason = await text_with_finish_reason(insight_gen.generate_text_analysis(query))
                             completed = is_complete_finish_reason(reason)
+                            if answer:
+                                _require_chinese_model_answer(answer)
                             return {"answer": answer}
                         text = await collect_plain_answer(
                             insight_gen._call_llm_stream_text, query, output_prompt(
@@ -1465,7 +1475,7 @@ async def _general_analysis(
                     key = result_key(cache_scope, "chat-general-text",
                                      (analysis_context, validated_upload_id,
                                       request.enable_thinking, request.thinking_budget),
-                                     prompt_version="chat-general-text-v1", model_version="insights-routing-v1",
+                                     prompt_version="chat-general-text-v2", model_version="insights-routing-v1",
                                      question=query)
                     generated = await cached_response(
                         key, generate_text,
@@ -1503,6 +1513,11 @@ async def _general_analysis(
                             data_context=None,
                         )
                     return response
+                except AnswerLanguageError:
+                    if locale != DEFAULT_AI_LOCALE:
+                        return GeneralAnalysisResponse(success=False, error=MESSAGES[locale]["unavailable"])
+                    return GeneralAnalysisResponse(success=False, answer=_CHINESE_ANSWER_UNAVAILABLE,
+                                                   error=_CHINESE_ANSWER_UNAVAILABLE)
                 except Exception as e:
                     if locale != DEFAULT_AI_LOCALE:
                         return GeneralAnalysisResponse(success=False, error=MESSAGES[locale]["unavailable"])
@@ -1805,6 +1820,12 @@ async def _general_analysis(
 
         # Sanitize insights to remove NaN/Infinity before JSON serialization
         insights = _sanitize_for_json(insights)
+        if locale == DEFAULT_AI_LOCALE and insights_result.get("method") == "llm":
+            try:
+                _require_chinese_model_answer(answer, business_names(data))
+            except AnswerLanguageError:
+                return GeneralAnalysisResponse(success=False, answer=_CHINESE_ANSWER_UNAVAILABLE,
+                                               error=_CHINESE_ANSWER_UNAVAILABLE)
 
         response = GeneralAnalysisResponse(
             success=True,
@@ -2817,6 +2838,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 scope=cache_scope, cache_fields=cache_fields,
                                 data_version=validated_upload_id,
                                 locale=locale,
+                                verify_ask_language=True,
                             ):
                                 full_text += chunk
                                 yield _sse_event("chunk", chunk)
@@ -2837,6 +2859,16 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             await _capture_qa_distillation(
                                 request.effective_query, full_text, http_request
                             )
+                        return
+                    except AnswerLanguageError:
+                        if locale != DEFAULT_AI_LOCALE:
+                            yield _sse_event("error", MESSAGES[locale]["unavailable"])
+                            return
+                        yield _sse_event("chunk", _CHINESE_ANSWER_UNAVAILABLE)
+                        yield _sse_event("done", {
+                            **_upload_grounding_fallback(_CHINESE_ANSWER_UNAVAILABLE, incomplete=True),
+                            **reason_fields("language_mismatch"),
+                        })
                         return
                     except Exception as e:
                         if locale != DEFAULT_AI_LOCALE:
@@ -3499,7 +3531,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                               trusted_session_user_id if chat_session_parent else None,
                               *(("upload-language-v6",) if upload_grounding and locale != DEFAULT_AI_LOCALE else ()),
                               *((PRODUCT_SHARE_CACHE_VERSION,) if product_share else ())),
-                             prompt_version="chat-general-sse-v3" if upload_grounding else "chat-general-sse-v1",
+                             prompt_version="chat-general-sse-v4" if upload_grounding else "chat-general-sse-v2",
                              model_version="insights-routing-v1",
                              question=request.effective_query)
             cached = await leases.enter_async_context(analysis_result(key))
@@ -3534,7 +3566,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             generation_reason = None
             completion = StreamCompletion()
             _silent_timeout = False
-            answer_names = business_names(data) if locale != DEFAULT_AI_LOCALE else set()
+            answer_names = business_names(data)
             foreign_upload = upload_grounding and locale != DEFAULT_AI_LOCALE
             # Chart reconciliation can replace the entire answer, and total
             # reconciliation needs to know which totals the model omitted.
@@ -3550,6 +3582,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 system_role = output_prompt(system_role, locale)
 
             def verified_upload_fallback(reason):
+                if reason == "language_mismatch" and locale == DEFAULT_AI_LOCALE:
+                    notice = f"\n\n{_CHINESE_ANSWER_UNAVAILABLE}" if streamed else _CHINESE_ANSWER_UNAVAILABLE
+                    return _sse_event("done", {
+                        **_upload_grounding_fallback(streamed + notice, incomplete=True),
+                        **reason_fields(reason),
+                    })
                 if locale == DEFAULT_AI_LOCALE or not upload_grounding:
                     raise AnswerLanguageError
                 if reason == "language_mismatch":
@@ -3631,7 +3669,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         logger.warning("[stream] LLM soft deadline reached (%.1fs)", _elapsed)
                     break
                 full_text += chunk
-                if not upload_grounding:
+                if not upload_grounding and locale != DEFAULT_AI_LOCALE:
                     yield _sse_event("chunk", chunk)
                 elif live_sentences:
                     closed, newline, open_line = full_text.rpartition("\n")
@@ -3710,6 +3748,14 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     **reason_fields(generation_reason or "provider_incomplete"),
                 })
                 return
+            if locale == DEFAULT_AI_LOCALE and full_text.strip():
+                try:
+                    with measure("verification"):
+                        _require_chinese_model_answer(full_text, answer_names)
+                except AnswerLanguageError:
+                    yield _sse_event("chunk", f"\n\n{_CHINESE_ANSWER_UNAVAILABLE}" if streamed else _CHINESE_ANSWER_UNAVAILABLE)
+                    yield verified_upload_fallback("language_mismatch")
+                    return
 
             # v5 safety net (Apr 26 2026): detect silent 0-chunk LLM completion
             # — happens when call_chain_stream silently returns due to all
@@ -4075,6 +4121,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         yield _sse_event(verified_chunk_event, sentence)
                 if charts and not foreign_upload:
                     yield _sse_event("charts", charts)
+            elif locale == DEFAULT_AI_LOCALE:
+                yield _sse_event("chunk", full_text)
 
             # v4 B2-B (Apr 26 2026): write LLM answer to cache BEFORE done
             # event — async generator gets cancelled by client right after
@@ -4234,6 +4282,17 @@ def _upload_answer_sentences(text: str) -> list[str]:
     return re.split(r"(?<=[。！？!?])(?![。！？!?」”）》】]|$)|(?<=\.)(?=\s)", text)
 
 
+def _require_chinese_model_answer(text: str, names=()) -> None:
+    prose = plain_model_answer(text)
+    if not valid_output(prose, DEFAULT_AI_LOCALE) or any(
+        valid_output(sentence, foreign, names=names)
+        for line in prose.splitlines() if not line.lstrip().startswith("|")
+        for sentence in _upload_answer_sentences(line)
+        for foreign in ("en-US", "it-IT")
+    ):
+        raise AnswerLanguageError
+
+
 _UPLOAD_SAMPLE_SUMMARY = re.compile(
     r"共\s*[\d,.]+\s*条[，,、 ]+(?:最高|最大)|"
     r"\b[\d,.]+\s+(?:records|rows|rilevazioni|righe)\s*[,;]?\s*"
@@ -4353,6 +4412,7 @@ async def _stream_llm_response(
     cache_fields=None,
     data_version=None,
     locale=DEFAULT_AI_LOCALE,
+    verify_ask_language=False,
 ) -> AsyncGenerator[str, None]:
     """
     Shared helper: calls InsightGenerator._call_llm_stream_text and yields SSE-formatted strings.
@@ -4362,7 +4422,8 @@ async def _stream_llm_response(
         Caller is responsible for sending the final "done" and "error" events.
     """
     key = result_key(scope, "chat-text-stream", (system_prompt, user_prompt, max_tokens, temperature, data_version),
-                     prompt_version="chat-text-stream-v1", model_version="insights-routing-v1")
+                     prompt_version="chat-text-stream-v2" if verify_ask_language else "chat-text-stream-v1",
+                     model_version="insights-routing-v1")
     async with analysis_result(key) as cached:
         if cached.entry.hit:
             yield cached.entry.value["text"]
@@ -4376,20 +4437,22 @@ async def _stream_llm_response(
                 user_prompt, system_prompt, max_tokens=max_tokens, temperature=temperature, completion=completion,
             ):
                 chunks.append(chunk)
-                if locale == DEFAULT_AI_LOCALE:
+                if locale == DEFAULT_AI_LOCALE and not verify_ask_language:
                     yield chunk
             text = "".join(chunks)
             if locale != DEFAULT_AI_LOCALE:
                 if not completion.completed:
                     raise AnswerLanguageError
                 require_language(text, locale)
+            elif verify_ask_language:
+                _require_chinese_model_answer(text)
             if text.strip() and completion.completed:
                 await cached.store({"text": text})
             if not completion.completed:
                 if cache_fields is not None:
                     cache_fields["incomplete"] = True
                 yield "\n\n" + _INCOMPLETE_ANALYSIS_NOTICE
-            if locale != DEFAULT_AI_LOCALE:
+            if locale != DEFAULT_AI_LOCALE or verify_ask_language:
                 yield text
         if cache_fields is not None:
             cache_fields.update(cached.response_fields)
