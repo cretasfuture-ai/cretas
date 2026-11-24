@@ -1,11 +1,14 @@
 import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { i18n, loadLocaleModule } from '@/i18n';
 import ProductProcessWorkflowEditor from '../ProductProcessWorkflowEditor.vue';
 import WorkProcessAIChatPanel from '@/views/system/components/WorkProcessAIChatPanel.vue';
 import { BOM_OVERLAY_PREFIX, isBomOverlayNode, stripBomOverlay, stripBomOverlayEdges } from '../bomOverlay';
 import type { ProductProcessWorkflowDefinition } from '../types';
 import { previewWorkflowAiDefinitions } from '../workflowAiPreview';
+
+await loadLocaleModule('production');
 
 const apiMocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -375,12 +378,16 @@ describe('ProductProcessWorkflowEditor process branch integration', () => {
     });
   });
 
-  it('keeps manual editing available and hides the AI input when the operator lacks Canvas AI access', async () => {
-    const wrapper = await mountEditorWrapper(false, true, false);
+  it.each([false, true])('keeps manual editing available and gates the AI input when Canvas AI access is %s', async allowed => {
+    const wrapper = await mountEditorWrapper(false, true, allowed);
 
     expect(wrapper.get('[data-testid="add-raw-cell"]').attributes('disabled')).toBeUndefined();
-    expect(wrapper.findComponent(WorkProcessAIChatPanel).exists()).toBe(false);
-    expect(wrapper.get('[data-testid="workflow-ai-canvas-composer"]').text()).toContain('权限管理员');
+    expect(wrapper.findComponent(WorkProcessAIChatPanel).exists()).toBe(allowed);
+    const notice = wrapper.find('[data-testid="workflow-ai-permission-notice"]');
+    expect(notice.exists()).toBe(!allowed);
+    if (!allowed) {
+      expect(notice.text()).toBe(i18n.global.t('production.workflow_ai.permission_required'));
+    }
     expect(apiMocks.post).not.toHaveBeenCalled();
   });
 

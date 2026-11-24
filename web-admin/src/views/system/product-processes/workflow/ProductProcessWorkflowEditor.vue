@@ -592,8 +592,8 @@
               :apply-spec="applyWorkflowAIDraft"
               @apply-draft="applyWorkflowAIDraft"
             />
-            <p v-else-if="factoryId" class="workflow-ai-dock__permission">
-              Workflow AI 需要工厂超级管理员或权限管理员权限。请联系管理员协助。
+            <p v-else-if="factoryId" class="workflow-ai-dock__permission" data-testid="workflow-ai-permission-notice">
+              {{ i18n.global.t('production.workflow_ai.permission_required') }}
             </p>
           </div>
         </section>

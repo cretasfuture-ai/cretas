@@ -589,7 +589,7 @@ export default function UrgentInsertScreen() {
             />
             {productTypeId !== '' && !productUnit && (
               <Text style={styles.unitHint}>
-                该产品没设计量单位，产能会显示未验证。请先在产品类型里补上单位。
+                {t('urgentInsert.fields.missingProductUnit')}
               </Text>
             )}
           </View>
