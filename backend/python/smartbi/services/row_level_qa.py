@@ -148,12 +148,15 @@ def _col_profile(df: pd.DataFrame, col: str) -> str:
     return f"文本, {len(uniq)} 个不同值, 例: " + " / ".join(v[:20] for v in uniq[:3])
 
 
-def build_plan_prompt(question: str, df: pd.DataFrame, *, daily: bool = False) -> str:
+def build_plan_prompt(question: str, df: pd.DataFrame, *, daily: bool = False, bind_answer: bool = False,
+                      previous_question: str | None = None) -> str:
     cols = "\n".join(f"- {c} ({_col_profile(df, c)})" for c in df.columns)
+    previous = f"同一来源的上一轮问题（只用于理解本轮指代）：{previous_question}\n" if previous_question else ""
+    answer_contract = _PLAN_ANSWER_CONTRACT if bind_answer else ""
     if daily:
         return f"""数据表共 {len(df)} 行。全部字段:
 {cols}
-用户问题: {question}
+{previous}用户问题: {question}
 
 只输出 JSON。无分组无筛选的例子:
 {{"intent":"compute","daily":{{"metric":"原字段名","stat":["mean"],"bucket":"none","filters":[]}}}}
@@ -172,7 +175,8 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 如果有第二个筛选条件或否定条件，输出 {{"intent":"none"}}，不能省略任何筛选。
 对于率，metric 填源表率列，程序仅按源表可验证的分子、分母计算。字段名必须原样取自列表。
 多指标或无法确认的指标或筛选，输出 {{"intent":"none"}}，不要替代。
-{_OPERATION_PROMPT}"""
+{_OPERATION_PROMPT}
+{answer_contract}"""
     hint = ""
     if WEEK_ROLLUP_COL in df.columns and _WEEK_ASK_RE.search(question or ""):
         hint = (f"\n周汇总或排名使用「{WEEK_ROLLUP_COL}」分组。它是 ISO 周标签，"
@@ -183,7 +187,7 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
     return f"""数据表共 {len(df)} 行。全部字段:
 {cols}
 {hint}
-用户问题: {question}
+{previous}用户问题: {question}
 
 输出 JSON, 字段如下 (不用的可省略):
 {{
@@ -192,7 +196,7 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
  "filters": [{{"col": "字段名", "op": "==|!=|>|>=|<|<=|contains|notnull", "value": 值}}],
  "group_by": ["字段名"],
  "metrics": [{{"name": "结果列名", "func": "sum|mean|count|min|max|nunique|ratio", "col": "字段名", "num": ["分子字段"], "den": ["分母字段(可多个, 求和)"]}}],
- "sort_by": "结果列名或字段名", "descending": true, "limit": 10,
+ "sort_by": "结果列名或字段名", "descending": true, "limit": 10, "include_ties": false,
  "breakdown_by": "对排名第一的分组再按该字段拆解 (如问原因)",
  "note": "口径说明 (如原表没有该数量, 改按品项数回答)"
 }}
@@ -204,7 +208,8 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 5. 字段名必须原样取自上面的列表。数据里没有被问的指标 (如问产量但无产量列、问成本但无成本列): intent=no_metric。问题不需要查具体数据 (闲聊/泛泛总结): intent=none。
 6. 全部筛选/聚合都针对整张表, 不要自己估算数值。
 7. 问「一共/总共/合计/总计」: 要的是求和 (sum), 不是最大值; 不要只取排名第一的一项。
-{_OPERATION_PROMPT}"""
+{_OPERATION_PROMPT}
+{answer_contract}"""
 
 
 _OPERATION_PROMPT = """
@@ -212,11 +217,22 @@ _OPERATION_PROMPT = """
 - share: numerator、denominator 各是 {col, filters?, window?}，分别求和后相除。同口径放 operation 的 filters/window，两侧独有条件只放各自作用域。
 - rate: 同 share 的两侧结构，另填 coverage ("independent" 分别合计有效值，"paired" 只合计双方都有值的同一行)，source_unit、output_unit（分子单位/分母单位）。
 - missing_count: col 为目标字段，predicate 为 is_null 或 present，filters 可带前提字段的 present；空串和空白为空，0 有值。
-- calendar: col 为度量字段，aggregate 为 sum、count、nunique、min 或 max，bucket 为 none、iso_week 或 month。min/max 用日期列时返回日期。
+- calendar: col 为度量字段，aggregate 为 sum、count、nunique、min 或 max，bucket 为 none、iso_week 或 month。min/max 用日期列时返回日期。日合计的平均、最高或最低分别用 mean_day_total、max_day_total、min_day_total，bucket 为 none，自动保留并列日期。
 - unsupported_calendar: 请求需要调休工作日历才可计算。
 filters 元素为 {col, op, value}，is_null/present 无 value。window 为 {col, start?, end?, weekdays?}，
 col 是日期字段，start/end 是 YYYY-MM-DD（含端点）；weekdays 用 ISO 1–7，周末填 [6,7]。
 calendar 必带 window，纯分桶只需日期列。不要省略作用域或推断数据里没有依据的字段、年份、单位。
+"""
+
+_PLAN_ANSWER_CONTRACT = """
+输出可直接回答主问题的执行计划时，在最外层加 "publish":"exact"（operation 计划也允许此字段）。
+先检查主指标、单位、行粒度、日期区间、分组和筛选是否都与用户所问相符。
+只规划能够计算的主答案，不追加用户未问的均值、分组或其他指标。
+不确定主指标、范围或单位时不要声明 exact，也不要用相近口径代替。
+有两个业务口径且用户没有指定其中一个时，可同时计算并用真实列名标示两种口径。
+按日期合并后求日均或找并列极值时，需要先按日期汇总，不可用逐行均值或单行极值。
+需完整展示分组排序的并列时，设置 include_ties=true。
+若全部行记录已覆盖所问指标，合计不需要增加剔除空值的独立筛选。
 """
 
 
@@ -787,7 +803,7 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
     """校验并规范化计划; 任何字段对不上都抛 PlanError (不猜)。"""
     _plan_intent(plan)
     if "operation" in plan:
-        if set(plan) - {"intent", "operation"}:
+        if set(plan) - {"intent", "operation", "publish"}:
             raise PlanError("独立运算不能与普通或日级计划混用")
         if not df.columns.is_unique:
             raise PlanError("源表字段重名")
@@ -841,6 +857,8 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
         raise PlanError("排序列必须是字符串")
     out["sort_by"] = sb or None
     out["descending"] = bool(plan.get("descending", True))
+    if plan.get("include_ties") is True:
+        out["include_ties"] = True
     try:
         out["limit"] = max(1, min(int(plan.get("limit") or 10), MAX_RESULT_ROWS))
     except (TypeError, ValueError):
@@ -1250,7 +1268,10 @@ def _validate_operation(raw, frame):
         _operation_col(raw.get("col"), frame.columns)
         scope = _scope(raw, frame)
         agg, bucket = raw.get("aggregate"), raw.get("bucket", "none")
-        if not scope.window or agg not in ("sum", "count", "nunique", "min", "max") or bucket not in ("none", "iso_week", "month"):
+        permitted = {"sum", "count", "nunique", "min", "max"}
+        if bucket == "none":
+            permitted.update(("mean_day_total", "max_day_total", "min_day_total"))
+        if not scope.window or not isinstance(agg, str) or agg not in permitted or bucket not in ("none", "iso_week", "month"):
             raise PlanError("日历运算需要有效的日期窗口、运算与分桶")
         return UploadOperation(kind, scope, aggregate=agg, bucket=bucket)
     raise PlanError("不支持的独立运算")
@@ -1465,6 +1486,28 @@ def _execute_operation(frame, operation, roles, hash_cols):
         value = None if reason else num.value * factor / den.value
         facts = [_upload_fact(source, operation.kind, num, den, value, unit, 2, coverage=operation.coverage,
                               source_dates=_date_range(days), unavailable=reason)]
+    elif operation.aggregate in ("mean_day_total", "max_day_total", "min_day_total"):
+        measure = _measure_values(frame.loc[mask], scope.col, roles)
+        values = measure.values.dropna()
+        dates = days.loc[values.index].dt.strftime("%Y-%m-%d")
+        totals = values.groupby(dates).sum()
+        reducer = operation.aggregate
+        if measure.issue or totals.empty:
+            outputs = [(None, None)]
+        elif reducer == "mean_day_total":
+            outputs = [(None, sum(totals) / len(totals))]
+        else:
+            extreme = (max if reducer == "max_day_total" else min)(totals)
+            outputs = [(day, value) for day, value in totals.items() if value == extreme]
+        facts = []
+        for day, value in outputs:
+            rows = days.dt.strftime("%Y-%m-%d").eq(day) & mask if day else mask
+            valid = int(dates.eq(day).sum()) if day else len(values)
+            num = operand(scope, rows, days, value, valid, measure.unit)
+            facts.append(_upload_fact(source, reducer, num, None, value, measure.unit, 2,
+                                      group=((scope.window.col, day),) if day else (),
+                                      source_dates=_date_range(days),
+                                      unavailable=measure.issue or ("no_coverage" if value is None else "")))
     else:
         if operation.bucket == "month":
             keys = days[mask].dt.strftime("%Y-%m")
@@ -1696,6 +1739,9 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         sb = plan["sort_by"] if plan["sort_by"] in cols else (metrics[0]["name"])
         out = out.sort_values(sb, ascending=not plan["descending"], na_position="last")
         shown = out if plan.get("all_week_groups") else out.head(plan["limit"])
+        if plan.get("include_ties") and 0 < len(shown) < len(out):
+            boundary = shown[sb].iloc[-1]
+            shown = out.loc[out.index.isin(shown.index) | out[sb].eq(boundary)]
         # astype(object): 混合 int/float 列 .values 会整体升成 float (编码 22002 -> 22002.0 -> 22,002)
         res = ExecResult(cols, shown.astype(object).values.tolist(), total, matched, fdesc, notes,
                          group_by=gb, mode="grouped", metric_functions={m["name"]: m["func"] for m in metrics})
@@ -2102,6 +2148,8 @@ class RowLevelOutcome:
     missing: Optional[str] = None
     facts: list[UploadFact] = field(default_factory=list)
     direct_computed: bool = False
+    exact_plan: bool = False
+    native_refusal: bool = False
 
 
 def _production_detail_answer(
@@ -2242,6 +2290,8 @@ async def answer_row_level(
     upload_key: Optional[tuple[str, int]] = None,
     daily_locale: Optional[str] = None,
     execution_timer=nullcontext,
+    bind_answer: bool = False,
+    previous_question: str | None = None,
 ) -> RowLevelOutcome:
     """对整份数据做行级计算; 返回拒答 / 已计算段落 / 未能计算 / 无需计算。
 
@@ -2256,11 +2306,14 @@ async def answer_row_level(
         return daily_answer
 
     if daily_locale is None:
-        return await _answer_row_plan(question, df, field_names, llm_call, field_meta, upload_key, execution_timer)
-    return await _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer, daily_locale)
+        return await _answer_row_plan(question, df, field_names, llm_call, field_meta, upload_key, execution_timer,
+                                      bind_answer, previous_question)
+    return await _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer, daily_locale,
+                              bind_answer=bind_answer)
 
 
-async def _answer_row_plan(question, df, field_names, llm_call, field_meta, upload_key, execution_timer):
+async def _answer_row_plan(question, df, field_names, llm_call, field_meta, upload_key, execution_timer,
+                          bind_answer, previous_question):
     text_listing = _text_listing_answer(question, df, field_meta)
     if text_listing is not None:
         return RowLevelOutcome("text_listing", text_listing, direct_computed=True)
@@ -2282,7 +2335,7 @@ async def _answer_row_plan(question, df, field_names, llm_call, field_meta, uplo
         return RowLevelOutcome("refuse", build_refusal(rule[1], field_names), missing=rule[1])
 
     missing = find_missing_concept(question, field_names)
-    if missing:
+    if missing and not bind_answer:
         return RowLevelOutcome("refuse", build_refusal(missing, field_names), missing=missing)
 
     if rule and rule[0] == "plan":
@@ -2307,12 +2360,14 @@ async def _answer_row_plan(question, df, field_names, llm_call, field_meta, uplo
         elif vplan["plan_item_comparison"]:
             answer = _plan_item_comparison_answer(res, month)
         return RowLevelOutcome("computed", render_block(question, res), plan=vplan, result=res, facts=res.facts,
-                               answer=answer, charts=charts, direct_computed=answer is not None)
+                               answer=answer, charts=charts, direct_computed=answer is not None, exact_plan=True)
 
-    return await _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer)
+    return await _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer,
+                              bind_answer=bind_answer, previous_question=previous_question)
 
 
-async def _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer, daily_locale=None):
+async def _run_planner(question, df, field_names, llm_call, field_meta, upload_key, execution_timer, daily_locale=None,
+                       *, bind_answer=False, previous_question=None):
     from common.ai_level_context import cache_identity, decision_phase, note_cache_hit
     from common.smartbi_analysis_cache import UPLOAD_CALCULATION_SCHEMA_VERSION
 
@@ -2324,9 +2379,12 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
         cache_key = (upload_key, question.strip(), schema, roles, UPLOAD_CALCULATION_SCHEMA_VERSION)
         if daily_locale is not None:
             cache_key += ("daily-v2",)
+        if bind_answer:
+            cache_key += ("published-plan-v1", previous_question)
         if (partition := cache_identity()) is not None:
             cache_key += (partition,)
-    prompt = build_plan_prompt(question, df, daily=daily_locale is not None)
+    prompt = build_plan_prompt(question, df, daily=daily_locale is not None, bind_answer=bind_answer,
+                               previous_question=previous_question)
     raw = _PLAN_CACHE.get(cache_key) if cache_key is not None else None
     from_cache = raw is not None
 
@@ -2400,7 +2458,8 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
             # 只缓存「严格校验也通过」的计划: 取值确实存在于这份数据。第二次 (非严格) 才跑通的不缓存,
             # 否则同一个零结果问题第二次会因命中缓存而与第一次不同。
             _plan_cache_put(cache_key, raw)
-        return RowLevelOutcome("computed", render_block(question, res), plan=vplan, result=res, facts=res.facts)
+        return RowLevelOutcome("computed", render_block(question, res), plan=vplan, result=res, facts=res.facts,
+                               exact_plan=bind_answer and plan.get("publish") == "exact")
 
 
 # 只在相同租户、上传、表结构与原问题下复用已严格执行的计划。

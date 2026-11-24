@@ -283,7 +283,8 @@ def _non_additive_refusal(metric: str, locale: str) -> RowLevelOutcome:
         "en-US": "Values in “{metric}” cannot be added directly, so a sum or share of the sum is unavailable.",
         "it-IT": "I valori di «{metric}» non si possono sommare direttamente. Totale e quota sul totale non sono disponibili.",
     }[locale]
-    return RowLevelOutcome("text_listing", template.format(metric=_display_label(_column_label(metric, locale))))
+    return RowLevelOutcome("text_listing", template.format(metric=_display_label(_column_label(metric, locale))),
+                           native_refusal=True)
 
 
 _CONFLICTING_UNITS = {
@@ -349,7 +350,7 @@ def daily_refusal(question: str, locale: str) -> RowLevelOutcome:
     bare = _QUOTED.sub(" ", question)
     if unresolved := _UNPARSED_SCOPE.search(bare):
         return _daily_scope_refusal(locale, bare[unresolved.start():].strip())
-    return RowLevelOutcome("text_listing", _DAILY_REFUSAL[locale])
+    return RowLevelOutcome("text_listing", _DAILY_REFUSAL[locale], native_refusal=True)
 
 
 _EXTREME_FOLLOWUP = re.compile(
@@ -396,7 +397,7 @@ def grouped_daily_request(question: str) -> bool:
 
 
 def grouped_daily_refusal(locale: str) -> RowLevelOutcome:
-    return RowLevelOutcome("text_listing", _GROUP_MEAN_TEXT[locale][-1])
+    return RowLevelOutcome("text_listing", _GROUP_MEAN_TEXT[locale][-1], native_refusal=True)
 
 
 def _mentions(question: str, column: str) -> bool:
@@ -748,7 +749,7 @@ def _daily_scope_refusal(locale, scope, reason="unresolved"):
         },
     }
     template = templates[reason][locale]
-    return RowLevelOutcome("text_listing", template.format(scope=_display_label(scope)))
+    return RowLevelOutcome("text_listing", template.format(scope=_display_label(scope)), native_refusal=True)
 
 
 def _daily_missing_refusal(locale, field):
@@ -757,7 +758,7 @@ def _daily_missing_refusal(locale, field):
         "en-US": "The current source does not contain the field “{field}”. The daily statistics could not be calculated.",
         "it-IT": "La fonte selezionata non contiene il campo «{field}». Impossibile calcolare le statistiche giornaliere.",
     }[locale]
-    return RowLevelOutcome("refuse", template.format(field=_display_label(field)), missing=field)
+    return RowLevelOutcome("refuse", template.format(field=_display_label(field)), missing=field, native_refusal=True)
 
 
 class DailyScopeError(PlanError):
@@ -939,7 +940,7 @@ def validate_daily_plan(plan, question, frame, field_meta, *, infer_scope=False)
         raise PlanError("Empty or ambiguous daily source")
     daily = plan.get("daily")
     if (not isinstance(daily, dict) or set(daily) - {"metric", "stat", "bucket", "group_col", "filters"}
-            or set(plan) - {"intent", "daily", "note"}):
+            or set(plan) - {"intent", "daily", "note", "publish"}):
         raise PlanError("A daily request needs a standalone daily plan")
     metric, stats = daily.get("metric"), daily.get("stat")
     bucket, group = daily.get("bucket", "none"), daily.get("group_col")
@@ -1100,15 +1101,17 @@ def answer_daily_plan(plan, question, frame, field_meta, locale, *, infer_scope=
         operation = validated["operation"]
         if operation.kind not in {"calendar", "unsupported_calendar"}:
             raise PlanError("日级统计需要日历或日级计划")
-        if operation.kind == "calendar" and (_daily_stats(question) != {"total"} or operation.aggregate != "sum"):
-            raise PlanError("日历总量计划不能替代逐日平均或极值")
+        if operation.kind == "calendar":
+            stats = {"sum": "total", "mean_day_total": "mean", "max_day_total": "high", "min_day_total": "low"}
+            if _daily_stats(question) != {stats.get(operation.aggregate)}:
+                raise PlanError("日历运算与所问日级统计不同")
         result = execute_plan(frame, validated, field_meta=field_meta)
         if result.mode == "unsupported_calendar":
             lang = {"en-US": 1, "it-IT": 2}.get(locale, 0)
             return RowLevelOutcome("uncomputed", answer=_FACT_UNAVAILABLE["adjusted_workdays"][lang],
                                    result=result)
         return RowLevelOutcome("computed", plan=validated, result=result, facts=result.facts,
-                               answer=render_upload_facts(result.facts, locale))
+                               exact_plan=plan.get("publish") == "exact", answer=render_upload_facts(result.facts, locale))
     parsed = validate_daily_plan(plan, question, frame, field_meta, infer_scope=infer_scope)
     if parsed["signals"] == {"total"} and parsed["bucket"] is None:
         parsed["group"] = parsed["date_col"]

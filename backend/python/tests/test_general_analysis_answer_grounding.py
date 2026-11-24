@@ -407,9 +407,19 @@ async def test_review_source_field_status_and_question_quotes_are_literal(monkey
     assert done["answer"] == answer and not done["answer_corrected"]
 
 
-async def test_r2_unrecognized_wording_remains_byte_identical(monkeypatch):
-    done, _ = await run(monkeypatch, "温度有无异常？", [{"温度℃": 43}], "温度最高 43℃，波动不大。")
-    assert done["answer"] == "温度最高 43℃，波动不大。" and not done["answer_corrected"]
+async def test_r2_unrecognized_wording_does_not_replace_scoped_temperature_fact(monkeypatch):
+    rows = [{"日期": "2024-11-05", "温度℃": 43}, {"日期": "2024-11-06", "温度℃": 98}]
+    plan = {"intent": "compute", "publish": "exact",
+            "filters": [{"col": "日期", "op": "==", "value": "2024-11-05"}],
+            "metrics": [{"func": "max", "col": "温度℃"}]}
+    events, done, _, _ = await ask(
+        monkeypatch, "2024-11-05 的最高温度？", {71: (rows, fields(rows))},
+        sheet_id="71", plans=[plan], answer="最高温度 98℃，波动不大。",
+    )
+    assert "最大值" in done["answer"] and "温度℃" in done["answer"] and "43.00" in done["answer"]
+    assert "2024-11-05" in done["answer"]
+    assert "98" not in done["answer"] and "波动不大" not in done["answer"]
+    assert "".join(text for event, text in events if event == "chunk") == done["answer"]
 
 
 async def test_review_query_range_keeps_source_based_judgment(monkeypatch):
@@ -612,8 +622,17 @@ async def test_r2_auto_selected_owned_upload_still_uses_grounding(monkeypatch, s
 
 async def test_r2_removed_deadline_section_does_not_leave_its_heading(monkeypatch):
     answer = "## 实施时间\n- **实施时长：14 天试点**。\n\n## 行动建议\n- 整理班组异常登记。"
-    done, _ = await run(monkeypatch, "请给建议", [{"生产人数": 52}], answer)
-    assert done["answer"] == "## 行动建议\n- 整理班组异常登记。"
+    rows = [{"班组": "A01", "生产人数": 52}, {"班组": "B01", "生产人数": 18}]
+    plan = {"intent": "compute", "publish": "exact",
+            "filters": [{"col": "班组", "op": "==", "value": "A01"}],
+            "metrics": [{"func": "sum", "col": "生产人数"}]}
+    events, done, _, _ = await ask(
+        monkeypatch, "A01 班组的生产人数合计？", {71: (rows, fields(rows))},
+        sheet_id="71", plans=[plan], answer=answer,
+    )
+    assert "合计" in done["answer"] and "A01" in done["answer"] and "生产人数" in done["answer"]
+    assert "52.00" in done["answer"] and all(value not in done["answer"] for value in ("18", "14", "实施时间"))
+    assert "".join(text for event, text in events if event == "chunk") == done["answer"]
 
 
 @pytest.mark.parametrize("stream", [True, False])

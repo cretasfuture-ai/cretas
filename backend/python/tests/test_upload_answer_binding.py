@@ -149,6 +149,40 @@ async def test_literal_null_filter_cannot_publish_as_a_missing_count(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_exact_plan_does_not_require_a_second_model_to_publish(monkeypatch):
+    async def fail(*_):
+        pytest.fail("An explicitly resolved, executed plan reached a second model")
+
+    monkeypatch.setattr(chat, "_select_upload_facts", fail)
+    events, done, _, _ = await wire.ask(
+        monkeypatch, "请合计 A01 的观测重量", {UPLOAD: (ROWS, FIELDS)}, sheet_id=str(UPLOAD),
+        plans=[{**PLAN, "publish": "exact"}],
+    )
+    assert "A01" in done["answer"] and "1,234.50 kg" in done["answer"] and "B02" not in done["answer"]
+    assert "".join(text for event, text in events if event == "chunk") == done["answer"]
+
+
+def test_calendar_day_total_averages_days_and_returns_all_extreme_ties():
+    from smartbi.services.row_level_qa import execute_plan, validate_plan
+    import pandas as pd
+
+    frame = pd.DataFrame({"日期": ["2026-05-01", "2026-05-01", "2026-05-02", "2026-05-03"],
+                          "重量(kg)": [4, 5, 9, 3]})
+    base = {"kind": "calendar", "col": "重量(kg)", "window": {"col": "日期"}}
+
+    def facts(operation):
+        plan = validate_plan({"intent": "compute", "operation": {**base, "aggregate": operation}}, frame)
+        return execute_plan(frame, plan).facts
+
+    mean, = facts("mean_day_total")
+    assert mean.value == 7 and mean.unit == "kg"
+    winners = facts("max_day_total")
+    assert [(fact.group, fact.value, fact.unit) for fact in winners] == [
+        ((("日期", "2026-05-01"),), 9, "kg"), ((("日期", "2026-05-02"),), 9, "kg"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_writeback_records_only_the_published_bound_answer(monkeypatch):
     class WithUser(wire._Request):
         def __init__(self):

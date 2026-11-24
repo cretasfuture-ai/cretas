@@ -2098,7 +2098,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 yield event
 
     async def analysis_events(leases: AsyncExitStack) -> AsyncGenerator[str, None]:
-        from smartbi.services.upload_answer_binding import bind_upload_answer, unavailable_upload_answer
+        from smartbi.services.upload_answer_binding import BoundUploadAnswer, bind_upload_answer, unavailable_upload_answer
 
         start_time = time.time()
         stages = dict.fromkeys(("selection", "planning", "execution", "generation", "verification"), 0.0)
@@ -2120,19 +2120,22 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             )
             return {"incompleteReason": reason}
 
-        def publish_upload(bound, source_id=None, outcome=None, cache_fields=None, *, daily=False):
+        def publish_upload(bound, source_id=None, outcome=None, cache_fields=None, *, daily=False, charts=None,
+                           blocks=None):
             # Only this terminal payload reaches the locale wrapper and the
             # displayed-turn writer. No draft, cached narrative or translation
             # can add body text after the binding step.
-            charts = outcome.charts if bound.direct and outcome else []
-            source = ("upload_daily_rollup" if daily else "row_level_text") if bound.direct else "upload_bound_facts"
+            charts = charts if charts is not None else outcome.charts if bound.direct and outcome else []
+            source = "upload_daily_rollup" if daily else "row_level_text" if bound.direct else "upload_bound_facts"
             payload = {
                 "success": True, "answer": bound.text, "charts": charts,
                 "source": source,
                 "processingTimeMs": int((time.time() - start_time) * 1000),
                 **(cache_fields or {}), **reason_fields(bound.reason),
             }
-            if bound.direct and outcome and outcome.blocks:
+            if blocks is not None:
+                payload["blocks"] = blocks
+            elif bound.direct and outcome and outcome.blocks:
                 payload["blocks"] = outcome.blocks
             if bound.computed and _session_can_persist:
                 if turn:
@@ -3358,6 +3361,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             _rl_result = None  # 已执行的精确计算，供最终正文核对。
             no_usable_plan = False
             _rl_out = None
+            bound_cache = None
             _rl_df = df
             _rl_fm = field_meta if 'field_meta' in locals() else None
             full_source = False
@@ -3371,6 +3375,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             explicit_grouped_total = upload_grounding and grouped_query != (request.effective_query or "")
 
             daily_question = None
+            bound_parent_question = None
             row_cache_fields = {}
             if request.effective_query:
                 try:
@@ -3391,6 +3396,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 _rl_df = await _rl_load(_rl_conn, row_upload_id, trusted_factory_id)
                             full_source = True
                     if upload_grounding and full_source:
+                        if chat_session_parent and (selected_upload or
+                                str(chat_session_parent.get("parent_upload_id")) == str(row_upload_id)):
+                            bound_parent_question = chat_session_parent.get("parent_query")
                         if daily_request(request.effective_query) and not single_row_day_lookup(
                             request.effective_query, _rl_df, _rl_fm,
                         ):
@@ -3400,6 +3408,26 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 request.effective_query, chat_session_parent.get("parent_query") or "",
                             )
                     row_data_version = fingerprint(_rl_df.to_dict("records")) if cache_scope is not None else None
+                    if upload_grounding and full_source and not chat_session_parent and row_data_version is not None:
+                        key = result_key(
+                            cache_scope, "chat-upload-bound-result",
+                            (row_upload_id, row_data_version, _rl_fm, question_context, locale),
+                            question=request.effective_query, prompt_version="upload-bound-result-v1",
+                            model_version="insights-routing-v1",
+                        )
+                        bound_cache = await leases.enter_async_context(analysis_result(key))
+                        if bound_cache.entry.hit:
+                            cached_bound = bound_cache.entry.value
+                            if cached_bound.get("schema") == "upload-bound-result-v1":
+                                bound = BoundUploadAnswer(cached_bound["text"], computed=True,
+                                                          direct=cached_bound["direct"])
+                                for event in publish_upload(
+                                    bound, source_upload_id, cache_fields=bound_cache.response_fields,
+                                    daily=cached_bound["daily"], charts=cached_bound["charts"],
+                                    blocks=cached_bound.get("blocks"),
+                                ):
+                                    yield event
+                                return
 
                     async def _rl_llm(_p: str, _s: str) -> str:
                         async def generate():
@@ -3424,7 +3452,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     ):
                         with measure("execution"):
                             _rl_out, direct_cache_fields = await cached_upload_aggregate(
-                                grouped_query, _rl_df, _rl_fm, locale, None, row_upload_id, row_data_version,
+                                grouped_query, _rl_df, _rl_fm, locale, cache_scope, row_upload_id, row_data_version,
                             )
                         _upload_aggregate_answer = _rl_out is not None
                         if _upload_aggregate_answer:
@@ -3439,6 +3467,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 if use_legacy_cache and _question_chart_upload_id is not None else None,
                                 daily_locale=locale if daily_question is not None else None,
                                 execution_timer=lambda: measure("execution"),
+                                bind_answer=upload_grounding,
+                                previous_question=bound_parent_question,
                             )
                         stages["planning"] -= stages["execution"] - execution_before
                     if daily_question is not None:
@@ -3447,7 +3477,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         _upload_aggregate_answer = True
                     if _rl_out.kind == "refuse":
                         if upload_grounding:
-                            for event in publish_upload(unavailable_upload_answer(locale, "missing_metric")):
+                            bound = await bind_upload_answer(
+                                _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
+                                timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
+                            )
+                            for event in publish_upload(bound, daily=_upload_aggregate_answer):
                                 yield event
                             return
                         refusal_blocks = upload_missing_field_blocks(
@@ -3492,21 +3526,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     )
                     _rl_active = True
 
-            if upload_grounding:
-                with measure("verification"):
-                    if full_source:
-                        bound = await bind_upload_answer(
-                            _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
-                            timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
-                            previous_question=chat_session_parent.get("parent_query") if chat_session_parent else None,
-                        )
-                    else:
-                        bound = unavailable_upload_answer(locale, "no_source")
-                for event in publish_upload(bound, source_upload_id, _rl_out, row_cache_fields,
-                                            daily=_upload_aggregate_answer):
-                    yield event
-                return
-
             if selected_rollup and upload_grounding and not full_source and _rl_text_answer is None:
                 _rl_text_answer = upload_rollup_refusal(request.effective_query, locale).text
                 _upload_aggregate_answer = True
@@ -3521,6 +3540,47 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 len(data) > 50 or (full_source and len(_rl_df) > len(data))
             )
             complete_chart_data = upload_grounding and full_source and len(_rl_df) == len(data)
+
+            if upload_grounding:
+                from smartbi.services.question_chart import guard_requested_chart_metrics
+
+                with measure("verification"):
+                    if full_source:
+                        bound = await bind_upload_answer(
+                            _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
+                            timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
+                            previous_question=bound_parent_question,
+                        )
+                    else:
+                        bound = unavailable_upload_answer(locale, "no_source")
+                charts = None
+                if full_source and not bound.direct and not _upload_aggregate_answer and not explicit_grouped_total:
+                    charts = _build_stream_charts(
+                        query, df, data, _rl_fm, upload_grounding=True, locale=locale,
+                        truncated_upload_chart=truncated_upload_chart, complete_chart_data=complete_chart_data,
+                        top5_by_dim=locals().get("top5_by_dim"), primary_measure=locals().get("primary_measure"),
+                        measures=locals().get("measures"),
+                    )
+                    charts = await _prefer_question_chart_for_upload(
+                        query, df, charts, source_upload_id, trusted_factory_id, locale=locale,
+                    )
+                    charts, _ = guard_requested_chart_metrics(query, charts)
+                    chart_answer = next((chart["question_chart"]["display_answer"] for chart in charts
+                                         if chart.get("question_chart", {}).get("display_answer")), None)
+                    if product_share and chart_answer:
+                        bound = BoundUploadAnswer(chart_answer, computed=True)
+                if bound_cache is not None and bound.computed and not _upload_aggregate_answer:
+                    await bound_cache.store({
+                        "schema": "upload-bound-result-v1", "text": bound.text, "direct": bound.direct,
+                        "daily": _upload_aggregate_answer,
+                        "charts": charts if charts is not None else _rl_out.charts if bound.direct and _rl_out else [],
+                        "blocks": _rl_out.blocks if bound.direct and _rl_out else None,
+                    })
+                    row_cache_fields = bound_cache.response_fields
+                for event in publish_upload(bound, source_upload_id, _rl_out, row_cache_fields,
+                                            daily=_upload_aggregate_answer, charts=charts):
+                    yield event
+                return
 
             data_summary = financial_metrics = ""
             if _rl_text_answer is None:
@@ -4062,75 +4122,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     if chinese_stream is None:
                         yield _sse_event("chunk", _trunc_note)
 
-            # ── Build charts in parallel (non-blocking) ──
-            charts = []
-            try:
-                # Bug #24 (Apr 17 2026): prepend DB-aggregated Top-5 chart so user
-                # sees accurate Top-N even if sample-based chart builder misfires
-                # (e.g., label_field picks a column with nulls in first 50 rows).
-                if 'top5_by_dim' in locals() and top5_by_dim and 'primary_measure' in locals() and primary_measure:
-                    # 味美 11-19: primary_measure 只是第一个指标列时, Top5 页脚与问题无关 (固定「各周人数」)。
-                    try:
-                        from smartbi.services.question_chart import top5_chart_relevant
-                        if not top5_chart_relevant(query or "", list(measures) if 'measures' in locals() else [],
-                                                  primary_measure, upload_grounding=upload_grounding):
-                            logger.info(f"[chart-gate] Skipping Top-5 chart — measure {primary_measure!r} unrelated to question")
-                            top5_by_dim = {}
-                    except Exception as _t5_err:
-                        logger.warning(f"[chart] top5 relevance check failed (keep chart): {_t5_err}")
-                if 'top5_by_dim' in locals() and top5_by_dim and 'primary_measure' in locals() and primary_measure:
-                    # Bug #346 fix (Apr 20 2026, Layer A4 extension): pick the
-                    # first dim with at least 2 distinct labels. Single-store
-                    # uploads (cardinality=1 on 门店名称) would otherwise render
-                    # a meaningless single-bar "Top 5 门店名称" chart — the exact
-                    # case Layer A4 gate blocks in chart_recommender, now also
-                    # guarded here in the chat streaming path.
-                    from smartbi.services.question_chart import meaningful_chart_category
-                    primary_dim = None
-                    top5 = None
-                    for _dim, _t5 in top5_by_dim.items():
-                        if meaningful_chart_category(_dim.split(" @ ", 1)[0], (row["label"] for row in _t5)):
-                            primary_dim = _dim
-                            top5 = _t5
-                            break
-                    if primary_dim is None or not top5:
-                        # All dims have ≤1 distinct value — skip the Top-N chart
-                        # entirely. The answer text still carries the analysis;
-                        # caller can rely on `charts_extra` below for alt views.
-                        logger.info(
-                            f"[chart-gate] Skipping Top-5 chart — no dim has "
-                            f">=2 distinct values (dims tried: {list(top5_by_dim.keys())})"
-                        )
-                        primary_dim = None  # skip the append below
-                if 'top5_by_dim' in locals() and top5_by_dim and 'primary_measure' in locals() and primary_measure and primary_dim:  # noqa: E501
-                    charts.append({
-                        "type": "bar",
-                        "title": f"Top 5 {primary_dim} (按 {primary_measure})",
-                        "option": {
-                            "title": {"text": f"Top 5 {primary_dim}", "left": "center"},
-                            "xAxis": {
-                                "type": "category",
-                                "data": [t["label"] for t in top5],
-                                "axisLabel": {"rotate": 30, "overflow": "truncate", "width": 120},
-                            },
-                            "yAxis": {"type": "value", "name": primary_measure},
-                            "series": [{
-                                "name": primary_measure,
-                                "type": "bar",
-                                "data": [t["total"] for t in top5],
-                                "label": {"show": True, "position": "top"},
-                            }],
-                            "tooltip": {"trigger": "axis"},
-                            "grid": {"left": "3%", "right": "4%", "bottom": "3%", "containLabel": True},
-                        }
-                    })
-                if not truncated_upload_chart or complete_chart_data:
-                    charts.extend(_build_charts_for_query(
-                        query, df, data, field_meta if 'field_meta' in locals() else None,
-                        upload_grounding=upload_grounding, locale=locale, complete_detail=complete_chart_data))
-                # (debug logging removed after Bug #20/#24 verified)
-            except Exception as chart_err:
-                logger.warning(f"[stream] Chart generation failed: {chart_err}")
+            charts = _build_stream_charts(
+                query, df, data, _rl_fm, upload_grounding=upload_grounding, locale=locale,
+                truncated_upload_chart=truncated_upload_chart, complete_chart_data=complete_chart_data,
+                top5_by_dim=locals().get("top5_by_dim"), primary_measure=locals().get("primary_measure"),
+                measures=locals().get("measures"),
+            )
 
             # G2: if cache fallback was served above, prefer cached charts
             # over freshly built ones (the cached ones matched the cached
@@ -5276,6 +5273,80 @@ async def multi_dimension_analysis_stream(request: MultiDimensionRequest, http_r
             yield _sse_event("error", _stream_failure_message(e))
 
     return _analysis_stream_response(http_request, event_stream(), business_names(request.data))
+
+
+def _build_stream_charts(query, df, data, field_meta, *, upload_grounding, locale,
+                         truncated_upload_chart, complete_chart_data, top5_by_dim,
+                         primary_measure, measures):
+    charts = []
+    try:
+        # Bug #24 (Apr 17 2026): prepend DB-aggregated Top-5 chart so user
+        # sees accurate Top-N even if sample-based chart builder misfires
+        # (e.g., label_field picks a column with nulls in first 50 rows).
+        if top5_by_dim and primary_measure:
+            # 味美 11-19: primary_measure 只是第一个指标列时, Top5 页脚与问题无关 (固定「各周人数」)。
+            try:
+                from smartbi.services.question_chart import top5_chart_relevant
+                if not top5_chart_relevant(query or "", measures or [],
+                                          primary_measure, upload_grounding=upload_grounding):
+                    logger.info(f"[chart-gate] Skipping Top-5 chart — measure {primary_measure!r} unrelated to question")
+                    top5_by_dim = {}
+            except Exception as _t5_err:
+                logger.warning(f"[chart] top5 relevance check failed (keep chart): {_t5_err}")
+        if top5_by_dim and primary_measure:
+            # Bug #346 fix (Apr 20 2026, Layer A4 extension): pick the
+            # first dim with at least 2 distinct labels. Single-store
+            # uploads (cardinality=1 on 门店名称) would otherwise render
+            # a meaningless single-bar "Top 5 门店名称" chart — the exact
+            # case Layer A4 gate blocks in chart_recommender, now also
+            # guarded here in the chat streaming path.
+            from smartbi.services.question_chart import meaningful_chart_category
+            primary_dim = None
+            top5 = None
+            for _dim, _t5 in top5_by_dim.items():
+                if meaningful_chart_category(_dim.split(" @ ", 1)[0], (row["label"] for row in _t5)):
+                    primary_dim = _dim
+                    top5 = _t5
+                    break
+            if primary_dim is None or not top5:
+                # All dims have ≤1 distinct value — skip the Top-N chart
+                # entirely. The answer text still carries the analysis;
+                # caller can rely on `charts_extra` below for alt views.
+                logger.info(
+                    f"[chart-gate] Skipping Top-5 chart — no dim has "
+                    f">=2 distinct values (dims tried: {list(top5_by_dim.keys())})"
+                )
+                primary_dim = None  # skip the append below
+        if top5_by_dim and primary_measure and primary_dim:  # noqa: E501
+            charts.append({
+                "type": "bar",
+                "title": f"Top 5 {primary_dim} (按 {primary_measure})",
+                "option": {
+                    "title": {"text": f"Top 5 {primary_dim}", "left": "center"},
+                    "xAxis": {
+                        "type": "category",
+                        "data": [t["label"] for t in top5],
+                        "axisLabel": {"rotate": 30, "overflow": "truncate", "width": 120},
+                    },
+                    "yAxis": {"type": "value", "name": primary_measure},
+                    "series": [{
+                        "name": primary_measure,
+                        "type": "bar",
+                        "data": [t["total"] for t in top5],
+                        "label": {"show": True, "position": "top"},
+                    }],
+                    "tooltip": {"trigger": "axis"},
+                    "grid": {"left": "3%", "right": "4%", "bottom": "3%", "containLabel": True},
+                }
+            })
+        if not truncated_upload_chart or complete_chart_data:
+            charts.extend(_build_charts_for_query(
+                query, df, data, field_meta,
+                upload_grounding=upload_grounding, locale=locale, complete_detail=complete_chart_data))
+        # (debug logging removed after Bug #20/#24 verified)
+    except Exception as chart_err:
+        logger.warning(f"[stream] Chart generation failed: {chart_err}")
+    return charts
 
 
 def _prefer_question_chart(query: Optional[str], df, charts: List[Dict[str, Any]], *,

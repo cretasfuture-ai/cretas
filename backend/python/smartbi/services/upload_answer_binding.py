@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 _REFUSALS = {
     "no_source": (
-        "未能计算所问指标，当前上传表没有可用的全量数据。",
+        "当前上传表暂无可分析的数据，未能计算所问指标。",
         "I could not calculate the requested result because the full uploaded data is unavailable.",
         "Non ho potuto calcolare il risultato richiesto perché i dati completi del foglio non sono disponibili.",
     ),
@@ -55,6 +55,9 @@ _OPERATIONS = {
     "min": ("最小值", "Minimum", "Minimo"), "max": ("最大值", "Maximum", "Massimo"),
     "share": ("占比", "Share", "Quota"), "ratio": ("比率", "Ratio", "Rapporto"),
     "rate": ("单位率", "Rate", "Tasso"), "missing_count": ("缺失计数", "Missing count", "Conteggio dei mancanti"),
+    "mean_day_total": ("日合计平均", "Average daily total", "Media del totale giornaliero"),
+    "max_day_total": ("最高日合计", "Highest daily total", "Totale giornaliero massimo"),
+    "min_day_total": ("最低日合计", "Lowest daily total", "Totale giornaliero minimo"),
 }
 
 
@@ -188,7 +191,18 @@ the main question. Otherwise return {"decision":"unavailable"}. No prose, values
 async def bind_upload_answer(outcome, question, locale, select, *, timeout, previous_question=None):
     if outcome is None:
         return unavailable_upload_answer(locale, "no_usable_plan")
+    if outcome.native_refusal:
+        return BoundUploadAnswer(outcome.text, "missing_metric" if outcome.kind == "refuse" else "no_usable_plan")
     if outcome.kind == "refuse":
+        missing = outcome.missing
+        if missing and missing in question and not any(char.isdecimal() for char in missing):
+            name = _display_label(missing)
+            text = (
+                f"当前上传表没有字段「{name}」，无法计算所问指标。",
+                f"The upload does not contain the field “{name}”. The requested result cannot be calculated.",
+                f"Il foglio non contiene il campo «{name}». Impossibile calcolare il risultato richiesto.",
+            )[_LOCALES[locale]]
+            return BoundUploadAnswer(text, "missing_metric")
         return unavailable_upload_answer(locale, "missing_metric")
     if outcome.direct_computed or (outcome.plan is None and outcome.blocks):
         # These responses are produced by the existing deterministic upload
@@ -201,6 +215,8 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
     if not candidates:
         issue = "adjusted_workdays" if outcome.result and outcome.result.mode == "unsupported_calendar" else None
         return unavailable_upload_answer(locale, "no_usable_plan", issue=issue)
+    if outcome.exact_plan:
+        return _render_picked(candidates, outcome.result, locale)
     try:
         prompt = json.dumps({"question": question, "previous_question": previous_question, "candidates": [
             {"id": candidate.id, **candidate.scope} for candidate in candidates
@@ -223,8 +239,12 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
         picked = candidates
     if not picked:
         return unavailable_upload_answer(locale, "no_usable_plan")
+    return _render_picked(picked, outcome.result, locale)
+
+
+def _render_picked(picked, result, locale):
     for selection in picked:
         for fact in selection.facts:
             if fact.value is None or fact.unavailable:
                 return unavailable_upload_answer(locale, "no_usable_plan", issue=fact.unavailable)
-    return BoundUploadAnswer("\n".join(_render_selected(item, outcome.result, locale) for item in picked), computed=True)
+    return BoundUploadAnswer("\n".join(_render_selected(item, result, locale) for item in picked), computed=True)
