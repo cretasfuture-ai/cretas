@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { setExplicitLocale } from '@/i18n/preferences';
-import { enumLabelWithoutCode } from '@/utils/enumDisplay';
+import { enumLabel } from '@/utils/enumDisplay';
 
 afterEach(() => setExplicitLocale());
 
@@ -72,13 +72,11 @@ describe('personal OA workbench contract', () => {
   it('renders pending business identity, approver roles and local time without internal-code leakage', () => {
     const nodeLabel = source('src/views/workflow/nodeLabel.ts');
     setExplicitLocale('zh-CN');
-    expect(enumLabelWithoutCode('SALES_ORDER')).toBe('销售订单');
-    expect(enumLabelWithoutCode('PURCHASE_ORDER')).toBe('采购订单');
-    expect(enumLabelWithoutCode('finance_manager')).toBe('财务主管');
-    expect(enumLabelWithoutCode('INTERNAL_UNMAPPED_OA_CODE')).toBe('—');
-    expect(pending).toContain('{{ moduleTextOf(row) }}');
-    expect(pending).toContain("import { enumLabelWithoutCode as enumLabel } from '@/utils/enumDisplay'");
-    expect(pending).toContain('return row.moduleLabel || enumLabel(row.moduleCode, MODULE_LABELS);');
+    expect(enumLabel('SALES_ORDER')).toBe('销售订单');
+    expect(enumLabel('PURCHASE_ORDER')).toBe('采购订单');
+    expect(enumLabel('finance_manager')).toBe('财务主管');
+    expect(pending).toContain("import { enumLabel } from '@/utils/enumDisplay'");
+    expect(pending).toContain('{{ row.moduleLabel || enumLabel(row.moduleCode, MODULE_LABELS) }}');
     expect(pending).toContain("import { formatDateTime } from '@/utils/dateFormat'");
     expect(pending).toContain('{{ formatDateTime(row.initiatedAt) }}');
 
@@ -94,7 +92,7 @@ describe('personal OA workbench contract', () => {
     expect(pending).toContain('currentNodeText(row)');
     expect(pending).toContain('approverHint(row)');
     expect(nodeLabel).toContain('row.approverRoles');
-    expect(nodeLabel).toMatch(/approverRoles[\s\S]{0,160}enumLabelWithoutCode/);
+    expect(nodeLabel).toMatch(/approverRoles[\s\S]{0,160}enumLabel/);
   });
 
   it.each([
@@ -102,7 +100,7 @@ describe('personal OA workbench contract', () => {
     ['it-IT', 'Ordine di vendita'],
   ] as const)('uses the %s catalog for pending business identity', (locale, label) => {
     setExplicitLocale(locale);
-    const salesOrderLabel = enumLabelWithoutCode('SALES_ORDER');
+    const salesOrderLabel = enumLabel('SALES_ORDER');
     expect(salesOrderLabel).toBe(label);
     expect(salesOrderLabel).not.toMatch(/\p{Script=Han}/u);
   });

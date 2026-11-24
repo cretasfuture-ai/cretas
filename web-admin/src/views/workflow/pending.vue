@@ -8,7 +8,7 @@ import { get, post } from '@/api/request';
 import { useAuthStore } from '@/store/modules/auth';
 import { useWorkspaceStore } from '@/store/modules/workspace';
 import { oaInvalidatedModules } from '@/utils/workspaceInvalidation';
-import { enumLabelWithoutCode as enumLabel } from '@/utils/enumDisplay';
+import { enumLabel } from '@/utils/enumDisplay';
 import { approverHint, currentNodeText } from './nodeLabel';
 import { usePermissionStore } from '@/store/modules/permission';
 import OrderPeekDrawer from '@/views/finance/components/OrderPeekDrawer.vue';
@@ -355,7 +355,7 @@ async function handleStaleDefinition(error: unknown, row: PendingApproval): Prom
   const err = error as { code?: string; status?: number };
   if (err?.status !== 409 || err?.code !== 'WORKFLOW_BOUND_DEFINITION_CHANGED') return false;
 
-  const what = `${businessCodeOf(row)}（${moduleTextOf(row)}）`;
+  const what = `${businessCodeOf(row)}（${row.moduleLabel || row.moduleCode}）`;
   // ⛔ 只有能真正执行恢复的人才看到"恢复"按钮 —— 给看不到权限的人一个点了必 403 的
   //    按钮, 只是把死胡同往后挪一格。后端同样按这两个角色守门。
   if (!authStore.hasRole(['factory_super_admin', 'platform_admin'])) {
@@ -493,7 +493,7 @@ function escapeHtml(value: string): string {
  * dangerouslyUseHTMLString 渲染, 所以每个值都要转义 —— 往来单位/单号来自后端数据, 不可信。
  */
 function approveConfirmMessage(row: PendingApproval): string {
-  const moduleText = moduleTextOf(row);
+  const moduleText = row.moduleLabel || enumLabel(row.moduleCode, MODULE_LABELS);
   const applicant = row.systemInitiated ? '系统自动发起' : (row.initiatedByUsername || '—');
   const fields: Array<[string, string]> = [
     ['业务类型', moduleText],
@@ -587,17 +587,13 @@ function openDetail(row: PendingApproval): void {
   const target = routeByModule[row.moduleCode];
   if (!target) {
     // ⛔ 不静默失败: 说清楚是「这个业务域还没接详情页」, 而不是让人以为点坏了。
-    ElMessage.info(`「${moduleTextOf(row)}」暂未接入单据详情页`);
+    ElMessage.info(`「${row.moduleLabel || row.moduleCode}」暂未接入单据详情页`);
     return;
   }
   // 缺陷 30 (2026-09-01 LIUSHANMEN 生产): 审批链把采购单派给财务审, 而财务点开
   // 自己审的单必跳 /403。⛔ 修法不是把那条路由开给财务(见 approvalDocReach.ts),
   //    而是够得着就跳转、够不着就开 owner 定的那个只读速览抽屉(不注册路由)。
-  openApprovalDoc(target, row.moduleCode, id, moduleTextOf(row));
-}
-
-function moduleTextOf(row: PendingApproval): string {
-  return row.moduleLabel || enumLabel(row.moduleCode, MODULE_LABELS);
+  openApprovalDoc(target, row.moduleCode, id, row.moduleLabel || row.moduleCode);
 }
 // ── 缺陷 30: 够不着目标路由时的只读速览 ────────────────────────────────
 const peekVisible = ref(false);
@@ -658,7 +654,7 @@ onMounted(async () => {
         <template #empty><ListEmptyExplain empty-title="没有待您审批的任务" empty-hint="别人发起并轮到您审批的单据会出现在这里；没有则说明暂无需要您处理的审批。" /></template>
         <!-- 权威表在后端, moduleLabel 由 DTO 下发; MODULE_LABELS 仅兜底 (见其定义处注释) -->
         <el-table-column label="业务类型" width="120">
-          <template #default="{ row }">{{ moduleTextOf(row) }}</template>
+          <template #default="{ row }">{{ row.moduleLabel || enumLabel(row.moduleCode, MODULE_LABELS) }}</template>
         </el-table-column>
         <!--
           🔴 M-12 (2026-08-20, 财务主管实测): 这一列原来是后端拼好的一句话

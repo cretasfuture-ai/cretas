@@ -1,4 +1,4 @@
-import { enumLabelWithoutCode } from '@/utils/enumDisplay';
+import { enumLabel } from '@/utils/enumDisplay';
 
 export interface WorkflowNodeDisplay {
   currentNodeLabel?: string | null;
@@ -34,12 +34,12 @@ export function currentNodeText(row: WorkflowNodeDisplay): string {
   const label = row.currentNodeLabel?.trim() || '';
   if (isHumanReadableName(label)) return label;
 
-  const roles = (row.approverRoles || []).map((role) => enumLabelWithoutCode(role)).filter(Boolean);
+  const roles = (row.approverRoles || []).map((role) => enumLabel(role)).filter(Boolean);
   return roles.join('、') || label || '—';
 }
 
 export function approverHint(row: WorkflowNodeDisplay): string {
-  const roles = (row.approverRoles || []).map((role) => enumLabelWithoutCode(role)).filter(Boolean);
+  const roles = (row.approverRoles || []).map((role) => enumLabel(role)).filter(Boolean);
   if (!roles.length) return '';
   const text = roles.join('、');
   return text === currentNodeText(row) ? '' : text;
