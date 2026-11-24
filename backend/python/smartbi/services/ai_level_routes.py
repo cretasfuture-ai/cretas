@@ -22,6 +22,12 @@ INGRESS = {
     ("smartbi/api/chart_insight.py", "/api/smartbi"): {
         "/chart-insight": "chart", "/analysis-feedback": "pass", "/insight/feedback": "pass",
     },
+    ("smartbi/api/materialized_analytics.py", "/api/smartbi/analytics"): {
+        "/cached/{upload_id}": None, "/materialize/{upload_id}": None,
+        "/reclassify/{upload_id}": None, "/list-factory-templates": "pass",
+    },
+    ("smartbi/api/gold_reads.py", "/api/smartbi/gold"): {"/analysis-results": None},
+    ("factory_assembly/api.py", "/api/platform/factory-assembly"): {"/generate": None},
     ("smartbi/api/synthesis.py", "/api/smartbi/synthesis"): {
         "/comprehensive": "synthesis", "/comprehensive-stream": "synthesis",
     },

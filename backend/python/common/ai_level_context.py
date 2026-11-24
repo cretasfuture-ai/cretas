@@ -40,6 +40,7 @@ class LevelTurn:
 
 
 current_level_turn: ContextVar[LevelTurn | None] = ContextVar("current_level_turn", default=None)
+baseline_cache_factory: ContextVar[str | None] = ContextVar("ai_baseline_cache_factory", default=None)
 _decision_phase: ContextVar[bool] = ContextVar("ai_level_decision_phase", default=False)
 
 
@@ -68,7 +69,21 @@ def cache_identity() -> tuple[str, str, str] | None:
         return (turn.factory, turn.actual, turn.route.version)
     if turn and turn.baseline_namespace:
         return (turn.factory, "basic", "legacy")
+    if factory := baseline_cache_factory.get():
+        return (factory, "basic", "legacy")
     return None
+
+
+def skip_unpartitioned_cache(factory: str | None = None) -> bool:
+    """Skip caches whose keys cannot safely identify the level or chain."""
+    if cache_identity() is not None:
+        return True
+    turn = current_level_turn.get()
+    if not factory or (turn is not None and turn.factory == factory):
+        return False
+    # Detached writers may run without HTTP middleware or a turn.
+    from smartbi.services.ai_levels import enrollments
+    return factory in enrollments.factories
 
 
 def note_cache_hit() -> None:

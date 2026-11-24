@@ -23,7 +23,7 @@ PYTHON = Path(__file__).resolve().parents[1]
 JAVA_USAGE = (PYTHON.parent / "java/cretas-api/src/main/resources/db/flyway/"
               "V20260418_02__smart_bi_llm_usage.sql")
 MIGRATIONS = PYTHON / "smartbi/database/migrations"
-LEVELS = MIGRATIONS / "V20261124_01__ai_capability_levels.sql"
+LEVELS = MIGRATIONS / "V20261125_02__ai_capability_levels.sql"
 PREFIX = "/api/smartbi/ai-levels"
 
 

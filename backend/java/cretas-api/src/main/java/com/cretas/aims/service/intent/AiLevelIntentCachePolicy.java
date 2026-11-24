@@ -8,6 +8,8 @@ import org.springframework.stereotype.Service;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -20,8 +22,13 @@ import java.util.concurrent.TimeoutException;
 @Slf4j
 public class AiLevelIntentCachePolicy {
     private static final int MAX_ENROLLMENTS = 10_000;
+    private static final Duration STALE_AFTER = Duration.ofSeconds(60);
     private final ObjectProvider<DataSource> smartbi;
+    private final long started = System.nanoTime();
     private volatile Set<String> factories = Set.of();
+    private Instant lastSuccessAt;
+    private long lastSuccessTick;
+    private boolean stale;
 
     public AiLevelIntentCachePolicy(@Qualifier("smartbiPostgresDataSource") ObjectProvider<DataSource> smartbi) {
         this.smartbi = smartbi;
@@ -37,12 +44,22 @@ public class AiLevelIntentCachePolicy {
         Thread.startVirtualThread(lookup);
         try {
             factories = lookup.get(2, TimeUnit.SECONDS);
+            lastSuccessAt = Instant.now();
+            lastSuccessTick = System.nanoTime();
+            stale = false;
+            log.info("AI enrollment snapshot refreshed last_success={} count={}", lastSuccessAt, factories.size());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (TimeoutException | ExecutionException e) {
             log.debug("AI enrollment refresh failed ({})", e.getClass().getSimpleName());
         } finally {
             lookup.cancel(true);
+            long age = System.nanoTime() - (lastSuccessAt == null ? started : lastSuccessTick);
+            if (age >= STALE_AFTER.toNanos() && !stale) {
+                stale = true;
+                log.warn("AI enrollment snapshot stale age_seconds={} last_success={}",
+                        TimeUnit.NANOSECONDS.toSeconds(age), lastSuccessAt);
+            }
         }
     }
 

@@ -8,14 +8,16 @@ import logging
 import os
 import re
 import secrets
+import time
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from starlette.datastructures import Headers
+from starlette.routing import Match
 
 from common import factory_secrecy
-from common.ai_level_context import LevelRoute, LevelTurn, current_level_turn
+from common.ai_level_context import LevelRoute, LevelTurn, baseline_cache_factory, current_level_turn
 from smartbi.config import get_pg_pool, get_settings
 from smartbi.services.ai_level_routes import ROUTES
 
@@ -27,12 +29,17 @@ LevelId = Annotated[str, StringConstraints(pattern=LEVEL_PATTERN)]
 Pair = tuple[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,31}$")],
              Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,127}$")]]
 REFRESH_SECONDS = 15
+STALE_SECONDS = 60
 MAX_ENROLLMENTS = 10_000
 
 
 class EnrollmentSnapshot:
     def __init__(self):
         self.factories: frozenset[str] = frozenset()
+        self.last_success_at: float | None = None
+        self._started = time.monotonic()
+        self._last_success_tick: float | None = None
+        self._stale = False
 
     async def refresh(self):
         async def read():
@@ -49,6 +56,17 @@ class EnrollmentSnapshot:
             self.factories = await asyncio.wait_for(read(), timeout=2)
         except Exception as error:
             logger.debug("AI enrollment refresh failed: %s", type(error).__name__)
+            age = time.monotonic() - (self._last_success_tick if self._last_success_tick is not None else self._started)
+            if age >= STALE_SECONDS and not self._stale:
+                self._stale = True
+                logger.warning("AI enrollment snapshot stale age_seconds=%.0f last_success_unix=%s",
+                               age, self.last_success_at)
+        else:
+            self.last_success_at = time.time()
+            self._last_success_tick = time.monotonic()
+            self._stale = False
+            logger.info("AI enrollment snapshot refreshed last_success_unix=%.3f count=%d",
+                        self.last_success_at, len(self.factories))
 
     async def run(self):
         while True:
@@ -198,16 +216,16 @@ def turn_ticket(key: bytes, factory: str, user: str, scene: str, supplied: str |
     return identifier, issue(identifier)
 
 
-def failed_event(body: bytes) -> bool:
-    if body.startswith(b"event: error\n"):
+def failed_event(body: bytes, *, disconnected: bool = False, empty: bool = False) -> bool:
+    if disconnected or empty:
         return True
-    if body.startswith((b"event: done\n", b"event: final\n", b"event: verified-upload-answer\n")):
-        body = body.partition(b"\ndata:")[2]
-    elif body.startswith(b"data:"):
-        body = body[5:]
-    else:
-        if not body.lstrip().startswith(b"{"):
-            return False
+    event = b""
+    if not body.lstrip().startswith(b"{"):
+        lines = body.splitlines()
+        event = next((line[6:].strip() for line in lines if line.startswith(b"event:")), b"")
+        if event == b"error":
+            return True
+        body = b"\n".join(line[5:].lstrip() for line in lines if line.startswith(b"data:"))
     try:
         payload = json.loads(body)
     except (ValueError, UnicodeError):
@@ -215,9 +233,29 @@ def failed_event(body: bytes) -> bool:
     if not isinstance(payload, dict):
         return False
     result = payload.get("data")
-    return (payload.get("success") is False or payload.get("incomplete") is True or payload.get("type") == "error"
-            or (payload.get("success") is True and isinstance(result, dict)
-                and "bestMatch" in result and result["bestMatch"] is None))
+    if (payload.get("success") is False or payload.get("incomplete") is True
+            or bool(payload.get("incompleteReason")) or payload.get("type") == "error"
+            or (isinstance(result, dict) and "bestMatch" in result and not result["bestMatch"])):
+        return True
+    if event in {b"done", b"final", b"verified-upload-answer"} or payload.get("success") is True:
+        return ("data" in payload and result in (None, "", [], {})
+                or "answer" in payload and not payload["answer"])
+    return False
+
+
+def route_template(scope, app=None) -> str | None:
+    route = scope.get("route")
+    if route is not None:
+        return route.path
+    # ASGI middleware runs before FastAPI sets scope["route"]. Use the same
+    # ordered matcher, including converters and the HTTP method, on a child scope.
+    router = getattr(scope.get("app") or app, "router", None)
+    for candidate in getattr(router, "routes", ()):
+        match, child_scope = candidate.matches(scope)
+        if match is Match.FULL:
+            matched_route = child_scope.get("route")
+            return matched_route.path if matched_route is not None else None
+    return None
 
 
 class AILevelMiddleware:
@@ -230,13 +268,21 @@ class AILevelMiddleware:
         self.signing_key = signing_key or secret.encode() or _PROCESS_SIGNING_KEY
 
     async def __call__(self, scope, receive, send):
-        path = scope.get("path")
         state = scope.get("state", {})
-        factory, user = state.get("factory_id"), state.get("user_id")
-        if (scope["type"] != "http" or scope.get("method") not in {"GET", "POST"}
-                or path not in ROUTES or factory not in self.snapshot.factories
-                or state.get("auth_method") not in {"jwt", "internal"}):
+        factory = state.get("factory_id") or state.get("ai_verified_factory")
+        user = state.get("user_id")
+        if (scope["type"] != "http" or factory not in self.snapshot.factories
+                or (state.get("auth_method") not in {"jwt", "internal"}
+                    and state.get("ai_verified_factory") != factory)):
             return await self.app(scope, receive, send)
+
+        path = route_template(scope, self.app)
+        if path not in ROUTES:
+            token = baseline_cache_factory.set(factory)
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                baseline_cache_factory.reset(token)
 
         scene = ROUTES[path] if user else None
         headers = Headers(scope=scope)
@@ -271,6 +317,7 @@ class AILevelMiddleware:
         pending_event = b""
         completed = False
         disconnected = False
+        sent_data = False
 
         async def observe_receive():
             nonlocal disconnected
@@ -279,7 +326,7 @@ class AILevelMiddleware:
             return message
 
         async def observe(message):
-            nonlocal status, stream, announced, pending_event, completed
+            nonlocal status, stream, announced, pending_event, completed, sent_data
             if message["type"] == "http.response.start":
                 status = message["status"]
                 stream = Headers(raw=message["headers"]).get("content-type", "").startswith("text/event-stream")
@@ -302,6 +349,11 @@ class AILevelMiddleware:
                         frames.append(pending_event)
                     elif len(pending_event) > 1024 * 1024:
                         pending_event = b""
+                    sent_data |= any(
+                        frame and not frame.startswith((b":", b"event: status\n", b"event: progress\n",
+                                                         b"event: heartbeat\n", b"data: [DONE]"))
+                        for frame in frames
+                    )
                     turn.failed |= any(failed_event(frame) for frame in frames)
                 else:
                     turn.failed |= failed_event(chunk)
@@ -315,7 +367,8 @@ class AILevelMiddleware:
             turn.failed = True
             raise
         finally:
-            turn.failed |= stream and disconnected and not completed
+            turn.failed |= failed_event(b"", disconnected=stream and disconnected and not completed,
+                                        empty=stream and not sent_data)
             try:
                 from common.llm_metrics import record_level_turn
                 record_level_turn(turn, status)

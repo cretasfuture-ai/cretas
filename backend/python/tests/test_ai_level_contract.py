@@ -170,22 +170,37 @@ def test_invalid_request_defaults_and_ceiling_wins():
 
 
 @pytest.mark.asyncio
-async def test_refresh_failure_retains_last_valid_snapshot(monkeypatch):
+async def test_refresh_failure_retains_last_valid_snapshot(monkeypatch, caplog):
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
     connection = MagicMock()
-    connection.fetch = AsyncMock(side_effect=[[{"factory_id": FACTORY}], PermissionError()])
+    connection.fetch = AsyncMock(side_effect=[
+        PermissionError(), [{"factory_id": FACTORY}], PermissionError(), PermissionError(), [],
+    ])
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=connection)
     context.__aexit__ = AsyncMock(return_value=False)
     pool = MagicMock()
     pool.acquire.return_value = context
     monkeypatch.setattr(ai_levels, "get_pg_pool", AsyncMock(return_value=pool))
+    clock = SimpleNamespace(monotonic=lambda: tick, time=lambda: 1000 + tick)
+    tick = 0
+    monkeypatch.setattr(ai_levels, "time", clock)
+    caplog.set_level("INFO", logger=ai_levels.__name__)
     snapshot = ai_levels.EnrollmentSnapshot()
     await snapshot.refresh()
-    assert snapshot.factories == {FACTORY}
+    assert not snapshot.factories and snapshot.last_success_at is None
     await snapshot.refresh()
-    assert snapshot.factories == {FACTORY}
+    assert snapshot.factories == {FACTORY} and snapshot.last_success_at == 1000
+    tick = ai_levels.STALE_SECONDS
+    await snapshot.refresh()
+    await snapshot.refresh()
+    assert snapshot.factories == {FACTORY} and snapshot.last_success_at == 1000
+    assert sum("snapshot stale" in item.message for item in caplog.records) == 1
+    await snapshot.refresh()
+    assert not snapshot.factories and snapshot.last_success_at == 1000 + tick
+    assert sum("snapshot refreshed" in item.message for item in caplog.records) == 2
 
 
 @pytest.mark.asyncio
@@ -297,12 +312,62 @@ async def test_model_rejections_keep_cost_and_record_failed_attempts(monkeypatch
     (b'event: done\ndata: {"success":false}\n\n', True),
     (b'event: final\ndata: {"success": false}\n\n', True),
     (b'event: done\ndata: {"success":true,"incomplete":true}\n\n', True),
+    (b'event: done\ndata: {"success":true,"incompleteReason":"verification_failed"}\n\n', True),
+    (b'data: {"type":"final","success":true,"data":null}\n\n', True),
+    (b'event: done\ndata: {"answer":""}\n\n', True),
     (b'event: error\ndata: {}\n\n', True),
     (b'event: verified-upload-answer\ndata: {"success":true,"incomplete":true}\n\n', True),
     (b'event: done\ndata: {"success":true}\n\n', False),
+    (b'event: final\ndata: {"success":true,"incompleteReason":"","answer":"complete"}\n\n', False),
 ])
 def test_stream_protocol_failure(body, failed):
     assert ai_levels.failed_event(body) is failed
+
+
+@pytest.mark.asyncio
+async def test_unknown_dynamic_route_cannot_touch_legacy_analysis_caches():
+    from unittest.mock import MagicMock
+
+    from common.ai_level_context import cache_identity
+    from smartbi.agent.narrative_cache import NarrativeCacheService
+    from smartbi.services.llm_answer_cache import LlmAnswerCache
+    from smartbi.services.materialized_analytics.persistence import (
+        load_materialization_results, save_materialization_results,
+    )
+
+    app = app_with_auth()
+    pool = MagicMock()
+    narratives = NarrativeCacheService(pool)
+    answers = LlmAnswerCache(pool)
+    scope = AnalysisScope(FACTORY, "operator")
+    baseline = result_key(scope, "dynamic-fixture", {}, prompt_version="1", model_version="1")
+
+    @app.get("/new-analytics/{upload_id}")
+    async def new_analytics(upload_id: int):
+        assert cache_identity() == (FACTORY, "basic", "legacy")
+        key = result_key(scope, "dynamic-fixture", {}, prompt_version="1", model_version="1")
+        assert key != baseline
+        assert not await narratives.get(FACTORY, "legacy-question")
+        assert not await narratives.get_semantic(FACTORY, [1.0], "window", "plan")
+        await narratives.put(FACTORY, "legacy-question", "new narrative", None, 1)
+        assert not await answers.get(FACTORY, "问题", upload_id)
+        await answers.set(FACTORY, "问题", upload_id, "长回答" * 30)
+        assert not await load_materialization_results(pool, upload_id, factory_id=FACTORY)
+        assert not await save_materialization_results(pool, upload_id, FACTORY, "factory", [object()])
+        return {"success": True}
+
+    @app.get("/api/smartbi/analytics/cached/{upload_id}")
+    async def registered_template(upload_id: int):
+        return {"success": True, "upload_id": upload_id}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        unknown = await client.get("/new-analytics/573", headers=auth_headers())
+        registered = await client.get("/api/smartbi/analytics/cached/573", headers=auth_headers())
+        outsider = await client.get("/api/smartbi/analytics/cached/573", headers=auth_headers(OTHER))
+    assert unknown.json() == {"success": True} and "x-ai-turn-id" not in unknown.headers
+    assert registered.headers["x-ai-level-reason"] == "baseline_entry"
+    assert registered.json() == outsider.json() and "x-ai-turn-id" not in outsider.headers
+    pool.acquire.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -492,6 +557,7 @@ async def test_disconnected_asgi_stream_records_failure(monkeypatch):
     middleware = ai_levels.AILevelMiddleware(app, snapshot=snapshot, signing_key=SECRET.encode())
     await asyncio.wait_for(middleware({
         "type": "http", "method": "POST", "path": "/api/chat/general-analysis-stream", "headers": [],
+        "route": type("Route", (), {"path": "/api/chat/general-analysis-stream"})(),
         "state": {"auth_method": "jwt", "factory_id": FACTORY, "user_id": 3},
         "asgi": {"version": "3.0", "spec_version": "2.3"},
     }, receive, send), timeout=1)
