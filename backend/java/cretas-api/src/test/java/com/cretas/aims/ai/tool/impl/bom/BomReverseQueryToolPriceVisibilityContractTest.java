@@ -60,6 +60,7 @@ class BomReverseQueryToolPriceVisibilityContractTest {
     private static final String ROLE = "procurement_manager";
     private final ObjectMapper mapper = new ObjectMapper();
 
+    @org.junit.jupiter.api.BeforeEach
     @AfterEach
     void priceContextMustNotLeak() {
         com.cretas.aims.security.PriceSensitiveContext.clear();

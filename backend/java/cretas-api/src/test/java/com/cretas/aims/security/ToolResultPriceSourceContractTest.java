@@ -33,6 +33,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Discovers new annotated DTOs from source; the common tool writer covers their JSON properties. */
 class ToolResultPriceSourceContractTest {
+    /** 同一 JVM 里别的测试可能留下「隐藏价格」的线程状态（线上由 PriceSensitiveContextFilter 清）。 */
+    @org.junit.jupiter.api.BeforeEach
+    @org.junit.jupiter.api.AfterEach
+    void isolatePriceContext() {
+        com.cretas.aims.security.PriceSensitiveContext.clear();
+    }
+
 
     private static final Path MAIN = Path.of("src/main/java/com/cretas/aims");
     private static final Set<String> JSON_PROJECTIONS = Set.of("writeValueAsString", "valueToTree", "convertValue");

@@ -46,6 +46,13 @@ import static org.mockito.Mockito.verify;
  * dispatch in the public response, audit record, and cache path.
  */
 class ToolDispatchResultVerdictContractTest {
+    /** 同一 JVM 里别的测试可能留下「隐藏价格」的线程状态（线上由 PriceSensitiveContextFilter 清）。 */
+    @org.junit.jupiter.api.BeforeEach
+    @org.junit.jupiter.api.AfterEach
+    void isolatePriceContext() {
+        com.cretas.aims.security.PriceSensitiveContext.clear();
+    }
+
 
     private static final String SUCCESS_RESULT = "{\"success\":true,\"data\":{\"source\":\"REAL_READ\"}}";
     private static final String FACTORY_ID = "F006";

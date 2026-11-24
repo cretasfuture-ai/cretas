@@ -101,6 +101,13 @@ import static org.mockito.Mockito.when;
  */
 @DisplayName("只读续句: 本轮 > 同一目标已确认 > 默认; 页码只由程序给出 (两个入口)")
 class ReadTurnParameterEntryContractTest {
+    /** 同一 JVM 里别的测试可能留下「隐藏价格」的线程状态（线上由 PriceSensitiveContextFilter 清）。 */
+    @org.junit.jupiter.api.BeforeEach
+    @org.junit.jupiter.api.AfterEach
+    void isolatePriceContext() {
+        com.cretas.aims.security.PriceSensitiveContext.clear();
+    }
+
 
     enum Entry { ORDINARY, SSE }
 

@@ -24,6 +24,13 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class ConfirmedWriteDispatchContractTest {
+    /** 同一 JVM 里别的测试可能留下「隐藏价格」的线程状态（线上由 PriceSensitiveContextFilter 清）。 */
+    @org.junit.jupiter.api.BeforeEach
+    @org.junit.jupiter.api.AfterEach
+    void isolatePriceContext() {
+        com.cretas.aims.security.PriceSensitiveContext.clear();
+    }
+
     private final ObjectMapper mapper = new ObjectMapper();
     private final WriteGuardService guard = new WriteGuardService();
     private final ToolExecutor tool = mock(ToolExecutor.class);

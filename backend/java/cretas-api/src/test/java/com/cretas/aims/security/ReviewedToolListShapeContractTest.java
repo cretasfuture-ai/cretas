@@ -27,6 +27,13 @@ import org.junit.jupiter.params.provider.Arguments;
 import java.util.stream.Stream;
 
 class ReviewedToolListShapeContractTest {
+    /** 同一 JVM 里别的测试可能留下「隐藏价格」的线程状态（线上由 PriceSensitiveContextFilter 清）。 */
+    @org.junit.jupiter.api.BeforeEach
+    @org.junit.jupiter.api.AfterEach
+    void isolatePriceContext() {
+        com.cretas.aims.security.PriceSensitiveContext.clear();
+    }
+
     static final String PREFIX = "com.cretas.aims.";
     static final String FACTORY = "REVIEW2180";
     static final String MATERIAL = "MB-2180";

@@ -76,6 +76,13 @@ import static org.mockito.Mockito.when;
  * result status, audit record and cache decision all need explicit coverage.
  */
 class SupplierComparisonDispatchContractTest {
+    /** 同一 JVM 里别的测试可能留下「隐藏价格」的线程状态（线上由 PriceSensitiveContextFilter 清）。 */
+    @org.junit.jupiter.api.BeforeEach
+    @org.junit.jupiter.api.AfterEach
+    void isolatePriceContext() {
+        com.cretas.aims.security.PriceSensitiveContext.clear();
+    }
+
 
     private static final String UNAVAILABLE = "{\"success\":false,\"error\":\"供应商价格比较暂不可用：未接入真实报价\","
             + "\"data\":{\"status\":\"UNAVAILABLE\",\"code\":\"SUPPLIER_PRICE_COMPARISON_UNAVAILABLE\","
