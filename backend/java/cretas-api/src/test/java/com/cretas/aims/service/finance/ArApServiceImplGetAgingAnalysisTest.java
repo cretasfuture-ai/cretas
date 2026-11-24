@@ -4,6 +4,7 @@ import com.cretas.aims.entity.enums.ArApTransactionType;
 import com.cretas.aims.entity.enums.CounterpartyType;
 import com.cretas.aims.entity.enums.PayablePaymentStatus;
 import com.cretas.aims.entity.finance.ArApTransaction;
+import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.CustomerRepository;
 import com.cretas.aims.repository.SupplierRepository;
 import com.cretas.aims.repository.finance.ArApTransactionRepository;
@@ -20,9 +21,11 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 /**
  * 🔴🔒 账龄表 CUSTOMER/SUPPLIER 统一按 outstandingAmount 消费 (2026-09-04, follow-up to #577)。
@@ -52,6 +55,14 @@ class ArApServiceImplGetAgingAnalysisTest {
     }
 
     private static final String FACTORY = "F006";
+
+    @Test
+    void missingAmountAccessRejectsBeforeReadingTheLedger() {
+        var service = new ArApServiceImpl(transactionRepository, customerRepository, supplierRepository);
+        var failure = assertThrows(BusinessException.class, () -> service.getAgingAnalysis(FACTORY, CounterpartyType.CUSTOMER));
+        assertEquals(403, failure.getCode());
+        verifyNoInteractions(transactionRepository);
+    }
 
     /** 挂账原值 100, 已被 recordArPayment 核销 70 之后 outstandingAmount = 30 (真实的「还欠多少」)。 */
     private ArApTransaction partiallySettledArInvoice() {

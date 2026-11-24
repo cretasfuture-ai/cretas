@@ -143,7 +143,7 @@ public class FinanceAnalysisServiceImpl implements FinanceAnalysisService {
 
     // ==================== 财务概览 ====================
 
-    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess arApAmounts;
 
     @Override

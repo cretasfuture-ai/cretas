@@ -12,7 +12,7 @@ import java.util.Optional;
 @Component
 public class OperatingReportProjection {
     private final OperatingReportCodec codec;
-    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess arApAmounts;
     /**
      * 工艺保密 (Steve 10-29): 报告快照是全厂共享的、存成字符串的, JSON 裁剪器够不着 —— 读的时候按调用者遮:

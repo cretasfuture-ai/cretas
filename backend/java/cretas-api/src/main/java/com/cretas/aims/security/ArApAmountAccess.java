@@ -46,6 +46,10 @@ public class ArApAmountAccess {
 
     public static String deniedMessage() { return ErrorMessages.text("finance.arApAmount.denied"); }
 
+    public static Decision currentOrDenied(ArApAmountAccess access, String factoryId) {
+        return access == null ? new Decision(factoryId, null, Scope.DENIED, List.of()) : access.current(factoryId);
+    }
+
     public Decision current(String factoryId) {
         var carried = WORKER.get();
         var actor = carried == null ? AuthenticatedActor.fromCurrentRequest().orElse(null)

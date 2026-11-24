@@ -54,7 +54,7 @@ public class ArApServiceImpl implements ArApService {
     @Autowired(required = false)
     private FinanceRowScopeQuery financeRowScopeQuery;
 
-    @Autowired
+    @Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess amountAccess;
 
     /**
@@ -1565,7 +1565,7 @@ public class ArApServiceImpl implements ArApService {
     public List<Map<String, Object>> getAgingAnalysis(String factoryId, CounterpartyType counterpartyType) {
         // 获取所有挂账交易（未完全冲销的）
         List<ArApTransaction> invoices;
-        var decision = amountAccess.current(factoryId);
+        var decision = com.cretas.aims.security.ArApAmountAccess.currentOrDenied(amountAccess, factoryId);
         List<Long> owners = decision.requireOwners(factoryId);
         if (!decision.wholeFactory() && owners.isEmpty()) return List.of();
         if (counterpartyType == CounterpartyType.CUSTOMER) {
@@ -1611,7 +1611,7 @@ public class ArApServiceImpl implements ArApService {
 
     @Override
     public List<Map<String, Object>> getOverdueReceivableDocuments(String factoryId) {
-        var decision = amountAccess.current(factoryId);
+        var decision = com.cretas.aims.security.ArApAmountAccess.currentOrDenied(amountAccess, factoryId);
         List<Long> owners = decision.requireOwners(factoryId);
         if (!decision.wholeFactory() && owners.isEmpty()) return List.of();
         LocalDate today = LocalDate.now();

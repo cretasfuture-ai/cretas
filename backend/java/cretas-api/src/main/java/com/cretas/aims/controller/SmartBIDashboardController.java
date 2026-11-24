@@ -42,7 +42,7 @@ import com.cretas.aims.util.ErrorSanitizer;
 @Tag(name = "SmartBI Dashboard", description = "SmartBI Dashboard and chart generation API")
 public class SmartBIDashboardController {
 
-    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess arApAmounts;
 
     private final SalesAnalysisService salesAnalysisService;

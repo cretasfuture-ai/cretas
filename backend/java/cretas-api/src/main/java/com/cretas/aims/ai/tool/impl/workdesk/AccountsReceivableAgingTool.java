@@ -46,7 +46,7 @@ public class AccountsReceivableAgingTool extends AbstractBusinessTool {
     private static final int OVERDUE_CUSTOMER_LIMIT = 20;
 
     /** 财务行级范围 (仅本人 / 部门): 客户余额排名是全厂视图, 范围受限时不出 (账龄路径按 scopeOwners 收窄)。 */
-    @Autowired
+    @Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess amountAccess;
 
     @Override
@@ -86,7 +86,7 @@ public class AccountsReceivableAgingTool extends AbstractBusinessTool {
     protected Map<String, Object> doExecute(String factoryId,
             Map<String, Object> params, Map<String, Object> context) throws Exception {
         log.info("accounts_receivable_aging — factory={}", factoryId);
-        var access = amountAccess.current(factoryId);
+        var access = com.cretas.aims.security.ArApAmountAccess.currentOrDenied(amountAccess, factoryId);
         if (!access.visible()) {
             throw new com.cretas.aims.exception.BusinessException(403,
                     com.cretas.aims.security.ArApAmountAccess.deniedMessage());

@@ -98,7 +98,7 @@ public class SseStreamingService {
         }
     }
 
-    @Autowired
+    @Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess arApAmountAccess;
 
     private final Map<SseEmitter, StreamLifecycle> streamLifecycles =

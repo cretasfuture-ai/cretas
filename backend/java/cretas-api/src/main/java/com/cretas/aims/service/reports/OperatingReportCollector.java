@@ -30,7 +30,7 @@ public class OperatingReportCollector {
     private final MaterialBatchService materials;
     private final MaterialBatchRepository batches;
     private final ObjectMapper mapper;
-    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess arApAmounts;
     public OperatingReportCollector(PythonSmartBIClient python,OperatingReportGrossMarginQuery margin,ArApService aging,
                                     IncomeStatementService income,MaterialBatchService materials,MaterialBatchRepository batches,ObjectMapper mapper){

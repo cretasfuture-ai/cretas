@@ -52,7 +52,7 @@ public class ArApController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.service.finance.FinanceRowScopeQuery financeRowScopeQuery;
 
-    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.security.ArApAmountAccess amountAccess;
 
     /**
@@ -389,7 +389,7 @@ public class ArApController {
     @RequirePermission({"finance:read_write", "finance:read"})
     public ApiResponse<ArApQueryResponses.Overview> getFinanceOverview(
             @PathVariable @NotBlank String factoryId) {
-        var decision = amountAccess.current(factoryId);
+        var decision = com.cretas.aims.security.ArApAmountAccess.currentOrDenied(amountAccess, factoryId);
         if (!decision.visible()) {
             var hidden = new ArApQueryResponses.Overview();
             hidden.setArApAmountNotice(com.cretas.aims.security.ArApAmountAccess.deniedMessage());
