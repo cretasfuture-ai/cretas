@@ -3137,9 +3137,10 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
                     .withHint("当前生产计划不属于该工厂, 无法操作");
         }
 
-        if (Boolean.TRUE.equals(plan.getIsForceInserted()) && plan.isPendingApproval()) {
+        if (plan.isPendingForceInsert()) {
             throw new BusinessException(409, "待审批的强制插单无法删除，请用取消")
-                    .withCode("FORCE_INSERT_CANCEL_REQUIRED");
+                    .withCode("FORCE_INSERT_CANCEL_REQUIRED")
+                    .withHint("请在「生产计划」列表对这条计划点「取消」，审批和占用的时段会一起释放");
         }
 
         // M-PREP-1: 草稿态 (PREPARED) 也允许删除 (丢弃草稿)
@@ -9634,7 +9635,7 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
                 workflowEngine.cancel(instance.getId(), operatorId, "计划已取消，审批同步结束：" + reason);
             }
         }
-        if (pendingForceInsertSlotRelease != null && plan.isPendingApproval()) {
+        if (pendingForceInsertSlotRelease != null && plan.isPendingForceInsert()) {
             pendingForceInsertSlotRelease.release(plan);
         }
     }
