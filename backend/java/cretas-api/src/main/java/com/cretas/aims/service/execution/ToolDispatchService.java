@@ -179,6 +179,15 @@ public class ToolDispatchService {
                                                   AIIntentConfig intent,
                                                   Long userId, String userRole,
                                                   IntentMatchResult matchResult) {
+        return executeWithTool(tool, factoryId, request, intent, userId, userRole, matchResult, null);
+    }
+
+    private IntentExecuteResponse executeWithTool(ToolExecutor tool, String factoryId,
+                                                   IntentExecuteRequest request,
+                                                   AIIntentConfig intent,
+                                                   Long userId, String userRole,
+                                                   IntentMatchResult matchResult,
+                                                   com.cretas.aims.security.PriceFieldResponseAdvice.ToolPriceDecision replayPrice) {
         // 深层外发 (抽参、纠错、选工具、消歧…) 不带工厂参数: 按本次路径上认定的工厂脱敏 —— 平台账号替某厂
         // 操作时也按那家工厂的保密产品名换代号 (Steve 2026-10-29, LlmEgressGuard.analysing)
         try (var egressFactory = com.cretas.aims.service.consent.LlmEgressGuard.analysing(factoryId)) {
@@ -186,7 +195,8 @@ public class ToolDispatchService {
                 request.setReadTurnSnapshot(null);
                 request.setReadTurnNotices(null);
             }
-            IntentExecuteResponse response = executeWithToolInScope(tool, factoryId, request, intent, userId, userRole, matchResult);
+            IntentExecuteResponse response = executeWithToolInScope(
+                    tool, factoryId, request, intent, userId, userRole, matchResult, replayPrice);
             attachReadQuery(request, response);
             attachReadNotices(request, response);
             return response;
@@ -503,7 +513,8 @@ public class ToolDispatchService {
                                                   IntentExecuteRequest request,
                                                   AIIntentConfig intent,
                                                   Long userId, String userRole,
-                                                  IntentMatchResult matchResult) {
+                                                  IntentMatchResult matchResult,
+                                                  com.cretas.aims.security.PriceFieldResponseAdvice.ToolPriceDecision replayPrice) {
         try {
             // Request identity must be checked before parameter extraction or cache lookup.
             // A cached supplier result is subject to the same boundary as a fresh Tool call.
@@ -633,6 +644,10 @@ public class ToolDispatchService {
             // extract new parameters from the synthetic confirmation text after this boundary.
             boolean writeOperation = writeGuardService.isWriteTool(tool)
                     || writeGuardService.isWriteIntent(intent);
+            if (replayPrice != null && writeOperation) {
+                return IntentExecuteResponse.builder().intentCode(intent.getIntentCode()).status("NO_PERMISSION")
+                        .message("当前查询无法按已更新的金额权限重新读取。").build();
+            }
 
             // 2. 构建 ToolCall
             if (com.cretas.aims.service.intent.PurchaseTaskGrantService.CANONICAL_TOOL.equals(tool.getToolName())) {
@@ -910,7 +925,10 @@ public class ToolDispatchService {
             // 4. 冗余检查 (ET-Agent 行为校准)
             String sessionId = request.getSessionId() != null ? request.getSessionId() : "default";
             boolean boundRead = datedBatch || orderWindow != null;
-            var priceDecision = currentToolPriceDecision(factoryId, userId, userRole);
+            var priceDecision = replayPrice != null ? replayPrice : currentToolPriceDecision(factoryId, userId, userRole);
+            var publicationGuard = writeOperation || priceDecision == null || replayPrice != null ? null
+                    : new ToolReadPriceGuard(priceDecision, () -> currentToolPriceDecision(factoryId, userId, userRole),
+                            decision -> executeWithTool(tool, factoryId, request, intent, userId, userRole, matchResult, decision));
             var priceFingerprint = priceDecision == null ? List.of() : priceDecision.cacheFingerprint();
             var cacheParams = priceScopedCacheParams(params, priceFingerprint);
             // The session/parameter key has no current voucher scope. Even for the same user,
@@ -918,7 +936,7 @@ public class ToolDispatchService {
             boolean cacheableRead = !writeOperation && !boundRead && !priceFingerprint.isEmpty()
                     && !SupplierComparisonReadIntent.TOOL.equals(tool.getToolName())
                     && !VOUCHER_REPORT_TOOLS.contains(tool.getToolName());
-            if (cacheableRead
+            if (cacheableRead && replayPrice == null
                     && redundancyService.isRedundant(sessionId, tool.getToolName(), cacheParams)) {
                 var cachedResult = redundancyService.getCachedResult(sessionId, tool.getToolName(), cacheParams)
                         .map(json -> PriceScopedToolResult.read(objectMapper, json));
@@ -944,6 +962,7 @@ public class ToolDispatchService {
                             .resultData(parsed.getResultData())
                             .formattedText(parsed.getFormattedText())
                             .metadata(cachedMetadata)
+                            .toolReadPriceGuard(publicationGuard)
                             .executedAt(LocalDateTime.now())
                             .build();
                 }
@@ -951,7 +970,7 @@ public class ToolDispatchService {
 
             // 5. 执行 Tool（带自动重试）
             // A write may have committed before a transport/verification error. Never retry it.
-            final int MAX_RETRIES = writeOperation ? 1 : 3;
+            final int MAX_RETRIES = writeOperation || replayPrice != null ? 1 : 3;
             String resultJson = null;
             // 工具里按口径判定为可见、已写出的价格属性 (响应层对这一份结果不再按键名剥, 见 PriceSensitiveContext)
             java.util.Set<String> visiblePriceKeys = java.util.Set.of();
@@ -1246,6 +1265,7 @@ public class ToolDispatchService {
                 putLastAction(metadata, response.getStatus(), response.getResultData(),
                         intent, tool.getToolName(), params);
                 response.setMetadata(metadata);
+                response.setToolReadPriceGuard(publicationGuard);
             }
 
             return response;

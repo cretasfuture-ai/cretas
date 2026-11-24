@@ -137,6 +137,14 @@ public class IntentExecuteResponse {
      */
     private Object resultData;
 
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @lombok.ToString.Exclude
+    @lombok.EqualsAndHashCode.Exclude
+    private transient com.cretas.aims.service.execution.ToolReadPriceGuard toolReadPriceGuard;
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private transient boolean toolReadPriceVerified;
+
     /**
      * 受影响的实体列表
      */

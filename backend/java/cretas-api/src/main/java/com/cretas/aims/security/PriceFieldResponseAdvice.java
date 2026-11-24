@@ -869,6 +869,10 @@ public class PriceFieldResponseAdvice implements ResponseBodyAdvice<Object> {
         if (obj == null) {
             return;
         }
+        if (obj instanceof com.cretas.aims.dto.ai.IntentExecuteResponse reply && reply.isToolReadPriceVerified()) {
+            // The shared tool reply check sealed the text and data together.
+            return;
+        }
         if (visited.containsKey(obj)) {
             return;
         }

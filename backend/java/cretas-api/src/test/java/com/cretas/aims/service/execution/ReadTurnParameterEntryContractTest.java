@@ -323,10 +323,31 @@ class ReadTurnParameterEntryContractTest {
                                 org.junit.jupiter.params.provider.Arguments.of(entry, firstCanView, true))));
     }
 
-    @ParameterizedTest
-    @org.junit.jupiter.params.provider.MethodSource("priceCacheOrders")
-    void bomCostCacheUsesTheSameScopeForLookupAndWrite(Entry entry, boolean firstCanView, boolean keepRole)
-            throws Exception {
+    private record BomCacheFixture(Harness h,
+            com.cretas.aims.ai.tool.impl.report.ReportBomCostRankTool tool,
+            com.cretas.aims.service.BomService bom, String question, BigDecimal amount,
+            Map<Map<String, Object>, String> entries, java.util.concurrent.atomic.AtomicReference<Runnable> atLookup) {
+        void assertPrice(IntentExecuteResponse response, boolean canView) throws Exception {
+            assertThat(response.getStatus()).isEqualTo("SUCCESS");
+            var wire = h.mapper.readTree(h.mapper.writeValueAsString(response));
+            assertThat(wire.has("toolReadPriceGuard") || wire.has("toolReadPriceVerified")).isFalse();
+            var table = wire.at("/resultData/data/rows");
+            var chart = wire.at("/resultData/data/charts/0/option/series/0/data");
+            if (canView) {
+                assertThat(response.getMessage()).contains(amount.toPlainString());
+                assertThat(response.getFormattedText()).contains(amount.toPlainString());
+                assertThat(chart.path(0).decimalValue()).isEqualByComparingTo(amount);
+                assertThat(table.at("/0/totalCost").decimalValue()).isEqualByComparingTo(amount);
+            } else {
+                assertThat(response.getMessage()).contains("按当前账号权限不显示").doesNotContain(amount.toPlainString());
+                assertThat(response.getFormattedText()).contains("按当前账号权限不显示").doesNotContain(amount.toPlainString());
+                assertThat(chart.isMissingNode()).isTrue();
+                assertThat(table.isMissingNode()).isTrue();
+            }
+        }
+    }
+
+    private static BomCacheFixture bomCacheFixture(Entry entry) throws Exception {
         var h = new Harness(entry);
         var tool = org.mockito.Mockito.spy(new com.cretas.aims.ai.tool.impl.report.ReportBomCostRankTool());
         String name = tool.getToolName();
@@ -349,8 +370,12 @@ class ReadTurnParameterEntryContractTest {
         h.recognize(question, Harness.intent("REPORT_BOM_COST_RANK", "BOM 成本排行", name));
         when(h.registry.getExecutor(name)).thenReturn(Optional.of(tool));
         var entries = new HashMap<Map<String, Object>, String>();
-        when(h.redundancy.isRedundant(eq(SESSION), eq(name), anyMap()))
-                .thenAnswer(call -> entries.containsKey(call.getArgument(2)));
+        var atLookup = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+        when(h.redundancy.isRedundant(eq(SESSION), eq(name), anyMap())).thenAnswer(call -> {
+            Runnable transition = atLookup.getAndSet(null);
+            if (transition != null) transition.run();
+            return entries.containsKey(call.getArgument(2));
+        });
         when(h.redundancy.getCachedResult(eq(SESSION), eq(name), anyMap()))
                 .thenAnswer(call -> Optional.ofNullable(entries.get(call.getArgument(2))));
         when(h.redundancy.recordToolCall(any(com.cretas.aims.entity.calibration.ToolCallRecord.class)))
@@ -363,36 +388,97 @@ class ReadTurnParameterEntryContractTest {
             entries.put(new HashMap<>(call.getArgument(2)), call.getArgument(3));
             return null;
         }).when(h.redundancy).cacheResult(eq(SESSION), eq(name), anyMap(), anyString(), eq(1L));
+        return new BomCacheFixture(h, tool, bom, question, amount, entries, atLookup);
+    }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("priceCacheOrders")
+    void bomCostCacheUsesTheSameScopeForLookupAndWrite(Entry entry, boolean firstCanView, boolean keepRole)
+            throws Exception {
+        var fixture = bomCacheFixture(entry);
+        var h = fixture.h();
         for (boolean canView : List.of(firstCanView, !firstCanView)) {
             if (keepRole) {
                 h.bindPriceActor("viewer", canView);
             } else {
                 h.bindPriceActor(canView ? ROLE : "viewer");
             }
-            ReflectionTestUtils.setField(tool, "priceView", ReflectionTestUtils.getField(h.materialTool, "priceView"));
+            ReflectionTestUtils.setField(fixture.tool(), "priceView", h.activePriceAdvice);
             for (int i = 0; i < 2; i++) {
-                var response = h.say(question);
-                assertThat(response.getStatus()).isEqualTo("SUCCESS");
-                var wire = h.mapper.readTree(h.mapper.writeValueAsString(response));
-                var table = wire.at("/resultData/data/rows");
-                var chart = wire.at("/resultData/data/charts/0/option/series/0/data");
-                if (canView) {
-                    assertThat(response.getMessage()).contains(amount.toPlainString());
-                    assertThat(response.getFormattedText()).contains(amount.toPlainString());
-                    assertThat(chart.path(0).decimalValue()).isEqualByComparingTo(amount);
-                    assertThat(table.at("/0/totalCost").decimalValue()).isEqualByComparingTo(amount);
-                } else {
-                    assertThat(response.getMessage()).contains("按当前账号权限不显示").doesNotContain(amount.toPlainString());
-                    assertThat(response.getFormattedText()).contains("按当前账号权限不显示").doesNotContain(amount.toPlainString());
-                    assertThat(chart.isMissingNode()).isTrue();
-                    assertThat(table.isMissingNode()).isTrue();
-                }
+                fixture.assertPrice(h.say(fixture.question()), canView);
             }
         }
-        assertThat(entries).hasSize(2);
-        verify(tool, times(2)).execute(any(), anyMap());
-        verify(bom).calculateProductCost(FACTORY, product.getId());
+        assertThat(fixture.entries()).hasSize(2);
+        verify(fixture.tool(), times(2)).execute(any(), anyMap());
+        verify(fixture.bom()).calculateProductCost(FACTORY, "BOM-PRODUCT");
+        if (h.sse != null) h.sse.destroy();
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("priceCacheOrders")
+    void midTurnPriceChangeRegeneratesTextChartAndTable(Entry entry, boolean initiallyGranted, boolean warm)
+            throws Exception {
+        var fixture = bomCacheFixture(entry);
+        var h = fixture.h();
+        var grant = new java.util.concurrent.atomic.AtomicBoolean(initiallyGranted);
+        h.bindPriceActorWithPriceGrants("viewer", grant::get);
+        ReflectionTestUtils.setField(fixture.tool(), "priceView", h.activePriceAdvice);
+        if (warm) fixture.assertPrice(h.say(fixture.question()), initiallyGranted);
+
+        fixture.atLookup().set(() -> grant.set(!initiallyGranted));
+        var regenerated = h.say(fixture.question());
+        assertThat(fixture.atLookup().get()).isNull();
+        fixture.assertPrice(regenerated, !initiallyGranted);
+        fixture.assertPrice(h.say(fixture.question()), !initiallyGranted);
+
+        verify(fixture.tool(), times(2)).execute(any(), anyMap());
+        verify(fixture.bom()).calculateProductCost(FACTORY, "BOM-PRODUCT");
+        if (h.sse != null) h.sse.destroy();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void publicationMasksEverythingIfPriceChangesDuringTheOneReplay(Entry entry) throws Exception {
+        var fixture = bomCacheFixture(entry);
+        var h = fixture.h();
+        var grant = new java.util.concurrent.atomic.AtomicBoolean(true);
+        h.bindPriceActorWithPriceGrants("viewer", grant::get);
+        ReflectionTestUtils.setField(fixture.tool(), "priceView", h.activePriceAdvice);
+        fixture.assertPrice(h.say(fixture.question()), true);
+
+        fixture.atLookup().set(() -> grant.set(false));
+        org.mockito.Mockito.doAnswer(call -> {
+            Object result = call.callRealMethod();
+            grant.set(true);
+            return result;
+        }).when(fixture.tool()).execute(any(), anyMap());
+        var response = h.say(fixture.question());
+        assertThat(response.getStatus()).isEqualTo("NO_PERMISSION");
+        assertThat(response.getMessage()).contains("按当前账号权限不显示");
+        assertThat(response.getFormattedText()).isEqualTo(response.getMessage());
+        assertThat(response.getResultData()).isNull();
+        assertThat(h.mapper.writeValueAsString(response)).doesNotContain(fixture.amount().toPlainString());
+        verify(fixture.tool(), times(2)).execute(any(), anyMap());
+        if (h.sse != null) h.sse.destroy();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Entry.class)
+    void malformedCachePayloadIsReplacedWithAReplayableResult(Entry entry) throws Exception {
+        var fixture = bomCacheFixture(entry);
+        var h = fixture.h();
+        h.bindPriceActor(ROLE);
+        ReflectionTestUtils.setField(fixture.tool(), "priceView", h.activePriceAdvice);
+        fixture.assertPrice(h.say(fixture.question()), true);
+        fixture.entries().replaceAll((key, value) ->
+                "{\"payload\":\"not JSON\",\"visiblePriceKeys\":[]}");
+
+        fixture.assertPrice(h.say(fixture.question()), true);
+        assertThat(fixture.entries()).hasSize(1);
+        var repaired = PriceScopedToolResult.read(h.mapper, fixture.entries().values().iterator().next());
+        assertThat(repaired).isNotNull();
+        fixture.assertPrice(h.say(fixture.question()), true);
+        verify(fixture.tool(), times(2)).execute(any(), anyMap());
         if (h.sse != null) h.sse.destroy();
     }
 
@@ -915,14 +1001,18 @@ class ReadTurnParameterEntryContractTest {
         }
 
         void bindPriceActor(String role, Boolean priceGrants) {
+            bindPriceActorWithPriceGrants(role, priceGrants == null ? null : () -> priceGrants);
+        }
+
+        void bindPriceActorWithPriceGrants(String role, java.util.function.BooleanSupplier priceGrants) {
             var users = mock(com.cretas.aims.repository.UserRepository.class);
             var permissions = new com.cretas.aims.service.impl.PermissionServiceImpl();
             if (priceGrants != null) {
                 permissions = org.mockito.Mockito.spy(permissions);
-                org.mockito.Mockito.doReturn(priceGrants).when(permissions).hasPermission(
+                org.mockito.Mockito.doAnswer(call -> priceGrants.getAsBoolean()).when(permissions).hasPermission(
                         any(com.cretas.aims.entity.User.class),
                         eq(com.cretas.aims.security.PriceFieldResponseAdvice.PRICE_VIEW_PERMISSION));
-                org.mockito.Mockito.doReturn(priceGrants).when(permissions).hasPermission(
+                org.mockito.Mockito.doAnswer(call -> priceGrants.getAsBoolean()).when(permissions).hasPermission(
                         any(com.cretas.aims.entity.User.class),
                         eq(com.cretas.aims.security.PriceFieldResponseAdvice.FINANCE_READ_PERMISSION));
             }
