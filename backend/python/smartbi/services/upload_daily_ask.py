@@ -6,6 +6,8 @@ from calendar import monthrange
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from functools import partial
+from typing import Callable
 from unicodedata import normalize
 
 import pandas as pd
@@ -16,7 +18,7 @@ from smartbi.services.answer_blocks import (
 from smartbi.services.general_analysis_grounding import _THRESHOLD_FIELD
 from smartbi.services.insights.answer_language import ANSWER_TERMS
 from smartbi.services.materialized_analytics.compute.polars_backend import _META_LABELS
-from smartbi.services.question_chart import _QUERY_DIM_WORDS, dimension_column, is_rate_column
+from smartbi.services.question_chart import _QUERY_DIM_WORDS, dimension_column, is_rate_column, is_product_revenue_share
 from smartbi.services.row_level_qa import (
     MAX_TIE_ROWS, PlanError, RowLevelOutcome, _apply_filter, _date_column, _has_date_role, _metric_base,
     all_field_names, hash_escaped_column, identifier_columns, strip_code_hash, validate_plan,
@@ -374,8 +376,9 @@ def _group_requested(question: str, column: str) -> bool:
     return bool(_GROUP_FIELD.search(marker))
 
 
-def _question_form(question, metric, group, date_col, production, has_calendar):
+def _question_form(question, metric, group, date_col, production, has_calendar, *, aliases=None, collapse_day=True):
     markers = {name.casefold(): marker for name, marker in ((metric, "@"), (group, "~"), (date_col, "~")) if name}
+    markers.update(aliases or {})
     # One substitution preserves long columns, including punctuation inside the name.
     bare_names = [re.escape(name) if not name.isascii() else rf"(?<!\w){re.escape(name)}(?!\w)"
                   for name in sorted(markers, key=len, reverse=True)]
@@ -392,8 +395,9 @@ def _question_form(question, metric, group, date_col, production, has_calendar):
         return markers.get(match[0].casefold(), "@")
 
     form = parts.sub(replace, question)
-    form = re.sub(r"(按|逐)(?:日期|日|天)|\b(by) (?:date|day)\b|\b(per) (?:day|(?:ogni )?giorno|data)\b",
-                  lambda m: (m[1] or f"{m[2] or m[3]} ") + "~", form, flags=re.I)
+    if collapse_day:
+        form = re.sub(r"(按|逐)(?:日期|日|天)|\b(by) (?:date|day)\b|\b(per) (?:day|(?:ogni )?giorno|data)\b",
+                      lambda m: (m[1] or f"{m[2] or m[3]} ") + "~", form, flags=re.I)
     form = re.sub(r"\s+", " ", form.translate(str.maketrans("？，。：", "?,.:")))
     return form.strip().rstrip("?.")
 
@@ -539,9 +543,11 @@ def _chart(kind, title, metric, unit, values):
 
 
 async def cached_upload_aggregate(question, frame, field_meta, locale, scope, upload_id, data_version):
+    rollup = _prepare_upload_rollup(question, frame, field_meta, locale)
     record, cache_fields = await cached_upload_answer(
         scope, question, upload_id, data_version, field_meta,
-        lambda: answer_upload_aggregate(question, frame, field_meta, locale),
+        rollup if rollup else lambda: answer_upload_aggregate(question, frame, field_meta, locale),
+        version=_ROLLUP_CACHE_VERSION if rollup else None,
     )
     return RowLevelOutcome(**record) if record is not None else None, cache_fields
 
@@ -1093,11 +1099,257 @@ def _answer_scoped_daily(question, frame, field_meta, locale):
         return None
 
 
+_ROLLUP_GROUP = r"(?:by(?: each)?|for each|per(?: ogni| ciascun[oa]?)?|raggruppat[oi] per) (?:column |colonna )?~"
+_ROLLUP_TOTAL = r"(?:(?:the )?(?:total(?:s? (?:of|for))?|sum(?: of)?) @|(?:the )?@ totals?|(?:il |i |la )?(?:total[ei](?: (?:di|della|del|per))?|somma(?: (?:di|della))?) @|(?:la |il )?@ total[ei]|in totale @)"
+_ROLLUP_SHARE = r"(?:percentage share|percentage|shares?|percentual[ei]|quot[ae](?: percentual[ei])?) (?:of|di|del|della|sul) (?:the |la |il )?(?:total[e]? (?:di )?)?@"
+_ROLLUP_VERB = r"(?:(?:please )?(?:show|list|give|calculate|report|display|draw|what are|what is|mostra|elenca|calcola|indica|quali sono|qual è|quanto fa) (?:me )?)?"
+_ROLLUP_PATTERNS = {
+    "share": (
+        r"(?:请)?按~(?:分组)?(?:,\s*)?(?:列出|显示|给出|计算|汇总)?(?:全部明细的)?(?:各(?:个)?~?|各产品的|每个~)?(?:的)?@(?:的)?(?:合计|总计)?(?:及其|和|与|及|,\s*并给出)?(?:占总@的百分比|占总@的比例|占比|份额)",
+        r"(?:请)?(?:(?:用|以)饼图(?:显示|展示|呈现|绘制)|显示|展示|列出|计算)?(?:各|每个)~(?:的)?@(?:的|和|与)?(?:占比|份额)(?:是?多少)?",
+        r"(?:请)?(?:计算|显示|展示|列出)?@(?:在|的)?各~(?:的)?(?:占比|份额)",
+        rf"{_ROLLUP_VERB}(?:{_ROLLUP_TOTAL} (?:and|e) (?:the |la )?)?(?:the |la )?{_ROLLUP_SHARE} {_ROLLUP_GROUP}(?: (?:in|as|con|in forma di) (?:a |un )?(?:pie chart|grafico a torta))?",
+        rf"{_ROLLUP_VERB}{_ROLLUP_TOTAL} {_ROLLUP_GROUP}(?:,)? (?:and|e) (?:report |give |indica )?(?:each |the |la )?(?:share|percentage|percentuale|quota(?: percentuale del totale)?)",
+        rf"{_ROLLUP_VERB}(?:each |every )~['’]s (?:{_ROLLUP_SHARE}|@ share)(?: (?:in|as) a pie chart)?",
+        rf"{_ROLLUP_VERB}(?:a pie chart of|un grafico a torta (?:di|della|delle)) (?:the |la |le )?{_ROLLUP_SHARE} (?:contributed )?{_ROLLUP_GROUP}",
+    ),
+    "group": (
+        r"(?:请)?按~(?:分组)?(?:,\s*)?(?:汇总|计算|列出|显示|求)?(?:各(?:个)?~(?:的)?|各产品的)?(?:全部明细的)?@(?:的)?(?:合计|总计|总量|汇总)?(?:分别)?(?:是?多少)?",
+        r"(?:请)?(?:汇总|计算|列出|显示)?(?:各|每个)~(?:的)?@(?:的)?(?:合计|总计|总量)(?:是?多少)?",
+        rf"{_ROLLUP_VERB}{_ROLLUP_TOTAL} {_ROLLUP_GROUP}",
+        rf"(?:sum|aggregate|somma|raggruppa) @ {_ROLLUP_GROUP}",
+        rf"(?:group|raggruppa) (?:the rows |le righe )?{_ROLLUP_GROUP}(?:,)? (?:and|then|e|poi) (?:sum|total|somma) @",
+    ),
+    "ties": (
+        r"(?:哪一天|哪天|哪一日|哪日)的(?:总@|@合计)(?:最高|最低)",
+        r"(?:哪一天|哪天|哪一日|哪日)的(?:总@|@合计)(?:最高|最低),?\s*(?:(?:哪一天|哪天|哪一日|哪日)(?:的(?:总@|@合计))?(?:最低|最高)|(?:和|与|及)最低)",
+        r"(?:日|每日)(?:总@|@合计)(?:的)?(?:最高和最低|最高与最低|最大和最小)(?:分别)?(?:是?哪[一几]?天|出(?:现)?在?哪[一几]?天|是?多少)?",
+        r"(?:哪[一几]?天)(?:的)?(?:日?总@|@合计)(?:最高和最低|最高与最低|最大和最小)",
+        r"按~汇总@后,\s*哪[一几]?天(?:的总量)?最高[,、]\s*哪[一几]?天最低",
+        r"(?:what (?:were|are) (?:the )?)?(?:maximum and minimum|highest and lowest|lowest and highest) daily (?:total )?@(?: volumes?| totals?)?",
+        r"which (?:days?|dates?) (?:had|recorded|have) the (?:highest and lowest|maximum and minimum) (?:daily )?(?:total )?@(?: totals?)?",
+        r"which (?:days?|dates?) (?:had|recorded|have) the (?:highest|maximum|lowest|minimum) (?:daily )?(?:total )?@(?: totals?)?",
+        r"which (?:day|date) (?:had|recorded|has) the (?:highest|maximum) (?:daily )?(?:total )?@(?:,)? and which (?:day |date )?(?:had|recorded|has) the (?:lowest|minimum)(?: (?:total )?@)?",
+        r"(?:quali sono|quali erano|indica) (?:il )?massimo e (?:il )?minimo (?:giornalier[io] (?:di|della) @|(?:della|di) @ giornaliera)(?: totale)?",
+        r"quali sono (?:la )?@ giornaliera(?: totale)? massima e minima",
+        r"(?:qual è|indica) (?:il )?(?:massimo|minimo) giornaliero (?:di|della) @",
+        r"(?:in )?qual[ei] (?:giorn[io]|dat[ae]) (?:ha(?:nno)? registrato|ha avuto|si (?:sono|è) registrat[io]) (?:il )?(?:massimo e (?:il )?minimo|totale più alto e quello più basso) (?:di|della) @(?: giornaliera)?",
+    ),
+    "line": (
+        r"(?:请)?按(?P<period>月|日|天)(?:份)?(?:展示|显示|绘制|画出)?@(?:的)?(?:时间序列)?(?:总量|合计)?折线图",
+        r"(?:请)?(?:画|绘制|展示|用)折线图(?:展示|显示)?(?:按|逐)(?P<period>月|日|天)(?:份)?(?:汇总的|的)?@(?:合计|总量)?",
+        r"(?:请)?(?:画|绘制|展示)(?:每|逐)(?P<period>月|日|天)(?:的)?@(?:的)?折线图",
+        rf"{_ROLLUP_VERB}(?:a )?line (?:chart|graph|plot) (?:of|for) (?P<period>monthly|daily) (?:total )?@(?: totals?)?",
+        r"(?:plot|chart|show|display) (?:the )?(?:(?P<period>monthly|daily) (?:total )?@(?: totals?)?|(?:total )?@(?: totals?)? (?:(?:by|per) (?P<period_by>month|day)|(?P<repeated>month by month|day by day))) (?:as|in|on) a line (?:chart|graph|plot)",
+        rf"{_ROLLUP_VERB}(?:un )?grafico (?:a linee|lineare) (?:di|della|del|per) (?:la |il )?@(?: totale)? (?P<period>mensile|giornaliera|giornaliero|per mese|per giorno)",
+        r"(?:traccia|mostra|visualizza|disegna) (?:la |il )?@(?: totale)? (?P<period>mensile|giornaliera|giornaliero|per mese|per giorno) (?:in|con) un grafico (?:a linee|lineare)",
+    ),
+}
+_ROLLUP_PATTERNS = {key: tuple(re.compile(form, re.I) for form in forms) for key, forms in _ROLLUP_PATTERNS.items()}
+_TIED_DATES = re.compile(
+    r"[?.!,; ]+(?:(?:请)?(?:列出|给出|显示|注明)(?:所有|全部)?(?:并列(?:的)?日期|并列日|并列的天数|日期|并列的日子)"
+    r"|(?:请)?把(?:所有|全部)?并列(?:的)?日期(?:都)?列出(?:来)?"
+    r"|(?:please )?(?:list|show|include|give|report|return) (?:all |every )?(?:the )?(?:tied (?:dates?|days?)|(?:dates?|days?)(?: (?:that tie|with ties))?|ties)"
+    r"|(?:elenca|indica|mostra|includi|riporta) (?:tutte le |tutti i |ogni )?(?:date|giorni|data|giorno)(?: (?:a pari merito|in parità))?)", re.I,
+)
+_ROLLUP_SCOPE = re.compile(r"(?:[ ,]+(?:in|for|during|a|nel|di|per) #|[ ,]*[仅只]?(?:统计|取|限于)?#(?:份|的数据|的记录)?)$", re.I)
+_ROLLUP_EQUALITY = re.compile(
+    rf"(?:[,，;； ]+(?:where|with|dove|con)\s+|[,，;； ]*(?:仅限|只统计|筛选))"
+    rf"(?P<field>{_QUOTED.pattern})\s*=\s*(?P<value>{_QUOTED.pattern})[?？.。!！ ]*$", re.I,
+)
+_ROLLUP_FILTER_PREFIX = re.compile(r"^(?:per la|per il|for|only for)\s+(?P<condition>[^,，]+)[,，]\s*", re.I)
+_PRODUCT_WORDS = ("产品", "product", "products", "prodotto", "prodotti")
+_PRODUCT_ID_WORDS = ("产品id", "产品编码", "产品代码", "product id", "product ids", "codice prodotto", "id prodotto", "sku")
+_PRODUCTION_WORDS = ("产量", "生产量", "production", "production quantity", "output", "produzione", "quantità prodotta")
+_ROLLUP_CACHE_VERSION = "upload-rollup-r11"
+
+
+def upload_rollup_refusal(question, locale):
+    patterns = {
+        "zh-CN": "无法按「{question}」计算。请核对指标、分组、日期或筛选条件。",
+        "en-US": "Could not calculate “{question}”. Check the metric, grouping, dates or filter.",
+        "it-IT": "Impossibile calcolare «{question}». Verificare l’indicatore, il gruppo, le date o il filtro.",
+    }
+    return RowLevelOutcome("text_listing", patterns[locale].format(question=_display_label(question.strip())))
+
+
+def upload_rollup_intent(question):
+    """Identify the new operations without claiming unrelated analytics questions."""
+    q = question.casefold()
+    if is_product_revenue_share(q):
+        return None
+    if (_WORDS["high"].search(q) or _WORDS["low"].search(q)) and _TIED_DATES.search(
+        q.translate(str.maketrans("？，。；！", "?,.;!")).rstrip("?.! ")
+    ):
+        return "ties"
+    if re.search(r"折线图|\bline (?:chart|graph|plot)\b|\bgrafico (?:a linee|lineare)\b", q):
+        if re.search(r"[月日天]|\b(?:monthly|daily|month|day|mensile|giornalier\w*|mese|giorno)\b", q):
+            return "line"
+    grouping = re.search(r"按|分组|各|每个|\b(?:by|each|every|per|raggrupp\w*)\b", q)
+    # The existing sales-by-product-name contract owns both its exact and compound questions.
+    legacy_sales = re.search(r"销售额|销售金额|销售收入|营收|营业[额收]|\b(?:sales|revenue|vendite|fatturato|ricavi)\b", q)
+    generic_product = re.search(r"产品|\b(?:products?|prodott[oi])\b", q)
+    share = _WORDS["share"].search(q) or re.search(r"百分比|\b(?:shares|quote|percentuali)\b", q)
+    if grouping and share and not (
+        legacy_sales and generic_product and not any(word in q for word in _PRODUCT_ID_WORDS)
+    ):
+        return "share"
+    group_form = re.search(r"(?:按|各|每个).{1,90}(?:汇总|分组|合计|总计|统计)|"
+                           r"\b(?:total\w*|somma|sum|aggregate|raggrupp\w*)\b.{0,90}\b(?:by|per|for each)\b", q)
+    if group_form and not _DAILY_STATS["mean"].search(q) and not (
+        _WORDS["high"].search(q) or _WORDS["low"].search(q) or share
+    ):
+        return "group"
+    return None
+
+
+def _prepare_upload_rollup(question, frame, field_meta, locale) -> Callable[[], RowLevelOutcome] | None:
+    intent = upload_rollup_intent(question)
+    if intent is None or locale not in _TEXT:
+        return None
+    refuse = partial(upload_rollup_refusal, question, locale)
+    if frame.empty or not frame.columns.is_unique:
+        return refuse
+    roles = {field.get("original_name"): field for field in field_meta or []}
+    date_fields = [col for col in frame if _has_date_role(frame[col], roles.get(col))]
+    named_dates = [col for col in date_fields if _mentions(question, col)]
+    date_col, dates = _date_column(frame[named_dates or date_fields], field_meta, allow_missing=True)
+    ids = identifier_columns(frame.columns, field_meta, frame)
+    products = _product_columns(frame)
+    product_id = next((col for col in products if col.casefold() in _PRODUCT_CODES), None)
+    product = product_id or dimension_column(list(frame), "product")
+    explicit_production = [col for col in frame if _metric_base(col).casefold() in _PRODUCTION_HEADERS]
+    q = question
+    equality = _ROLLUP_EQUALITY.search(q)
+    prefix = _ROLLUP_FILTER_PREFIX.match(q)
+    filter_labels = []
+    if equality:
+        q = q[:equality.start()]
+    if prefix:
+        q = q[prefix.end():]
+    if intent == "ties":
+        q = q.translate(str.maketrans("？，。；！", "?,.;!")).rstrip("?.! ")
+        suffix = _TIED_DATES.search(q)
+        if suffix is None or suffix.end() != len(q):
+            return refuse
+        q = q[:suffix.start()].rstrip("?,. ")
+    calendar = list(_CALENDAR.finditer(_QUOTED.sub(lambda m: " " * len(m[0]), q)))
+    matches = []
+    for metric in frame:
+        role = roles.get(metric, {})
+        if metric in date_fields or metric in ids or (role.get("is_dimension") and not role.get("is_measure")):
+            continue
+        metric_aliases = dict.fromkeys(_PRODUCTION_WORDS, "@") if explicit_production == [metric] else {}
+        if not (_mentions(q, metric) or any(_mentions(q, name) for name in metric_aliases)):
+            continue
+        ordered_groups = [
+            name for name in frame if name != metric and (
+                name in ids or not roles.get(name, {}).get("is_measure") or roles[name].get("is_dimension")
+            )
+        ] if intent in {"share", "group"} else [None]
+        for group in ordered_groups:
+            aliases = dict(metric_aliases)
+            if group == product:
+                aliases.update(dict.fromkeys(_PRODUCT_WORDS, "~"))
+            if group == product_id:
+                aliases.update(dict.fromkeys(_PRODUCT_ID_WORDS, "~"))
+            if group is not None and not (_mentions(q, group) or any(
+                marker == "~" and _mentions(q, name) for name, marker in aliases.items()
+            )):
+                continue
+            form = _question_form(q, metric, group, date_col if intent == "ties" else None,
+                                  False, bool(calendar), aliases=aliases, collapse_day=False)
+            if re.match(r"[\u3400-\u9fff]", form):
+                form = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[@~])|(?<=[@~])\s+(?=[\u3400-\u9fff])", "", form)
+            scope = _ROLLUP_SCOPE.search(form)
+            if scope:
+                form = form[:scope.start()].rstrip("?,. ")
+            if "#" in form or len(calendar) != bool(scope):
+                continue
+            if intent == "group" and not (scope or equality or prefix):
+                legacy_form = _question_form(q, metric, group, date_col, bool(metric_aliases), False)
+                if _QUESTION_FORMS["group"].fullmatch(legacy_form) and (
+                    group == date_col or " kg" in legacy_form or "separately" in legacy_form
+                    or "separatamente" in legacy_form
+                ):
+                    return None
+            match = next((match for pattern in _ROLLUP_PATTERNS[intent] if (match := pattern.fullmatch(form))), None)
+            if match:
+                periods = match.groupdict()
+                matches.append((metric, group, periods.get("period") or periods.get("period_by") or periods.get("repeated")))
+    if len(matches) != 1:
+        named_metric = any(_mentions(q, name) for name in frame if roles.get(name, {}).get("is_measure"))
+        if intent == "group" and not (
+            named_metric or _QUOTED.search(q) or any(_mentions(q, name) for name in _PRODUCTION_WORDS)
+        ):
+            return None  # Row-count analytics do not select a numeric metric.
+        relevant_group = any(_group_requested(question, col) for col in frame) or (
+            product_id is not None and any(_group_requested(question, word) for word in _PRODUCT_ID_WORDS)
+        )
+        ambiguous_group = intent == "group" and named_metric and re.search(r"按|\bby\b", q) and not _GROUP_BY_DAY.search(q)
+        return refuse if intent != "group" or relevant_group or ambiguous_group else None
+
+    metric, group, period = matches[0]
+    if is_rate_column(metric):
+        return refuse
+    if intent in {"ties", "line"} and date_col is None:
+        return refuse
+    if calendar:
+        year, month, day = _calendar_parts(calendar[0])
+        if dates is None or month not in range(1, 13):
+            return refuse
+        mask = dates.dt.month.eq(month)
+        if day:
+            mask &= dates.dt.day.eq(day)
+        if year:
+            mask &= dates.dt.year.eq(year)
+        elif dates[mask].dt.year.nunique() != 1:
+            return refuse
+        frame = frame.loc[mask]
+        filter_labels.append(q[slice(*calendar[0].span())])
+    filters = []
+    if equality:
+        field, value = (
+            next(item for item in _QUOTED.fullmatch(equality[name]).groups() if item is not None)
+            for name in ("field", "value")
+        )
+        filters.append((field, value, equality[0]))
+    if prefix:
+        condition = prefix["condition"].strip()
+        fields = [col for col in frame if condition.casefold().startswith(col.casefold() + " ")]
+        if len(fields) != 1:
+            return refuse
+        field = fields[0]
+        filters.append((field, condition[len(field):].strip(), prefix[0]))
+    for field, value, description in filters:
+        if field not in frame:
+            return refuse
+        frame = frame.loc[frame[field].astype("string").str.strip().eq(value)]
+        filter_labels.append(description.strip().rstrip(",，?.。？"))
+    if frame.empty:
+        return refuse
+    signals = {"share", "total"} if intent == "share" else {"total"}
+    if intent == "ties":
+        signals = {stat for stat in ("high", "low") if _WORDS[stat].search(q)}
+    monthly = period and period.casefold() in {"月", "month", "monthly", "mensile", "per mese", "month by month"}
+    def calculate():
+        return _answer_parsed_aggregate(
+            frame, locale, roles=roles, metric=metric, group=group, date_col=date_col, signals=signals,
+            kind="daily" if intent == "ties" else intent, bucket=None, calendar=None, year=None, month=None,
+            day=None, daily_mean=False, bare=q, quoted=set(), form="", filter_labels=filter_labels,
+            planned=True, rollup=intent, monthly=monthly,
+        ) or refuse()
+
+    return calculate
+
+
 def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutcome | None:
     if frame.empty or not frame.columns.is_unique or locale not in _TEXT:
         return None
     if scoped := _answer_scoped_daily(question, frame, field_meta, locale):
         return scoped
+    if rollup := _prepare_upload_rollup(question, frame, field_meta, locale):
+        return rollup()
     quoted = {next(value for value in match.groups() if value is not None) for match in _QUOTED.finditer(question)}
     names = set(frame.columns)
     if quoted - names:
@@ -1183,7 +1435,7 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
 
 def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, signals, kind, bucket,
                              calendar, year, month, day, daily_mean, bare, quoted, form,
-                             filter_labels=(), months=(), bounds=None, planned=False):
+                             filter_labels=(), months=(), bounds=None, planned=False, rollup=None, monthly=False):
     daily = kind == "daily"
     rate = is_rate_column(metric)
     total = "total" in signals
@@ -1213,7 +1465,7 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
     ])
 
     detail = _detail_rows(frame, metric)
-    by_date = daily or anomaly or (group is not None and group == date_col)
+    by_date = daily or anomaly or rollup == "line" or (group is not None and group == date_col)
     nonblank = (frame[metric].notna() & frame[metric].astype(str).str.strip().ne("")) if daily_mean and not rate else None
     if dates is not None and by_date:
         detail &= dates.notna()
@@ -1303,6 +1555,16 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
     amounts = _numeric_values(source[metric]) if not rate else None
     if amounts is not None and not amounts.notna().all():
         return RowLevelOutcome("text_listing", message("no_values"))
+    if rollup == "line":
+        keys = dates[detail].dt.strftime("%Y-%m" if monthly else "%Y-%m-%d")
+        totals = amounts.groupby(keys).sum().to_dict()
+        month_label = {"zh-CN": "月份", "en-US": "Month", "it-IT": "Mese"}[locale]
+        group_label = month_label if monthly else _DATE_LABELS[locale]
+        lines = [message("grouped", group=group_label)]
+        lines.extend(f"{key}: {formatted(value)}" for key, value in totals.items())
+        heading, table = blocks.grouped(label, group_label, totals, time_series=True, force_table=True)
+        chart = _chart("line", lines[0].rstrip("：:"), label, unit, totals)
+        return answered(lines, [chart], heading, [table], "group", groups)
     if bucket is not None:
         keys, group_label, resolved_group = _grouped_day_keys(bucket, source, group, roles, dates[detail], locale)
         if keys is None:
@@ -1362,25 +1624,46 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
         if codes.isna().any() or codes.astype(str).str.strip().eq("").any():
             return RowLevelOutcome("text_listing", message("no_values"))
         strip_hash = hash_escaped_column(codes, roles.get(group))
-        totals = {strip_code_hash(code) if strip_hash else code: value
-                  for code, value in amounts.groupby(codes.astype(str)).sum().items()}
-        grand_total = amounts.sum()
+        keys = codes.astype(str)
+        if strip_hash and rollup:
+            keys = keys.map(strip_code_hash)
+        totals = {strip_code_hash(code) if strip_hash and not rollup else code: value
+                  for code, value in amounts.groupby(keys).sum().items()}
+        grand_total = sum(totals.values())
         generic_date = group == date_col and (planned or (group not in quoted and _GROUP_BY_DAY.search(bare)))
         group_label = _DATE_LABELS[locale] if generic_date else _column_label(group, locale)
         lines = [message("grouped", group=_display_label(group_label))]
         shares = {}
+        valid_share = grand_total > 0 and not amounts.lt(0).any()
         for code, value in totals.items():
-            if "share" in signals and grand_total:
+            if "share" in signals and (valid_share if rollup == "share" else grand_total):
                 shares[code] = value / grand_total
             share = f" ({formatted(shares[code], '%')})" if code in shares else ""
             lines.append(f"{_display_label(code)}: {formatted(value)}{share}")
         title = text["grouped"].format(group=group_label, metric=label).rstrip(":：")
         chart = _chart("line" if group == date_col else "bar", title, label, unit, totals)
+        if rollup == "share" and shares and re.search(r"饼图|\bpie chart\b|\bgrafico a torta\b", bare, re.I):
+            chart = {"type": "pie", "title": title, "option": {
+                "title": {"text": title}, "tooltip": {"trigger": "item"},
+                "series": [{"type": "pie", "name": label, "data": [
+                    {"name": key, "value": float(value)} for key, value in totals.items()
+                ]}],
+            }}
         if groups is not None and (month or group == date_col):
             lines.append(message("range", start=groups.min(), end=groups.max(), count=groups.nunique()))
-        heading, table = blocks.grouped(label, group_label, totals, time_series=group == date_col, shares=shares)
+        heading, table = blocks.grouped(label, group_label, totals, time_series=group == date_col, shares=shares,
+                                        force_table=bool(rollup))
+        items = [table]
+        if rollup == "share" and not shares:
+            note = {
+                "zh-CN": "数据包含负值或合计为零，无法计算占比。",
+                "en-US": "Shares are unavailable because the data contains negative values or the total is zero.",
+                "it-IT": "Le quote non sono disponibili perché i dati contengono valori negativi o il totale è zero.",
+            }[locale]
+            lines.append(note)
+            items.append({"type": "note", "text": note})
         operation = "group_share" if shares else "group"
-        return answered(lines, [chart], heading, [table], operation, groups)
+        return answered(lines, [chart], heading, items, operation, groups)
     if anomaly:
         try:
             observed_date = date(year, month, day)
@@ -1436,7 +1719,7 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
             tied = message("ties", count=len(winners))
             days = f"{days} · {tied}" if days else tied
         add_metric(key, target, dates=winners, full_dates=days)
-        if len(winners) > 3:
+        if len(winners) > 3 or rollup == "ties":
             ties.append({"label": metrics[-1]["label"], "values": winners})
 
     charts = []
