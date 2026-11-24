@@ -5,6 +5,7 @@ import com.cretas.aims.entity.AIAnalysisResult;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.config.AIReportPromptConfig;
 import com.cretas.aims.entity.enums.FactoryType;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.config.AIReportPromptConfigRepository;
 import com.cretas.aims.service.PermissionService;
@@ -15,14 +16,19 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
-import java.time.LocalDate;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.LocalDate;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -104,6 +110,44 @@ class OperatingReportEgressRedactionTest {
         verify(store).save(eq("F006"), persisted.capture(), eq(true));
         assertThat(prompt.getValue()).doesNotContain("91823.57", "aging.days91_120").contains("经营指标快照");
         assertThat(codec.encode(persisted.getValue())).doesNotContain("91823.57", "\"id\":\"aging\"");
+    }
+
+    @Test
+    void chineseOutboundAndRetryPreserveTheLocalizedTextWithLedgerProjection() throws Exception {
+        when(processSecret.protectedProductNames("F006")).thenReturn(Set.of("秘制酱牛肉"));
+        OperatingReportGenerator g = generator();
+        var system = ArgumentCaptor.forClass(String.class);
+        var prompt = ArgumentCaptor.forClass(String.class);
+        var invalid = OperatingReportTestResponse.completed();
+        invalid.getChoices().getFirst().getMessage()
+                .setContent("{\"conclusions\":[{\"text\":\"凭空写-12%\",\"refs\":[]}]}");
+        when(model.chatForAnalysis(any(), system.capture(), prompt.capture(), isNull()))
+                .thenReturn(invalid, OperatingReportTestResponse.completed());
+
+        try (var ignored = RequestLocaleContext.bind("zh-CN")) {
+            g.scheduled("F006", "daily", day, day);
+        }
+
+        assertThat(prompt.getAllValues()).hasSize(2);
+        String first = prompt.getAllValues().getFirst();
+        String retry = prompt.getAllValues().getLast();
+        assertThat(first).doesNotContain("\"id\":\"aging\"");
+        assertThat(retry).startsWith(first);
+        // The system and retry digests are unchanged from main. The user-prompt digest includes the projected snapshot.
+        assertAll(
+                () -> assertEquals("54aefa0f6af71c62bc16690bd49e153b6c54c1c633050fbdf38dcc6911307161",
+                        sha256(system.getAllValues().getFirst()), "first system prompt"),
+                () -> assertEquals(system.getAllValues().getFirst(), system.getAllValues().getLast(), "retry system prompt"),
+                () -> assertEquals("54a8fb79ca294e306cffa272569f71718ce90e68d5b0520a217965df21abd69d",
+                        sha256(first), "first user prompt"),
+                () -> assertEquals("6821b3a40d55b7a037fff65000c796fbb44350c9f4ee70f814fef96f5f72257b",
+                        sha256(retry.substring(first.length())), "retry suffix")
+        );
+    }
+
+    private static String sha256(String text) throws Exception {
+        byte[] bytes = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(bytes);
     }
 
     @Test

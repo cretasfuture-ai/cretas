@@ -547,7 +547,8 @@ class ArApAmountScopePostgresContractTest {
                 "weekly", "2026-11-01", "2026-11-07", "fixture", List.of(), List.of(section, orders),
                 List.of(conclusion), null);
         var record = com.cretas.aims.entity.AIAnalysisResult.builder().id(42L).factoryId(FACTORY)
-                .reportType("weekly").expiresAt(LocalDateTime.now().plusDays(2)).analysisText(codec.encode(snapshot)).build();
+                .reportType("weekly").outputLocale("it-IT").expiresAt(LocalDateTime.now().plusDays(2))
+                .analysisText(codec.encode(snapshot)).build();
         record.setCreatedAt(LocalDateTime.now());
         var store = mock(AIAnalysisResultRepository.class);
         when(store.findById(42L)).thenReturn(Optional.of(record));
@@ -577,6 +578,13 @@ class ArApAmountScopePostgresContractTest {
                 String text = historicalReportText(result.getContentAsByteArray(), suffix);
                 assertThat(text.replace(",", "").contains("93114")).as(suffix + " with grant " + level)
                         .isEqualTo(level.equals("rw"));
+                if (suffix.equals("/42")) {
+                    assertThat(mapper.readTree(text).path("data").path("outputLocale").asText()).isEqualTo("it-IT");
+                } else if (suffix.contains("format=")) {
+                    String name = org.springframework.http.ContentDisposition.parse(result.getHeader("Content-Disposition")).getFilename();
+                    String extension = suffix.substring(suffix.indexOf('=') + 1);
+                    assertThat(name).isEqualTo(com.cretas.aims.service.reports.OperatingReportOutputText.filename("it-IT", 42L) + "." + extension);
+                }
             }
         }
     }
