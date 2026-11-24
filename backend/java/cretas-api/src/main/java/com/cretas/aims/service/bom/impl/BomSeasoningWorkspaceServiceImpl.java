@@ -13,6 +13,7 @@ import com.cretas.aims.entity.WorkProcess;
 import com.cretas.aims.entity.bom.BomRecipe;
 import com.cretas.aims.entity.bom.BomSeasoningItem;
 import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.exception.EntityNotFoundException;
 import com.cretas.aims.repository.ProductWorkProcessRepository;
 import com.cretas.aims.repository.ProductProcessWorkflowRevisionRepository;
@@ -371,7 +372,7 @@ public class BomSeasoningWorkspaceServiceImpl implements BomSeasoningWorkspaceSe
         if (targetMembers.size() != profile.productTypeIds().size()) {
             throw new BusinessException(409, "工序成本目标与当前 BOM Family 不完整")
                     .withCode("SEASONING_COST_SCOPE_TARGET_INCOMPLETE")
-                    .withHint("请刷新 BOM；如工艺已有新修订，请使用“升级到最新工艺”");
+                    .withHint(ErrorMessages.text("bom.reviewAndApplyWorkflowHint"));
         }
         BomRecipe owner;
         if (!"SHARED".equals(profile.costScope())) {

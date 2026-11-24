@@ -5,6 +5,7 @@ import com.cretas.aims.entity.ProductProcessWorkflowRevision;
 import com.cretas.aims.entity.bom.BomRecipe;
 import com.cretas.aims.entity.bom.BomRecipeItem;
 import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.repository.bom.BomRecipeItemRepository;
 import com.cretas.aims.repository.bom.BomRecipeRepository;
 import lombok.RequiredArgsConstructor;
@@ -43,6 +44,21 @@ public class WorkflowBomSynchronizationService {
         String mainOutputProductTypeId = requestedTarget == null
                 ? productTypeId
                 : revisionService.resolveMainOutputProductTypeId(factoryId, requestedTarget);
+        if (requestedTarget != null) {
+            // Check the current canvas lineage before lookup by the incoming main SKU.
+            // Replacing that SKU must not take the first-publish projection path.
+            List<WorkflowBomSyncPreflightResponse.SyncIssue> removedOutputs =
+                    revisionService.findRemovedPublishedBomOutputs(factoryId, requestedTarget).stream()
+                            .map(this::removedOutput).toList();
+            if (!removedOutputs.isEmpty()) {
+                return WorkflowBomSyncPreflightResponse.builder()
+                        .classification(WorkflowBomSyncPreflightResponse.Classification.CONFLICT)
+                        .targetWorkflowRevisionId(requestedTarget.getId())
+                        .conflicts(removedOutputs)
+                        .canCompleteAutomatically(false)
+                        .build();
+            }
+        }
         BomRecipe active = recipeRepository
                 .findByFactoryIdAndProductTypeIdAndIsCurrentTrueAndStatus(
                         factoryId, mainOutputProductTypeId, BomRecipe.Status.ACTIVE)
@@ -146,13 +162,7 @@ public class WorkflowBomSynchronizationService {
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         for (BomRecipe member : family) {
             if (!targetOutputProductIds.contains(member.getProductTypeId())) {
-                conflicts.add(issue(
-                        "BOM_FAMILY_OUTPUT_REMOVED",
-                        null, member.getProductTypeId(), null,
-                        "bomFamily",
-                        "生效 BOM Family 中的产出 " + member.getProductTypeId()
-                                + " 已从目标 Workflow 删除",
-                        "请先停用或调整该产出的 BOM，再重新发布 Workflow"));
+                conflicts.add(removedOutput(member.getProductTypeId()));
             }
         }
         Map<String, String> targetTerminalByRecipeId = new LinkedHashMap<>();
@@ -322,6 +332,12 @@ public class WorkflowBomSynchronizationService {
                 .build();
     }
 
+    private WorkflowBomSyncPreflightResponse.SyncIssue removedOutput(String productTypeId) {
+        return issue("BOM_FAMILY_OUTPUT_REMOVED", null, productTypeId, null, "bomFamily",
+                "生效 BOM Family 中的产出 " + productTypeId + " 已从目标 Workflow 删除",
+                ErrorMessages.text("bom.reviewAndApplyWorkflowHint"));
+    }
+
     private List<BomRecipe> familyRecipes(String factoryId, BomRecipe active) {
         return active.getBomFamilyId() == null
                 ? List.of(active)
@@ -361,6 +377,13 @@ public class WorkflowBomSynchronizationService {
         // 收编: 钉在本修订上的完整 DRAFT family ⇒ 直接整体激活(带 publishingWorkflowId, 旧 lineage 闸放行),
         //       ⛔ 不再从旧 ACTIVE 克隆一份「同步草稿」—— 那会和收编的 family 撞出第二份草稿。
         WorkflowBomSyncPreflightResponse preflight = preflight(factoryId, productTypeId, targetRevision);
+        preflight.getConflicts().stream()
+                .filter(issue -> "BOM_FAMILY_OUTPUT_REMOVED".equals(issue.getCode()))
+                .findFirst().ifPresent(issue -> {
+                    throw new BusinessException(409, issue.getMessage())
+                            .withCode("BOM_WORKFLOW_TARGET_OUTPUT_REMOVED")
+                            .withHint(issue.getAction()).withHintTarget(issue.getField());
+                });
         if (preflight.getAdoptableDraftRecipeId() != null) {
             return recipeService.activateRecipe(
                     factoryId, preflight.getAdoptableDraftRecipeId(), operatorId, targetRevision.getWorkflowId());

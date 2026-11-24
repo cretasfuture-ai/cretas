@@ -9,6 +9,7 @@ import com.cretas.aims.dto.bom.CreateBomRecipeRequest;
 import com.cretas.aims.entity.ProductProcessWorkflowRevision;
 import com.cretas.aims.entity.bom.BomRecipe;
 import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.repository.ProductProcessWorkflowActivationRepository;
 import com.cretas.aims.repository.ProductProcessWorkflowRepository;
 import com.cretas.aims.repository.ProductProcessWorkflowRevisionRepository;
@@ -527,6 +528,32 @@ public class BomWorkflowRevisionService {
                         "BOM_WORKFLOW_MAIN_OUTPUT_REQUIRED"));
     }
 
+    @Transactional(readOnly = true)
+    public List<String> findRemovedPublishedBomOutputs(
+            String factoryId, ProductProcessWorkflowRevision target) {
+        String canvasProduct = target.getProductTypeId();
+        Optional<Long> previousRevisionId = activationRepository.findByFactoryIdAndProductTypeId(factoryId, canvasProduct)
+                .filter(activation -> Boolean.TRUE.equals(activation.getEnabled()))
+                .flatMap(activation -> workflowRepository.findByIdAndFactoryId(activation.getActiveWorkflowId(), factoryId))
+                .filter(workflow -> canvasProduct.equals(workflow.getProductTypeId()))
+                .or(() -> workflowRepository.findFirstByFactoryIdAndProductTypeIdAndStatusOrderByDefinitionVersionDesc(
+                        factoryId, canvasProduct, ProductProcessWorkflow.Status.PUBLISHED))
+                .map(ProductProcessWorkflow::getCurrentRevisionId);
+        if (previousRevisionId.isEmpty() || Objects.equals(previousRevisionId.get(), target.getId())) return List.of();
+        List<BomRecipe> previousFamily = recipeRepository.findByFactoryIdAndWorkflowRevisionIdAndStatusOrderByProductTypeIdAsc(
+                factoryId, previousRevisionId.get(), BomRecipe.Status.ACTIVE);
+        if (previousFamily.isEmpty()) return List.of();
+
+        Set<String> targetProducts = resolveTerminalOutputsForRevision(factoryId, target).stream()
+                .map(TerminalOutput::productTypeId)
+                .collect(Collectors.toSet());
+        return previousFamily.stream()
+                .filter(member -> Boolean.TRUE.equals(member.getIsCurrent()))
+                .map(BomRecipe::getProductTypeId)
+                .filter(product -> !targetProducts.contains(product))
+                .toList();
+    }
+
     /**
      * 该配方钉住的那个产出, 其<b>生产工序</b>是不是「实际产出语义」({@code ACTUAL_IO})。
      *
@@ -729,7 +756,7 @@ public class BomWorkflowRevisionService {
                 throw invalid(409, "终端 SKU " + output.productTypeId()
                                 + " 没有固定当前 Workflow 修订的完整 ACTIVE BOM",
                         "WORKFLOW_ACTIVE_BOM_REVISION_MISMATCH")
-                        .withHint("请在当前页面右侧打开 BOM，升级到最新工艺并激活新版本后重试")
+                        .withHint(ErrorMessages.text("bom.reviewAndApplyWorkflowHint"))
                         .withHintTarget("bom");
             }
             resolvePinnedGraph(factoryId, active);
