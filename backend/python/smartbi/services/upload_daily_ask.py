@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import re
+from calendar import monthrange
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 
 import pandas as pd
 
+from smartbi.services.answer_blocks import (
+    AnswerBlocks, cached_upload_answer, conclusion, missing_field_blocks, publishable_label, withheld,
+)
 from smartbi.services.general_analysis_grounding import _THRESHOLD_FIELD
 from smartbi.services.insights.answer_language import ANSWER_TERMS
 from smartbi.services.materialized_analytics.compute.polars_backend import _META_LABELS
 from smartbi.services.question_chart import _QUERY_DIM_WORDS, dimension_column, is_rate_column
 from smartbi.services.row_level_qa import (
-    MAX_TIE_ROWS, RowLevelOutcome, _TEXT_MARKDOWN_CHARS, _date_column, _has_date_role, _metric_base,
+    MAX_TIE_ROWS, RowLevelOutcome, _TEXT_MARKDOWN_CHARS, _date_column, _has_date_role, _metric_base, all_field_names,
     hash_escaped_column, identifier_columns, strip_code_hash,
 )
 
@@ -41,6 +45,8 @@ _GROUP_FIELD = re.compile(
     r"(?:(?:code in|codice della colonna|(?:the )?column)\s+)?@", re.I,
 )
 _GROUP_BY_DAY = re.compile(r"(?:按|逐)(?:日期|[日天])|每日|每天|\b(?:by (?:date|day)|per (?:day|(?:ogni )?giorno|data))\b", re.I)
+_GROUP_BY_PRODUCT = re.compile(r"(?:各|每个)产品|\b(?:by product|for each product|per (?:ogni )?prodotto)\b", re.I)
+_PRODUCT_CODES = {"产品id", "产品编码", "product id", "sku", "codice prodotto"}
 _PRODUCTION = re.compile(
     r"(?<![好不良次废])产量|\b(?:(?:daily(?: average)?|average daily|total) production|production quantity|quantity produced|"
     r"produzione (?:totale|(?:media )?giornaliera)|quantità prodotta)\b", re.I,
@@ -142,6 +148,9 @@ _QUESTION_FORMS = {
     ),
     "group": (
         rf"(?:{_ZH_DAY_ROLLUP}|按~分组,\s*各产品的@合计分别是多少(?: kg)?|按~汇总(?:全部明细的)?@)(?:,\s*并给出占比)?",
+        r"(?:各|每个)产品的@(?:总量|合计)(?:是多少)?",
+        rf"{_EN_TOTAL} (?:by|for each) product",
+        rf"{_IT_TOTAL} per (?:ogni )?prodotto",
         rf"{_EN_TOTAL} {_EN_GROUP}(?: and report (?:each|the) share)?",
         r"how much was produced \(in kg\) for each code in ~[?.]\s*sum @ separately for each code",
         rf"{_IT_TOTAL} {_IT_GROUP}(?: e indica la percentuale)?",
@@ -151,6 +160,7 @@ _QUESTION_FORMS = {
         r"(?:哪天的@(?:最高|最低)|@(?:的)?日(?:均值?|最高|最低|最大|最小)(?:和日(?:最高|最低|最大|最小)|、日最高和日最低)?(?:合格率)?(?:分别)?是?多少|@日最大是?多少)",
         r"#\s*(?:的)?(?:哪天的@(?:最高|最低)|@日均和日最高是多少)",
         r"按~汇总@,\s*最高和最低分别是哪一天、多少 kg",
+        r"@(?:的)?最高和最低分别是(?:哪一天|哪天)",
         rf"what (?:is|was|were) (?:the )?{_EN_DAILY}(?:(?:, {_EN_DAILY},)? and {_EN_DAILY})? (?:for )?@(?: in #)?",
         r"which (?:day|date) had the (?:highest|lowest) @(?: in #)?",
         rf"which dates had the highest and lowest daily @\?\s*{_EN_DAY_ROLLUP}",
@@ -303,34 +313,34 @@ def _mean_of_days(totals):
 def _grouped_day_keys(bucket, source, group, roles, dates, locale):
     _, _, month, week, product, _ = _GROUP_MEAN_TEXT[locale]
     if re.fullmatch(_MONTH_GROUP, bucket):
-        return dates.dt.strftime("%Y-%m"), month
+        return dates.dt.strftime("%Y-%m"), month, None
     if re.fullmatch(_WEEK_GROUP, bucket):
-        return dates.dt.to_period("W-SUN").dt.start_time.dt.strftime("%Y-%m-%d"), week
+        return dates.dt.to_period("W-SUN").dt.start_time.dt.strftime("%Y-%m-%d"), week, None
     label = None
     semantic = "product" if re.fullmatch(_PRODUCT_GROUP, bucket) else next(
         (name for name, aliases in _QUERY_DIM_WORDS if bucket in aliases), None,
     )
     if bucket != "~" and semantic is None:
-        return None, None
+        return None, None, None
     if semantic:
         aliases = {"product", "product name", "prodotto", "nome prodotto"}
         candidates = [name for name in source if dimension_column([name], semantic)
                       or (semantic == "product" and name.casefold() in aliases)]
         if not candidates and semantic == "product":
-            candidates = [name for name in source if name.casefold() in {"产品id", "产品编码", "product id", "sku", "codice prodotto"}]
+            candidates = [name for name in source if name.casefold() in _PRODUCT_CODES]
         group = candidates[0] if len(candidates) == 1 else None
         label = product if semantic == "product" else None
     if group is None:
-        return None, None
+        return None, None, None
     codes = source[group].astype("string").str.strip()
     if codes.isna().any() or codes.eq("").any():
-        return None, None
+        return None, None, None
     if hash_escaped_column(codes, roles.get(group)):
         codes = codes.map(strip_code_hash)
     label = label or _column_label(group, locale)
     if locale != "zh-CN" and re.search(r"[\u3400-\u9fff]", label):
         label = {"en-US": "the selected field", "it-IT": "il campo selezionato"}[locale]
-    return codes, label
+    return codes, label, group
 
 
 def _ratio_formula(metric, columns):
@@ -397,6 +407,32 @@ def _chart(kind, title, metric, unit, values):
     return {"type": kind, "title": title, "option": option}
 
 
+async def cached_upload_aggregate(question, frame, field_meta, locale, scope, upload_id, data_version):
+    record, cache_fields = await cached_upload_answer(
+        scope, question, upload_id, data_version, field_meta,
+        lambda: answer_upload_aggregate(question, frame, field_meta, locale),
+    )
+    return RowLevelOutcome(**record) if record is not None else None, cache_fields
+
+
+def upload_missing_field_answer(outcome, question, frame, field_meta, locale):
+    if outcome.missing is None:
+        return outcome
+    names = all_field_names(field_meta, frame)
+    date_col, _ = _date_column(frame, field_meta, allow_missing=True)
+    # Suggest questions that this exact source can answer deterministically.
+    candidates = [name for name in frame if _metric_base(name).casefold() in _PRODUCTION_HEADERS]
+    metric = candidates[0] if len(candidates) == 1 else None
+    blocks = missing_field_blocks(outcome.missing, question, names, locale, metric=metric, has_date=bool(date_col))
+    fields = blocks["items"][0]
+    answer = _display_label(blocks["conclusion"]["text"])
+    if fields["fields"]:
+        answer += f"\n\n{fields['title']}: " + ", ".join(_display_label(name) for name in fields["fields"]) + "."
+    if fields.get("followUps"):
+        answer += "\n\n" + " ".join(_display_label(follow_up["question"]) for follow_up in fields["followUps"])
+    return RowLevelOutcome("refuse", text=answer, blocks=blocks)
+
+
 def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutcome | None:
     if frame.empty or not frame.columns.is_unique or locale not in _TEXT:
         return None
@@ -449,6 +485,12 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
     if not group and total and not (daily or anomaly) and date_col:
         if _GROUP_BY_DAY.search(bare) or _group_requested(question, date_col):
             group = date_col
+    if not group and total and not grouped_mean and not daily and not anomaly and _GROUP_BY_PRODUCT.search(bare):
+        choices = [name for name in names if name.casefold() in _PRODUCT_CODES]
+        if not choices:
+            choices = [name for name in names if dimension_column([name], "product")]
+        if len(choices) == 1:
+            group = choices[0]
     if not (daily or anomaly) and calendar:
         return None
     production = _metric_base(metric).casefold() in _PRODUCTION_HEADERS
@@ -488,6 +530,10 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
     if rate and not formula:
         # A declared formula that cannot be resolved belongs to the existing planner.
         return None if "/" in metric else RowLevelOutcome("text_listing", message("no_ratio"))
+    input_fields = [metric, *(field for fields in (formula or ()) for field in fields)]
+    input_fields += [field for field in (group, date_col) if field is not None]
+    if not all(publishable_label(field) for field in input_fields):
+        return RowLevelOutcome("text_listing", withheld(locale))
 
     detail = _detail_rows(frame, metric)
     by_date = daily or anomaly or (group is not None and group == date_col)
@@ -507,9 +553,6 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
     source = frame.loc[detail]
     if source.empty:
         return RowLevelOutcome("text_listing", message("no_values"))
-    if daily and not daily_mean and not dates[detail].duplicated().any():
-        return None  # The existing daily path already handles one observation per day.
-
     header_units = list(_UNIT_IN_FIELD.finditer(metric))
     unit = "%" if rate else header_units[-1][0] if header_units else ""
     unit_columns = [name for name in frame.columns if _UNIT_HEADER.fullmatch(name)]
@@ -521,11 +564,14 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
         unit = units.iloc[0]
     if re.search(r"(?<!\w)kg\b", form, re.I) and unit.casefold() not in {"kg", "公斤", "千克"}:
         return None  # The direct path cannot convert an explicitly requested unit.
-    if daily_mean and locale != "zh-CN" and re.search(r"[\u3400-\u9fff]", unit):
+    if locale != "zh-CN" and re.search(r"[\u3400-\u9fff]", unit):
         translated = ANSWER_TERMS.get(unit)
-        if translated is None:
+        if translated:
+            unit = translated[locale == "it-IT"]
+        elif daily_mean:
             return None
-        unit = translated[locale == "it-IT"]
+    if unit and not publishable_label(unit):
+        return RowLevelOutcome("text_listing", withheld(locale))
 
     def formatted(value, value_unit=unit):
         if isinstance(value, Fraction):
@@ -537,24 +583,52 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
             rendered = rendered.translate(str.maketrans(",.", ".,"))
         return rendered + ("%" if value_unit == "%" else f" {value_unit}" if value_unit else "")
 
+    blocks = AnswerBlocks(locale, formatted, unit)
+
+    def answered(lines, charts, heading, items, operation, days=None):
+        date_range = (min(days), max(days)) if days is not None and len(days) else None
+        if date_range:
+            distinct = len(set(days))
+            items.append({"type": "note", "text": message("range", start=date_range[0], end=date_range[1], count=distinct)})
+        selected_calendar = calendar[0][0] if calendar else ""
+        items.append(blocks.calculation(input_fields, operation, len(source), date_range,
+                                        dated=by_date, calendar_filter=selected_calendar))
+        return RowLevelOutcome("computed", answer="\n".join(lines), charts=charts, blocks=blocks.payload(heading, items))
+
     # A daily chart on a whole-table total must account for every included row.
     groups = dates[detail].dt.strftime("%Y-%m-%d") if dates is not None and dates[detail].notna().all() else None
     amounts = _numeric_values(source[metric]) if not rate else None
     if amounts is not None and not amounts.notna().all():
         return RowLevelOutcome("text_listing", message("no_values"))
     if bucket is not None:
-        keys, group_label = _grouped_day_keys(bucket, source, group, roles, dates[detail], locale)
+        keys, group_label, resolved_group = _grouped_day_keys(bucket, source, group, roles, dates[detail], locale)
         if keys is None:
             return None
+        if resolved_group:
+            if not publishable_label(resolved_group):
+                return RowLevelOutcome("text_listing", withheld(locale))
+            input_fields.append(resolved_group)
         daily_totals = amounts.groupby([keys, groups]).sum()
         headings, day_count, *_ = _GROUP_MEAN_TEXT[locale]
         title = headings.format(group=group_label, metric=label)
         lines = [_display_label(title)]
         averages = {}
+        counts = {}
         for key, values in daily_totals.groupby(level=0):
+            if not publishable_label(key):
+                return RowLevelOutcome("text_listing", withheld(locale))
             averages[key] = _mean_of_days(values)
-            lines.append(f"{_display_label(key)}: {formatted(averages[key])} ({day_count.format(count=len(values))})")
-        return RowLevelOutcome("computed", answer="\n".join(lines), charts=[_chart("bar", title, label, unit, averages)])
+            counts[key] = len(values)
+            lines.append(f"{_display_label(key)}: {formatted(averages[key])} ({day_count.format(count=counts[key])})")
+        monthly = bool(re.fullmatch(_MONTH_GROUP, bucket))
+        weekly = bool(re.fullmatch(_WEEK_GROUP, bucket))
+        temporal = monthly or weekly
+        heading, table = blocks.grouped(label, group_label, averages, time_series=temporal, counts=counts)
+        items = [table]
+        if temporal and any(count < (monthrange(*map(int, key.split("-")))[1] if monthly else 7)
+                            for key, count in counts.items()):
+            items.append({"type": "note", "text": blocks.words["partial"]})
+        return answered(lines, [_chart("bar", title, label, unit, averages)], heading, items, "group_mean", groups)
     if group is not None:
         codes = groups if group == date_col else source[group]
         if codes.isna().any() or codes.astype(str).str.strip().eq("").any():
@@ -562,25 +636,34 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
         strip_hash = hash_escaped_column(codes, roles.get(group))
         totals = {strip_code_hash(code) if strip_hash else code: value
                   for code, value in amounts.groupby(codes.astype(str)).sum().items()}
+        if not all(publishable_label(code) for code in totals):
+            return RowLevelOutcome("text_listing", withheld(locale))
         grand_total = amounts.sum()
         generic_date = group == date_col and group not in quoted and _GROUP_BY_DAY.search(bare)
         group_label = _DATE_LABELS[locale] if generic_date else _column_label(group, locale)
         lines = [message("grouped", group=_display_label(group_label))]
+        shares = {}
         for code, value in totals.items():
-            share = f" ({formatted(value / grand_total, '%')})" if "share" in signals and grand_total else ""
+            if "share" in signals and grand_total:
+                shares[code] = value / grand_total
+            share = f" ({formatted(shares[code], '%')})" if code in shares else ""
             lines.append(f"{_display_label(code)}: {formatted(value)}{share}")
         title = text["grouped"].format(group=group_label, metric=label).rstrip(":：")
         chart = _chart("line" if group == date_col else "bar", title, label, unit, totals)
         if groups is not None and (month or group == date_col):
             lines.append(message("range", start=groups.min(), end=groups.max(), count=groups.nunique()))
-        return RowLevelOutcome("computed", answer="\n".join(lines), charts=[chart])
+        heading, table = blocks.grouped(label, group_label, totals, time_series=group == date_col, shares=shares)
+        operation = "group_share" if shares else "group"
+        return answered(lines, [chart], heading, [table], operation, groups)
     if anomaly:
         try:
             observed_date = date(year, month, day)
         except ValueError:
             return None
-        observed = message("observed", day=observed_date.isoformat(), value=formatted(amounts.sum()))
-        return RowLevelOutcome("text_listing", f"{observed}\n{text['anomaly']}")
+        total_value = amounts.sum()
+        observed = message("observed", day=observed_date.isoformat(), value=formatted(total_value))
+        return answered([observed, text["anomaly"]], [], conclusion(observed, formatted(total_value)),
+                        [{"type": "note", "text": text["anomaly"]}], "total", groups)
 
     by_day = {}
     if rate:
@@ -591,13 +674,32 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
         return RowLevelOutcome("text_listing", message("no_ratio"))
 
     lines = []
+    metrics = []
+    ties = []
+    summaries = []
+
+    def add_metric(key, value, *, dates=None, full_dates=""):
+        value_text = formatted(value)
+        if dates:
+            lines.append(message(key, value=value_text, days=full_dates))
+            summaries.append(text[key].format(metric=label, value=value_text, days="").removesuffix(
+                "（）" if locale == "zh-CN" else " ()"
+            ))
+            metric_label = blocks.words["max" if key == "high" else "min"]
+        else:
+            lines.append(message(key, value=value_text))
+            summary = text[key].format(metric=label, value=value_text)
+            summaries.append(summary)
+            metric_label = summary.removesuffix(value_text).rstrip(" ：:")
+        metrics.append(blocks.metric(metric_label, value, blocks.date_context(dates) if dates else None))
+
     if total and not rate and (not daily or "all_rows" in signals or _TOTAL_LABEL.search(bare)):
-        lines.append(message("total", value=formatted(amounts.sum())))
+        add_metric("total", amounts.sum())
     if daily and "mean" in signals:
         # For rates the period result uses the original denominator weights.
         period = _ratio_values(source, formula, pd.Series(0, index=source.index)) if rate else None
         average = period[0] if rate else _mean_of_days(by_day.values())
-        lines.append(message("weighted_mean" if rate else "mean", value=formatted(average)))
+        add_metric("weighted_mean" if rate else "mean", average)
     for key, pick in (("high", max), ("low", min)):
         if not daily or key not in signals:
             continue
@@ -607,7 +709,9 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
         if len(winners) > 1:
             tied = message("ties", count=len(winners))
             days = f"{days} · {tied}" if days else tied
-        lines.append(message(key, value=formatted(target), days=days))
+        add_metric(key, target, dates=winners, full_dates=days)
+        if len(winners) > 3:
+            ties.append({"label": metrics[-1]["label"], "values": winners})
 
     charts = []
     if by_day:
@@ -615,4 +719,12 @@ def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutc
     if by_day:
         chart_values = {day: value * 100 for day, value in by_day.items()} if rate else by_day
         charts.append(_chart("line", message("day_chart"), label, unit, chart_values))
-    return RowLevelOutcome("computed", answer="\n".join(lines), charts=charts)
+    if not metrics:
+        return RowLevelOutcome("computed", answer="\n".join(lines), charts=charts)
+    items = [{"type": "metrics", "items": metrics}]
+    if ties:
+        items.append({"type": "details", "kind": "dates", "title": blocks.words["dates"], "items": ties})
+    separator = "，" if locale == "zh-CN" else ", "
+    heading = conclusion(separator.join(summaries) + ("。" if locale == "zh-CN" else "."),
+                         *(metric["display"] for metric in metrics))
+    return answered(lines, charts, heading, items, "ratio" if rate else "daily" if daily else "total", by_day)
