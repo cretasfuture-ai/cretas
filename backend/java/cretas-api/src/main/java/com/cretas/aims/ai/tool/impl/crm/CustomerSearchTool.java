@@ -89,13 +89,10 @@ public class CustomerSearchTool extends AbstractBusinessTool {
         String input = context.get("request") instanceof IntentExecuteRequest request
                 ? request.getUserInput() : getString(params, "originalUserInput", getString(params, "userInput"));
         int limit = Math.clamp(getInteger(params, "limit", 20), 1, 100);
-        String keyword = "";
-        List<CustomerDTO> customers;
-        if (input == null || input.isBlank()) {
-            keyword = getString(params, "keyword", "").strip();
-            customers = customerService.searchCustomersInActorScope(factoryId, keyword.isBlank() ? null : keyword);
-        } else {
-            customers = customerService.searchCustomersInActorScope(factoryId, null);
+        String keyword = getString(params, "keyword", "");
+        List<CustomerDTO> customers = customerService.searchCustomersInActorScope(factoryId,
+                keyword.isBlank() ? null : keyword);
+        if (keyword.isBlank() && input != null && !input.isBlank()) {
             var query = NamedReadQuery.resolve(input, NamedReadPhrases.Domain.CUSTOMER,
                     entityResolver.customerReadCatalog(customers));
             if (query.targets().size() > 1) {

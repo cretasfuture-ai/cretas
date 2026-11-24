@@ -19,8 +19,9 @@ public record NamedReadQuery(boolean archive, List<Resolution> targets) {
             // An archive of a related object can contain an entity name without requesting that entity's archive.
             return new NamedReadQuery(false, List.of());
         }
-        var explicit = NamedReadPhrases.explicitNames(input);
+        var explicit = NamedReadPhrases.explicitNames(input, domain);
         return new NamedReadQuery(false, explicit.isEmpty()
-                ? catalog.mentioned(input) : explicit.stream().map(catalog::resolveExplicit).toList());
+                ? catalog.mentioned(NamedReadPhrases.withoutQuotedValues(input))
+                : explicit.stream().map(catalog::resolveExplicit).toList());
     }
 }

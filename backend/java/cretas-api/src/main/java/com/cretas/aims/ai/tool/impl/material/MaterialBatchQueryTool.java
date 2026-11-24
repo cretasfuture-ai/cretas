@@ -182,21 +182,6 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
 
         String input = context.get("request") instanceof IntentExecuteRequest request
                 ? request.getUserInput() : getString(params, "originalUserInput", getString(params, "userInput"));
-        FactoryEntityResolver.Resolution named = null;
-        if (input != null && !input.isBlank()) {
-            var query = NamedReadQuery.resolve(input, NamedReadPhrases.Domain.MATERIAL,
-                    entityResolver.materialReadCatalog(factoryId));
-            if (query.targets().size() > 1) {
-                return SameNameMatches.archiveNameRequired("物料");
-            }
-            if (!query.targets().isEmpty()) {
-                named = query.targets().get(0);
-                if (query.archive()) {
-                    return SameNameMatches.archiveResult("物料", named, matchesOf(named));
-                }
-            }
-        }
-
         // 解析分页参数
         Integer page = getInteger(params, "page", 1);
         Integer size = getInteger(params, "size", 10);
@@ -204,15 +189,27 @@ public class MaterialBatchQueryTool extends AbstractBusinessTool {
         // 解析筛选参数
         String batchNumber = getString(params, "batchNumber");
         String materialTypeId = getString(params, "materialTypeId");
+        String materialName = getString(params, "materialName");
         String status = getString(params, "status");
-        // Structured tool calls may still supply a materialName without an accompanying chat utterance.
-        if (input == null || input.isBlank()) {
-            String requestedName = getString(params, "materialName");
-            if (requestedName != null && !requestedName.isBlank()) {
-                named = entityResolver.resolve(factoryId, EntityKind.MATERIAL, requestedName);
+        FactoryEntityResolver.Resolution named = null;
+        if (materialTypeId == null || materialTypeId.isBlank()) {
+            if (materialName != null && !materialName.isBlank()) {
+                named = entityResolver.resolve(factoryId, EntityKind.MATERIAL, materialName);
+            } else if (input != null && !input.isBlank()) {
+                var query = NamedReadQuery.resolve(input, NamedReadPhrases.Domain.MATERIAL,
+                        entityResolver.materialReadCatalog(factoryId));
+                if (query.targets().size() > 1) {
+                    return SameNameMatches.archiveNameRequired("物料");
+                }
+                if (!query.targets().isEmpty()) {
+                    named = query.targets().get(0);
+                    if (query.archive()) {
+                        return SameNameMatches.archiveResult("物料", named, matchesOf(named));
+                    }
+                    materialName = named.query();
+                }
             }
         }
-        String materialName = named == null ? null : named.query();
         if (named != null) {
             if (named.status() == FactoryEntityResolver.Status.UNIQUE) {
                 materialTypeId = named.unique().orElseThrow().id();
