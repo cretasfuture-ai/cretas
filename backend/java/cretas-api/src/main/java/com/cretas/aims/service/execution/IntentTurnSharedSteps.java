@@ -229,8 +229,14 @@ public final class IntentTurnSharedSteps {
         String arApNotice = com.cretas.aims.service.report.ArApReportProjection.noticeInToolResult(
                 response.getResultData());
         if (arApNotice != null) {
-            response.setMessage(arApNotice);
-            response.setFormattedText(arApNotice);
+            String body = response.getFormattedText();
+            if (body == null || body.isBlank() || GENERIC_SHORT_REPLIES.contains(body.trim())) {
+                body = response.getMessage();
+            }
+            String combined = body == null || body.isBlank() || GENERIC_SHORT_REPLIES.contains(body.trim())
+                    ? arApNotice : body.contains(arApNotice) ? body : body + "\n" + arApNotice;
+            response.setMessage(combined);
+            response.setFormattedText(combined);
             return;
         }
         String currentFT = response.getFormattedText();

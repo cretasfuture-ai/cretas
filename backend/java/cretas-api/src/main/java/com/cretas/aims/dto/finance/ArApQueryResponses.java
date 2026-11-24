@@ -52,8 +52,8 @@ public final class ArApQueryResponses {
         private List<TransactionTypeStat> transactionsByType;
         /** 挂账净额为负的客户合计 (预收), 已在 totalReceivable 中抵减。 */
         @PriceSensitive private BigDecimal customerPrepayments;
-        /** 供应商挂账净额为负的部分，已在 totalPayable 中抵减。 */
-        @PriceSensitive private BigDecimal supplierPrepayments;
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String arApAmountNotice;
         /** 未删除的挂账单据条数; 0 = 本厂尚未生成挂账单据 (区别于「余额为 0」)。 */
         private Long ledgerEntryCount;
         private Boolean hasLedgerEntries;

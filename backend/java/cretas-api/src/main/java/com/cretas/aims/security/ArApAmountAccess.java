@@ -1,0 +1,113 @@
+package com.cretas.aims.security;
+
+import com.cretas.aims.entity.enums.DataScope;
+import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.i18n.ErrorMessages;
+import com.cretas.aims.repository.UserRepository;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+
+import java.util.List;
+import java.util.function.Supplier;
+
+/** A permission and ledger scope bound to one typed actor, tenant and read turn. */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class ArApAmountAccess {
+    private final PriceVisibility prices;
+    private final UserRepository users;
+    private final DataScopeResolver scopes;
+    private static final ThreadLocal<Decision> WORKER = new ThreadLocal<>();
+
+    public enum Scope { DENIED, OWNERS, FACTORY }
+
+    public record Decision(String factoryId, AuthenticatedActor actor, Scope scope, List<Long> owners) {
+        public Decision {
+            owners = List.copyOf(owners);
+        }
+
+        public boolean visible() { return scope != Scope.DENIED; }
+        public boolean wholeFactory() { return scope == Scope.FACTORY; }
+
+        public List<Long> requireOwners(String targetFactory) {
+            if (!visible() || !targetFactory.equals(factoryId)) {
+                throw new BusinessException(403, deniedMessage());
+            }
+            return owners;
+        }
+    }
+
+    public static String deniedMessage() { return ErrorMessages.text("finance.arApAmount.denied"); }
+
+    public Decision current(String factoryId) {
+        var actor = AuthenticatedActor.fromCurrentExecution().orElse(null);
+        var carried = WORKER.get();
+        return forActor(factoryId, actor == null && carried != null ? carried.actor() : actor);
+    }
+
+    public Decision forActor(String factoryId, AuthenticatedActor actor) {
+        Decision carried = WORKER.get();
+        var denied = new Decision(factoryId, actor, Scope.DENIED, List.of());
+        if (carried != null) {
+            return java.util.Objects.equals(actor, carried.actor()) && java.util.Objects.equals(factoryId, carried.factoryId())
+                    ? carried : denied;
+        }
+        if (actor == null || factoryId == null || factoryId.isBlank()) return denied;
+        if (actor.isPlatformAdmin()) {
+            return actor.hasFactoryBypass() ? new Decision(factoryId, actor, Scope.FACTORY, List.of()) : denied;
+        }
+        if (!factoryId.equals(actor.factoryId())) return denied;
+        try {
+            var user = users.findByIdAndFactoryId(actor.id(), factoryId)
+                    .filter(u -> Boolean.TRUE.equals(u.getIsActive())).orElse(null);
+            if (user == null || !prices.canViewArApAmounts(user)) return denied;
+            var scope = scopes.resolveForLedger(user);
+            if (scope.getScope() == DataScope.ALL) return new Decision(factoryId, actor, Scope.FACTORY, List.of());
+            return new Decision(factoryId, actor, Scope.OWNERS, scopes.resolveLedgerOwners(scope));
+        } catch (RuntimeException failure) {
+            log.warn("AR/AP access could not be resolved for factory {}", factoryId, failure);
+            return denied;
+        }
+    }
+
+    public static Runnable carry(Decision decision, Runnable work) {
+        return () -> withDecision(decision, () -> { work.run(); return null; });
+    }
+
+    /** Capture request-scoped read authority for workers with no servlet request. */
+    public Runnable capture(Runnable work) {
+        var decision = WORKER.get();
+        if (decision != null) return carry(decision, work);
+        if (!(RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attributes)) return work;
+        var request = attributes.getRequest();
+        var actor = AuthenticatedActor.current(request).orElse(null);
+        if (actor == null) return work;
+        Object target = request.getAttribute("factoryId");
+        String factoryId = target instanceof String factory ? factory : actor.factoryId();
+        return carry(forActor(factoryId, actor), work);
+    }
+
+    public static <T> T withDecision(Decision decision, Supplier<T> work) {
+        try (var ignored = bind(decision)) {
+            return work.get();
+        }
+    }
+
+    public static Binding bind(Decision decision) {
+        var previous = WORKER.get();
+        if (decision == null) WORKER.remove();
+        else WORKER.set(decision);
+        return () -> {
+            if (previous == null) WORKER.remove();
+            else WORKER.set(previous);
+        };
+    }
+
+    public interface Binding extends AutoCloseable {
+        @Override void close();
+    }
+}

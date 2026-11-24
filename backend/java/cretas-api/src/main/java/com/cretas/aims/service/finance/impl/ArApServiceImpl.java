@@ -54,6 +54,9 @@ public class ArApServiceImpl implements ArApService {
     @Autowired(required = false)
     private FinanceRowScopeQuery financeRowScopeQuery;
 
+    @Autowired
+    private com.cretas.aims.security.ArApAmountAccess amountAccess;
+
     /**
      * 纪律排查红线 4 (2026-11-13): 应收/应付手工调整的审批/驳回接入工厂级「允许本人审批」开关,
      * 与改价、退款、盘点等单据同一个判定处。未注入 (手工构造的单测) = 开关关, 四眼照旧。
@@ -597,10 +600,7 @@ public class ArApServiceImpl implements ArApService {
         // 超额防护：收款金额不能超过客户应收余额
         BigDecimal currentBalance = customer.getCurrentBalance() != null ? customer.getCurrentBalance() : BigDecimal.ZERO;
         if (currentBalance.compareTo(BigDecimal.ZERO) > 0 && amount.compareTo(currentBalance) > 0) {
-            String message = isRestrictedScope(factoryId)
-                    ? "收款金额超过应收余额"
-                    : "收款金额(" + amount + ")超过客户应收余额(" + currentBalance + ")";
-            throw new BusinessException(409, message)
+            throw new BusinessException(409, "收款金额超过应收余额")
                     .withHint("请减少收款金额, 或先核对客户应收余额").withHintTarget("amount");
         }
 
@@ -1565,14 +1565,15 @@ public class ArApServiceImpl implements ArApService {
     public List<Map<String, Object>> getAgingAnalysis(String factoryId, CounterpartyType counterpartyType) {
         // 获取所有挂账交易（未完全冲销的）
         List<ArApTransaction> invoices;
-        List<Long> owners = scopeOwners(factoryId);
-        if (owners != null && owners.isEmpty()) return List.of();
+        var decision = amountAccess.current(factoryId);
+        List<Long> owners = decision.requireOwners(factoryId);
+        if (!decision.wholeFactory() && owners.isEmpty()) return List.of();
         if (counterpartyType == CounterpartyType.CUSTOMER) {
-            invoices = owners == null
+            invoices = decision.wholeFactory()
                     ? transactionRepository.findOverdueReceivables(factoryId, LocalDate.of(9999, 12, 31))
                     : transactionRepository.findScopedOverdueReceivables(factoryId, LocalDate.of(9999, 12, 31), owners);
         } else {
-            invoices = owners == null
+            invoices = decision.wholeFactory()
                     ? transactionRepository.findOverduePayables(factoryId, LocalDate.of(9999, 12, 31))
                     : transactionRepository.findScopedOverduePayables(factoryId, LocalDate.of(9999, 12, 31), owners);
         }
@@ -1610,10 +1611,11 @@ public class ArApServiceImpl implements ArApService {
 
     @Override
     public List<Map<String, Object>> getOverdueReceivableDocuments(String factoryId) {
-        List<Long> owners = scopeOwners(factoryId);
-        if (owners != null && owners.isEmpty()) return List.of();
+        var decision = amountAccess.current(factoryId);
+        List<Long> owners = decision.requireOwners(factoryId);
+        if (!decision.wholeFactory() && owners.isEmpty()) return List.of();
         LocalDate today = LocalDate.now();
-        List<ArApTransaction> invoices = owners == null
+        List<ArApTransaction> invoices = decision.wholeFactory()
                 ? transactionRepository.findOverdueReceivables(factoryId, LocalDate.of(9999, 12, 31))
                 : transactionRepository.findScopedOverdueReceivables(factoryId, LocalDate.of(9999, 12, 31), owners);
         List<Map<String, Object>> docs = new ArrayList<>();
@@ -1648,14 +1650,13 @@ public class ArApServiceImpl implements ArApService {
 
     @Override
     public Map<String, Object> getFinanceRecordOverview(String factoryId) {
-        var actor = com.cretas.aims.security.AuthenticatedActor.fromCurrentExecution().orElse(null);
-        if (actor != null && org.springframework.web.context.request.RequestContextHolder.getRequestAttributes() == null) {
-            if (financeRowScopeQuery == null) {
-                throw new BusinessException(503, "数据范围组件未就绪，访问已停止");
-            }
-            return buildFinanceOverview(factoryId, financeRowScopeQuery.recordCreatorsForActor(factoryId, actor));
-        }
         return buildFinanceOverview(factoryId, recordScopeOwners(factoryId));
+    }
+
+    @Override
+    public Map<String, Object> getFinanceRecordOverview(String factoryId, com.cretas.aims.security.ArApAmountAccess.Decision access) {
+        List<Long> owners = access.requireOwners(factoryId);
+        return buildFinanceOverview(factoryId, access.wholeFactory() ? null : owners);
     }
 
     private static BigDecimal sumPrepayments(List<Object[]> counterpartyRows) {
@@ -1688,7 +1689,6 @@ public class ArApServiceImpl implements ArApService {
             overview.put("supplierCount", 0L);
             overview.put("transactionsByType", List.of());
             overview.put("customerPrepayments", BigDecimal.ZERO);
-            overview.put("supplierPrepayments", BigDecimal.ZERO);
             overview.put("ledgerEntryCount", 0L);
             overview.put("hasLedgerEntries", false);
             return overview;
@@ -1750,7 +1750,6 @@ public class ArApServiceImpl implements ArApService {
         // 客户预收 = 挂账净额为负的客户 (先收款后发货)。totalReceivable 是净额, 已抵减这部分;
         // 单独给出是为了让经营分析页说清「应收净额里抵掉了多少预收」, 与本页同一份挂账数据。
         overview.put("customerPrepayments", sumPrepayments(receivableRows));
-        overview.put("supplierPrepayments", sumPrepayments(payableRows));
 
         // 🔴 2026-08-28 逐屏走查: 屏上「本月交易笔数 0 / 客户 0 / 供应商 0」, 而正下方
         //   「交易记录 共 32 条」全在本月 —— **同屏自相矛盾**。

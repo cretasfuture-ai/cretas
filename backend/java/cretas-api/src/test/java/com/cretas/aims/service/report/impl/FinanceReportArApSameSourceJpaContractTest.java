@@ -84,8 +84,10 @@ class FinanceReportArApSameSourceJpaContractTest {
             else args[i] = mock(types[i]);
         }
         reports = (ProductionReportServiceImpl) ctor.newInstance(args);
-        ReflectionTestUtils.setField(reports, "arApReportProjection",
-                new ArApReportProjection(mock(PriceVisibility.class), mock(UserRepository.class), arApService));
+        var amountAccess = mock(com.cretas.aims.security.ArApAmountAccess.class);
+        when(amountAccess.current(FACTORY)).thenReturn(new com.cretas.aims.security.ArApAmountAccess.Decision(
+                FACTORY, null, com.cretas.aims.security.ArApAmountAccess.Scope.FACTORY, java.util.List.of()));
+        ReflectionTestUtils.setField(reports, "arApReportProjection", new ArApReportProjection(amountAccess, arApService));
     }
 
     @Test
@@ -151,9 +153,6 @@ class FinanceReportArApSameSourceJpaContractTest {
 
     private Map<String, Object> analysisReport() {
         var actor = new AuthenticatedActor(AuthenticatedActorType.PLATFORM_ADMIN, 1L, null, "platform_admin");
-        var rowScope = mock(com.cretas.aims.service.finance.FinanceRowScopeQuery.class);
-        when(rowScope.recordCreatorsForActor(FACTORY, actor)).thenReturn(null);
-        ReflectionTestUtils.setField(arApService, "financeRowScopeQuery", rowScope);
         try (var scope = AuthenticatedActor.trustedAsyncScope(actor)) {
             return reports.getFinanceReport(FACTORY, LocalDate.of(2020, 1, 1), LocalDate.now());
         }

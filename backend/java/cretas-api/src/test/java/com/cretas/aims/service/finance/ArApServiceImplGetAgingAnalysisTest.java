@@ -46,7 +46,9 @@ class ArApServiceImplGetAgingAnalysisTest {
     @Mock private SupplierRepository supplierRepository;
 
     private ArApServiceImpl service() {
-        return new ArApServiceImpl(transactionRepository, customerRepository, supplierRepository);
+        var service = new ArApServiceImpl(transactionRepository, customerRepository, supplierRepository);
+        com.cretas.aims.security.ArApAccessFixture.use(service, factory -> null);
+        return service;
     }
 
     private static final String FACTORY = "F006";

@@ -39,6 +39,7 @@ class AccountsReceivableAgingToolTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        com.cretas.aims.security.ArApAccessFixture.use(tool, factory -> null);
         injectField(tool, "objectMapper", objectMapper);
     }
 

@@ -81,6 +81,9 @@ public class SseStreamingService {
     private final ExecutorService sseExecutor = java.util.concurrent.Executors.newFixedThreadPool(
             8, r -> { Thread t = new Thread(r, "intent-sse"); t.setDaemon(true); return t; });
 
+    @Autowired
+    private com.cretas.aims.security.ArApAmountAccess arApAmountAccess;
+
     private final Map<SseEmitter, StreamLifecycle> streamLifecycles =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
@@ -337,7 +340,8 @@ public class SseStreamingService {
         // (2026-10-06 prod: 仓库员「查库存」每次失败; #944 用 SecurityContext 传递没生效, 因为身份读的是这里)。
         // userId 来自控制器已认证的请求, 在工作线程上绑成「可信用户」作用域, 结束时还原 (线程池复用线程)。
         var actor = com.cretas.aims.security.AuthenticatedActor.fromCurrentRequest().orElse(null);
-        sseExecutor.execute(RequestLocaleContext.capture(() -> {
+        var ledgerDecision = arApAmountAccess == null ? null : arApAmountAccess.forActor(factoryId, actor);
+        sseExecutor.execute(RequestLocaleContext.capture(com.cretas.aims.security.ArApAmountAccess.carry(ledgerDecision, () -> {
             // 工作线程上的深层外发按路径上的工厂脱敏 (平台账号替某厂对话时同样按那家, Steve 2026-10-29)
             try (var actorScope = com.cretas.aims.security.AuthenticatedActor.trustedAsyncScope(actor);
                  SecurityUtils.Scope ignored = SecurityUtils.trustedUserIdScope(userId);
@@ -351,7 +355,7 @@ public class SseStreamingService {
                     recordStreamedFactoryTrace(emitter, factoryId, userId, userRole, startedNanos);
                 }
             }
-        }));
+        })));
 
         return emitter;
     }

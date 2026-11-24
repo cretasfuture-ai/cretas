@@ -620,6 +620,16 @@ public class PermissionServiceImpl implements PermissionService {
         return result;
     }
 
+    @Override
+    public boolean hasFreshFinanceRead(User user) {
+        FactoryUserRole role = user.getRoleEnum();
+        if (role == null || role == FactoryUserRole.unactivated || isRetiredRestaurantRole(role)) return false;
+        if (role == FactoryUserRole.factory_super_admin || role == FactoryUserRole.platform_admin) return true;
+        String level = resolveEffectiveLevel(user.getFactoryId(), role, "finance", null, true);
+        if (employeeModulePermissions != null) level = employeeModulePermissions.apply(user, "finance", level);
+        return checkAction(level, "read") || checkAction(level, "read_write");
+    }
+
     /** 可配置岗位的权限码 → (阈值 key, 默认岗位名单, 逗号分隔)。厂长另有恒放行分支, 不必写进默认名单。 */
     private record ConfigurablePermission(String thresholdKey, String defaultRoles) {
     }

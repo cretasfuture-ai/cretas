@@ -8,6 +8,8 @@ import org.springframework.stereotype.Component;
 @Component
 public class OperatingReportProjection {
     private final OperatingReportCodec codec;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.cretas.aims.security.ArApAmountAccess arApAmounts;
     /**
      * 工艺保密 (Steve 10-29): 报告快照是全厂共享的、存成字符串的, JSON 裁剪器够不着 —— 读的时候按调用者遮:
      * 他无完整查看权的保密产品, 逐产品的毛利 / 毛利率显示「已保密」; 负责人 / 有效授权看全的。
@@ -28,7 +30,8 @@ public class OperatingReportProjection {
     public MobileDTO.AICostAnalysisResponse detail(AIAnalysisResult report,boolean canViewPrices) {
         var snapshot=codec.decode(report.getAnalysisText()).map(s->maskForCaller(s,report.getFactoryId()));
         String publicText=snapshot.map(s->codec.render(s,false)).orElse("历史成本报告；财务正文按价格权限提供。");
-        String financialText=canViewPrices?snapshot.map(s->codec.render(s,true)).orElse(report.getAnalysisText()):null;
+        String financialText=canViewPrices?snapshot.map(s->codec.render(s,true))
+                .orElseGet(()->showsLedger(report.getFactoryId())?report.getAnalysisText():null):null;
         boolean failed=snapshot.map(s->s.status()==OperatingReportSnapshot.Status.FAILED).orElse(false);
         String reason=failed?codec.failure(snapshot.orElseThrow()).reason():null;
         String code=failed?codec.failure(snapshot.orElseThrow()).name():null;
@@ -51,6 +54,7 @@ public class OperatingReportProjection {
      * 指向被遮指标的解读 (insight) 一并去掉: 「复核这个毛利率」本身就在说这个值不寻常。
      */
     OperatingReportSnapshot maskForCaller(OperatingReportSnapshot snapshot,String factoryId){
+        if (!showsLedger(factoryId)) snapshot = withoutLedger(snapshot);
         if(snapshot.sections()==null||snapshot.sections().isEmpty())return snapshot;
         java.util.Set<String> hidden;
         java.util.Set<String> hiddenProtected;
@@ -101,6 +105,28 @@ public class OperatingReportProjection {
                 }).toList();
         return new OperatingReportSnapshot(snapshot.schema(),snapshot.status(),snapshot.reportType(),snapshot.periodStart(),snapshot.periodEnd(),
                 snapshot.fetchedAt(),snapshot.sources(),sections,insights,snapshot.failure(),snapshot.audit());
+    }
+
+    private boolean showsLedger(String factoryId) {
+        return arApAmounts != null && arApAmounts.current(factoryId).wholeFactory();
+    }
+
+    /** Shared historical snapshots contain factory-wide ledger facts and free-form conclusions. */
+    static OperatingReportSnapshot withoutLedger(OperatingReportSnapshot snapshot) {
+        boolean hadLedger = snapshot.sections() != null && snapshot.sections().stream()
+                .anyMatch(section -> "aging".equals(section.id()));
+        var sections = snapshot.sections() == null ? null : snapshot.sections().stream()
+                .filter(section -> !"aging".equals(section.id())).toList();
+        var sources = snapshot.sources() == null ? null : snapshot.sources().stream()
+                .filter(source -> source.endpoint() != null && !source.endpoint().startsWith("ar-ap/")).toList();
+        var insights = snapshot.insights() == null ? null : snapshot.insights().stream()
+                .filter(insight -> !hadLedger || insight.kind() != OperatingReportSnapshot.InsightKind.NARRATIVE)
+                .filter(insight -> insight.metricId() == null || !insight.metricId().startsWith("aging."))
+                .filter(insight -> insight.refs() == null || insight.refs().stream().noneMatch(ref -> ref.startsWith("aging.")))
+                .toList();
+        return new OperatingReportSnapshot(snapshot.schema(), snapshot.status(), snapshot.reportType(),
+                snapshot.periodStart(), snapshot.periodEnd(), snapshot.fetchedAt(), sources, sections,
+                insights, snapshot.failure(), snapshot.audit());
     }
     /** M3 裁定为「遮」时用: 汇总里由逐产品成本算出的已回填成本 / 毛利 / 毛利率换成「已保密」, 收入照常。 */
     static OperatingReportSnapshot.Section maskMarginSummary(OperatingReportSnapshot.Section section){

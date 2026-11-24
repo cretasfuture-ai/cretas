@@ -81,8 +81,7 @@ public class PriceVisibility {
             return false;
         }
         try {
-            return permissionService.hasPermission(user, "finance:read")
-                    || permissionService.hasPermission(user, "finance:read_write");
+            return permissionService.hasFreshFinanceRead(user);
         } catch (RuntimeException error) {
             log.warn("PriceVisibility: AR/AP finance access check failed for userId={}, masking", user.getId(), error);
             return false;
