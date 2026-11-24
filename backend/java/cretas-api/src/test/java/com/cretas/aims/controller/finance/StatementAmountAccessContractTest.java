@@ -20,6 +20,7 @@ import com.cretas.aims.dto.finance.SubjectAggregateRow;
 import com.cretas.aims.dto.finance.report.BalanceSheetDTO;
 import com.cretas.aims.dto.finance.report.CashFlowDTO;
 import com.cretas.aims.dto.finance.report.IncomeStatementDTO;
+import com.cretas.aims.dto.finance.report.ShipmentSkuMarginDTO;
 import com.cretas.aims.entity.canvas.FactoryThreshold;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.DataScope;
@@ -55,6 +56,7 @@ import com.cretas.aims.service.finance.BalanceSheetService;
 import com.cretas.aims.service.finance.CashFlowService;
 import com.cretas.aims.service.finance.IncomeStatementService;
 import com.cretas.aims.service.finance.MonthCloseService;
+import com.cretas.aims.service.finance.ShipmentSkuMarginService;
 import com.cretas.aims.service.finance.StatementAmountAccess;
 import com.cretas.aims.service.finance.VoucherReportScope;
 import com.cretas.aims.service.finance.impl.VoucherExportServiceImpl;
@@ -63,6 +65,7 @@ import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
 import com.cretas.aims.utils.JwtUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.WorkbookFactory;
 import org.junit.jupiter.api.AfterEach;
@@ -82,6 +85,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.io.ByteArrayInputStream;
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -106,6 +110,7 @@ class StatementAmountAccessContractTest {
     private static final String BALANCE = "/finance/report/balance-sheet";
     private static final String CASH = "/finance/report/cash-flow";
     private static final String INCOME = "/finance/report/income-statement";
+    private static final String SHIPMENT_MARGIN = "/finance/report/shipment-sku-margin";
     private static final String ACCESS = "/finance/report/statement-amount-access";
     private static final String THRESHOLDS = "/canvas-thresholds";
     private static final String SALES_ITEM = "/finance/test-only-order-item";
@@ -132,6 +137,7 @@ class StatementAmountAccessContractTest {
     private record Report(String json, String excel, JsonNode original, List<String> hiddenFields,
                           AbstractBusinessTool tool, String sampleAmount) {}
     private List<Report> reports;
+    private ShipmentSkuMarginDTO shipmentMargin;
     private MockMvc mvc;
 
     @BeforeEach
@@ -189,6 +195,28 @@ class StatementAmountAccessContractTest {
         when(income.generate(FACTORY, 2026, 10, 2026, 10, null)).thenReturn(incomeDto);
         when(income.generate(FACTORY, 2026, 10, 2026, 10)).thenReturn(incomeDto);
 
+        var batch = ShipmentSkuMarginDTO.BatchSource.builder().batchNumber("B001").unit("盒")
+                .quantity(decimal("3")).unitCost(decimal("2.51")).rawCost(decimal("7.53")).cost(decimal("7.53")).build();
+        var source = ShipmentSkuMarginDTO.SourceLine.builder().shipmentLineId(17L).deliveryNumber("SHIP001")
+                .deliveryDate("2026-10-16").quantity(decimal("3")).unit("盒").revenue(decimal("15.81"))
+                .rawCost(decimal("7.53")).cost(decimal("7.53")).batches(List.of(batch)).build();
+        var row = ShipmentSkuMarginDTO.Row.builder().productTypeId("SKU001").productName("示例商品").unit("盒")
+                .quantity(decimal("3")).shipmentLineCount(1).batchCount(1).sources(List.of(source))
+                .revenue(decimal("15.81")).rawCost(decimal("7.53")).cost(decimal("7.53"))
+                .grossProfit(decimal("8.28")).marginRate(decimal("52.37")).build();
+        shipmentMargin = ShipmentSkuMarginDTO.builder().periodStart(LocalDate.of(2026, 10, 1))
+                .periodEnd(LocalDate.of(2026, 10, 31)).rows(List.of(row)).totalRevenue(decimal("15.81"))
+                .totalCost(decimal("7.53")).grossProfit(decimal("8.28")).marginRate(decimal("52.37"))
+                .roundingAdjustment(decimal("0.01")).reconciliationReturnedRevenue(decimal("3.20"))
+                .reconciliationReturnedCost(decimal("1.51")).reconciliationNetRevenue(decimal("12.61"))
+                .reconciliationNetCost(decimal("6.02")).reconciliationNetGrossProfit(decimal("6.59"))
+                .reconciliationStatus("MISMATCH").reconciliationMessage("实际出货与同期间已过账利润表存在差异")
+                .financialStatement(incomeDto).build();
+        var shipmentMargins = mock(ShipmentSkuMarginService.class);
+        byte[] shipmentFixture = mapper.writeValueAsBytes(shipmentMargin);
+        when(shipmentMargins.generate(FACTORY, shipmentMargin.getPeriodStart(), shipmentMargin.getPeriodEnd()))
+                .thenAnswer(call -> mapper.readValue(shipmentFixture, ShipmentSkuMarginDTO.class));
+
         VoucherEntryRepository entries = mock(VoucherEntryRepository.class);
         when(entries.aggregateBySubjectExcludingDraftAndClosing(eq(FACTORY), any(), any()))
                 .thenReturn(List.of(SubjectAggregateRow.builder().subjectCode("5001").subjectName("Local revenue")
@@ -212,7 +240,7 @@ class StatementAmountAccessContractTest {
         var scopeJdbc = mock(JdbcTemplate.class);
         when(scopeJdbc.queryForObject(anyString(), eq(Long.class), eq(FACTORY), eq(MANAGER))).thenReturn(1L);
         var rowScope = new BusinessRowScope(scopeResolver, scopeJdbc);
-        var financeReports = new FinanceReportController(balance, income, cash, null);
+        var financeReports = new FinanceReportController(balance, income, cash, shipmentMargins);
         var voucherExports = new VoucherExportController(exports);
         var voucherReads = new VoucherController(null, vouchers, entries);
         for (Object controller : List.of(financeReports, voucherExports, voucherReads)) {
@@ -390,6 +418,48 @@ class StatementAmountAccessContractTest {
 
     private static String redactedReconciliationSummary() {
         return "对账结论=PASS; [✓]利润表数据: " + DENIED + "; [✓]子账对账: 应收 123.45; ";
+    }
+
+    @Test
+    void shipmentMarginOnlyAddsTheStatementGateAndKeepsLegacyPriceMasking() throws Exception {
+        JsonNode original = original(shipmentMargin);
+        assertThat(original.at("/financialStatement/netProfit").decimalValue()).isEqualByComparingTo("706.85");
+        assertThat(shipmentMarginResponse(MANAGER)).isEqualTo(original);
+
+        // 主线的采购价遮罩仍覆盖金额与来源，保留期间、数量、计数和对账文案。
+        var cashierExpected = (ObjectNode) original.deepCopy();
+        for (String field : List.of("totalRevenue", "totalCost", "grossProfit", "marginRate", "roundingAdjustment",
+                "reconciliationReturnedRevenue", "reconciliationReturnedCost", "reconciliationNetRevenue",
+                "reconciliationNetCost", "reconciliationNetGrossProfit", "financialStatement")) {
+            cashierExpected.putNull(field);
+        }
+        var cashierRow = (ObjectNode) cashierExpected.at("/rows/0");
+        for (String field : List.of("sources", "revenue", "rawCost", "cost", "grossProfit", "marginRate")) {
+            cashierRow.putNull(field);
+        }
+        assertThat(shipmentMarginResponse(CASHIER)).isEqualTo(cashierExpected);
+
+        String payload = mapper.writeValueAsString(Map.of("thresholdKey", THRESHOLD_KEY, "category", "FINANCE",
+                "valueType", "STRING", "thresholdValue", "", "defaultValue", "finance_manager,dispatcher,department_admin"));
+        mvc.perform(post("/api/mobile/{factoryId}" + THRESHOLDS, FACTORY)
+                        .header("Authorization", "Bearer " + tokens.get(DIRECTOR))
+                        .contentType(MediaType.APPLICATION_JSON).content(payload))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.thresholdValue").value(""));
+
+        var denied = shipmentMarginResponse(MANAGER);
+        assertThat(denied.get("financialStatement").isNull()).isTrue();
+        var withoutStatement = (ObjectNode) original.deepCopy();
+        withoutStatement.putNull("financialStatement");
+        assertThat(denied).isEqualTo(withoutStatement);
+        assertThat(shipmentMarginResponse(CASHIER)).isEqualTo(cashierExpected);
+        assertThat(shipmentMarginResponse(DIRECTOR)).isEqualTo(original);
+        assertOrderPriceAccess();
+    }
+
+    private JsonNode shipmentMarginResponse(String actor) throws Exception {
+        byte[] body = call(actor, FACTORY, SHIPMENT_MARGIN).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        return mapper.readTree(body).get("data");
     }
 
     @Test
@@ -592,7 +662,8 @@ class StatementAmountAccessContractTest {
                 .header("Authorization", "Bearer " + tokens.get(actor))
                 .param("year", "2026").param("month", "10")
                 .param("startYear", "2026").param("startMonth", "10").param("endYear", "2026").param("endMonth", "10")
-                .param("startDate", "2026-10-01").param("endDate", "2026-10-31"));
+                .param("startDate", "2026-10-01").param("endDate", "2026-10-31")
+                .param("periodStart", "2026-10-01").param("periodEnd", "2026-10-31"));
     }
 
     /** A real price-annotated order item through the same production JSON advice. */

@@ -81,7 +81,11 @@ public class FinanceReportController {
             @PathVariable String factoryId,
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate periodStart,
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate periodEnd) {
-        return ResponseEntity.ok(ApiResponse.success(shipmentSkuMarginService.generate(factoryId, periodStart, periodEnd)));
+        ShipmentSkuMarginDTO report = shipmentSkuMarginService.generate(factoryId, periodStart, periodEnd);
+        if (!statementAmountAccess.canView(factoryId, null)) {
+            report = report.toBuilder().financialStatement(null).build();
+        }
+        return ResponseEntity.ok(ApiResponse.success(report));
     }
 
     /**
