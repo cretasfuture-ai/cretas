@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncContextManager, Callable
 
 from asyncpg import Connection
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException
 from typing_extensions import Annotated
 
 from common.tenant_identity import require_platform_role
@@ -24,8 +24,9 @@ async def _read_connection():
         yield conn
 
 
-def _authorized_reader(request: Request) -> Callable[[], AsyncContextManager[Connection]]:
-    require_platform_role(request)
+def _authorized_reader(
+    _platform: Annotated[None, Depends(require_platform_role)],
+) -> Callable[[], AsyncContextManager[Connection]]:
     return _read_connection
 
 
