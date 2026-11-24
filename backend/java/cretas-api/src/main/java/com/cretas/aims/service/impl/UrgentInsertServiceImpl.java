@@ -32,10 +32,12 @@ import com.cretas.aims.service.ApprovalChainService;
 import com.cretas.aims.service.DecisionAuditService;
 import com.cretas.aims.service.ImpactAnalysisService;
 import com.cretas.aims.service.scheduling.LineCapacityEquipmentCheck;
+import com.cretas.aims.service.scheduling.PendingForceInsertSlotRelease;
 import com.cretas.aims.service.scheduling.SchedulingResourceWriteLock;
 import com.cretas.aims.service.scheduling.UrgentInsertMaterialAssessor;
 import com.cretas.aims.service.scheduling.UrgentInsertScheduleService;
 import com.cretas.aims.service.scheduling.WorkerShiftAvailabilityCheck;
+import com.cretas.aims.service.unit.impl.UnitContractServiceImpl;
 import com.cretas.aims.service.ImpactAnalysisService.*;
 import com.cretas.aims.service.LinkArrayService;
 import com.cretas.aims.service.PushNotificationService;
@@ -87,6 +89,7 @@ public class UrgentInsertServiceImpl implements UrgentInsertService {
     private final LineCapacityEquipmentCheck lineChecks;
     private final WorkerShiftAvailabilityCheck workerShifts;
     private final SchedulingResourceWriteLock resourceWriteLock;
+    private final PendingForceInsertSlotRelease pendingForceInsertSlotRelease;
     private final ApprovalChainService approvalChainService;
     private final PushNotificationService pushNotificationService;
     /** 缺口 17: 按生效配方版本 + 库存 + 在途评估原料, 并产出确认时比对用的指纹。 */
@@ -675,8 +678,10 @@ public class UrgentInsertServiceImpl implements UrgentInsertService {
 
     private String capacityUnitForProduct(String productUnit) {
         if (productUnit == null) return null;
+        if (UnitContractServiceImpl.isBuiltInCountingUnit(productUnit)) {
+            return "PIECE";
+        }
         return switch (productUnit.trim().toLowerCase(Locale.ROOT)) {
-            case "件", "个", "piece" -> "PIECE";
             case "kg", "公斤", "千克" -> "KG";
             case "批", "batch" -> "BATCH";
             default -> null;
@@ -1462,6 +1467,19 @@ public class UrgentInsertServiceImpl implements UrgentInsertService {
             }
             return applyDecision(factoryId, plan, actorId, actor, false, auditNotes, null, selfDecision);
         }
+        if (updated.getStatus() == ApprovalWorkflowInstance.InstanceStatus.TIMEOUT
+                || updated.getStatus() == ApprovalWorkflowInstance.InstanceStatus.CANCELLED) {
+            if (planStillPending) {
+                plan.setStatus(ProductionPlanStatus.CANCELLED);
+                plan.setCancelReason("强制插单审批结束：" + updated.getStatus());
+                plan.setCancelledAt(LocalDateTime.now());
+                plan.setCancelledBy(actorId);
+                productionPlanRepository.save(plan);
+                pendingForceInsertSlotRelease.release(plan);
+                cancelUnstartedBatchesOfRejectedPlan(factoryId, plan);
+            }
+            return productionPlanMapper.toDTO(plan);
+        }
         if (selfDecision.selfApproved()) {
             // 多级画布的中间节点由本人批: 也要留痕 (不只最后一个节点)
             plan.setApprovalComment(auditNotes);
@@ -1566,8 +1584,10 @@ public class UrgentInsertServiceImpl implements UrgentInsertService {
         if (!factoryId.equals(plan.getFactoryId())) {
             throw new RuntimeException("无权审批该计划");
         }
-        if (!plan.isPendingApproval()) {
-            throw new RuntimeException("该计划不在待审批状态");
+        if (!plan.isPendingApproval() || plan.getStatus() == ProductionPlanStatus.CANCELLED) {
+            throw new BusinessException(409, "该计划不在待审批状态")
+                    .withCode("FORCE_INSERT_NOT_PENDING")
+                    .withHint("请刷新强制插单审批列表");
         }
         return plan;
     }
@@ -1637,24 +1657,15 @@ public class UrgentInsertServiceImpl implements UrgentInsertService {
             plan.reject(approverId, approver.getFullName(), comment);
             plan.setStatus(ProductionPlanStatus.CANCELLED);
 
-            // 释放这张计划占的时段 (同一开始时间 + 同一产线; 原来只比开始时间, 会放掉别的产线同一时刻的时段)。
-            // 计划没记产线 (旧数据) 时退回只比开始时间, 与改动前一致。
-            insertSlotRepository.findByFactoryIdAndStatus(factoryId, "selected").stream()
-                    .filter(s -> Objects.equals(s.getStartTime(), plan.getStartTime())
-                            && (plan.getSuggestedProductionLineId() == null
-                                || Objects.equals(s.getProductionLineId(), plan.getSuggestedProductionLineId())))
-                    .findFirst()
-                    .ifPresent(slot -> {
-                        slot.setStatus("available");
-                        insertSlotRepository.save(slot);
-                    });
-
             cancelUnstartedBatchesOfRejectedPlan(factoryId, plan);
             log.info("强制插单已拒绝: planId={}", planId);
         }
 
         // 保存更新
         ProductionPlan updatedPlan = productionPlanRepository.save(plan);
+        if (!approved) {
+            pendingForceInsertSlotRelease.release(updatedPlan);
+        }
 
         // 记录审批决策
         decisionAuditService.logApproval(

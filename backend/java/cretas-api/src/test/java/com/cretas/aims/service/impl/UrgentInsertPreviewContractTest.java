@@ -155,6 +155,18 @@ class UrgentInsertPreviewContractTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"g", "L", "箱(6袋)", "未知规格"})
+    void unrecognizedPieceCapacityCannotIssuePreview(String productUnit) {
+        product(productUnit);
+
+        Map<String, Object> result = service.createInsertPreview(FACTORY, 1L, SLOT, request("PIECE"));
+
+        assertThat(result).containsEntry("previewId", null)
+                .containsEntry("feasibilityStatus", "UNVERIFIED");
+        verify(previews, never()).save(any());
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"kg", "公斤", "千克"})
     void kilogramUnitsRemainKgWithoutConversion(String productUnit) {
         product(productUnit);
@@ -218,9 +230,10 @@ class UrgentInsertPreviewContractTest {
         verify(previews, never()).save(any());
     }
 
-    @Test
-    void individualUnitUsesProductSpecificPieceCapacityWithoutConversion() {
-        product("个");
+    @ParameterizedTest
+    @ValueSource(strings = {"个", "盒", "袋", "包", "箱", "片", "box", "case", "pack", "slice", " PCS "})
+    void countUnitsUseProductSpecificPieceCapacityWithoutConversion(String unit) {
+        product(unit);
         ProductionLineCapacityConfig specific = new ProductionLineCapacityConfig();
         specific.setProductionLineId("LINE-1");
         specific.setProductTypeId(PRODUCT);
@@ -232,7 +245,8 @@ class UrgentInsertPreviewContractTest {
 
         assertThat(result.get("previewId")).isNotNull();
         assertThat(result).containsEntry("quantityUnit", "PIECE")
-                .containsEntry("plannedUnit", "个");
+                .containsEntry("plannedUnit", unit)
+                .containsEntry("previewQuantity", new BigDecimal("5.00"));
     }
 
     private ConfirmUrgentInsertRequest confirmRequest() {

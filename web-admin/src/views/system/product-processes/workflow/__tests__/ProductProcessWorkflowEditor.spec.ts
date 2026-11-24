@@ -375,6 +375,15 @@ describe('ProductProcessWorkflowEditor process branch integration', () => {
     });
   });
 
+  it('keeps manual editing available and hides the AI input when the operator lacks Canvas AI access', async () => {
+    const wrapper = await mountEditorWrapper(false, true, false);
+
+    expect(wrapper.get('[data-testid="add-raw-cell"]').attributes('disabled')).toBeUndefined();
+    expect(wrapper.findComponent(WorkProcessAIChatPanel).exists()).toBe(false);
+    expect(wrapper.get('[data-testid="workflow-ai-canvas-composer"]').text()).toContain('权限管理员');
+    expect(apiMocks.post).not.toHaveBeenCalled();
+  });
+
   it('workflow spec reply and cancel leave the real editor untouched; apply then creates and builds', async () => {
     Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value: vi.fn() });
     const spec = { rawMaterials: ['猪蹄原料'], steps: [{ process: '现场切分', processCategory: '加工',
@@ -1868,13 +1877,14 @@ function newestRawMaterial(vm: EditorVm): EditorNode {
   return created;
 }
 
-async function mountEditorWrapper(rawOwnerMode = false, realAiPanel = false): Promise<VueWrapper> {
+async function mountEditorWrapper(rawOwnerMode = false, realAiPanel = false, canUseCanvasAi = true): Promise<VueWrapper> {
   const wrapper: VueWrapper = shallowMount(ProductProcessWorkflowEditor, {
     props: {
       factoryId: 'F006',
       productTypeId: 'PT-PIG-400',
       productName: '五香去骨猪蹄 400g',
       canWrite: true,
+      canUseCanvasAi,
       rawOwnerMode,
     },
     global: realAiPanel ? { stubs: {
