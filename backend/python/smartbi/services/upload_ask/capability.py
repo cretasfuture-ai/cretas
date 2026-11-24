@@ -57,7 +57,14 @@ class Outcome:
     message: str = ""
 
 
-async def answer_upload(factory, sources, question, history, locale, *, selected_table=None, question_type=None):
+@dataclass(frozen=True)
+class Selection:
+    plan: Plan
+    number_uses: dict = field(repr=False)
+
+
+async def answer_upload(factory, sources, question, history, locale, *, selected_table=None, question_type=None,
+                        selection=None):
     """Use preselected slots when supplied. The caller owns global intent routing."""
     def stop(status, code):
         return Outcome(status, code, message=outcome_message(locale, status, code))
@@ -92,18 +99,33 @@ async def answer_upload(factory, sources, question, history, locale, *, selected
                              factory.decision_transport, locale, factory.decision_pair), t.name)
             for t in tables
         }
+        if selection is not None:
+            if selected_table is None:
+                return stop("refuse", "invalid_uploads")
+            d, _ = cards[selected_table]
+            return _execute(uploads[selected_table], d, selection.plan, selection.number_uses)
         initial, _ = next(iter(cards.values()))
         number_uses = await decide_number_uses(initial, cards)
         cards = {tid: (replace(d, number_uses=number_uses[tid]), name) for tid, (d, name) in cards.items()}
         initial, _ = next(iter(cards.values()))
         upload_id, plan = await pick_plan(initial, cards, factory.proposal_transport, factory.proposal_config, question_type)
         d, _ = cards[upload_id]
-        result = execute(uploads[upload_id].frame, d.card, plan, d.entities, question=question, locale=locale,
-                         number_uses=d.number_uses)
-        if result.suspected_subtotals:
-            return replace(stop("clarify", "suspected_subtotals"), upload_id=upload_id, result=result)
-        return Outcome("result", upload_id=upload_id, result=result, response=render(result, locale))
+        return _execute(uploads[upload_id], d, plan, d.number_uses)
     except Ambiguous as exc:
-        return stop("clarify", exc.slot)
+        outcome = stop("clarify", exc.slot)
+        if exc.slot == "plan_pick" and selected_table is not None:
+            return replace(outcome, choices=tuple(Selection(plan, cards[tid][0].number_uses)
+                                                  for tid, plan in exc.options if tid == selected_table))
+        return outcome
     except PlanError as exc:
         return stop("clarify" if exc.code in {"numeric_span", "date_span"} else "refuse", exc.code)
+
+
+def _execute(upload, decisions, plan, number_uses):
+    result = execute(upload.frame, decisions.card, plan, decisions.entities, question=decisions.question,
+                     locale=decisions.locale, number_uses=number_uses)
+    if result.suspected_subtotals:
+        code = "suspected_subtotals"
+        return Outcome("clarify", code, upload_id=upload.id, result=result,
+                       message=outcome_message(decisions.locale, "clarify", code))
+    return Outcome("result", upload_id=upload.id, result=result, response=render(result, decisions.locale))

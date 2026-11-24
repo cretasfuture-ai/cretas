@@ -167,6 +167,33 @@ async function askShareAs(role: string): Promise<VueWrapper> {
   return w;
 }
 
+it('continues a signed upload clarification through the same selected-source stream', async () => {
+  const query = '这张表记录了多少重量？';
+  replyAnswer = '请选择计算口径。';
+  replyCharts = [];
+  replyBlocks = {
+    schema: 1, conclusion: { text: replyAnswer, emphasis: [] },
+    items: [{ type: 'details', kind: 'fields', title: '计算口径', fields: [],
+      followUps: [{ label: '合计 · 重量', question: query, uploadChoice: 'signed.test.choice' }] }],
+  };
+  const wrapper = await askShareAs('factory_super_admin');
+  try {
+    const button = wrapper.get('.follow-ups button');
+    expect(button.text()).toBe('合计 · 重量');
+    expect(wrapper.find('[data-testid="aiq-feedback"]').exists()).toBe(false);
+    replyBlocks = undefined;
+    replyAnswer = '重量合计 6 千克。';
+    await button.trigger('click');
+    await flushPromises();
+    expect(chatAnalysisStreamMock.mock.lastCall?.[0]).toMatchObject({
+      query, uploadId: '1', uploadChoice: 'signed.test.choice', data: undefined,
+    });
+    expect(wrapper.text()).toMatch(/重量合计 6\s千克。/);
+  } finally {
+    wrapper.unmount();
+  }
+});
+
 function insightText(w: VueWrapper): string {
   const findings = w.findAll('.chart-insight-finding');
   expect(findings.length).toBeGreaterThan(0); // 必然出现: 饼图下一定有一句分析

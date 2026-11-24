@@ -1,7 +1,7 @@
 import type { ChartConfig } from '@/api/smartbi';
 import { localeChain } from '@/i18n/localeRegistry';
 
-export interface FollowUp { label: string; question: string }
+export interface FollowUp { label: string; question: string; uploadChoice?: string }
 type Cell = string | { value: number; display: string } | null;
 export interface AnswerTable {
   type: 'table';
@@ -92,7 +92,8 @@ function isBlock(value: unknown): value is Block {
           && value.items.every(item => record(item) && text(item.label) && texts(item.values));
         case 'fields': return texts(value.fields) && (value.followUps === undefined
           || (Array.isArray(value.followUps) && value.followUps.length <= 2
-            && value.followUps.every(item => record(item) && text(item.label) && text(item.question))));
+            && value.followUps.every(item => record(item) && text(item.label) && text(item.question)
+              && (item.uploadChoice === undefined || text(item.uploadChoice)))));
         case 'calculation': return texts(value.fields) && text(value.formula) && text(value.filter) && text(value.scope)
           && (value.dateRange === undefined || (texts(value.dateRange) && value.dateRange.length === 2));
         default: return false;

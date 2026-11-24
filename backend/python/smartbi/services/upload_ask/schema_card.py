@@ -17,7 +17,7 @@ ADDITIVE = re.compile(r"产量|数量|销量|出货量|入库量|出库量|件�
 # Entity: non-additive measure header.
 INTENSIVE = re.compile(r"单价|均价|平均|单位成本|单耗|温度|湿度|压力|库存|人数|价格|评分|指数|累计|余额|期末|\b(?:price|average|mean|temperature|humidity|pressure|stock|inventory|headcount|balance|prezzo|temperatura|umidità)\b", re.I)
 # Entity: physical or monetary unit in a measure header.
-UNIT = re.compile(r"(?:[(（]\s*(kg|g|t|pcs|min|minutes?|°C|℃|%|kg/h|USD|CNY|元|公斤|分钟|件|箱)\s*[)）]|(?<![a-z])(kg|°C|℃|%))$", re.I)
+UNIT = re.compile(r"(?:[(（]\s*(kg|g|t|pcs|min|minutes?|°C|℃|%|kg/h|USD|CNY|元|公斤|千克|摄氏度|分钟|件|箱)\s*[)）]|(?<![a-z])(kg|°C|℃|%))$", re.I)
 # Entity: grouped numeric cell literal.
 GROUPED = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 GROUP_HEADERS = {"产品", "产品名称", "机台", "车间", "product", "product name", "machine", "workshop",
@@ -142,7 +142,17 @@ def _formula(name, names):
                 num, den = _operands(body[:j], names), _operands(body[j+1:], names)
                 if num and den:
                     return num, den
+    if _header_name(name) in {"出成率", "实际出成率"}:
+        outputs = tuple(n for n in names if _header_name(n) in {"成品重量", "实际成品重量", "成品产量"})
+        inputs = tuple(n for n in names if _header_name(n) in {"投料重量", "实际投料重量", "投料量"})
+        if len(outputs) == len(inputs) == 1:
+            return outputs, inputs
     return (), ()
+
+
+def _header_name(name):
+    match = UNIT.search(name)
+    return (name[:match.start()] if match else name).strip()
 
 
 def build_card(frame, field_meta=(), *, version, grain="row"):
@@ -174,6 +184,7 @@ def build_card(frame, field_meta=(), *, version, grain="row"):
             continue
         match = UNIT.search(name)
         unit = f.get("unit") or ("%" if rate else "") or (match and (match[1] or match[2])) or ""
+        unit = {"千克": "kg", "公斤": "kg", "摄氏度": "°C"}.get(unit, unit)
         if not unit and name.endswith("分钟"):
             unit = "min"
         additive = bool(f.get("additive", ADDITIVE.search(name) or name.endswith("分钟"))) and not (rate or INTENSIVE.search(name))

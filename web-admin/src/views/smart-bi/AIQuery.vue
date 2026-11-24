@@ -1747,18 +1747,18 @@ function sendBlockFollowUp(item: FollowUp, message: ChatMessage) {
     selectedUploadId.value = uploadId;
   }
   inputQuery.value = item.question;
-  void sendMessage(item.label);
+  void sendMessage(item.label, undefined, item.uploadChoice);
 }
 
 function handleSendMessage() {
   return sendMessage();
 }
 
-async function sendMessage(displayLabel?: string, templateCode?: string) {
+async function sendMessage(displayLabel?: string, templateCode?: string, uploadChoice?: string) {
   const query = inputQuery.value.trim();
   if (!query) return;
   // P1: try local glossary/chartGuide answer first (0 LLM).
-  if (!templateCode && tryLocalMetaAnswer(query)) return;
+  if (!templateCode && !uploadChoice && tryLocalMetaAnswer(query)) return;
 
   // Cancel any in-flight stream
   if (activeStreamController) {
@@ -1801,7 +1801,7 @@ async function sendMessage(displayLabel?: string, templateCode?: string) {
   // ── AI Chat Unification primary route: try Java AIIntentService first.
   // Falls through to Python chatAnalysisStream only when Java didn't help
   // AND user has a data source loaded.
-  const intentResult = templateCode ? undefined : await tryJavaIntentChat(query, assistantId);
+  const intentResult = templateCode || uploadChoice ? undefined : await tryJavaIntentChat(query, assistantId);
   if (intentResult === 'handled') {
     pendingOwnerActionScenario.value = '';
     isTyping.value = false;
@@ -1823,8 +1823,9 @@ async function sendMessage(displayLabel?: string, templateCode?: string) {
   const requestParams = {
     query,
     templateCode,
-    data: currentData.value.length > 0 ? currentData.value : undefined,
-    fields: currentFields.value.length > 0 ? currentFields.value : undefined,
+    uploadChoice,
+    data: !uploadChoice && currentData.value.length > 0 ? currentData.value : undefined,
+    fields: !uploadChoice && currentFields.value.length > 0 ? currentFields.value : undefined,
     table_type: currentTableType.value || undefined,
     uploadId: selectedUploadId.value ? String(selectedUploadId.value) : undefined,
     history: historyForContext.length > 0 ? historyForContext : undefined,
@@ -2030,6 +2031,20 @@ function startAnalysisStream(assistantId: string, requestParams: NonNullable<Cha
       }
       // W2 / H5: 失败文案一律说明没有执行任何写操作
       friendlyMessage = withNoWriteNote(friendlyMessage);
+
+      if (requestParams.uploadChoice) {
+        const msg = chatHistory.value[getMessageIndex()];
+        if (msg) {
+          msg.content = withNoWriteNote(t('common.ask.incomplete.unknown'));
+          msg.loading = false;
+          msg.streaming = false;
+          msg.incompleteAnswer = true;
+        }
+        isTyping.value = false;
+        activeStreamController = null;
+        scrollToBottom(true);
+        return;
+      }
 
       // Fall back to non-streaming
       try {

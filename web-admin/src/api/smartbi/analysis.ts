@@ -202,6 +202,7 @@ export function chatAnalysisStream(
     sessionId?: string;
     turnId?: string;
     templateCode?: string;
+    uploadChoice?: string;
   },
   callbacks: ChatStreamCallbacks,
 ): AbortController {
@@ -217,6 +218,7 @@ export function chatAnalysisStream(
     session_id: params.sessionId || undefined,
     turn_id: params.turnId,
     template_code: params.templateCode,
+    upload_choice: params.uploadChoice,
     context: params.history && params.history.length > 0
       ? { history: params.history }
       : undefined,

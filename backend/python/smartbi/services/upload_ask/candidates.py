@@ -208,5 +208,10 @@ async def pick_plan(decisions, cards, producer, config, kind):
     gap = Decimal(str(first.p)) - Decimal(str(second.p))
     if (first.value == ("ask",) or first.p == second.p or first.p < decisions.gates.minimum
             or gap < Decimal(str(decisions.gates.margin))):
-        raise Ambiguous("plan_pick", ())
+        if first.value == ("ask",):
+            # The model found an underspecified request. Ask for input instead
+            # of presenting a candidate as a faithful interpretation.
+            raise Ambiguous("plan_pick", ())
+        ranked_candidates = (candidates[int(pick.value[0])] for pick in (first, second) if pick.value != ("ask",))
+        raise Ambiguous("plan_pick", tuple(ranked_candidates))
     return candidates[int(first.value[0])]

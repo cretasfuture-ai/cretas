@@ -61,6 +61,7 @@ async def entry(monkeypatch, analysis_cache):
 
     monkeypatch.setattr(chart_insight, "can_view_insight_prices", configured_price_grant)
     monkeypatch.setattr(chat, "can_view_insight_prices", configured_price_grant)
+    monkeypatch.setattr("smartbi.services.upload_ask.stream.confidential", AsyncMock(return_value=False))
     monkeypatch.delenv("CHART_INSIGHT_DETERMINISTIC_FIRST", raising=False)
     budget = SimpleNamespace(check_budget=AsyncMock(return_value=SimpleNamespace(blocked=False)), consume=AsyncMock())
     captured = AsyncMock()

@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -112,6 +113,7 @@ async def ask(monkeypatch, question, tables, *, answer="（桩）", plans=None, 
     from tests.analysis_cache_fixtures import configured_price_grant
 
     monkeypatch.setattr(chat_mod, "can_view_insight_prices", configured_price_grant)
+    monkeypatch.setattr("smartbi.services.upload_ask.stream.confidential", AsyncMock(return_value=False))
     prompts, calls = [], []
     seq = list(plans or [{"intent": "none"}])
 

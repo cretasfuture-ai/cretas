@@ -631,6 +631,7 @@ class GeneralAnalysisRequest(BaseModel):
     user_id: Optional[str] = Field(None, description="User ID (Java compat)")
     session_id: Optional[str] = Field(None, description="Session ID (Java compat)")
     turn_id: Optional[UUID] = Field(None, description="Stable browser turn ID shared by retries")
+    upload_choice: Optional[str] = Field(None, min_length=1, max_length=24_000)
     enable_thinking: Optional[bool] = Field(None, description="Enable thinking mode (Java compat)")
     thinking_budget: Optional[int] = Field(None, description="Thinking budget (Java compat)")
     allow_tenant_data_fallback: bool = Field(
@@ -1898,6 +1899,15 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
     from smartbi.agent.synthesis_router import match_factory_synthesis
 
     user_question = (request.effective_query or "").strip()
+    from smartbi.services.upload_ask import stream as upload_r12
+
+    selected_upload_question = (validated_upload_id is not None and user_question and not request.template_code
+                                and request.allow_tenant_data_fallback)
+    eligible_r12 = selected_upload_question and not request.data and upload_r12.enabled(trusted_factory_id)
+    if request.upload_choice and not eligible_r12:
+        return _r12_refusal(http_request, locale, "invalid_choice", answer=upload_r12.CHOICE_COPY[locale][2])
+    if selected_upload_question and await upload_r12.confidential(trusted_factory_id):
+        return _r12_refusal(http_request, locale, "confidential_unsupported")
     product_share = is_product_revenue_share(user_question)
     from smartbi.services.upload_daily_ask import upload_rollup_intent, upload_rollup_refusal
     selected_rollup = validated_upload_id is not None and not request.data and upload_rollup_intent(user_question)
@@ -1920,6 +1930,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             return _analysis_stream_response(http_request, source_failed(), prelocalized=True)
     can_view_prices = await can_view_insight_prices(http_request)
+    if request.upload_choice and not can_view_prices:
+        return _r12_refusal(http_request, locale, "invalid_choice", answer=upload_r12.CHOICE_COPY[locale][2])
+    if eligible_r12 and can_view_prices:
+        return _analysis_stream_response(
+            http_request, _r12_upload_events(request, trusted_factory_id, trusted_session_user_id,
+                                             validated_upload_id, user_question, locale, cache_scope), prelocalized=True,
+        )
     if not can_view_prices and not production_synthesis:
         async def restricted_events():
             progress = MESSAGES.get(locale, {}).get("progress", "正在分析可用的非金额经营数据…")
@@ -4276,6 +4293,72 @@ async def _observe_done(events, on_done):
             if event.startswith("event: done\n"):
                 await on_done(_json.loads(event.split("\n", 2)[1].removeprefix("data: ")))
             yield event
+
+
+def _r12_refusal(http_request, locale, code, *, answer=None):
+    from smartbi.services.upload_ask.stream import failure
+
+    async def events():
+        payload = failure(locale, code, answer=answer)
+        yield _sse_event("chunk", payload["answer"])
+        yield _sse_event("done", payload)
+
+    return _analysis_stream_response(http_request, events(), prelocalized=True)
+
+
+async def _r12_upload_events(request, factory_id, user_id, upload_id, question, locale, cache_scope):
+    from smartbi.services.upload_ask import stream as upload_r12
+
+    start = time.monotonic()
+    streamed = ""
+    yield _sse_event("status", upload_r12.PROGRESS[locale])
+    try:
+        upload = await upload_r12.source(factory_id, upload_id)
+        config = upload_r12.configured_factory(factory_id)
+        context = request.context or {}
+        raw_history = context.get("history")
+        history = tuple(row["content"][:2000] for row in raw_history[-6:]
+                        if isinstance(row, dict) and row.get("role") in {"user", "assistant"}
+                        and isinstance(row.get("content"), str)) if isinstance(raw_history, list) else ()
+        # Confirm again after reading a full upload, before cache or provider work.
+        if await upload_r12.confidential(factory_id):
+            payload = upload_r12.failure(locale, "confidential_unsupported")
+            yield _sse_event("chunk", payload["answer"])
+            yield _sse_event("done", payload)
+            return
+        key = upload_r12.cache_key(None if request.upload_choice else cache_scope, user_id,
+                                   upload, question, history, config, locale)
+        async with analysis_result(key) as cached:
+            payload = cached.entry.value if cached.entry.hit else await upload_r12.evaluate(
+                config, upload, question, history, locale, user_id=user_id, token=request.upload_choice,
+            )
+            answer = payload["answer"]
+            if locale == DEFAULT_AI_LOCALE:
+                names = set(upload.frame.columns)
+                names.update(business_names(upload.frame.select_dtypes(exclude="number").to_dict("records")))
+                verifier = _ChineseAnswerStream(names)
+                # Forward each verified sentence or line as soon as it passes the guard.
+                for end in verifier.advance(answer):
+                    fragment = answer[len(streamed):end]
+                    if fragment:
+                        streamed += fragment
+                        yield _sse_event("chunk", fragment)
+                _require_chinese_model_answer(answer, names)
+            if streamed != answer:
+                yield _sse_event("chunk", answer[len(streamed):])
+                streamed = answer
+            if payload["charts"]:
+                yield _sse_event("charts", payload["charts"])
+            if not cached.entry.hit and payload["uploadAskStatus"] == "result":
+                await cached.store(payload)
+            yield _sse_event("done", {**payload, **cached.response_fields,
+                                     "processingTimeMs": round((time.monotonic() - start) * 1000)})
+    except Exception as error:
+        logger.warning("Upload R12 stream failed: %s", type(error).__name__)
+        payload = upload_r12.failure(locale, "decision_unavailable")
+        suffix = ("\n\n" if streamed else "") + payload["answer"]
+        yield _sse_event("chunk", suffix)
+        yield _sse_event("done", {**payload, "answer": streamed + suffix, "incomplete": True})
 
 
 def _analysis_stream_response(http_request, events, names=(), *, prelocalized=False, on_done=None):
