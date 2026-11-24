@@ -102,11 +102,38 @@ async def test_time_series_table_limits(monkeypatch, days):
     assert_complete(events, done)
     assert not prompts and not plans
     table = done["blocks"]["items"][0]
-    assert table["rowCount"] == days and len(table["rows"]) == (10 if days > 20 else days)
+    assert table["rowCount"] == len(table["rows"]) == days
+    assert table["previewRows"] == (10 if days > 20 else days)
     assert table["tableCollapsed"] is (days > 31)
     assert table["initialView"] == ("chart" if days >= 3 else "table")
     assert len(done["charts"][0]["option"]["series"][0]["data"]) == days
     assert f"{number(str(days), 'zh-CN')} kg" in done["answer"]
+
+
+@pytest.mark.parametrize("count", [21, 500, 501])
+async def test_export_rows_are_capped_without_changing_the_answer(monkeypatch, count):
+    rows = [{"产品ID": f"P{i:04}", "产量kg": i + 1} for i in range(count)]
+    events, done, _, _ = await post(monkeypatch, "按「产品ID」汇总「产量kg」，并给出占比", rows)
+    assert_complete(events, done)
+    table = done["blocks"]["items"][0]
+    assert table["rowCount"] == count and table["previewRows"] == 10
+    assert len(table["rows"]) == min(count, 500)
+    assert table.get("truncated", False) is (count > 500)
+    assert table["rows"][-1][0] == f"P{min(count, 500) - 1:04}"
+    assert table["rows"][10][2]["value"] == pytest.approx(1100 / sum(range(1, count + 1)))
+    assert f"P{count - 1:04}: {count}.00 kg" in done["answer"]
+
+
+@pytest.mark.parametrize("position", [11, 500])
+async def test_uuid_in_extended_export_rows_omits_blocks(monkeypatch, position):
+    uuid = "fedcba98-7654-4321-8000-123456789012"
+    keys = [f"A{i:04}" for i in range(position - 1)] + [uuid, "zzzzz"]
+    # Keep the UUID after the preview and within the 500 wire rows.
+    rows = [{"产品ID": key, "产量kg": len(keys) - i} for i, key in enumerate(keys)]
+    events, done, _, _ = await post(monkeypatch, "按「产品ID」汇总「产量kg」", rows)
+    assert_complete(events, done)
+    assert "blocks" not in done and not done.get("cacheToken")
+    assert uuid in done["answer"]
 
 
 async def test_group_share_and_single_row_presentation(monkeypatch, source_rows):
@@ -193,6 +220,17 @@ async def test_blocks_cache_version_and_legacy_text_fallback(monkeypatch, source
     assert_complete(events, hit)
     assert not first["cacheHit"] and hit["cacheHit"]
     assert hit["blocks"] == first["blocks"] and hit["cacheToken"] == first["cacheToken"]
+
+    # Schema 1 originally carried preview rows only. It must have a distinct cache key.
+    current_result_key = answer_blocks.result_key
+    with monkeypatch.context() as legacy_key:
+        def preview_only_key(*args, **kwargs):
+            kwargs["prompt_version"] = "blocks-1"
+            return current_result_key(*args, **kwargs)
+
+        legacy_key.setattr(answer_blocks, "result_key", preview_only_key)
+        _, preview_cache, _, _ = await post(monkeypatch, question, source_rows, cache=cache)
+    assert not preview_cache["cacheHit"] and preview_cache["cacheToken"] != hit["cacheToken"]
 
     monkeypatch.setattr(answer_blocks, "SCHEMA", 2)
     _, changed, _, _ = await post(monkeypatch, question, source_rows, cache=cache)

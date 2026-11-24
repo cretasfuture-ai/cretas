@@ -93,6 +93,8 @@ import { chooseAiQueryRoute } from './components/chat/aiQueryRoute';
 import { sanitizeFactoryAiText } from './components/chat/factoryAiText';
 import FactoryAnalysisChat from './FactoryAnalysisChat.vue';
 import { markAnalysisUnhelpful } from '@/api/smartbi/analysis-feedback';
+import AnswerBlocksView from './components/chat/AnswerBlocksView.vue';
+import { answerTable, chartForAnswerTable, excelTableRows, parseAnswerBlocks, type AnswerBlocks, type AnswerTable, type FollowUp } from './components/chat/answerBlocks';
 
 const route = useRoute();
 const authStore = useAuthStore();
@@ -145,6 +147,8 @@ interface ChatMessage {
   // charts — 评价 pie / 门店 bar / VIP bar / 时段 line). Rendered as a stack of
   // chart containers below the answer. Single-chart tools keep using chartConfig.
   charts?: ChartConfig[];
+  blocks?: AnswerBlocks;
+  query?: string;
   insights?: AIInsightData;
   table?: {
     columns: string[];
@@ -176,6 +180,7 @@ interface ChatMessage {
   warning?: string | null;
   /** 「全部数据」时后端按问题自动选用的数据表名 (SSE data_source 事件) */
   autoSourceLabel?: string | null;
+  autoSourceUploadId?: number;
   // D1 (Apr 26 2026): set when backend response contains 25s timeout marker.
   // FE shows a "重试" button so user doesn't need to retype.
   truncated?: boolean;
@@ -397,7 +402,8 @@ function chartOptionToRows(
   return rows;
 }
 
-async function exportMessageData(msg: ChatMessage): Promise<void> {
+async function exportMessageData(msg: ChatMessage, structured?: { table: AnswerTable; notice: string; sheet: string }): Promise<void> {
+  if (msg.loading || msg.streaming || (structured && isTyping.value)) return;
   try {
     const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
@@ -409,7 +415,11 @@ async function exportMessageData(msg: ChatMessage): Promise<void> {
       usedNames.add(unique);
       return unique;
     };
-    const chartCfgs: ChartConfig[] = [
+    if (structured) {
+      const ws = XLSX.utils.aoa_to_sheet(excelTableRows(structured.table, structured.notice));
+      XLSX.utils.book_append_sheet(wb, ws, sheetName(structured.sheet, 'Data'));
+    }
+    const chartCfgs: ChartConfig[] = structured ? [] : [
       ...(msg.chartConfig?.option ? [msg.chartConfig] : []),
       ...(msg.charts ?? []),
     ];
@@ -421,7 +431,7 @@ async function exportMessageData(msg: ChatMessage): Promise<void> {
       const ws = XLSX.utils.json_to_sheet(rows);
       XLSX.utils.book_append_sheet(wb, ws, sheetName(chartOptionTitle(opt, cfg.title ?? ''), `图表${i + 1}`));
     });
-    if (msg.table?.data?.length) {
+    if (!structured && msg.table?.data?.length) {
       const ws = XLSX.utils.json_to_sheet(msg.table.data);
       XLSX.utils.book_append_sheet(wb, ws, sheetName('明细数据', '明细数据'));
     }
@@ -441,9 +451,13 @@ async function exportMessageData(msg: ChatMessage): Promise<void> {
       return;
     }
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-    XLSX.writeFile(wb, `AI分析数据_${stamp}.xlsx`);
+    XLSX.writeFile(wb, `${structured?.sheet ?? 'AI分析数据'}_${stamp}.xlsx`);
   } catch (e) {
-    ElMessage({ message: `导出失败: ${e instanceof Error ? e.message : String(e)}`, type: 'error', duration: 0, showClose: true });
+    const error = structured ? ({
+      'zh-CN': '导出失败，请重试', 'en-US': 'Export failed. Try again.', 'it-IT': 'Esportazione non riuscita. Riprova.',
+    }[effectiveLocale.value as 'zh-CN' | 'en-US' | 'it-IT'] ?? 'Export failed. Try again.')
+      : `导出失败: ${e instanceof Error ? e.message : String(e)}`;
+    ElMessage({ message: error, type: 'error', duration: 0, showClose: true });
   }
 }
 
@@ -1724,7 +1738,21 @@ function pushLocalAssistant(content: string) {
 }
 
 // 发送消息
-async function handleSendMessage() {
+function sendBlockFollowUp(item: FollowUp, message: ChatMessage) {
+  if (isTyping.value) return;
+  const uploadId = message.autoSourceUploadId ?? message.sourceUploadId;
+  if (uploadId && uploadId !== effectiveUploadId.value) {
+    selectedUploadId.value = uploadId;
+  }
+  inputQuery.value = item.question;
+  void sendMessage(item.label);
+}
+
+function handleSendMessage() {
+  return sendMessage();
+}
+
+async function sendMessage(displayLabel?: string) {
   const query = inputQuery.value.trim();
   if (!query) return;
   // P1: try local glossary/chartGuide answer first (0 LLM).
@@ -1745,7 +1773,8 @@ async function handleSendMessage() {
   const userMessage: ChatMessage = {
     id: `user-${Date.now()}`,
     role: 'user',
-    content: query,
+    content: displayLabel ?? query,
+    query: displayLabel ? query : undefined,
     timestamp: new Date(),
     sourceUploadId: effectiveUploadId.value,
   };
@@ -1880,6 +1909,7 @@ async function handleSendMessage() {
       const idx = getMessageIndex();
       if (idx !== -1 && info?.autoSelected && info.label) {
         chatHistory.value[idx].autoSourceLabel = info.label;
+        chatHistory.value[idx].autoSourceUploadId = info.uploadId;
       }
     },
 
@@ -1889,7 +1919,7 @@ async function handleSendMessage() {
       if (idx !== -1 && chart) {
         chatHistory.value[idx].chartConfig = chart;
         await nextTick();
-        renderChartFromConfig(assistantId, chart);
+        if (!answerTable(chatHistory.value[idx]?.blocks)) renderChartFromConfig(assistantId, chart);
       }
     },
 
@@ -1903,24 +1933,18 @@ async function handleSendMessage() {
       const idx = getMessageIndex();
       if (idx !== -1) {
         const msg = chatHistory.value[idx];
-        // If still loading (no chunks arrived), content is just status text — prefer result.answer
-        // 后端发现 LLM 文字和图数据对不上时, done.answer 是由图数据写的结论 (answer_corrected),
-        // 必须覆盖已流出的 LLM 文字, 否则文字说 65% 图上是 43.99%。
+        // done carries the full answer, including any corrections made after streaming.
         const answerCorrected = (result as { answer_corrected?: boolean }).answer_corrected === true;
-        const finalContent = answerCorrected && result.answer
-          ? result.answer
-          : msg.loading
-            ? (result.answer || '分析完成')
-            : (msg.content || result.answer || '分析完成');
+        const finalContent = result.answer || (!msg.loading && msg.content) || '分析完成';
 
         const pendingChart = msg.chartConfig ? undefined : firstUsableAnalysisChart(result.charts);
+        msg.blocks = result.success && !result.answer_replaced && !answerCorrected
+          ? parseAnswerBlocks(result.blocks) : undefined;
+        const structuredTable = answerTable(msg.blocks);
 
-        // Direct mutation instead of object spread
-        // A9: 后端把建议里数据没有的金额改写了 (答案已流出, 以 done 里的终稿为准)
-        msg.content = customerSafeAnswer(
-          result.answer_replaced && result.answer ? result.answer : finalContent,
-        );
-        msg.chartConfig ??= pendingChart;
+        msg.content = customerSafeAnswer(finalContent);
+        if (structuredTable) msg.chartConfig = chartForAnswerTable(firstUsableAnalysisChart(result.charts), structuredTable);
+        else msg.chartConfig ??= pendingChart;
         msg.insights = result.insights;
         msg.table = result.table as ChatMessage['table'];
         msg.source = result.source;
@@ -1937,7 +1961,9 @@ async function handleSendMessage() {
         msg.streaming = false;
 
         // Render chart if not already rendered via onCharts
-        if (pendingChart) {
+        if (structuredTable) {
+          await setBlockChart(msg, structuredTable.initialView === 'chart');
+        } else if (pendingChart) {
           await nextTick();
           renderChartFromConfig(assistantId, pendingChart);
         }
@@ -2244,6 +2270,15 @@ function renderChartFromConfig(messageId: string, chartConfig: ChartConfig) {
   tryRender();
 }
 
+async function setBlockChart(message: ChatMessage, show: boolean) {
+  chartInstances.get(message.id)?.dispose();
+  chartInstances.delete(message.id);
+  await nextTick();
+  if (show && message.chartConfig && document.getElementById(`chart-${message.id}`)) {
+    renderChartFromConfig(message.id, message.chartConfig);
+  }
+}
+
 // 渲染图表 (兼容旧格式)
 function renderChart(messageId: string, chartConfig: ChatMessage['chart']) {
   if (!chartConfig) return;
@@ -2514,7 +2549,16 @@ function tableColumnMinWidth(columnCount: number): string | undefined {
 
 /** N2: 悬停出现的「复制」按钮 —— 复制这条消息的正文 (助手 / 用户都有)。 */
 async function handleCopyMessage(message: ChatMessage) {
-  const text = message.content || '';
+  if (message.loading || message.streaming) return;
+  let text = message.content || '';
+  if (message.role === 'assistant') {
+    const template = document.createElement('template');
+    template.innerHTML = renderAiMarkdown(customerSafeAnswer(text));
+    template.content.querySelectorAll('br').forEach(node => node.replaceWith('\n'));
+    template.content.querySelectorAll('th,td').forEach(node => node.append('\t'));
+    template.content.querySelectorAll('p,li,tr,pre,h1,h2,h3,h4,h5,h6').forEach(node => node.append('\n'));
+    text = (template.content.textContent ?? '').trim();
+  }
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
@@ -2696,6 +2740,21 @@ function handleKeydown(event: KeyboardEvent) {
                 <!-- 非餐饮租户加载中: 状态文字已在骨架屏下面那一行, 不再把同一句话当正文渲染第二遍 -->
                 <template v-else-if="message.role === 'assistant' && message.loading && !false"></template>
                 <div v-else-if="message.role === 'assistant' && message.streaming" class="message-text streaming-text">{{ customerSafeAnswer(message.content) }}</div>
+                <AnswerBlocksView
+                  v-else-if="message.role === 'assistant' && message.blocks"
+                  :blocks="message.blocks"
+                  :has-chart="Boolean(message.chartConfig?.option)"
+                  :busy="isTyping"
+                  @view="setBlockChart(message, $event)"
+                  @export="(table, notice, sheet) => exportMessageData(message, { table, notice, sheet })"
+                  @follow-up="sendBlockFollowUp($event, message)"
+                >
+                  <template #chart>
+                    <div class="message-chart">
+                      <div :id="`chart-${message.id}`" class="chart-container"></div>
+                    </div>
+                  </template>
+                </AnswerBlocksView>
                 <div v-else-if="message.role === 'assistant'" class="message-text markdown-body ai-answer-markdown" v-html="renderAiMarkdown(customerSafeAnswer(message.content))"></div>
                 <div v-else class="message-text">{{ message.content }}</div>
                 <!-- 「全部数据」问答的来源元数据 -->
@@ -2748,19 +2807,19 @@ function handleKeydown(event: KeyboardEvent) {
                 </div>
 
                 <!-- 数据导出 (Sheet 7/20 客户建议: 图表数据可导出 xlsx 做高级分析) -->
-                <div v-if="messageHasExportableData(message)" class="chart-export-row">
+                <div v-if="!answerTable(message.blocks) && messageHasExportableData(message)" class="chart-export-row">
                   <el-link type="primary" underline="never" @click="exportMessageData(message)">
                     <el-icon style="margin-right: 4px"><Download /></el-icon>{{ messageExportLabel(message) }}
                   </el-link>
                 </div>
 
                 <!-- 图表展示 (only show if chart has proper ECharts option) -->
-                <div v-if="(message.chartConfig && message.chartConfig.option) || message.chart" class="message-chart">
+                <div v-if="!answerTable(message.blocks) && ((message.chartConfig && message.chartConfig.option) || message.chart)" class="message-chart">
                   <div :id="`chart-${message.id}`" class="chart-container"></div>
                 </div>
                 <!-- Chart Insight for single-chart message (bar/line/pie wired; exotic→null→renders nothing) -->
                 <ChartInsightProvider
-                  v-if="shouldRenderAutoChartInsight(message)"
+                  v-if="!answerTable(message.blocks) && shouldRenderAutoChartInsight(message)"
                   :key="`insight-${message.id}-${message.sourceUploadId ?? 'all'}`"
                   :chart="messageChartWithMeta(message)"
                   :perms="chartInsightPerms"
@@ -2974,7 +3033,7 @@ function handleKeydown(event: KeyboardEvent) {
               </template>
             </div>
             <!-- N2: 悬停 (或键盘聚焦) 时出现「复制」; 助手和用户消息都有 -->
-            <div v-if="!false && !message.loading && message.content" class="message-actions">
+            <div v-if="!false && !message.loading && !message.streaming && message.content" class="message-actions">
               <el-button text :size="uiBtnSize" data-testid="aiq-copy" @click="handleCopyMessage(message)">复制</el-button>
             </div>
           </div>

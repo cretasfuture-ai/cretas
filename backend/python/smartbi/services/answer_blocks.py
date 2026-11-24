@@ -8,6 +8,7 @@ from common.smartbi_analysis_cache import cached_response, result_key
 from smartbi.services.row_level_qa import _TEXT_MARKDOWN_CHARS
 
 SCHEMA = 1
+MAX_TABLE_ROWS = 500
 _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _COPY = {
@@ -132,7 +133,7 @@ class AnswerBlocks:
             columns.append(self.column(self.words["days"], "number"))
         row_count = len(values)
         rows = []
-        for key in list(values)[:10 if row_count > 20 else row_count]:
+        for key in list(values)[:MAX_TABLE_ROWS]:
             row = [key, self.number(values[key], percent=self.unit == "%")]
             if shares:
                 row.append(self.number(shares[key], percent=True))
@@ -141,6 +142,8 @@ class AnswerBlocks:
             rows.append(row)
         return heading, {
             "type": "table", "columns": columns, "rows": rows, "rowCount": row_count,
+            "previewRows": 10 if row_count > 20 else row_count,
+            **({"truncated": True} if row_count > MAX_TABLE_ROWS else {}),
             "initialView": "chart" if time_series and row_count >= 3 else "table",
             "tableCollapsed": time_series and row_count > 31,
         }
@@ -181,7 +184,7 @@ def missing_field_blocks(missing, question, fields, locale, *, metric=None, has_
 async def cached_upload_answer(scope, question, upload_id, data_version, field_meta, generate):
     """Version only the deterministic response cache, leaving text caches readable."""
     key = result_key(scope, "chat-upload-direct", (upload_id, data_version, field_meta),
-                     prompt_version=f"blocks-{SCHEMA}", model_version="deterministic-v2", question=question)
+                     prompt_version=f"blocks-{SCHEMA}-full-table", model_version="deterministic-v2", question=question)
 
     async def compute():
         outcome = generate()

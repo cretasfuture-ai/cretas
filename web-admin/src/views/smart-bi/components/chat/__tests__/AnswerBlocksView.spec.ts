@@ -1,0 +1,142 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { flushPromises, mount } from '@vue/test-utils';
+import { setExplicitLocale } from '@/i18n/preferences';
+import AnswerBlocksView from '../AnswerBlocksView.vue';
+import { chartForAnswerTable, excelTableRows, parseAnswerBlocks, type AnswerBlocks, type AnswerTable } from '../answerBlocks';
+
+const button = { inheritAttrs: true, template: '<button type="button"><slot /></button>' };
+const cases = [
+  ['zh-CN', '最高', '看全部日期', '系统按数据计算，看怎么算的', '可用字段', '图', '表', '复制', '导出 Excel', '计算范围'],
+  ['en-US', 'Highest', 'See all dates', 'Calculated from the data. See how', 'Available fields', 'Chart', 'Table', 'Copy', 'Export Excel', 'Calculation scope'],
+  ['it-IT', 'Massimo', 'Vedi tutte le date', 'Calcolato dai dati. Vedi il calcolo', 'Campi disponibili', 'Grafico', 'Tabella', 'Copia', 'Esporta Excel', 'Ambito del calcolo'],
+] as const;
+
+function table(rowCount = 21): AnswerTable {
+  return {
+    type: 'table', columns: [{ label: 'Product', kind: 'text' }, { label: 'Weight', kind: 'number', unit: 'kg' }],
+    rows: Array.from({ length: Math.min(rowCount, 500) }, (_, i) => [`P${i + 1}`, { value: i + 1, display: String(i + 1) }]),
+    rowCount, previewRows: rowCount > 20 ? 10 : rowCount,
+    initialView: 'chart', tableCollapsed: rowCount > 31, ...(rowCount > 500 ? { truncated: true } : {}),
+  };
+}
+
+function payload(items: AnswerBlocks['items']): AnswerBlocks {
+  return { schema: 1, conclusion: { text: 'P1 · 1 kg', emphasis: ['1 kg'] }, items };
+}
+
+function show(blocks: AnswerBlocks, hasChart = false, busy = false) {
+  return mount(AnswerBlocksView, {
+    props: { blocks, hasChart, busy },
+    slots: { chart: '<figure data-chart>1 kg</figure>' },
+    global: { stubs: { UButton: button } },
+  });
+}
+
+afterEach(() => {
+  setExplicitLocale('zh-CN');
+  vi.unstubAllGlobals();
+});
+
+describe('schema 1 answers', () => {
+  it.each(cases)('renders each block and localized actions in %s', async (locale, label, dates, calculation, fields, chart, tab, copy, exportLabel, scope) => {
+    setExplicitLocale(locale);
+    const wrapper = show(payload([
+      { type: 'metrics', items: [{ label, display: '1 kg', context: '2026-01-01' }] },
+      table(3),
+      { type: 'details', kind: 'dates', title: dates, items: [{ label, values: ['2026-01-01', '2026-01-02'] }] },
+      { type: 'note', text: '2026-01-01 – 2026-01-02' },
+      { type: 'details', kind: 'calculation', title: calculation, fields: ['Weight'], formula: 'Σ', filter: '2026', scope: '3', dateRange: ['2026-01-01', '2026-01-02'] },
+      { type: 'details', kind: 'fields', title: fields, fields: ['Weight'], followUps: [{ label: 'Σ', question: 'Weight?' }] },
+    ]), true);
+    expect(wrapper.get('.conclusion strong').text()).toBe('1 kg');
+    expect(wrapper.get('[data-testid="answer-metrics"]').text()).toContain(label);
+    expect(wrapper.get('[data-kind="dates"] summary').text()).toBe(dates);
+    expect(wrapper.get('.answer-blocks > p.subtle').text()).toBe('2026-01-01 – 2026-01-02');
+    expect(wrapper.get('[data-kind="calculation"] summary').text()).toBe(calculation);
+    expect(wrapper.get('[data-kind="calculation"] dl').text()).toContain(scope);
+    expect(wrapper.get('.fields p').text()).toContain(fields);
+    expect(wrapper.findAll('button').map(control => control.text())).toEqual([chart, tab, copy, exportLabel, 'Σ']);
+    await wrapper.get('.follow-ups button').trigger('click');
+    expect(wrapper.emitted('followUp')).toEqual([[{ label: 'Σ', question: 'Weight?' }]]);
+    wrapper.unmount();
+  });
+
+  it('rejects absent, unknown and malformed blocks for Markdown fallback', () => {
+    expect(parseAnswerBlocks(undefined)).toBeUndefined();
+    expect(parseAnswerBlocks({ ...payload([table(2)]), schema: 2 })).toBeUndefined();
+    expect(parseAnswerBlocks(payload([]))).toBeUndefined();
+    expect(parseAnswerBlocks(payload([{ ...table(), rows: table().rows.slice(0, 10) }]))).toBeUndefined();
+    expect(parseAnswerBlocks(payload([{ ...table(2), rows: [['one'], ['two']] }]))).toBeUndefined();
+    expect(parseAnswerBlocks(payload([table()]))?.items[0]).toEqual(table());
+  });
+
+  it('leaves a redacted cell empty and exports only the received fields', () => {
+    const safe = table(2);
+    safe.rows[1]![1] = null;
+    const wrapper = show(parseAnswerBlocks(payload([safe]))!);
+    expect(wrapper.findAll('tbody tr')[1]?.findAll('td').map(cell => cell.text())).toEqual(['P2', '']);
+    expect(wrapper.text()).not.toMatch(/cost|price|成本|毛利/i);
+    expect(excelTableRows(safe, '')).toEqual([['Product', 'Weight (kg)'], ['P1', 1], ['P2', null]]);
+    expect(wrapper.find('.view-switch').exists()).toBe(false);
+    expect(wrapper.find('.follow-ups').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('switches chart and table, expands a historical turn, and exports beyond the preview', async () => {
+    const source = table();
+    const wrapper = show(payload([source]), true);
+    expect(wrapper.get('[data-chart]').exists()).toBe(true);
+    await wrapper.findAll('.view-switch button')[1]!.trigger('click');
+    expect(wrapper.emitted('view')).toEqual([[false]]);
+    expect(wrapper.findAll('tbody tr')).toHaveLength(10);
+    await wrapper.get('button[aria-expanded]').trigger('click');
+    expect(wrapper.findAll('tbody tr')).toHaveLength(21);
+    await wrapper.findAll('.view-switch button')[0]!.trigger('click');
+    await wrapper.findAll('.view-switch button')[1]!.trigger('click');
+    expect(wrapper.findAll('tbody tr')).toHaveLength(21);
+    await wrapper.findAll('.data-actions button')[1]!.trigger('click');
+    expect(wrapper.emitted('export')?.[0]?.[0]).toEqual(source);
+    expect(excelTableRows(source, '')[21]).toEqual(['P21', 21]);
+    wrapper.unmount();
+  });
+
+  it('copies ordinary and HTML table formats for all rows and labels a capped export', async () => {
+    const source = table(501);
+    source.rows[500 - 1]![0] = '<img src=x onerror=alert(1)>';
+    class Item { constructor(public formats: Record<string, Blob>) {} }
+    const write = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('ClipboardItem', Item);
+    vi.stubGlobal('navigator', { clipboard: { write } });
+    const wrapper = show(payload([source]));
+    expect(wrapper.get('.table-block > p.subtle').text()).toBe('只含前 500 行');
+    await wrapper.findAll('.data-actions button')[0]!.trigger('click');
+    await flushPromises();
+    const formats = (write.mock.calls[0]?.[0][0] as Item).formats;
+    const read = (blob: Blob) => new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsText(blob);
+    });
+    expect(await read(formats['text/html']!)).toContain('<td>&lt;img src=x onerror=alert(1)&gt;</td>');
+    expect(await read(formats['text/plain']!)).toContain('<img src=x onerror=alert(1)>\t500\n只含前 500 行');
+    expect(excelTableRows(source, '只含前 500 行').at(-1)).toEqual(['只含前 500 行']);
+    await wrapper.setProps({ busy: true });
+    expect(wrapper.findAll('.data-actions button').every(control => control.attributes('disabled') !== undefined)).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('caps the chart to the same authorized rows without recalculating any points', () => {
+    const source = table(501);
+    const data = Array.from({ length: 501 }, (_, index) => (index + 1) * 0.375);
+    const chart = { type: 'line' as const, title: 'Quantity', option: {
+      xAxis: { type: 'category', data: data.map((_point, index) => `P${index + 1}`) },
+      series: [{ type: 'line', data }],
+    } };
+    const option = chartForAnswerTable(chart, source)?.option;
+    expect(option?.xAxis).toEqual({ type: 'category', axisLabel: { fontSize: 13 }, data: source.rows.map(row => row[0]) });
+    expect(option?.series).toEqual([{ type: 'line', data: data.slice(0, 500) }]);
+    expect(chart.option.series[0]!.data).toHaveLength(501);
+    expect(chartForAnswerTable(chart, table(502))).toBeUndefined();
+  });
+});
