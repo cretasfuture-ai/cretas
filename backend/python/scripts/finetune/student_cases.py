@@ -193,7 +193,7 @@ def upload_case(executor, rng, number, split, difficulty, language):
                      else ('sum', 'mean', 'max', 'min')))
     semantic = {'action': 'execute', 'measure': record if op == 'count' else measure, 'agg': op}
     if schema in {'nested', 'shift'}:
-        semantic['groups'] = rng.choice(([area], [item], [area, item]))
+        semantic['groups'] = [rng.choice((area, item))]
     elif schema == 'period_pivot':
         semantic.update(groups=[area], grain=rng.choice(('week', 'month')))
     elif schema == 'dated' and rng.random() < .6:
@@ -201,7 +201,8 @@ def upload_case(executor, rng, number, split, difficulty, language):
     if difficulty == 'contrast':
         semantic['grain'] = rng.choice(('day', 'week', 'month'))
     # Equality parameters create independently testable, closely related alternatives.
-    filter_column = rng.choice((area, item))
+    filter_columns = [field for field in (area, item) if field not in semantic.get('groups', [])]
+    filter_column = rng.choice(filter_columns)
     semantic['filter'] = {'column': filter_column, 'value': rng.choice(details)[filter_column]}
     plan, entities = to_plan(executor, semantic)
     expected = independent_total(details, semantic, day, unit)

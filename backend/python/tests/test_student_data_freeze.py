@@ -110,9 +110,11 @@ def test_rewrite_and_blind_payloads_keep_gold_and_catalog_prose_out_of_writer():
 
 
 def test_compact_backtranslation_preserves_all_requested_slots():
-    row = {'id': 'u', 'kind': 'upload', 'input': {'columns': [{'name': 'Area'}, {'name': 'Output'}]}}
+    row = {'id': 'u', 'kind': 'upload', 'input': {'columns': [{'name': 'Area', 'values': ['A']}, {'name': 'Output'}]}}
     item = translate_input(row, 'fixture only')
-    coded = {'l': 'en', 'q': 'clean', 'neg': 'none', 'o': {'a': 'e', 'm': 1, 'g': 's', 'b': [0], 't': 'm', 'f': [0, 'A']}}
+    assert item['input'] == {'columns': [{'name': 'Area'}, {'name': 'Output'}]}
+    coded = {'l': 'en', 'q': 'clean', 'neg': 'none', 'o': {'a': 'e', 'm': 'Output', 'g': 's',
+             'b': ['Area'], 't': 'm', 'f': ['Area', 'A'], 'z': 'none'}}
     assert decode_phrase(item, coded) == {'language': 'en', 'quality': 'clean', 'negated_aggregation': 'none', 'cue': None,
         'outcome': {'action': 'execute', 'measure': 'Output', 'agg': 'sum', 'groups': ['Area'], 'grain': 'month',
                     'filter': {'column': 'Area', 'value': 'A'}}}

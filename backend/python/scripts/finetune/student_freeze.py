@@ -163,7 +163,8 @@ REWRITE = '''Write only natural things the worker would actually type, from thes
 Return JSON {"items":[{"id":"input id","utterance":"the request"}]} in input order.
 Use the requested language and register. Ask for the worker's business goal in a short message.
 Express physical amount as a quantity in its unit and count records as records, never units produced.
-Keep the literal filter code and any requested period/group. If period/group is absent, never invent it.
+Keep the literal filter code and identify what it refers to, such as a product or workshop.
+Keep any requested period/group. If period/group is absent, never invent it.
 If only looking at production figures, leave the calculation open without asking how to aggregate.
 If a detail is unspecified, simply leave it out. Never announce omitted details or system limits.
 If requesting the next page, write a relative follow-up referring to current results, with no new task.
@@ -182,14 +183,15 @@ In neg independently record the operation explicitly ruled out by the user (sum,
 For example, if someone asks for a total but says to exclude minimum, neg is min, even when o.g is s.
 Use neg=none only when no aggregation is negated. A filter that excludes particular rows is not an aggregation negation.
 For task upload use o keys: a = e execute, c clarify if aggregation undetermined, r refuse absent field;
-m = column's i or exact missing field name; g = s sum, a mean, l min, h max, n count;
-b = ordered list of grouping column i values; t = d day, w week, m month; f = [column i, exact value];
+m = exact visible column name or exact missing field name; g = s sum, a mean, l min, h max, n count;
+b = ordered list of exact grouping column names; t = d day, w week, m month; f = [exact column name, exact value];
 z = actual missing slot (agg for c, column for r). For r preserve other requested slots.
 Physical amount, output quantities and totals are sums. Count only explicitly requested records, batches
 or days, never units produced; a count of records binds the record ID. An explicit total is not clarification.
-Omit g if undetermined. Omit b, t, f, z if unrequested. Never assume an aggregation or filter.
-Example of an execute plan with a lower value: {"a":"e","m":2,"g":"l","f":[0,"A-120"]}.
-Example with aggregation missing: {"a":"c","m":2,"f":[0,"A-120"],"z":"agg"}.
+Bind measures and filters by name and role; infer which column the user refers to from their wording.
+Omit g if undetermined. Omit b, t, f if unrequested. Use z="none" for execute. Never assume an aggregation or filter.
+Example of an execute plan with a lower value: {"a":"e","m":"Output (kg)","g":"l","f":["Line","A-120"],"z":"none"}.
+Example with aggregation missing: {"a":"c","m":"Output (kg)","f":["Line","A-120"],"z":"agg"}.
 For decision/write use o keys: a = s select, n continue, c clarify, r refuse, p propose;
 i = exact visible option ID (omit for c/r); p = requested page for n; m = actual missing slot for c;
 k = exact phrase from the utterance that refers to the current results or asks for a next page for n;
@@ -213,11 +215,11 @@ def verification_format(kind):
 
     integer, string = {'type': 'integer'}, {'type': 'string'}
     if kind == 'upload':
-        slots = obj({'a': {'enum': list(UPLOAD_ACTS)}, 'm': {'anyOf': [integer, string]},
-                     'g': {'enum': list(AGGREGATIONS)}, 'b': {'type': 'array', 'items': integer},
+        slots = obj({'a': {'enum': list(UPLOAD_ACTS)}, 'm': string,
+                     'g': {'enum': list(AGGREGATIONS)}, 'b': {'type': 'array', 'items': string},
                      't': {'enum': list(GRAINS)},
-                     'f': {'type': 'array', 'prefixItems': [integer, string], 'minItems': 2, 'maxItems': 2},
-                     'z': {'enum': ['agg', 'column']}}, ['a', 'm'])
+                     'f': {'type': 'array', 'items': string, 'minItems': 2, 'maxItems': 2},
+                     'z': {'enum': ['none', 'agg', 'column']}}, ['a', 'm', 'z'])
     else:
         slots = obj({'a': {'enum': list(DECISION_ACTS)}, 'i': string, 'p': integer, 'm': string, 'k': string}, ['a', 'k'])
     match = obj({'id': string, 'l': {'enum': [*LANGUAGES, 'other']}, 'q': {'enum': list(QUALITY)},
@@ -230,14 +232,12 @@ def decode_phrase(item, entry):
     try:
         slots = entry['o']
         if item['task'] == 'upload':
-            columns = {c['i']: c['name'] for c in item['input']['columns']}
+            columns = {c['name'] for c in item['input']['columns']}
 
-            def column(index):
-                if isinstance(index, str) and index in columns.values():
-                    return index
-                if type(index) is not int and not (isinstance(index, str) and index.isascii() and index.isdecimal()):
-                    raise ValueError('Expected a column ID')
-                return columns[int(index)]
+            def column(name):
+                if name not in columns:
+                    raise ValueError('Expected an exact visible column name')
+                return name
 
             action = UPLOAD_ACTS[slots['a']]
             measure = slots['m'] if action == 'refuse' else column(slots['m'])
@@ -251,9 +251,9 @@ def decode_phrase(item, entry):
             if slots.get('t') is not None:
                 outcome['grain'] = GRAINS[slots['t']]
             if slots.get('f') is not None:
-                index, value = slots['f']
-                outcome['filter'] = {'column': column(index), 'value': value}
-            if 'z' in slots:
+                name, value = slots['f']
+                outcome['filter'] = {'column': column(name), 'value': value}
+            if slots['z'] != 'none':
                 outcome['missing'] = slots['z']
             if set(slots) - {'a', 'm', 'g', 'b', 't', 'f', 'z'}:
                 return {}
@@ -287,7 +287,8 @@ def rewriting_prompt(pack):
 
 def translate_input(row, utterance):
     if row['kind'] == 'upload':
-        inputs = {'columns': [dict(column, i=i) for i, column in enumerate(row['input']['columns'])]}
+        inputs = {'columns': [{key: column[key] for key in ('name', 'role', 'unit', 'entity') if key in column}
+                              for column in row['input']['columns']]}
     else:
         inputs = {key: row['input'][key] for key in ('options', 'state', 'mode') if key in row['input']}
     return {'id': row['id'], 'utterance': utterance, 'task': row['kind'], 'input': inputs}
