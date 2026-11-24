@@ -1,4 +1,9 @@
 {
+  "quality.recall.scopeIncomplete": "Recall scope is incomplete. Process the confirmed batches and shipments, then document the outstanding checks before closing.",
+  "quality.recall.partialScopeLabel": "Incomplete recall scope",
+  "quality.recall.inScope": "Finished batches in scope: {batches}",
+  "quality.recall.finishedBatch": "Finished batch {batch}",
+  "quality.recall.closeReason": "Enter closure reason and scope findings (required)",
   "quality.recall.transferReversed": "Reversed ({count}). Verify where the goods are.",
   "quality.recall.transferWarning": "Recall trace is incomplete. {linked} internal finished goods transfers are linked and {possible} more may be related.",
   "quality.recall.transferProvenance": "A transfer records only its first source batch. Stock and shipments shown for each child batch cover the whole batch. The share from each source is unknown.",
