@@ -447,12 +447,12 @@ class PlanCancelAfterMaterialReturnPostgresContractTest {
         List<String> numbers = IntStream.range(0, batchCount)
                 .mapToObj(index -> "FG-" + UUID.randomUUID()).toList();
         Fixture f = postedStockPlan(true, Map.of("finishedQuantity", 1,
-                "finishedGoodsBatchNumbers", numbers.subList(0, 1)), F);
+                "finishedGoodsBatchNumbers", List.copyOf(numbers.subList(0, 1))), F);
         interimSettlements.saveAndFlush(ProductionInterimSettlement.builder()
                 .factoryId(F).productionPlanId(f.planId()).sessionSeq(2)
                 .postedAt(LocalDateTime.of(2026, 11, 23, 10, 0)).postedBy(7L)
                 .summary(Map.of("finishedQuantity", batchCount - 1,
-                        "finishedGoodsBatchNumbers", numbers.subList(1, batchCount))).build());
+                        "finishedGoodsBatchNumbers", List.copyOf(numbers.subList(1, batchCount)))).build());
         numbers.forEach(number -> persistFinishedGoods(f, F, number));
 
         assertThat(listedPlan(f).getCanStop()).isTrue();
