@@ -171,6 +171,66 @@ class FactoryRecallLineageWritePostgresContractTest {
     }
 
     @Test
+    void sameNumberRecallReadsShipmentAfterDepletedStockIsRestored() {
+        String batchNumber = "LEGACY-LIVE";
+        String stockId = "legacy-live-stock";
+        String sku = "SKU-LEGACY-LIVE";
+        String originalSale = "legacy-live-S1";
+        String lateSale = "legacy-live-S3";
+        Long batchId = tx(() -> {
+            var batch = production(batchNumber, sku, "g");
+            var depleted = stock(stockId, batchNumber, FACTORY, sku, "g", "2");
+            depleted.setProducedQuantity(new BigDecimal("2"));
+            depleted.setStatus(FinishedGoodsBatch.Status.DEPLETED);
+            var order = orderLine(originalSale, sku, "g");
+            shipmentLine(delivery(originalSale, order, "SHIPMENT"), order, stockId, batchNumber, "g", "2");
+            return batch.getId();
+        });
+        var first = TraceabilityDTO.ShipmentInfo.builder().shipmentNumber(originalSale).quantity(2d).unit("g").build();
+        when(traceability.getFullTrace(FACTORY, batchNumber)).thenReturn(TraceabilityDTO.FullTraceResponse.builder()
+                .shipments(List.of(first)).build());
+
+        long eventId = recall.create(FACTORY, batchId, "同号耗尽批召回", 7L).getId();
+        assertThat(stockStatus(stockId)).isEqualTo("DEPLETED");
+        recall.customerAck(FACTORY, eventId, originalSale, "首单客户确认", 7L);
+        var firstReturn = recall.createReturn(FACTORY, eventId, originalSale, new BigDecimal("2"), "首单退货", 7L);
+        recordCompletedReceipt(firstReturn.getId(), stockId, "g", sku);
+        assertThat(recall.get(FACTORY, eventId).getCanClose()).isTrue();
+
+        // Model the committed feed restoration: add the returned quantity to produced and revive depleted stock.
+        jdbc.update("UPDATE finished_goods_batches SET produced_quantity = produced_quantity + 1, status = 'AVAILABLE' WHERE id = ?",
+                stockId);
+        assertThat(stockStatus(stockId)).isEqualTo("AVAILABLE");
+        tx(() -> {
+            var order = orderLine(lateSale, sku, "g");
+            shipmentLine(delivery(lateSale, order, "SHIPMENT"), order, stockId, batchNumber, "g", "1");
+            var shipped = em.find(FinishedGoodsBatch.class, stockId);
+            shipped.setShippedQuantity(new BigDecimal("3"));
+            shipped.setStatus(FinishedGoodsBatch.Status.DEPLETED);
+            return null;
+        });
+        var late = TraceabilityDTO.ShipmentInfo.builder().shipmentNumber(lateSale).quantity(1d).unit("g").build();
+        when(traceability.getFullTrace(FACTORY, batchNumber)).thenReturn(TraceabilityDTO.FullTraceResponse.builder()
+                .shipments(List.of(first, late)).build());
+
+        var refreshed = recall.get(FACTORY, eventId);
+        assertThat(refreshed.getShipments()).extracting(FactoryRecallDTO.ShipmentView::getShipmentId)
+                .containsExactlyInAnyOrder(originalSale, lateSale);
+        assertThat(refreshed.getBlockers()).extracting(FactoryRecallDTO.Blocker::getShipmentId).containsOnly(lateSale);
+        assertThat(conflict(() -> recall.close(FACTORY, eventId, "新出货尚未处理", 7L))).isEqualTo("RECALL_CLOSE_BLOCKED");
+        assertThat(recall.customerAck(FACTORY, eventId, lateSale, "新单客户确认", 7L).getShipments())
+                .filteredOn(row -> lateSale.equals(row.getShipmentId())).singleElement()
+                .extracting(FactoryRecallDTO.ShipmentView::getAcknowledged).isEqualTo(true);
+        var lateReturn = recall.createReturn(FACTORY, eventId, lateSale, BigDecimal.ONE, "新单退货", 7L);
+        var returns = followUp.get(FACTORY, eventId).getReturns();
+        assertThat(returns).extracting(FactoryRecallDTO.FollowUpReturn::getReturnOrderId)
+                .contains(firstReturn.getId(), lateReturn.getId());
+        assertThat(returns).filteredOn(order -> lateReturn.getId().equals(order.getReturnOrderId())).singleElement()
+                .satisfies(order -> assertThat(order.getQuantity()).isEqualByComparingTo(BigDecimal.ONE));
+        assertThat(linkTargets(eventId, "SALES_DELIVERY")).containsExactly(originalSale);
+    }
+
+    @Test
     void stockAndMasterShipmentAloneStillReturnOriginal409() {
         Long batchId = tx(() -> {
             var batch = production("MASTER-ONLY", "SKU-MASTER", "case");
@@ -292,6 +352,15 @@ class FactoryRecallLineageWritePostgresContractTest {
         long eventId = created.getId();
         var rows = created.getShipments();
         assertThat(rows).hasSize(3);
+        String afterFreeze = "SHIPMENTS-after-freeze";
+        tx(() -> {
+            var order = orderLine(afterFreeze, f.sku(), "g");
+            shipmentLine(delivery(afterFreeze, order, "SHIPMENT"), order, f.first(), f.firstNumber(), "g", "1");
+            em.find(FinishedGoodsBatch.class, f.first()).setShippedQuantity(new BigDecimal("4"));
+            return null;
+        });
+        assertThat(recall.get(FACTORY, eventId).getShipments()).extracting(FactoryRecallDTO.ShipmentView::getShipmentId)
+                .containsExactlyInAnyOrder(f.delivery(), f.delivery(), secondDelivery);
         String firstKey = rows.stream().filter(row -> row.getShipmentId().equals(f.delivery())
                 && row.getFinishedBatchNumber().equals(f.firstNumber())).findFirst().orElseThrow().getReturnShipmentId();
         recall.customerAck(FACTORY, eventId, f.delivery(), "客户确认第一单", 7L);

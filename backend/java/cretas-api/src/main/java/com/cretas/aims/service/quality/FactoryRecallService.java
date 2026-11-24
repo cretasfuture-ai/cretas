@@ -693,7 +693,9 @@ public class FactoryRecallService {
                 if (recordedScope == null) break;
                 RecallScope saved = objectMapper.treeToValue(recordedScope, RecallScope.class);
                 validateRecordedScope(factoryId, event.getId(), saved);
-                return saved;
+                return saved.legacy()
+                        ? new RecallScope(saved.batches(), shipmentEvidence(factoryId, production), saved.incomplete(), true)
+                        : saved;
             } catch (JsonProcessingException ex) {
                 throw new BusinessException(409, "召回冻结范围记录无法读取，请核对事件审计记录")
                         .withCode("RECALL_SCOPE_AUDIT_INVALID")
