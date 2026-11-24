@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Awaitable, Callable
 
+from common.process_secret_harness import with_process_secret_harness
+
 from .assemble import assemble
 from .decide import Ambiguous, Option, Unavailable, _try_transport, options
 from .plan import Group, Plan
@@ -29,7 +31,7 @@ class ProposalRequest:
             "model": self.config.model,
             "reasoning": {"effort": self.config.effort},
             "store": False,
-            "input": [{"role": "system", "content": self.instructions},
+            "input": [{"role": "system", "content": with_process_secret_harness(self.instructions)},
                       {"role": "user", "content": json.dumps(self.context, ensure_ascii=False)}],
             "text": {"format": {"type": "json_schema", "name": "upload_plans",
                                 "strict": True, "schema": self.schema}},

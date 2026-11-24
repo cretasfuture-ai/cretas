@@ -7,6 +7,8 @@ import httpx
 import pandas as pd
 import pytest
 
+from common.process_secret_harness import PROCESS_SECRET_HARNESS
+
 from smartbi.services.upload_ask import answer_upload
 from smartbi.services.upload_ask.candidates import ProposalConfig
 from smartbi.services.upload_ask.capability import Factory, Upload
@@ -133,6 +135,7 @@ async def test_proposer_response_with_split_segments():
     async def propose(req):
         wire = req.responses_payload()
         assert wire["model"] == "configured-plan-model" and wire["reasoning"] == {"effort": "low"}
+        assert wire["input"][0]["content"].startswith(PROCESS_SECRET_HARNESS)
         schema = wire["text"]["format"]["schema"]["$defs"]["Plan"]
         assert set(schema["required"]) == set(schema["properties"])
         answer = json.dumps(proposal(plan()))
