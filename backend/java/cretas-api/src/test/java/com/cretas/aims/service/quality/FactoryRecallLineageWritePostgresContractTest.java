@@ -95,6 +95,8 @@ class FactoryRecallLineageWritePostgresContractTest {
     @MockBean private UnitContractService units;
     @MockBean private AccountingPeriodService periods;
     @MockBean private ArApService arAp;
+    @MockBean private com.cretas.aims.service.foodsafety.RegulatoryReportAttachment reportAttachment;
+    @MockBean private com.cretas.aims.security.PriceFieldResponseAdvice priceAccess;
     @Autowired private FactoryRecallService recall;
     @Autowired private FactoryRecallFollowUpService followUp;
     @Autowired private QualityDispositionInventoryService disposition;
