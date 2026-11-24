@@ -151,3 +151,23 @@ async def test_exact_business_name_is_allowed_even_with_sentence_punctuation(mon
     assert len(prompts) == 1
     assert not done.get("incompleteReason")
     assert "".join(value for kind, value in events if kind == "chunk") == done["answer"] == answer
+
+
+@pytest.mark.parametrize("inline_data", [False, True], ids=["direct-text", "inline-data"])
+async def test_stream_keeps_sent_prefix_on_provider_timeout(monkeypatch, inline_data):
+    prefix = "已经核对清单。"
+
+    async def tokens():
+        yield prefix
+        yield "尚未核"
+        raise TimeoutError
+
+    options = {"allow_tenant_data_fallback": False}
+    if inline_data:
+        options["data"] = [{"产品": "Classic Beef", "库存": 20}]
+    events, done, prompts, _ = await ask(
+        monkeypatch, "请概述源表记录。", {}, answer=tokens(), request_options=options, post=True,
+    )
+    assert len(prompts) == 1 and done["incompleteReason"] == "provider_incomplete"
+    assert done["answer"].startswith(prefix) and "尚未核" not in done["answer"]
+    assert "".join(value for kind, value in events if kind == "chunk") == done["answer"]

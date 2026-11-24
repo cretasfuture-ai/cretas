@@ -2881,6 +2881,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         if locale != DEFAULT_AI_LOCALE:
                             yield _sse_event("error", MESSAGES[locale]["unavailable"])
                             return
+                        logger.warning("[stream] Direct LLM failed: %s", type(e).__name__)
+                        if full_text:
+                            for event in _incomplete_chinese_answer(
+                                full_text, _INCOMPLETE_ANALYSIS_NOTICE, reason_fields("provider_incomplete"),
+                            ):
+                                yield event
+                            return
                         from common.llm_client import EgressRedactionError, egress_refusal_message
                         if isinstance(e, EgressRedactionError):
                             # 外发被拦: 明说没发出 (复审 H3)
@@ -2888,7 +2895,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             yield _sse_event("done", {"success": False, "error": msg, "answer": msg,
                                                        "charts": []})
                             return
-                        logger.warning(f"[stream] Direct LLM failed: {e}")
 
                 yield _sse_event("done", {
                     "success": True,
@@ -3649,9 +3655,9 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 except StopAsyncIteration:
                     break
                 except TimeoutError:
-                    if upload_deadline is None:
+                    if upload_deadline is None and chinese_stream is None:
                         raise
-                    upstream_timeout = not deadline.expired()
+                    upstream_timeout = deadline is None or not deadline.expired()
                     chunk = None
                 if await http_request.is_disconnected():
                     logger.info("[stream] Client disconnected, stopping")
@@ -4366,7 +4372,8 @@ def _has_foreign_sentence(text: str) -> bool:
 
 def _require_chinese_model_answer(text: str, names=()) -> None:
     prose = _chinese_prose(text, names)
-    if (_ANSWER_WORDS.search(prose) and not _contains_chinese(prose)) or _has_foreign_sentence(prose):
+    if (not text.strip() or (_ANSWER_WORDS.search(prose) and not _contains_chinese(prose))
+            or _has_foreign_sentence(prose)):
         raise AnswerLanguageError
 
 
