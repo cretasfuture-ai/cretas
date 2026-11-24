@@ -39,8 +39,9 @@ async def test_shared_upload_prompt_never_hits_the_pre_schema_record(surface, pr
 async def test_silent_sse_fallback_reads_only_current_persistent_answer(monkeypatch, seed_current):
     question = "帮我比较此表的观测数量情况"
     query = normalize_for_match(question)
-    old_key = hashlib.sha256(f"{stream.FACTORY}|{query.strip().lower()}|0".encode()).hexdigest()
-    current_key = compute_cache_key(stream.FACTORY, query, None, upload_grounding=False)
+    # FakeConn also supplies upload ID 1 for the route's default cache context.
+    old_key = hashlib.sha256(f"{stream.FACTORY}|{query.strip().lower()}|1".encode()).hexdigest()
+    current_key = compute_cache_key(stream.FACTORY, query, 1, upload_grounding=False)
     cache = {old_key: "过期答案不应出流"}
     if seed_current:
         cache[current_key] = "当前版本的已核验答复"

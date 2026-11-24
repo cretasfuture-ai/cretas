@@ -1855,9 +1855,6 @@ def render_block(question: str, res: ExecResult) -> str:
         lines.append(f"口径: {n}")
     if res.breakdown:
         lines.append(res.breakdown)
-    if res.facts:
-        lines.append("### 上表的计算口径")
-        lines.append(render_upload_facts(res.facts, for_prompt=True))
     return "\n".join(lines) + "\n"
 
 
