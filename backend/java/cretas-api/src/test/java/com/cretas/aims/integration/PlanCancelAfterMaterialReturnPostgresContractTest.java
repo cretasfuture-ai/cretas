@@ -1,23 +1,29 @@
 package com.cretas.aims.integration;
 
+import com.cretas.aims.dto.common.PageRequest;
+import com.cretas.aims.entity.MaterialBatch;
 import com.cretas.aims.entity.MaterialConsumption;
 import com.cretas.aims.entity.ProductionBatch;
 import com.cretas.aims.entity.ProductionPlan;
+import com.cretas.aims.entity.ProductionReport;
 import com.cretas.aims.entity.ProductionInterimSettlement;
 import com.cretas.aims.entity.SemiFinishedInventory;
 import com.cretas.aims.entity.SemiFinishedInventoryTransaction;
 import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
 import com.cretas.aims.entity.processentry.ProcessSheetRow;
 import com.cretas.aims.dto.production.ProductionPlanDTO;
+import com.cretas.aims.entity.enums.MaterialBatchStatus;
 import com.cretas.aims.entity.enums.PlanSourceType;
 import com.cretas.aims.entity.enums.ProductionBatchStatus;
 import com.cretas.aims.entity.enums.ProductionPlanStatus;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.mapper.ProductionPlanMapper;
 import com.cretas.aims.i18n.RequestLocaleContext;
+import com.cretas.aims.repository.MaterialBatchRepository;
 import com.cretas.aims.repository.MaterialConsumptionRepository;
 import com.cretas.aims.repository.ProductionBatchRepository;
 import com.cretas.aims.repository.ProductionPlanRepository;
+import com.cretas.aims.repository.ProductionReportRepository;
 import com.cretas.aims.repository.ProductionInterimSettlementRepository;
 import com.cretas.aims.repository.ProcessSheetRowRepository;
 import com.cretas.aims.repository.SemiFinishedInventoryRepository;
@@ -41,6 +47,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.autoconfigure.domain.EntityScan;
@@ -48,6 +55,7 @@ import org.springframework.boot.autoconfigure.security.servlet.SecurityAutoConfi
 import org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
@@ -58,14 +66,21 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -144,12 +159,14 @@ class PlanCancelAfterMaterialReturnPostgresContractTest {
     @Autowired ProductionPlanService planService;
     @Autowired ProductionPlanRepository plans;
     @Autowired ProductionBatchRepository batches;
+    @Autowired ProductionReportRepository reports;
+    @Autowired MaterialBatchRepository materialBatches;
     @Autowired MaterialConsumptionRepository consumptions;
     @Autowired ProcessSheetRowRepository processRows;
     @Autowired ProductionInterimSettlementRepository interimSettlements;
     @Autowired SemiFinishedInventoryRepository semiFinished;
     @Autowired SemiFinishedInventoryTransactionRepository semiLedger;
-    @Autowired FinishedGoodsBatchRepository finishedGoods;
+    @SpyBean FinishedGoodsBatchRepository finishedGoods;
 
     private TransactionTemplate tx;
 
@@ -169,28 +186,8 @@ class PlanCancelAfterMaterialReturnPostgresContractTest {
     private Fixture startedPlanWithReportConsumptionAndReturns() {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         return tx.execute(state -> {
-            ProductionPlan plan = new ProductionPlan();
-            plan.setId("PLAN-" + suffix);
-            plan.setFactoryId(F);
-            plan.setPlanNumber("PCMR-" + suffix);
-            plan.setProductTypeId("FG-1");
-            plan.setPlannedQuantity(BigDecimal.ONE);
-            plan.setPlannedUnit("盒");
-            plan.setStatus(ProductionPlanStatus.IN_PROGRESS);
-            plan.setCreatedBy(7L);
-            plan.setPlanSourceType("NORMAL");
-            plan.setSourceType(PlanSourceType.SAFETY_STOCK);   // 存货生产: 停产也走得到同一判据
-            plans.save(plan);
-
-            ProductionBatch batch = new ProductionBatch();
-            batch.setFactoryId(F);
-            batch.setBatchNumber("PB-" + suffix);
-            batch.setProductTypeId("FG-1");
-            batch.setQuantity(BigDecimal.ONE);
-            batch.setUnit("盒");
-            batch.setStatus(ProductionBatchStatus.IN_PROGRESS);
-            batch.setProductionPlanId(plan.getId());
-            batch = batches.save(batch);
+            ProductionPlan plan = startedStockPlan(suffix);
+            ProductionBatch batch = startedBatch(plan);
 
             MaterialConsumption used = consumption(plan.getId(), batch.getId(), "1.000", "RAW_MATERIAL", "报工消耗");
             consumptions.save(consumption(plan.getId(), null, "-1.200",
@@ -201,6 +198,33 @@ class PlanCancelAfterMaterialReturnPostgresContractTest {
                     "production material return: requisition=R1, item=I2"));
             return new Fixture(plan.getId(), consumptions.save(used).getId());
         });
+    }
+
+    private ProductionPlan startedStockPlan(String suffix) {
+        ProductionPlan plan = new ProductionPlan();
+        plan.setId("PLAN-" + suffix);
+        plan.setFactoryId(F);
+        plan.setPlanNumber("PCMR-" + suffix);
+        plan.setProductTypeId("FG-1");
+        plan.setPlannedQuantity(BigDecimal.ONE);
+        plan.setPlannedUnit("盒");
+        plan.setStatus(ProductionPlanStatus.IN_PROGRESS);
+        plan.setCreatedBy(7L);
+        plan.setPlanSourceType("NORMAL");
+        plan.setSourceType(PlanSourceType.SAFETY_STOCK);
+        return plans.save(plan);
+    }
+
+    private ProductionBatch startedBatch(ProductionPlan plan) {
+        ProductionBatch batch = new ProductionBatch();
+        batch.setFactoryId(F);
+        batch.setBatchNumber("PB-" + plan.getId());
+        batch.setProductTypeId("FG-1");
+        batch.setQuantity(BigDecimal.ONE);
+        batch.setUnit("盒");
+        batch.setStatus(ProductionBatchStatus.IN_PROGRESS);
+        batch.setProductionPlanId(plan.getId());
+        return batches.save(batch);
     }
 
     private MaterialConsumption consumption(String planId, Long batchId, String qty, String sourceType, String notes) {
@@ -360,9 +384,122 @@ class PlanCancelAfterMaterialReturnPostgresContractTest {
     }
 
     @Test
+    void appYieldOnlyPlanCanStopWithoutWarehouseBridge() {
+        ProductionPlan plan = startedStockPlan(UUID.randomUUID().toString());
+        ProductionBatch batch = startedBatch(plan);
+        // App 逐道产量报工只写 production_reports，不会物化 process_sheet_rows。
+        reports.saveAndFlush(ProductionReport.builder().factoryId(F).batchId(batch.getId())
+                .workerId(7L).reportType("YIELD").reportDate(LocalDate.now())
+                .outputQuantity(BigDecimal.ONE).goodQuantity(BigDecimal.ONE).build());
+        assertThat(reports.findYieldReportsByBatch(F, batch.getId())).hasSize(1);
+        assertThat(processRows.findByFactoryIdAndPlanId(F, plan.getId())).isEmpty();
+        assertStopsWithoutWarehouseBridge(new Fixture(plan.getId(), null));
+    }
+
+    @Test
+    void directConsumptionOnlyPlanCanStopWithoutWarehouseBridge() {
+        ProductionPlan plan = startedStockPlan(UUID.randomUUID().toString());
+        var material = new MaterialBatch();
+        material.setId(UUID.randomUUID().toString());
+        material.setFactoryId(F);
+        material.setBatchNumber("MB-" + material.getId());
+        material.setMaterialTypeId("MT-1");
+        material.setReceiptDate(LocalDate.now());
+        material.setWarehouseId("WH");
+        material.setReceiptQuantity(BigDecimal.TEN);
+        material.setQuantityUnit("kg");
+        material.setStatus(MaterialBatchStatus.AVAILABLE);
+        material.setCreatedBy(7L);
+        materialBatches.saveAndFlush(material);
+
+        planService.recordMaterialConsumption(F, plan.getId(), material.getId(), BigDecimal.ONE, 7L);
+        assertThat(consumptions.findByProductionPlanId(plan.getId()))
+                .extracting(MaterialConsumption::getSourceType).containsExactly("PRODUCTION_ISSUE");
+        assertThat(processRows.findByFactoryIdAndPlanId(F, plan.getId())).isEmpty();
+        assertStopsWithoutWarehouseBridge(new Fixture(plan.getId(), null));
+    }
+
+    @Test
+    void stampedSubmittedRowWithoutSessionCanStopWithoutWarehouseBridge() {
+        Fixture f = postedStockPlan(false, null, null);
+        assertThat(processRows.findByFactoryIdAndPlanId(F, f.planId())).singleElement().satisfies(row -> {
+            assertThat(row.getSubmissionStatus()).isEqualTo(ProcessSheetRow.SUBMISSION_SUBMITTED);
+            assertThat(row.getInterimSettledAt()).isNotNull();
+        });
+        assertStopsWithoutWarehouseBridge(f);
+    }
+
+    @Test
     void anotherFactorysMatchingPlanIdDoesNotSupplyTheSummary() {
-        assertStopBlocked(postedStockPlan(false, Map.of("finishedQuantity", 0), "OTHER"),
-                "BY_STOCK_INTERIM_SETTLEMENT_REQUIRED", "小结");
+        String number = "FG-FOREIGN-" + UUID.randomUUID();
+        Fixture f = postedStockPlan(true, Map.of("finishedQuantity", 1, "finishedGoodsBatchNumbers", List.of(number)), "OTHER");
+        persistFinishedGoods(f, "OTHER", number);
+        assertThat(interimSettlements.findByFactoryIdAndProductionPlanIdAndDeletedAtIsNullOrderBySessionSeqAsc(
+                "OTHER", f.planId())).hasSize(1);
+        assertStopsWithoutWarehouseBridge(f);
+        assertThat(finishedGoods.findByFactoryIdAndBatchNumber("OTHER", number).orElseThrow().getProducedQuantity())
+                .isEqualByComparingTo("1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 4})
+    void multiSessionPlanUsesOneBatchLookupPerEntryRegardlessOfBatchCount(int batchCount) {
+        List<String> numbers = IntStream.range(0, batchCount)
+                .mapToObj(index -> "FG-" + UUID.randomUUID()).toList();
+        Fixture f = postedStockPlan(true, Map.of("finishedQuantity", 1,
+                "finishedGoodsBatchNumbers", numbers.subList(0, 1)), F);
+        interimSettlements.saveAndFlush(ProductionInterimSettlement.builder()
+                .factoryId(F).productionPlanId(f.planId()).sessionSeq(2)
+                .postedAt(LocalDateTime.of(2026, 11, 23, 10, 0)).postedBy(7L)
+                .summary(Map.of("finishedQuantity", batchCount - 1,
+                        "finishedGoodsBatchNumbers", numbers.subList(1, batchCount))).build());
+        numbers.forEach(number -> persistFinishedGoods(f, F, number));
+
+        assertThat(listedPlan(f).getCanStop()).isTrue();
+        var requestedBatches = new LinkedHashSet<>(numbers);
+        verify(finishedGoods).findByFactoryIdAndBatchNumberIn(F, requestedBatches);
+        verify(finishedGoods, never()).findByFactoryIdAndBatchNumber(anyString(), anyString());
+        clearInvocations(finishedGoods);
+
+        planService.stopProduction(F, f.planId());
+        assertThat(status(f)).isEqualTo("COMPLETED");
+        verify(finishedGoods).findByFactoryIdAndBatchNumberIn(F, requestedBatches);
+        verify(finishedGoods, never()).findByFactoryIdAndBatchNumber(anyString(), anyString());
+    }
+
+    private void persistFinishedGoods(Fixture f, String factoryId, String number) {
+        var output = new FinishedGoodsBatch();
+        output.setFactoryId(factoryId);
+        output.setProductionPlanId(f.planId());
+        output.setProductTypeId("FG-1");
+        output.setBatchNumber(number);
+        output.setProducedQuantity(BigDecimal.ONE);
+        output.setStatus(FinishedGoodsBatch.Status.AVAILABLE);
+        output.setUnit("盒");
+        output.setWarehouseId("WH");
+        finishedGoods.saveAndFlush(output);
+    }
+
+    private ProductionPlanDTO listedPlan(Fixture f) {
+        when(planMapper.toDTO(any(ProductionPlan.class))).thenAnswer(call -> new ProductionPlanDTO());
+        PageRequest request = new PageRequest();
+        request.setKeyword(plans.findById(f.planId()).orElseThrow().getPlanNumber());
+        var rows = planService.getProductionPlanList(F, request).getContent();
+        assertThat(rows).hasSize(1);
+        return rows.getFirst();
+    }
+
+    private void assertStopsWithoutWarehouseBridge(Fixture f) {
+        assertThat(interimSettlements.findByFactoryIdAndProductionPlanIdAndDeletedAtIsNullOrderBySessionSeqAsc(
+                F, f.planId())).isEmpty();
+        var view = listedPlan(f);
+        assertThat(view.getCanStop()).isTrue();
+        assertThat(view.getNextActionCode()).isEqualTo("STOP_PLAN");
+        assertThat(view.getStopBlockedReason()).isNull();
+        planService.stopProduction(F, f.planId());
+        assertThat(status(f)).isEqualTo("COMPLETED");
+        assertThat(jdbc.queryForObject("select count(*) from production_settlements where production_plan_id = ?",
+                Long.class, f.planId())).isZero();
     }
 
     private Fixture postedStockPlan(boolean finished, Map<String, Object> summary, String sessionFactory) {
@@ -383,16 +520,18 @@ class PlanCancelAfterMaterialReturnPostgresContractTest {
                     {"processName":"Seasoning","productTypeId":"SFI-1","outputQuantity":1,"finished":%s}
                     """.formatted(finished));
             processRows.save(row);
-            interimSettlements.save(ProductionInterimSettlement.builder()
-                    .factoryId(sessionFactory).productionPlanId(f.planId()).sessionSeq(1)
-                    .postedAt(postedAt).postedBy(7L).summary(summary).build());
+            if (sessionFactory != null) {
+                interimSettlements.save(ProductionInterimSettlement.builder()
+                        .factoryId(sessionFactory).productionPlanId(f.planId()).sessionSeq(1)
+                        .postedAt(postedAt).postedBy(7L).summary(summary).build());
+            }
         });
         when(planMapper.toDTO(any(ProductionPlan.class))).thenAnswer(call -> new ProductionPlanDTO());
         return f;
     }
 
     private void assertStopBlocked(Fixture f, String code, String expectedText) {
-        var view = planService.getProductionPlanById(F, f.planId());
+        var view = listedPlan(f);
         assertThat(view.getCanStop()).isFalse();
         assertThat(view.getStopBlockedReason()).contains(expectedText);
         assertThatThrownBy(() -> planService.stopProduction(F, f.planId()))

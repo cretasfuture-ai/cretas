@@ -8329,15 +8329,21 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
                     .withHintTarget("仓库实收");
         }
 
-        return saveByStockReceiptBridge(plan, raced, inspectByStockReceipt(plan));
+        return saveByStockReceiptBridge(plan, raced, inspectByStockReceipt(plan, findActiveInterimSessions(plan)));
     }
 
     private record ByStockReceiptFacts(ProductionInterimSettlement latestSession,
                                        List<FinishedGoodsBatch> finishedGoodsBatches,
                                        BigDecimal producedQuantity, String quantityUnit, boolean mixedUnits) {}
 
+    private List<ProductionInterimSettlement> findActiveInterimSessions(ProductionPlan plan) {
+        return productionInterimSettlementRepository
+                .findByFactoryIdAndProductionPlanIdAndDeletedAtIsNullOrderBySessionSeqAsc(
+                        plan.getFactoryId(), plan.getId());
+    }
+
     /** Shared read-only validation for the list, stop and warehouse bridge. */
-    private ByStockReceiptFacts inspectByStockReceipt(ProductionPlan plan) {
+    private ByStockReceiptFacts inspectByStockReceipt(ProductionPlan plan, List<ProductionInterimSettlement> sessions) {
         String factoryId = plan.getFactoryId();
         String planId = plan.getId();
         List<ProcessSheetRow> rows = processSheetRowRepository.findByFactoryIdAndPlanId(factoryId, planId);
@@ -8348,8 +8354,6 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
             throw incompleteByStockSettlementRows();
         }
 
-        List<ProductionInterimSettlement> sessions = productionInterimSettlementRepository
-                .findByFactoryIdAndProductionPlanIdAndDeletedAtIsNullOrderBySessionSeqAsc(factoryId, planId);
         if (isEmpty(sessions)) {
             if (rows.stream().anyMatch(row ->
                     ProcessSheetRow.SUBMISSION_DRAFT.equals(row.getSubmissionStatus()))) {
@@ -8411,6 +8415,9 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
             throw invalidInterimFinishedGoods(ErrorMessages.text("productionPlan.stopMissingBatches"));
         }
 
+        Map<String, FinishedGoodsBatch> batchesByNumber = finishedGoodsBatchRepository
+                .findByFactoryIdAndBatchNumberIn(factoryId, batchNumbers).stream()
+                .collect(Collectors.toMap(FinishedGoodsBatch::getBatchNumber, batch -> batch));
         List<FinishedGoodsBatch> finishedGoodsBatches = new ArrayList<>();
         BigDecimal producedQuantity = BigDecimal.ZERO;
         String quantityUnit = null;
@@ -8418,10 +8425,11 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         boolean multiTarget = byStockTargetIds(plan).size() > 1;
         boolean mixedUnits = false;
         for (String batchNumber : batchNumbers) {
-            FinishedGoodsBatch finishedGoods = finishedGoodsBatchRepository
-                    .findByFactoryIdAndBatchNumber(factoryId, batchNumber)
-                    .orElseThrow(() -> invalidInterimFinishedGoods(ErrorMessages.text(
-                            "productionPlan.stopBatchNotFound", "batch", batchNumber)));
+            FinishedGoodsBatch finishedGoods = batchesByNumber.get(batchNumber);
+            if (finishedGoods == null) {
+                throw invalidInterimFinishedGoods(ErrorMessages.text(
+                        "productionPlan.stopBatchNotFound", "batch", batchNumber));
+            }
             validateInterimFinishedGoodsIdentity(plan, finishedGoods);
 
             String batchUnit = trimToNull(finishedGoods.getUnit());
@@ -11126,8 +11134,10 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         plan.setEndTime(LocalDateTime.now());
         productionPlanRepository.save(plan);
         // 小结已经完成库存动作；同一个计划锁内只补建仓库确认所需的元数据，不重放小结。
-        saveByStockReceiptBridge(plan, productionSettlementRepository
-                .findByFactoryIdAndProductionPlanIdAndDeletedAtIsNull(factoryId, planId), facts);
+        if (facts != null) {
+            saveByStockReceiptBridge(plan, productionSettlementRepository
+                    .findByFactoryIdAndProductionPlanIdAndDeletedAtIsNull(factoryId, planId), facts);
+        }
         log.info("停产 (存货生产纯状态关闭, 无扣料无事件): factoryId={}, planId={}", factoryId, planId);
         // NO completeProduction, NO settleProduction, NO BatchCompletedEvent, NO consumption posting.
     }
@@ -11136,6 +11146,7 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
         return status == ProductionPlanStatus.PENDING || status == ProductionPlanStatus.IN_PROGRESS;
     }
 
+    /** Returns null when the eligible plan has no active interim session to bridge. */
     private ByStockReceiptFacts requireStockStopFacts(ProductionPlan plan, boolean hasActivity,
                                                      int unsettledCount, boolean unsettledStockFeed) {
         if (!hasActivity) {
@@ -11152,13 +11163,24 @@ public class ProductionPlanServiceImpl implements ProductionPlanService {
                     .withCode("STOP_BLOCKED_UNSETTLED_CONSUMPTION").withHint(reason)
                     .withSeverity("BLOCKING").withHintTarget("小结");
         }
-        if (productionInterimSettlementRepository == null || processSheetRowRepository == null
-                || finishedGoodsBatchRepository == null || productionSettlementRepository == null) {
-            String reason = ErrorMessages.text("productionPlan.stopUnavailable");
-            throw new BusinessException(500, reason)
-                    .withCode("BY_STOCK_SETTLEMENT_BRIDGE_UNAVAILABLE").withHint(reason).withHintTarget("停产");
+        if (productionInterimSettlementRepository == null) {
+            throw stockStopBridgeUnavailable();
         }
-        return inspectByStockReceipt(plan);
+        List<ProductionInterimSettlement> activeSessions = findActiveInterimSessions(plan);
+        if (isEmpty(activeSessions)) {
+            return null;
+        }
+        if (processSheetRowRepository == null || finishedGoodsBatchRepository == null
+                || productionSettlementRepository == null) {
+            throw stockStopBridgeUnavailable();
+        }
+        return inspectByStockReceipt(plan, activeSessions);
+    }
+
+    private BusinessException stockStopBridgeUnavailable() {
+        String reason = ErrorMessages.text("productionPlan.stopUnavailable");
+        return new BusinessException(500, reason)
+                .withCode("BY_STOCK_SETTLEMENT_BRIDGE_UNAVAILABLE").withHint(reason).withHintTarget("停产");
     }
 
     /**

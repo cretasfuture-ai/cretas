@@ -305,17 +305,15 @@ class ProductionPlanStopProductionTest {
         when(productionSettlementRepository.findByFactoryIdAndProductionPlanIdAndDeletedAtIsNull(
                 FACTORY_ID, PLAN_ID)).thenReturn(Optional.empty());
         when(productionSettlementRepository.save(any(ProductionSettlement.class))).thenAnswer(inv -> inv.getArgument(0));
-        for (FinishedGoodsBatch batch : batches) {
-            when(finishedGoodsBatchRepository.findByFactoryIdAndBatchNumber(FACTORY_ID, batch.getBatchNumber()))
-                    .thenReturn(Optional.of(batch));
-        }
+        when(finishedGoodsBatchRepository.findByFactoryIdAndBatchNumberIn(eq(FACTORY_ID), anyCollection()))
+                .thenReturn(List.of(batches));
     }
 
-    private void stubPostedFinishedGoods(ProductionPlan plan) {
-        String batch = "FG-STOP";
-        stubInterimBridge(plan, List.of(interimSettlement("interim-1", 1, batch, "1")),
-                finishedGoods("FG-ID-STOP", batch, "1", "kg", FinishedGoodsBatch.Status.AVAILABLE,
-                        InventoryOwnership.COMPANY_OWNED, null));
+    private void stubStockStopWithoutInterimSession(ProductionPlan plan) {
+        when(productionPlanRepository.findByIdForUpdate(PLAN_ID)).thenReturn(Optional.of(plan));
+        when(productionInterimSettlementRepository
+                .findByFactoryIdAndProductionPlanIdAndDeletedAtIsNullOrderBySessionSeqAsc(FACTORY_ID, PLAN_ID))
+                .thenReturn(List.of());
     }
 
     // ─── tests ───────────────────────────────────────────────────────────────
@@ -325,13 +323,15 @@ class ProductionPlanStopProductionTest {
     void stopProduction_byStock_setsCompletedAndSaves() {
         ProductionPlan plan = byStockPlan();
         plan.setStartTime(LocalDateTime.now().minusHours(2));
-        stubPostedFinishedGoods(plan);
+        stubStockStopWithoutInterimSession(plan);
+        stubSettledSubmittedActivity();
 
         service.stopProduction(FACTORY_ID, PLAN_ID);
 
         assertEquals(ProductionPlanStatus.COMPLETED, plan.getStatus(), "状态应为 COMPLETED");
         assertNotNull(plan.getEndTime(), "endTime 必须被设置");
         verify(productionPlanRepository).save(plan);
+        verifyNoInteractions(productionSettlementRepository, finishedGoodsBatchRepository);
     }
 
     @Test
@@ -339,10 +339,13 @@ class ProductionPlanStopProductionTest {
     void stopProduction_publishesNoEvent() {
         ProductionPlan plan = byStockPlan();
         plan.setStartTime(LocalDateTime.now().minusHours(1));
-        stubPostedFinishedGoods(plan);
+        stubStockStopWithoutInterimSession(plan);
+        stubSettledSubmittedActivity();
 
         service.stopProduction(FACTORY_ID, PLAN_ID);
 
+        assertEquals(ProductionPlanStatus.COMPLETED, plan.getStatus());
+        verifyNoInteractions(productionSettlementRepository, finishedGoodsBatchRepository);
         // 关键: 没有发布任何事件 (BatchCompletedEvent / ProductionCompletedEvent)
         verify(applicationEventPublisher, never()).publishEvent(any());
         // 关键: 没有查询批次 (completeProduction 才会查 findByFactoryIdAndProductionPlanId)
@@ -354,12 +357,14 @@ class ProductionPlanStopProductionTest {
     void stopProduction_noStartTime_keepsStartTimeNull() {
         ProductionPlan plan = byStockPlan();
         plan.setStartTime(null);
-        stubPostedFinishedGoods(plan);
+        stubStockStopWithoutInterimSession(plan);
+        stubSettledSubmittedActivity();
 
         service.stopProduction(FACTORY_ID, PLAN_ID);
 
         assertNull(plan.getStartTime(), "停产不能伪造实际开工时间");
         assertEquals(ProductionPlanStatus.COMPLETED, plan.getStatus());
+        verifyNoInteractions(productionSettlementRepository, finishedGoodsBatchRepository);
     }
 
     @Test
@@ -445,7 +450,7 @@ class ProductionPlanStopProductionTest {
     void stopProduction_allConsumptionSettled_completes() {
         ProductionPlan plan = byStockPlan();
         plan.setStartTime(LocalDateTime.now().minusHours(2));
-        stubPostedFinishedGoods(plan);
+        stubStockStopWithoutInterimSession(plan);
 
         ProcessSheetRow row = new ProcessSheetRow();
         row.setBatchId(777L);
@@ -466,6 +471,7 @@ class ProductionPlanStopProductionTest {
 
         assertEquals(ProductionPlanStatus.COMPLETED, plan.getStatus());
         verify(productionPlanRepository).save(plan);
+        verifyNoInteractions(productionSettlementRepository, finishedGoodsBatchRepository);
     }
 
     @Test
@@ -509,8 +515,8 @@ class ProductionPlanStopProductionTest {
                 .thenReturn(List.of(interim));
         when(productionSettlementRepository.findByFactoryIdAndProductionPlanIdAndDeletedAtIsNull(
                 FACTORY_ID, PLAN_ID)).thenReturn(Optional.empty());
-        when(finishedGoodsBatchRepository.findByFactoryIdAndBatchNumber(
-                FACTORY_ID, "FG-PN-STOP-1-S1-PT-1")).thenReturn(Optional.of(fg));
+        when(finishedGoodsBatchRepository.findByFactoryIdAndBatchNumberIn(eq(FACTORY_ID), anyCollection()))
+                .thenReturn(List.of(fg));
         when(productionPlanRepository.save(any(ProductionPlan.class))).thenAnswer(inv -> inv.getArgument(0));
         when(productionSettlementRepository.save(any(ProductionSettlement.class))).thenAnswer(inv -> inv.getArgument(0));
 
