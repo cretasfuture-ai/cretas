@@ -101,6 +101,14 @@ describe('Ask chart rule insight', () => {
       expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
         series_values: [10, null, 30], series_labels: ['A01', 'B01', 'C01'], aggregation: 'unknown',
       });
+      const secondAxis = {
+        xAxis: [{ data: ['X', 'Y', 'Z'] }, { data: ['A01', 'B01', 'C01'] }],
+        series: [{ ...option.series[0], xAxisIndex: 1 }],
+      };
+      await fetchTier2Insight({ meta, chartType: 'bar', config: secondAxis }, perms, 'F006');
+      expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+        series_values: [10, null, 30], series_labels: ['A01', 'B01', 'C01'],
+      });
     } finally {
       vi.unstubAllGlobals();
     }

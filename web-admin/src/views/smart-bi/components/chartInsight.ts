@@ -83,7 +83,7 @@ export interface ChartWithMeta {
   businessQueryId?: 'blacklake_good_daily' | 'blacklake_good_rank';
   amountsHidden?: boolean;
   config?: {
-    xAxis?: { data?: string[] };
+    xAxis?: { data?: string[] } | Array<{ data?: string[] }>;
     series?: Array<{ name?: string; type?: string; stack?: string; data?: unknown[];
       xAxisIndex?: number; yAxisIndex?: number; unit?: string }>;
     [key: string]: unknown;
@@ -134,16 +134,6 @@ const RANKING_DIMS = new Set<ChartMeta['xDim']>(['store', 'product', 'channel', 
 
 /** Minimum data points for TREND（日度图有 3 个点就能说均值和最差一天） */
 const TREND_MIN_POINTS = 3;
-
-/**
- * Extract xAxis labels (parallel to series values).
- * Returns [] when no labels.
- */
-function extractLabels(config: ChartWithMeta['config']): string[] {
-  const xData = config?.xAxis?.data;
-  if (!Array.isArray(xData)) return [];
-  return xData.map((x) => String(x));
-}
 
 export function preservesChartFormat(locale: string): boolean {
   return localeChain(locale)[0]?.preserveChartFormat === true;
@@ -293,12 +283,14 @@ function betterDirection(meta: ChartMeta): 'higher' | 'lower' {
 
 /** 类目轴标签：竖条图在 xAxis，横条图在 yAxis。 */
 function categoryLabels(config: ChartWithMeta['config']): string[] {
-  const fromX = extractLabels(config);
-  if (fromX.length) return fromX;
-  const y = (config as { yAxis?: unknown } | undefined)?.yAxis;
-  const first = Array.isArray(y) ? y[0] : y;
-  const data = (first as { data?: unknown } | undefined)?.data;
-  return Array.isArray(data) ? data.map((d) => String(d)) : [];
+  const primary = config?.series?.[0];
+  const axisLabels = (axes: unknown, index = 0): string[] => {
+    const axis = Array.isArray(axes) ? axes[index] : axes;
+    const data = (axis as { data?: unknown } | undefined)?.data;
+    return Array.isArray(data) ? data.map(item => String(item)) : [];
+  };
+  const x = axisLabels(config?.xAxis, primary?.xAxisIndex);
+  return x.length ? x : axisLabels(config?.yAxis, primary?.yAxisIndex);
 }
 
 function numericAt(d: unknown): number | null {

@@ -244,13 +244,14 @@ function chartOptionTitle(opt: Record<string, unknown>, fallback = ''): string {
 }
 
 function extractChartLabels(opt: Record<string, unknown>, chartType: string): string[] {
-  const categoryAxis = (value: unknown) => Array.isArray(value)
-    ? value.find(axis => axis?.type === 'category' && Array.isArray(axis.data)) : value;
-  const xAxis = categoryAxis(opt['xAxis']);
+  const primary = Array.isArray(opt['series']) ? opt['series'][0] as Record<string, unknown> | undefined : undefined;
+  const categoryAxis = (value: unknown, index: unknown) => Array.isArray(value)
+    ? value[typeof index === 'number' ? index : 0] : value;
+  const xAxis = categoryAxis(opt['xAxis'], primary?.['xAxisIndex']);
   if (xAxis && typeof xAxis === 'object' && Array.isArray((xAxis as Record<string, unknown>)['data'])) {
     return ((xAxis as Record<string, unknown>)['data'] as unknown[]).map((item) => String(item));
   }
-  const yAxis = categoryAxis(opt['yAxis']);
+  const yAxis = categoryAxis(opt['yAxis'], primary?.['yAxisIndex']);
   if (yAxis && typeof yAxis === 'object' && Array.isArray((yAxis as Record<string, unknown>)['data'])) {
     return ((yAxis as Record<string, unknown>)['data'] as unknown[]).map((item) => String(item));
   }
