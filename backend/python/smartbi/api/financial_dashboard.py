@@ -262,6 +262,8 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     scoped_datasets, subject_gap, scope_label = engine.scope_datasets(
         datasets, request, subjects, can_price)
     stock_datasets = native_period.current_stock_datasets(scoped_datasets) if request.include_current_stock else []
+    if stock_ask and native_period.stock_listing_mode(stock_ask.question):
+        http_request.state.native_named_balances = native_period.named_stock_balances(scoped_datasets, stock_ask.question)
     inbound_question = (getattr(http_request.state, 'native_inbound_question', None)
                         if request.source == 'business' else None)
     inbound = None
@@ -609,7 +611,7 @@ async def factory_analysis(request: FactoryAnalysisRequest, http_request: Reques
         natural_scope, natural_error = conversation.resolve_period(native_period.strip(period_question, source), window_scope)
     if not natural_error:
         natural_scope, natural_error = native_period.finish(period_question, window_scope, natural_scope, source)
-    if not native_period.stock_question(request.question):
+    if not native_period.requests_stock_snapshot(request.question):
         natural_scope.pop(native_period.STOCK_KEY, None)
     hard_explicit = (request.period_type in {'year', 'month_range'} or
                      (request.period_type is None and any(value is not None for value in (request.year, request.start_month, request.end_month))))
@@ -698,7 +700,7 @@ async def _factory_analysis_turn(request: FactoryAnalysisRequest, http_request: 
             return _configured_blacklake_response(request, factory_id, context, result)
     locale = request_ai_locale(http_request)
     had_stock = context.source == 'business' and bool(base_scope.get(native_period.STOCK_KEY))
-    allow_stock = native_period.stock_question(request.question)
+    allow_stock = native_period.requests_stock_snapshot(request.question)
     if had_stock and not allow_stock:
         base_scope.pop(native_period.STOCK_KEY, None)
         explicit_scope.pop(native_period.STOCK_KEY, None)
@@ -808,9 +810,9 @@ def _stock_analysis_text(data, question, window, locale):
     lines.extend(stock_lines)
     if facts and not stock_lines:
         lines.append({
-            'en-US': 'The recorded available stock totals are zero.',
-            'it-IT': 'Le giacenze disponibili registrate sono pari a zero.',
-        }.get(locale, '已记录的可用库存合计为零。'))
+            'en-US': 'There are no on-hand quantities.',
+            'it-IT': 'Non ci sono quantità in giacenza.',
+        }.get(locale, '没有在库数量。'))
     read_sources = sources.intersection(stock['readSources'])
     required_sources = native_period.CORE_STOCK_SOURCES if sources == native_period.CURRENT_STOCK_SOURCES else sources
     confirmed_empty = (not facts and required_sources <= read_sources
@@ -980,9 +982,11 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         effective_scope.get(native_period.STOCK_KEY)
         and (native_period.is_today(*window) if window else effective_scope.get('period_type', 'all') == 'all')
     )
+    requested_listing = native_period.stock_listing_mode(request.question) if stock_topic else None
     historical_stock = stock_topic and (
         native_period.historical_stock_question(request.question)
-        or (stock_question and (window or effective_scope.get('period_type', 'all') != 'all') and not current_stock_scope)
+        or ((stock_question or requested_listing) and (window or effective_scope.get('period_type', 'all') != 'all')
+            and not current_stock_scope)
     )
     history_notice, history_prompt = native_period.history_notice(locale) if historical_stock else ('', '')
     stock_fallback, stock_prompt = native_period.history_notice(locale) if stock_topic else ('', '')
@@ -1109,6 +1113,40 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
             })
     if period_phrase:
         return clarify(*native_period.rephrase_period(period_phrase, question_locale), period=True)
+    listing_mode = (requested_listing if focus_stock and
+                    (current_stock_scope or effective_scope.get('period_type', 'all') == 'all') else None)
+    listing_answer, listing_limits = '', []
+    if listing_mode:
+        listing_sources = native_period.stock_listing_sources(request.question)
+        prefixes = tuple(prefix for source in listing_sources for prefix in native_period.QUANTITY_CHART_PREFIXES[source])
+        verified_ids = [item['id'] for item in catalog if item['id'].startswith(prefixes)]
+        if listing_mode == 'low' and listing_sources == {'inventory'}:
+            from asyncpg import PostgresError
+
+            from smartbi.services.factory_charts import sources
+
+            try:
+                minimum_rows = await sources.load_stock_minimums(factory_id)
+            except (RuntimeError, ValueError, OSError, PostgresError):
+                logger.warning('Stock minimum source unavailable', exc_info=True)
+            else:
+                listing_answer, listing_limits = conversation.render_stock_minimums(minimum_rows, locale)
+        elif listing_mode != 'low':
+            listing_answer = conversation.render_stock_order(
+                listing_mode, getattr(http_request.state, 'native_named_balances', {}), locale)
+        if not listing_answer or not verified_ids:
+            answer = listing_answer or {
+                'en-US': 'The stock information needed to answer is unavailable.',
+                'it-IT': 'Le informazioni di giacenza necessarie non sono disponibili.',
+            }.get(locale, '暂时没有可核对的库存数据来回答这个问题。')
+            conversation.touch_context(context, request.question, [], scope=scope)
+            return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
+                                      question=request.question, status='answered' if listing_answer else 'unavailable',
+                                      answer=answer, selected_ids=[], recommendations=[], catalog=catalog, facts=[],
+                                      limitations=listing_limits, context_id=context.context_id, subjects=subjects,
+                                      follow_up_questions=[], planner_mode={'mode': 'rule'})
+        if not any(item_id in verified_ids for item_id in selected_ids):
+            selected_ids, planner_mode = verified_ids[:conversation.MAX_SELECTED_CHARTS], {'mode': 'rule'}
     if planner_mode.get('mode') not in {'ai', 'rule'} or not selected_ids:
         reason = planner_mode.get('reason', '图表规划不可用')
         conversation.touch_context(context, request.question, [], scope=scope)
@@ -1130,6 +1168,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                   subjects=subjects, follow_up_questions=factory_analysis_prompts(locale, 'ask_again'))
     if focus_stock:
         selected_ids = native_period.focused_stock_ids(request.question, selected_ids)
+        if listing_mode and not any(item_id in verified_ids for item_id in selected_ids):
+            selected_ids = verified_ids[:conversation.MAX_SELECTED_CHARTS]
     # The planner only saw a metadata catalogue.  Re-read the same authorized
     # source/scope and lazily allocate contexts for its actual 1-4 selections.
     # This second pass also prevents stale IDs, source changes, or unit changes
@@ -1234,13 +1274,17 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         limitations = list(dict.fromkeys(limitations))[:16]
     notice = (native_period.excluded_notice(recommendation_data.get('windowExcluded') or [], request.question,
                                             request_ai_locale(http_request)) if window else '')
-    answer = conversation.render_answer(
-        request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
-    )
+    if listing_answer:
+        answer = "\n".join([listing_answer, *limitations])
+        limitations = [*listing_limits, *limitations]
+    else:
+        answer = conversation.render_answer(
+            request.question, selected, facts, limitations, locale=request_ai_locale(http_request),
+        )
     status = 'answered'
     if stock_analysis:
         answer, facts, limitations, status = _stock_analysis_text(recommendation_data, request.question, window, locale)
-    elif window:
+    elif window and not listing_answer:
         answer = f'{native_period.opening(*window, request_ai_locale(http_request))}{answer}'
     if notice and not stock_analysis:
         # Appended after rendering: the English/Italian renderer replaces free-text limitations.

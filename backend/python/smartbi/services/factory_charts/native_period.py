@@ -288,10 +288,93 @@ def focused_stock_ids(question: str, selected_ids: list[str]) -> list[str]:
             or _STOCK_CHANGE.search(question) or _STOCK_IN_TRANSIT.search(question)
             or historical_stock_question(question)):
         return selected_ids
-    prefixes = tuple(prefix for source in stock_sources(question)
+    sources = stock_listing_sources(question) if stock_listing_mode(question) else stock_sources(question)
+    prefixes = tuple(prefix for source in sources
                      for prefix in QUANTITY_CHART_PREFIXES[source])
     matching = [candidate_id for candidate_id in selected_ids if candidate_id.startswith(prefixes)]
     return matching or selected_ids
+
+
+def stock_listing_mode(question: str) -> str | None:
+    from .planner_catalog import stock_order
+
+    if (business_objects(question) == {"inventory"} and not (
+        _OTHER_STOCK_METRIC.search(question) or _STOCK_FLOW.search(question)
+        or _STOCK_CHANGE.search(question) or _STOCK_IN_TRANSIT.search(question)
+        or historical_stock_question(question) or production_question(question)
+    )):
+        return stock_order(question)
+    return None
+
+
+def stock_listing_sources(question: str) -> set[str]:
+    sources = stock_sources(question)
+    return {"inventory"} if sources == CURRENT_STOCK_SOURCES else sources
+
+
+def requests_stock_snapshot(question: str) -> bool:
+    return stock_question(question) or bool(stock_listing_mode(question))
+
+
+def named_stock_balances(datasets: Iterable[Any], question: str) -> dict[str, list[tuple[str, float]]]:
+    """Group complete authorized balances by name and original unit."""
+    from .metrics import grouped
+
+    columns = {
+        "inventory": ("原料", "库存数量", "单位"),
+        "finished-goods-inventory": ("产品（单位）", "数量", "数量单位"),
+        "wip-inventory": ("产品", "可用量", "单位"),
+    }
+    balances = {}
+    for dataset in datasets:
+        source = _source_head(dataset)
+        if source not in stock_listing_sources(question):
+            continue
+        name, value, unit = columns[source]
+        frame = dataset.frame
+        if not {name, value, unit} <= set(frame.columns):
+            continue
+        if source == "wip-inventory":
+            frame = frame.loc[frame["状态"].eq("AVAILABLE")] if "状态" in frame else frame.iloc[:0]
+        for actual_unit, rows in frame.groupby(unit):
+            if str(actual_unit).strip():
+                points = grouped(rows.dropna(subset=[name]), name, value) or []
+                if source == "finished-goods-inventory":
+                    points = [(label.removesuffix(f"（{actual_unit}）"), quantity) for label, quantity in points]
+                balances.setdefault(str(actual_unit), []).extend(
+                    (label, quantity) for label, quantity in points
+                    if label.strip() and label != "未关联物料"
+                    and not re.search(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", label, re.I)
+                )
+    return {unit: points for unit, points in balances.items() if points}
+
+
+def stock_minimum_status(rows: Iterable[Mapping[str, Any]]) -> tuple[bool, bool, list, dict[str, list[str]]]:
+    """Compare only one verified material and unit. An absent balance is zero only on a completed read."""
+    from itertools import groupby
+
+    configured = checked = False
+    low = []
+    unchecked: dict[str, list[str]] = {}
+    for _, group in groupby(sorted(rows, key=lambda row: row["material_id"]), key=lambda row: row["material_id"]):
+        material = list(group)
+        first = material[0]
+        name, unit, minimum = first["material_name"], first["minimum_unit"], first["minimum"]
+        if minimum is None:
+            unchecked.setdefault("unconfigured", []).append(name)
+            continue
+        configured = True
+        if not unit or any(row["batch_count"] and row["stock_unit"] != unit for row in material):
+            unchecked.setdefault("unit", []).append(name)
+            continue
+        if any(row["available"] is None for row in material):
+            unchecked.setdefault("unavailable", []).append(name)
+            continue
+        checked = True
+        available = sum(row["available"] for row in material)
+        if available < minimum:
+            low.append((name, available, minimum, unit))
+    return configured, checked, low, unchecked
 
 
 def _period_words(question: str, source: str) -> str:
@@ -407,7 +490,7 @@ def resolve(question: str, scope: Mapping[str, Any], today: Optional[date] = Non
     bare follow-ups).  Several tokens, unsupported phrasings and day/week
     windows on uploaded reports fail closed with a message.
     """
-    if source == "business" and not stock_question(question):
+    if source == "business" and not requests_stock_snapshot(question):
         scope = {key: value for key, value in scope.items() if key != STOCK_KEY}
     unsupported = _UNSUPPORTED.search(question)
     if unsupported:
@@ -447,7 +530,7 @@ def resolve(question: str, scope: Mapping[str, Any], today: Optional[date] = Non
     result = dict(scope)
     result.pop(STOCK_KEY, None)
     result[WINDOW_KEY] = [start.isoformat(), end.isoformat()]
-    if tokens == ["今天"] and stock_question(question) and not historical_stock_question(question):
+    if tokens == ["今天"] and requests_stock_snapshot(question) and not historical_stock_question(question):
         result[STOCK_KEY] = True
     if start.year == end.year:
         result.update(year=start.year, period_type="month_range", start_month=start.month, end_month=end.month)

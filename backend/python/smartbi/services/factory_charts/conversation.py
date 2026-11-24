@@ -589,6 +589,47 @@ def quantity_fact(label: str, source: str, row: Mapping[str, Any], candidate_id:
             "value": row["value"], "unit": row["unit"], "source": source}
 
 
+def render_stock_order(mode, balances, locale):
+    from .metrics import display
+
+    lines = []
+    for unit, points in sorted(balances.items()):
+        ordered = sorted(points, key=lambda item: (item[1] if mode == "least" else -item[1], item[0]))
+        shown = ordered[:10] if mode == "rank" else [item for item in ordered if item[1] == ordered[0][1]]
+        amounts = [f"{name} {render_quantity(display(value), unit, locale)}" for name, value in shown]
+        lines.append(("；" if locale == DEFAULT_AI_LOCALE else "; ").join(amounts))
+    return "\n".join(lines)
+
+
+def render_stock_minimums(rows, locale):
+    from .metrics import display
+
+    configured, checked, low, unchecked = native_period.stock_minimum_status(rows)
+    language = {"en-US": 1, "it-IT": 2}.get(locale, 0)
+    no_settings = ("没有设置最低库存，无法判断不足。", "No minimum stock levels are configured.",
+                   "Non sono impostate soglie minime di giacenza.")
+    no_shortage = ("已核对的物料没有低于最低库存。", "No verified materials are below their minimum stock.",
+                   "Nessun materiale verificato è sotto la soglia minima.")
+    no_comparable = ("没有可按同一单位核对最低库存的物料。", "No materials could be checked in the configured unit.",
+                     "Nessun materiale è verificabile nell’unità configurata.")
+    limit_label = ("最低库存", "minimum", "soglia minima")[language]
+    lines = []
+    for name, available, minimum, unit in low:
+        actual = render_quantity(display(available), unit, locale)
+        limit = render_quantity(display(minimum), unit, locale)
+        lines.append(f"{name} {actual}（{limit_label} {limit}）")
+    if not lines:
+        messages = no_shortage if checked else no_comparable if configured else no_settings
+        lines.append(messages[language])
+    reasons = {
+        "unconfigured": ("未设最低库存，未判断", "Minimum not configured; unchecked", "Soglia non impostata; non verificato"),
+        "unit": ("单位不一致，未判断", "Units differ; unchecked", "Unità diverse; non verificato"),
+        "unavailable": ("余额不可核对，未判断", "Balance unavailable; unchecked", "Saldo non verificabile"),
+    }
+    limitations = [f"{reasons[key][language]}：{'、'.join(names)}" for key, names in unchecked.items()]
+    return "\n".join([*lines, *limitations]), limitations
+
+
 def _daily_series(question, selected):
     if not selected or not re.search(r"每天|每日|逐日|\bdaily\b|\bper day\b|\bgiornalier[aoie]\b|\bogni giorno\b",
                                      question, re.I):
@@ -663,6 +704,8 @@ def render_answer(question: str, selected: Sequence[Mapping[str, Any]], facts: S
         and _canonical_family(item) in {"production.products", "production.output", "production.heatmap"}
     }
     compact = len(quantity_ids) > 1 and not is_joint_intent(question) and not native_period.stock_topic(question)
+    stock_wording = (len(selected) == 1 and native_period.business_objects(question) == {"inventory"}
+                     and not is_joint_intent(question))
     if compact:
         seen = set()
         unique = []
@@ -708,7 +751,7 @@ def render_answer(question: str, selected: Sequence[Mapping[str, Any]], facts: S
         raw_findings = candidate.get("findings") if isinstance(candidate.get("findings"), Mapping) else {}
         for bucket in ("good", "attention", "suggestions"):
             values = raw_findings.get(bucket) if isinstance(raw_findings.get(bucket), list) else []
-            if compact:
+            if compact or stock_wording:
                 for value in values:
                     if not value or value in limitations or value in grouped[bucket]:
                         continue
@@ -717,7 +760,7 @@ def render_answer(question: str, selected: Sequence[Mapping[str, Any]], facts: S
                     grouped[bucket].append(value)
                 continue
             findings.extend(f"{labels[bucket]}：{value}" for value in values[:2] if value)
-    if compact:
+    if compact or stock_wording:
         findings = [f"{labels[bucket]}：" + "；".join(values[:2]) for bucket, values in grouped.items() if values]
     if findings:
         lines.append("分析：" + "；".join(findings[:8]))

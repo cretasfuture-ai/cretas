@@ -397,6 +397,17 @@ def qualify_purchase_batch_rows(
     return qualified, gaps
 
 
+def _finished_goods_label(row, unit):
+    internal_ids = {str(row.get("产品ID")), str(row.get("成品批次ID"))}
+    for key in ("产品", "批次"):
+        value = row.get(key)
+        if value is not None and not pd.isna(value):
+            label = str(value).strip()
+            if label and label not in internal_ids:
+                return f"{label}（{unit}）"
+    return ""
+
+
 def qualify_finished_goods_rows(
     rows: Iterable[dict[str, Any]], factory_id: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -440,8 +451,7 @@ def qualify_finished_goods_rows(
         clean = dict(row)
         clean["数量"] = available
         clean["数量单位"] = unit
-        product_label = row.get("产品") or row.get("产品ID")
-        clean["产品（单位）"] = f"{product_label}（{unit}）"
+        clean["产品（单位）"] = _finished_goods_label(row, unit)
         clean["事实限定"] = "当前AVAILABLE成品批次余额；非历史倒推"
         qualified.append(clean)
     gaps = ([{"id": "finished_goods.current_snapshot", "title": "当前独立成品库存",
@@ -546,10 +556,7 @@ def qualify_finished_goods_shipments(
         clean["数量单位"] = row.get("批次单位")
         # These labels come from the same tenant-scoped batch relation as the
         # quantity. Keep opaque IDs for reconciliation only.
-        internal_ids = {str(row["产品ID"]), str(row["成品批次ID"])}
-        label = next((value for key in ("产品", "批次")
-                      if (value := str(row.get(key) or "").strip()) and value not in internal_ids), "")
-        clean["产品（单位）"] = f"{label}（{row['批次单位']}）" if label else ""
+        clean["产品（单位）"] = _finished_goods_label(row, row["批次单位"])
         clean["事实限定"] = "已记录发货行/批次关系；未用于销售金额或跨单位分配"
         qualified.append(clean)
     gaps = ([{"id": "finished_goods.shipment.relationship", "title": "成品批次发货关系",

@@ -102,9 +102,9 @@ def _quantity_candidates(
     normalized_frame = frame.assign(_normalized_quantity_unit=normalized_units)
     for unit, unit_frame in normalized_frame.groupby("_normalized_quantity_unit", sort=True):
         unit_frame = unit_frame.drop(columns=["_normalized_quantity_unit"])
-        # If a shipment lacks a verified label, the total remains exact but
+        # If a finished-goods row lacks a verified label, the total remains exact but
         # this unit's business-dimension breakdown cannot be shown in full.
-        show_dimension = (key != "finished_goods.shipment"
+        show_dimension = (key not in {"finished_goods.shipment", "finished_goods.inventory.current"}
                           or unit_frame[point_dimension].fillna("").astype(str).str.strip().ne("").all())
         if show_dimension:
             points = [(str(point), float(group[value_column].sum()))
