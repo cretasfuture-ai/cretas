@@ -490,14 +490,21 @@ class ArApAmountScopePostgresContractTest {
         var request = new org.springframework.mock.web.MockHttpServletRequest();
         request.setAttribute(AuthenticatedActor.REQUEST_ATTRIBUTE, finance);
         var attrs = new org.springframework.web.context.request.ServletRequestAttributes(request);
+        var sse = new SseStreamingService(null, null, null, null, mapper, registry, dispatch, null, null, null);
+        ReflectionTestUtils.setField(sse, "arApAmountAccess", amountAccess);
         org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(attrs);
         java.util.concurrent.CompletableFuture<List<Map<String, Object>>> future;
+        java.util.concurrent.Future<List<Map<String, Object>>> parallelRead;
         try {
             future = asyncLedgerReader.aging(FACTORY);
+            parallelRead = sse.getSseExecutor().submit(() -> ledger.getAgingAnalysis(FACTORY, CounterpartyType.CUSTOMER));
         } finally {
             org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+            sse.destroy();
         }
         assertThat(mapper.writeValueAsString(future.get(5, java.util.concurrent.TimeUnit.SECONDS)))
+                .contains("12345.67").doesNotContain("9777.99");
+        assertThat(mapper.writeValueAsString(parallelRead.get(5, java.util.concurrent.TimeUnit.SECONDS)))
                 .contains("12345.67").doesNotContain("9777.99");
         jdbc.update("UPDATE factory_role_data_scopes SET data_scope=NULL WHERE factory_id=?", FACTORY);
         assertThat(getData(finance, "finance/overview").path("arApAmountNotice").asText()).isEqualTo(DENIED);
@@ -685,7 +692,9 @@ class ArApAmountScopePostgresContractTest {
     }
 
     private IntentExecuteResponse ask(AbstractBusinessTool tool, AIIntentConfig intent, String session, AuthenticatedActor actor) {
-        try (var scope = AuthenticatedActor.trustedAsyncScope(actor)) {
+        var decision = amountAccess.forActor(FACTORY, actor);
+        try (var scope = AuthenticatedActor.trustedAsyncScope(actor);
+             var readScope = ArApAmountAccess.bind(decision)) {
             IntentExecuteResponse answer = dispatch.executeWithTool(tool, FACTORY, intentRequest(intent, session),
                     intent, actor.id(), actor.role(), null);
             boolean masked = IntentTurnSharedSteps.applyCallerPriceView(advice, answer, actor.id());

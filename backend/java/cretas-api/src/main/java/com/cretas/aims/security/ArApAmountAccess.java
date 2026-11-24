@@ -9,8 +9,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.servlet.HandlerMapping;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -45,8 +47,9 @@ public class ArApAmountAccess {
     public static String deniedMessage() { return ErrorMessages.text("finance.arApAmount.denied"); }
 
     public Decision current(String factoryId) {
-        var actor = AuthenticatedActor.fromCurrentExecution().orElse(null);
         var carried = WORKER.get();
+        var actor = carried == null ? AuthenticatedActor.fromCurrentRequest().orElse(null)
+                : AuthenticatedActor.fromCurrentExecution().orElse(null);
         return forActor(factoryId, actor == null && carried != null ? carried.actor() : actor);
     }
 
@@ -88,6 +91,10 @@ public class ArApAmountAccess {
         var actor = AuthenticatedActor.current(request).orElse(null);
         if (actor == null) return work;
         Object target = request.getAttribute("factoryId");
+        if (request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE) instanceof Map<?, ?> path
+                && path.get("factoryId") instanceof String factory) {
+            target = factory;
+        }
         String factoryId = target instanceof String factory ? factory : actor.factoryId();
         return carry(forActor(factoryId, actor), work);
     }
