@@ -37,9 +37,8 @@
    - 意图名: `新功能`
    - 分类 category
    - 绑定 tool (下拉 337+): 选
-   - 关键词 (JSON array): `["关键词1", "关键词2"]`
-   - 短语映射 (可选)
-   - 示例语句 (多行)
+   - 提供给 LLM 决策模型（决策层）的候选名称与用途，补金标示例语句
+   - 常用整句可提交人工审核后加入精确表。已有关键词与短语裁决规则只减不增，见 [AI 架构规则](../.claude/rules/ai-intent-tool-skill-architecture.md)
    - 敏感级别: LOW/MEDIUM/HIGH
    - 是否激活
 
