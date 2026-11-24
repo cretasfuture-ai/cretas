@@ -35,11 +35,24 @@ while [ $# -gt 0 ]; do
 done
 INTERVAL="${PR_WATCH_INTERVAL:-45}"
 GH="${PR_WATCH_GH:-gh}"
+
+finish() { echo "RESULT=$1 pr=$PR ${2:-}"; exit "$3"; }
+
+# Standalone copies use the helper from the caller's local origin/main ref.
+helper="$(dirname "${BASH_SOURCE[0]}")/merge-queue.sh"
+if [[ -f "$helper" ]]; then
+  source "$helper" || finish UNMEASURED "reason=missing-merge-queue-helper" 2
+elif helper_source=$(MSYS_NO_PATHCONV=1 git show 'origin/main:.claude/tools/merge-queue.sh' 2>/dev/null); then
+  source /dev/stdin <<<"$helper_source" || finish UNMEASURED "reason=missing-merge-queue-helper" 2
+else
+  finish UNMEASURED "reason=missing-merge-queue-helper" 2
+fi
+declare -F enqueue_pull_request >/dev/null || finish UNMEASURED "reason=missing-merge-queue-helper" 2
+
 START=$(date +%s)
 updates=0; neterr=0; last=""
 
 say() { [ "$1" != "$last" ] && echo "$(date +%H:%M:%S) $1"; last="$1"; }
-finish() { echo "RESULT=$1 pr=$PR ${2:-}"; exit "$3"; }
 expired() { [ $(( $(date +%s) - START )) -ge "$TIMEOUT_SEC" ]; }
 nap() { sleep "$INTERVAL"; }
 # 每页先验证结构, 再输出标记和 context。合法的空规则页也有标记。
@@ -63,7 +76,6 @@ qstate() {
 # 入队并等结果 (不返回, 一定 finish)
 enqueue_and_wait() {
   local out mrc q qon s inq sha seen=0 miss=0 dequeued=0
-  source "$(dirname "${BASH_SOURCE[0]}")/merge-queue.sh" || finish UNMEASURED "reason=missing-merge-queue-helper" 2
   say "head=${head:0:10} green, base $base has merge queue -> enqueue"
   # 直接用 enqueuePullRequest 入队: `gh pr merge` 在队列分支上走 enablePullRequestAutoMerge,
   # 本仓库没开 auto-merge 会被拒 (2026-11-18 #1866 实测 "Auto merge is not allowed")。
