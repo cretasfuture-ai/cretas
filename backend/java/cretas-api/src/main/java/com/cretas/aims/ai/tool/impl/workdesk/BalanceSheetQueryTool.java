@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -126,6 +127,14 @@ public class BalanceSheetQueryTool extends AbstractBusinessTool {
                     String.format("%d-%02d", year, month), "资产负债表"), data);
         }
 
+        if (!Boolean.TRUE.equals(dto.getScopeApplied()) && isEmpty(dto.getAssets())
+                && isEmpty(dto.getLiabilities()) && isEmpty(dto.getEquity())
+                && isZeroOrNull(dto.getTotalAssets()) && isZeroOrNull(dto.getTotalLiabilities())
+                && isZeroOrNull(dto.getTotalEquity())) {
+            data.put("noPostedData", true);
+            return buildSimpleResult(String.format("%d-%02d 暂无资产负债表数据。", year, month), data);
+        }
+
         StringBuilder msg = new StringBuilder();
         // 文字与 totalAssets / totalLiabilities / totalEquity 字段同进同出 (ERP-S6-MSG-TEXT-PRICE-LEAK-001)
         msg.append(replyShowsAmounts(context, "totalAssets", "totalLiabilities", "totalEquity")
@@ -147,6 +156,10 @@ public class BalanceSheetQueryTool extends AbstractBusinessTool {
 
     private static boolean isEmpty(List<?> rows) {
         return rows == null || rows.isEmpty();
+    }
+
+    private static boolean isZeroOrNull(BigDecimal amount) {
+        return amount == null || amount.signum() == 0;
     }
 
     /** spec §8.2 只读查询, 无副作用 */

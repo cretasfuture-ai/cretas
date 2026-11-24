@@ -64,6 +64,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
@@ -373,7 +374,7 @@ class IntentTurnSharedStepsEntryParityContractTest {
 
     // ------------------------------------------------------------------ harness
 
-    private static final class Harness {
+    static final class Harness {
         static final Map<String, Object> MASKED = Map.of("unitPrice", "***");
 
         final Entry entry;
@@ -388,9 +389,9 @@ class IntentTurnSharedStepsEntryParityContractTest {
         final DashScopeClient llm = mock(DashScopeClient.class);
         final DashScopeConfig llmConfig = mock(DashScopeConfig.class);
         final AgenticRAGRouterService rag = mock(AgenticRAGRouterService.class);
-        final ResultFormatterService formatter = mock(ResultFormatterService.class);
+        ResultFormatterService formatter = mock(ResultFormatterService.class);
         final DynamicToolSelectionService dynamicTools = mock(DynamicToolSelectionService.class);
-        final PriceFieldResponseAdvice priceView = mock(PriceFieldResponseAdvice.class);
+        PriceFieldResponseAdvice priceView = mock(PriceFieldResponseAdvice.class);
         /** 写意图一律「还缺参数」: 咨询 tab 的拦写必须在它之前, 否则用户先被追问一个根本不该办的写操作。 */
         final com.cretas.aims.service.SlotFillingService slotFilling = mock(com.cretas.aims.service.SlotFillingService.class);
         final ChatBusinessFactGuard guard = new ChatBusinessFactGuard();
@@ -458,7 +459,7 @@ class IntentTurnSharedStepsEntryParityContractTest {
                     .confidence(0.0).questionType(QuestionType.CONVERSATIONAL).build());
         }
 
-        private AIIntentConfig intent(String code, String name, String toolName, String sensitivity,
+        AIIntentConfig intent(String code, String name, String toolName, String sensitivity,
                                       ToolExecutor.AccessMode accessMode) {
             AIIntentConfig config = AIIntentConfig.builder().intentCode(code).intentName(name)
                     .intentCategory("QUERY").businessType("COMMON").sensitivityLevel(sensitivity)
@@ -545,14 +546,23 @@ class IntentTurnSharedStepsEntryParityContractTest {
         }
 
         IntentExecuteResponse send(IntentExecuteRequest request) throws Exception {
-            try (AuthenticatedActor.ActorScope ignored = AuthenticatedActor.trustedAsyncScope(
-                    new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, USER, FACTORY, ROLE))) {
+            return send(request, USER, ROLE,
+                    new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, USER, FACTORY, ROLE), null);
+        }
+
+        IntentExecuteResponse send(IntentExecuteRequest request, Long userId, String role,
+                                   AuthenticatedActor actor, SseEmitter wire) throws Exception {
+            try (AuthenticatedActor.ActorScope ignored = AuthenticatedActor.trustedAsyncScope(actor)) {
                 if (entry == Entry.ORDINARY) {
-                    return OrdinaryEntryPipeline.execute(ordinary(), FACTORY, request, USER, ROLE);
+                    return OrdinaryEntryPipeline.execute(ordinary(), FACTORY, request, userId, role);
                 }
                 sse = sse();
-                ReflectionTestUtils.invokeMethod(sse, "executeStreamAsync", mock(SseEmitter.class), FACTORY,
-                        request, USER, ROLE, new F006BossQuestionClient.Cancellation());
+                if (wire != null) {
+                    doCallRealMethod().when(sse).sendSseEvent(any(), anyString(), any());
+                }
+                ReflectionTestUtils.invokeMethod(sse, "executeStreamAsync",
+                        wire != null ? wire : mock(SseEmitter.class), FACTORY,
+                        request, userId, role, new F006BossQuestionClient.Cancellation());
                 List<Object> results = org.mockito.Mockito.mockingDetails(sse).getInvocations().stream()
                         .filter(i -> "sendSseEvent".equals(i.getMethod().getName())
                                 && ("result".equals(i.getArgument(1)) || "error".equals(i.getArgument(1))))
@@ -587,7 +597,7 @@ class IntentTurnSharedStepsEntryParityContractTest {
             return orchestrator;
         }
 
-        private SseStreamingService sse() throws Exception {
+        SseStreamingService sse() throws Exception {
             FactoryRepository factories = mock(FactoryRepository.class);
             Factory factory = new Factory();
             factory.setId(FACTORY);
@@ -595,7 +605,8 @@ class IntentTurnSharedStepsEntryParityContractTest {
             factory.setIsActive(true);
             when(factories.findById(anyString())).thenReturn(Optional.of(factory));
             SseStreamingService s = spy(new SseStreamingService(
-                    recognizer, semanticCache, knowledgeBase, mock(AnalysisRouterService.class), new ObjectMapper(),
+                    recognizer, semanticCache, knowledgeBase, mock(AnalysisRouterService.class),
+                    new ObjectMapper().findAndRegisterModules(),
                     toolRegistry, toolDispatch, dynamicTools, llm, llmConfig));
             ReflectionTestUtils.setField(s, "factoryCapabilityPackRoutingPolicy", new FactoryCapabilityPackRoutingPolicy(
                     factories, new FactoryCapabilityPackSelector(new FactoryCapabilityPackRegistry()), false));
