@@ -691,5 +691,18 @@
   "sales.customer_enum.invoice_type.none_label_b424784cb9bd": "不开票",
   "sales.customer_enum.invoice_type.none_description_e3936004f8b8": "明确不开票",
   "sales.customer_enum.invoice_type.other_label_d2909f1647e7": "其他",
-  "sales.customer_enum.invoice_type.other_description_281a1c8822bd": "其他类型, 备注说明"
+  "sales.customer_enum.invoice_type.other_description_281a1c8822bd": "其他类型, 备注说明",
+  "sales.customerformmodel.label_90488b6b3e8f": "经销商",
+  "sales.customerformmodel.label_09a12fe4cae0": "零售商",
+  "sales.customerformmodel.label_ddb5b261e32e": "餐饮企业",
+  "sales.customerformmodel.label_b0665e060d02": "企业客户",
+  "sales.customerformmodel.text_2f5f1d6fbfb0": "未设置",
+  "sales.customerformmodel.text_fb8761798475": "未知类型",
+  "sales.salesorderlistux.label_5c55a67935af": "全部",
+  "sales.salesorderlistux.label_999a459c3f3f": "待处理",
+  "sales.salesorderlistux.label_0064d55f958f": "审批中",
+  "sales.salesorderlistux.label_ff9e1492d4ac": "待履约",
+  "sales.salesorderlistux.label_44643f0ded75": "履约中",
+  "sales.salesorderlistux.label_f28461bb49c8": "已完成",
+  "sales.salesorderlistux.label_6744b4c6a9aa": "已关闭"
 }

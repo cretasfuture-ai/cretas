@@ -683,5 +683,18 @@
   "sales.customer_enum.invoice_type.none_label_b424784cb9bd": "b424784cb9bd12bf59c1622713cc9f58590dc1920540638d42c2ad438c68cb59",
   "sales.customer_enum.invoice_type.none_description_e3936004f8b8": "e3936004f8b8fa169c5cab7f116ac96558231acc9add5d0a58cdb75b093f991c",
   "sales.customer_enum.invoice_type.other_label_d2909f1647e7": "d2909f1647e7c891a8282759b2eaa961e84620ff04cda7b8b5478cb540d74fa4",
-  "sales.customer_enum.invoice_type.other_description_281a1c8822bd": "281a1c8822bd72f522227eef544e64beaf0a2e45be5865d11f228352c8457f46"
+  "sales.customer_enum.invoice_type.other_description_281a1c8822bd": "281a1c8822bd72f522227eef544e64beaf0a2e45be5865d11f228352c8457f46",
+  "sales.customerformmodel.label_90488b6b3e8f": "90488b6b3e8fa954cf0a59b20a94faf1e7c3e76be3b50df7bc7196547b1aba65",
+  "sales.customerformmodel.label_09a12fe4cae0": "09a12fe4cae0d7b4803a44244b986cb3a5f31f78bc340d9b11484fd8394087a0",
+  "sales.customerformmodel.label_ddb5b261e32e": "ddb5b261e32e5bbbfcc70a49fb54a1fb5613c8a6d3ca1f593c23e53e5c9c6cb0",
+  "sales.customerformmodel.label_b0665e060d02": "b0665e060d026b19025ea034b0a77cee18c2bc38c12bb4c5154896e578c66836",
+  "sales.customerformmodel.text_2f5f1d6fbfb0": "2f5f1d6fbfb061ed02def5f4a3a151303da034681e38179744c7d1b1401f1caf",
+  "sales.customerformmodel.text_fb8761798475": "fb8761798475d1d85cbfc06cd406abda6772df6ad3b0a0d68537777d5b329697",
+  "sales.salesorderlistux.label_5c55a67935af": "5c55a67935af8f4508ba05d6d81c9eb240a2ea0ba886d8428b985e305470da3f",
+  "sales.salesorderlistux.label_999a459c3f3f": "999a459c3f3f2d1694440efc4afb9c9342069e0e4ee375b7dea943a28931283a",
+  "sales.salesorderlistux.label_0064d55f958f": "0064d55f958fe0f0f88738134b046e48258585bfa5201f675a46cab26e70776d",
+  "sales.salesorderlistux.label_ff9e1492d4ac": "ff9e1492d4ac32b77ec30449d00990eca03b0fda559c5df210cdc6219e838908",
+  "sales.salesorderlistux.label_44643f0ded75": "44643f0ded7539c9ae2d96f9416f3df3030fabb5acb0ece2b1dca3edf79ed77f",
+  "sales.salesorderlistux.label_f28461bb49c8": "f28461bb49c8564716309d575f90f72cf15b5c4667e40c2d037434bedb54a01a",
+  "sales.salesorderlistux.label_6744b4c6a9aa": "6744b4c6a9aa00381ffea2b3d229778b0724b073bd46e13f4e73868667eeb44f"
 }

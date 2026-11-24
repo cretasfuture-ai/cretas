@@ -7,8 +7,6 @@ import { CompatDatePicker, CompatForm, CompatFormItem, CompatOption, CompatPagin
 import { useCompatMessages } from '@/components/compat/messages';
 const { ElMessage, ElMessageBox } = useCompatMessages();
 import { useT } from '@/i18n-pilot/useT';
-const { t } = useT();
-
 import { useAiEntryLink } from '@/composables/useAiEntryLink';
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -92,6 +90,8 @@ import {
 } from '@/api/supplierManagement';
 import { nativeDemoState, useNativeDemoAdapters } from '@/demo/f006NativeBridge';
 import { commerceAdapter, entityFromResponse } from '@/demo/nativeCommerceSteps';
+
+const { t } = useT();
 
 const router = useRouter();
 const route = useRoute();

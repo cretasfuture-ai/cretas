@@ -691,5 +691,18 @@
   "sales.customer_enum.invoice_type.none_label_b424784cb9bd": "Nessuna fattura",
   "sales.customer_enum.invoice_type.none_description_e3936004f8b8": "Nessuna fattura richiesta",
   "sales.customer_enum.invoice_type.other_label_d2909f1647e7": "Altro",
-  "sales.customer_enum.invoice_type.other_description_281a1c8822bd": "Altro tipo, specificare nelle note"
+  "sales.customer_enum.invoice_type.other_description_281a1c8822bd": "Altro tipo, specificare nelle note",
+  "sales.customerformmodel.label_90488b6b3e8f": "Rivenditore",
+  "sales.customerformmodel.label_09a12fe4cae0": "Venditore al dettaglio",
+  "sales.customerformmodel.label_ddb5b261e32e": "Impresa di ristorazione",
+  "sales.customerformmodel.label_b0665e060d02": "Cliente aziendale",
+  "sales.customerformmodel.text_2f5f1d6fbfb0": "Da impostare",
+  "sales.customerformmodel.text_fb8761798475": "Tipo sconosciuto",
+  "sales.salesorderlistux.label_5c55a67935af": "Tutti",
+  "sales.salesorderlistux.label_999a459c3f3f": "In attesa",
+  "sales.salesorderlistux.label_0064d55f958f": "Approvazione in corso",
+  "sales.salesorderlistux.label_ff9e1492d4ac": "In attesa di evasione",
+  "sales.salesorderlistux.label_44643f0ded75": "In evasione",
+  "sales.salesorderlistux.label_f28461bb49c8": "Completato",
+  "sales.salesorderlistux.label_6744b4c6a9aa": "Chiuso"
 }

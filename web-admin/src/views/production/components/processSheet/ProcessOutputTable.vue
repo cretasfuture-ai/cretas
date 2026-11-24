@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { useT } from '@/i18n-pilot/useT';
-const { t } = useT();
 /**
  * 产出明细 —— 紧凑表格布局。
  *
@@ -17,6 +16,8 @@ const { t } = useT();
 import { ref } from 'vue';
 import { ArrowDown, ArrowRight, Warning } from '@element-plus/icons-vue';
 import { boundOutputRoleLabel, outputGridTemplate, type MultiOutputLine, type OutputLineView } from './processSheetOutputs';
+
+const { t } = useT();
 
 const props = defineProps<{
   views: OutputLineView[];

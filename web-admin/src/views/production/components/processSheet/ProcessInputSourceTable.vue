@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { useT } from '@/i18n-pilot/useT';
-const { t } = useT();
 /**
  * 半成品/成品/在制 投入来源 —— 紧凑行式布局 (「选用 + 名称 + 数量 + 来源批次」)。
  *
@@ -22,6 +21,8 @@ const { t } = useT();
  */
 import { Delete, Plus } from '@element-plus/icons-vue';
 import { inputSourceGridTemplate, type InputSourceLineView } from './processSheetInputs';
+
+const { t } = useT();
 
 const props = defineProps<{
   views: InputSourceLineView[];

@@ -435,5 +435,15 @@
   "quality.label_qc_review_workbench.selected_tray_number_7a2e00e4e2ea": "盒子 {tray}",
   "quality.label_qc_review_workbench.tray_label_presence_8474d3a7cd72": "白标 {white} · 彩标 {color}",
   "quality.label_qc_review_workbench.change_object_label_31acee45177f": "改为{label}",
-  "quality.label_qc_review_workbench.prediction_confidence_cf0ac62311af": "{label} · 置信度 {confidence}"
+  "quality.label_qc_review_workbench.prediction_confidence_cf0ac62311af": "{label} · 置信度 {confidence}",
+  "quality.photoarchive.text_9bc3c1e14005": "质检任务缺少有效的提交时间，无法生成归档文件名",
+  "quality.photoarchive.text_1d549186832a": "照片转换为 JPG 失败",
+  "quality.photoarchive.text_80527fe005e9": "当前浏览器不支持照片转 JPG，请升级浏览器后重试",
+  "quality.photoarchive.text_bd1f92c090cb": "浏览器无法创建照片转换画布",
+  "quality.photoarchive.text_035e4cff664b": "这一批没有可下载的照片",
+  "quality.photoarchive.text_1cec895a1eed": "请先选择需要下载的已审核任务",
+  "quality.photoarchive.text_3430f6d51d36": "照片下载失败（HTTP {status}）",
+  "quality.photoarchive.text_0793a3194db4": "第 {number} 张照片缺少下载地址，未生成残缺归档包",
+  "quality.photoarchive.text_539b0ee2e6b1": "{sku} 尚未完成审核，不能加入批量照片备份",
+  "quality.photoarchive.text_f9d3e7f1545c": "{sku} 这一批没有可下载的照片"
 }

@@ -435,5 +435,15 @@
   "quality.label_qc_review_workbench.selected_tray_number_7a2e00e4e2ea": "Vaschetta {tray}",
   "quality.label_qc_review_workbench.tray_label_presence_8474d3a7cd72": "Etichetta bianca: {white} · Etichetta a colori: {color}",
   "quality.label_qc_review_workbench.change_object_label_31acee45177f": "Cambia in {label}",
-  "quality.label_qc_review_workbench.prediction_confidence_cf0ac62311af": "{label} · Confidenza {confidence}"
+  "quality.label_qc_review_workbench.prediction_confidence_cf0ac62311af": "{label} · Confidenza {confidence}",
+  "quality.photoarchive.text_9bc3c1e14005": "Il controllo qualità è senza un orario di invio valido per il nome dell’archivio.",
+  "quality.photoarchive.text_1d549186832a": "Impossibile convertire la foto in JPG",
+  "quality.photoarchive.text_80527fe005e9": "Il browser non supporta la conversione delle foto in JPG. Aggiornarlo e riprovare.",
+  "quality.photoarchive.text_bd1f92c090cb": "Il browser non ha potuto creare un’area di conversione per la foto",
+  "quality.photoarchive.text_035e4cff664b": "Il lotto non contiene foto da scaricare",
+  "quality.photoarchive.text_1cec895a1eed": "Selezionare prima i controlli verificati da scaricare",
+  "quality.photoarchive.text_3430f6d51d36": "Download della foto non riuscito (HTTP {status})",
+  "quality.photoarchive.text_0793a3194db4": "La foto {number} è senza indirizzo di download. L’archivio incompleto non è stato creato.",
+  "quality.photoarchive.text_539b0ee2e6b1": "{sku} è ancora in verifica e non può essere incluso nel backup delle foto.",
+  "quality.photoarchive.text_f9d3e7f1545c": "Questo lotto di {sku} non contiene foto da scaricare."
 }

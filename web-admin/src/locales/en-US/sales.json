@@ -691,5 +691,18 @@
   "sales.customer_enum.invoice_type.none_label_b424784cb9bd": "No invoice",
   "sales.customer_enum.invoice_type.none_description_e3936004f8b8": "Explicitly no invoice",
   "sales.customer_enum.invoice_type.other_label_d2909f1647e7": "Other",
-  "sales.customer_enum.invoice_type.other_description_281a1c8822bd": "Other type, specify in the notes"
+  "sales.customer_enum.invoice_type.other_description_281a1c8822bd": "Other type, specify in the notes",
+  "sales.customerformmodel.label_90488b6b3e8f": "Dealer",
+  "sales.customerformmodel.label_09a12fe4cae0": "Retailer",
+  "sales.customerformmodel.label_ddb5b261e32e": "Food service business",
+  "sales.customerformmodel.label_b0665e060d02": "Business customer",
+  "sales.customerformmodel.text_2f5f1d6fbfb0": "Not set",
+  "sales.customerformmodel.text_fb8761798475": "Unknown type",
+  "sales.salesorderlistux.label_5c55a67935af": "All",
+  "sales.salesorderlistux.label_999a459c3f3f": "Pending",
+  "sales.salesorderlistux.label_0064d55f958f": "Approval in progress",
+  "sales.salesorderlistux.label_ff9e1492d4ac": "Awaiting fulfillment",
+  "sales.salesorderlistux.label_44643f0ded75": "Fulfilling",
+  "sales.salesorderlistux.label_f28461bb49c8": "Completed",
+  "sales.salesorderlistux.label_6744b4c6a9aa": "Closed"
 }
