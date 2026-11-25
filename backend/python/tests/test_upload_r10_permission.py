@@ -76,3 +76,26 @@ async def test_amount_text_reaches_neither_the_answer_nor_the_planner_prompt(mon
         assert all(leak not in prompt for prompt in seen), leak
         assert leak not in raw, leak
     assert not re.search(r"\b1200\b", raw)
+
+
+# ---- a measure column that lost a cell to the permission projection gives no total, range or ranking ----
+def _lost_cell_rows():
+    return [{"产品": "a", "产量": 10}, {"产品": "b", "产量": "1200/吨"}, {"产品": "c", "产量": 30}]
+
+
+def test_overview_of_the_projection_gives_no_figure_for_a_measure_column_that_lost_a_cell():
+    from smartbi.services.upload_overview import overview_upload_text
+
+    projected = _project(_lost_cell_rows())
+    assert projected.attrs["restricted_cells"] == {"产量": 1}
+    text = overview_upload_text(projected, None, "zh-CN")
+    assert "- 产量：1 格因权限未计入，不给合计" in text
+    assert "合计 40" not in text and "最小" not in text and "最大" not in text and "1200" not in text
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+async def test_restricted_route_gives_no_total_for_a_measure_column_that_lost_a_cell(monkeypatch, stream):
+    answer, _, raw = await _route(monkeypatch, "介绍一下这张表", _lost_cell_rows(), {"intent": "overview"},
+                                  granted=False, stream=stream)
+    assert "产量：1 格因权限未计入，不给合计" in answer
+    assert "合计 40" not in answer and "合计 10" not in answer and "1200" not in raw

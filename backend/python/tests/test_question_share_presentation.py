@@ -33,6 +33,17 @@ def local_dependencies(monkeypatch):
     monkeypatch.setattr("smartbi.services.template_rag.cosine_topk", no_vector_matches)
 
 
+SHARE_TEXT = {
+    "zh-CN": "按销售收入(万元)看，酱牛肉占 17.2%（161.90 万元）；卤鸭脖占 16.2%（152.00 万元）；其余 6 项合计占 66.6%。"
+             "\n\n各项占比四舍五入后，合计可能偏离 100.0%。",
+    "en-US": "Sales share by product · 酱牛肉 · 17.2% (1,619,000 CNY); 卤鸭脖 · 16.2% (1,520,000 CNY); "
+             "The remaining 6 products account for 66.6%.\n\nRounding can make the shares add up to a value other than 100.0%.",
+    "it-IT": "Quota delle vendite per prodotto · 酱牛肉 · 17,2% (1.619.000 CNY); 卤鸭脖 · 16,2% (1.520.000 CNY); "
+             "Gli altri 6 prodotti rappresentano il 66,6%.\n\nPer effetto dell’arrotondamento, la somma delle quote può "
+             "differire dal 100,0%.",
+}
+
+
 @pytest.mark.parametrize("locale, first, second, first_share, second_share", [
     ("zh-CN", "161.90 万元", "152.00 万元", "17.2%", "16.2%"),
     ("en-US", "1,619,000 CNY", "1,520,000 CNY", "17.2%", "16.2%"),
@@ -70,6 +81,8 @@ async def test_bp_07a2_sse_uses_one_presentation(monkeypatch, locale, first, sec
     assert (b["name"], b["value"], b["shareText"], b["amountText"]) == ("卤鸭脖", 152, second_share, second)
     assert all(token in done["answer"] for token in (first, second, first_share, second_share))
     assert all(token in a["questionShareFinding"] for token in (first, first_share))
+    # The whole visible text is the server rendering: nothing may be appended to or mixed into it.
+    assert done["answer"] == SHARE_TEXT[locale]
     assert "17.24%" not in done["answer"] and "×" not in done["answer"]
 
 
