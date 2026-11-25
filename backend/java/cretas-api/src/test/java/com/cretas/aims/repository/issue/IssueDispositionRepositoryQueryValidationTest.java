@@ -300,6 +300,80 @@ class IssueDispositionRepositoryQueryValidationTest {
         assertThat(service.listActive(F1, ME)).isEmpty();
     }
 
+    // ---------- B468 S1: 导入对账差异作为处置来源 IMPORT_RECON_DIFF ----------
+
+    @Autowired com.cretas.aims.repository.importrecon.ImportReconDiffRepository reconDiffs;
+
+    private String newReconDiff(String factoryId) {
+        com.cretas.aims.entity.importrecon.ImportReconDiff d = new com.cretas.aims.entity.importrecon.ImportReconDiff();
+        d.setFactoryId(factoryId);
+        d.setDedupKey("F3|2026-10-13|TA001|" + java.util.UUID.randomUUID());
+        d.setRule("F3");
+        d.setBizDate(java.time.LocalDate.of(2026, 10, 13));
+        d.setProductCode("TA001");
+        d.setSideA("{}");
+        d.setSideB("{}");
+        d.setValueFingerprint("fp");
+        d.setFirstRunId("run-1");
+        d.setLastRunId("run-1");
+        return reconDiffs.saveAndFlush(d).getId();
+    }
+
+    private SourceRef recon(String id) {
+        return new SourceRef("IMPORT_RECON_DIFF", id, "导入对账 · TA001", "/issues");
+    }
+
+    @Test
+    void importReconDiffCanBeClosedByTheOwningFactoryAndReadsBack() {
+        String id = newReconDiff(F1);
+        service.close(F1, ME, recon(id), "ACCEPTED_DEVIATION", "两份表口径不同, 已知");
+        em.flush();
+        em.clear();
+        assertThat(service.listActive(F1, ME)).extracting(IssueDisposition::getSourceType)
+                .containsExactly(IssueDisposition.SourceType.IMPORT_RECON_DIFF);
+    }
+
+    @Test
+    void importReconDiffOfAnotherFactoryIsNotFound() {
+        String foreign = newReconDiff(F2);
+        assertThatThrownBy(() -> service.close(F1, ME, recon(foreign), "HANDLED", "处理好了"))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("本厂没有");
+        em.flush();
+        assertThat(repository.findAll()).isEmpty();
+    }
+
+    @Test
+    void closingAnImportReconDiffNeedsProductionOrQualityWrite() {
+        String id = newReconDiff(F1);
+        when(permissions.hasAnyPermission(any(User.class), eq("production:read_write"), eq("quality:read_write")))
+                .thenReturn(false);
+        assertThatThrownBy(() -> service.close(F1, ME, recon(id), "HANDLED", "处理好了"))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("没有处理这类问题的权限");
+    }
+
+    @Test
+    void aSalesOnlyAccountDoesNotSeeImportReconDispositions() {
+        String id = newReconDiff(F1);
+        service.close(F1, ME, recon(id), "HANDLED", "已经核对过");
+        em.flush();
+        em.clear();
+        when(users.findById(72L)).thenAnswer(i -> {
+            User u = new User();
+            u.setRoleCode("sales_manager");
+            return Optional.of(u);
+        });
+        when(permissions.hasAnyPermission(any(User.class), any(String[].class))).thenAnswer(i -> {
+            User u = i.getArgument(0);
+            if (!"sales_manager".equals(u.getRoleCode())) return true;
+            for (int k = 1; k < i.getArguments().length; k++) {
+                if (String.valueOf(i.getArguments()[k]).startsWith("sales:read")) return true;
+            }
+            return false;
+        });
+        assertThat(service.listActive(F1, OTHER)).isEmpty();
+        assertThat(service.listActive(F1, ME)).hasSize(1);
+    }
+
     @Test
     void anAdminCanCloseSomeoneElsesTodo() {
         service.convertToTodo(F1, ME, risk());
