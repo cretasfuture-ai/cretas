@@ -63,7 +63,7 @@ DAYS = [{"日期": f"2026-{10 + (i // 31):02}-{i % 31 + 1:02}", "产量": 100 - 
 
 
 async def test_trend_is_in_time_order_capped_at_31_points_and_says_so(monkeypatch):
-    done = await ask(monkeypatch, "最近产量趋势如何", DAYS, grouped("日期"))
+    done = await ask(monkeypatch, "最近产量趋势如何", DAYS, grouped("日期", sort_by="日期", descending=False))
     answer = done["answer"]
     labels = re.findall(r"日期=(\S+) =", answer)
     assert len(labels) == 31 and labels == sorted(labels), "time order, not value order"
@@ -73,9 +73,25 @@ async def test_trend_is_in_time_order_capped_at_31_points_and_says_so(monkeypatc
 
 
 async def test_short_trend_is_complete_and_has_no_cut_note(monkeypatch):
-    done = await ask(monkeypatch, "最近产量趋势如何", DAYS[:12], grouped("日期"))
+    done = await ask(monkeypatch, "最近产量趋势如何", DAYS[:12], grouped("日期", sort_by="日期", descending=False))
     labels = re.findall(r"日期=(\S+) =", done["answer"])
     assert len(labels) == 12 and labels == sorted(labels) and "展示前" not in done["answer"]
+
+
+async def test_dates_ranked_by_value_stay_in_value_order_not_time_order(monkeypatch):
+    days = [{"日期": f"2026-10-{i + 1:02}" if i < 31 else f"2026-11-{i - 30:02}", "产量": 10 + i} for i in range(40)]
+    done = await ask(monkeypatch, "产量最高的日期排名", days, grouped("日期"))   # sort_by the metric, descending
+    labels = re.findall(r"日期=(\S+) =", done["answer"])
+    assert labels[0] == "2026-11-09" and labels == sorted(labels, reverse=True)[:len(labels)]
+
+
+async def test_ranked_dates_with_ties_show_the_extreme_days_not_the_first_31(monkeypatch):
+    # "which day was the peak, list all ties": 40 days, the peak (500) is reached on days 35 and 38.
+    days = [{"日期": f"2026-10-{i + 1:02}" if i < 31 else f"2026-11-{i - 30:02}", "产量": 500 if i in (34, 37) else 10 + i}
+            for i in range(40)]
+    done = await ask(monkeypatch, "哪天产量最高，并列都列", days, grouped("日期", include_ties=True))
+    labels = re.findall(r"日期=(\S+) =", done["answer"])
+    assert sorted(labels[:2]) == ["2026-11-04", "2026-11-07"] and "500.00" in done["answer"]
 
 
 async def test_detail_rows_say_how_many_matched_and_how_many_are_shown(monkeypatch):

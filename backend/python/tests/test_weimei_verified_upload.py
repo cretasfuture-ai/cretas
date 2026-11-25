@@ -135,7 +135,11 @@ async def assert_film_facts(monkeypatch, locale, forbidden, *, bad=None):
     if locale == "it-IT":
         amounts = [amount.replace(".", ",") for amount in amounts]
     assert all(f"= {amount}" in done["answer"] for amount in amounts)
-    assert all("日期 == 2026-10" in line for line in done["answer"].splitlines())
+    # Round 9 (M2): the top-1 group result ends with the cut note and the all-groups total (133 = whole month).
+    lines = done["answer"].splitlines()
+    cut = len(lines) - 2    # the two note lines, in every language; the last one carries the 133 total
+    assert "16" in lines[cut] and (f"{total:.2f}" if locale != "it-IT" else f"{total:.2f}".replace(".", ",")) in lines[-1]
+    assert all("日期 == 2026-10" in line for line in lines[:cut]), done["answer"]
     assert f"卷膜编码=FIL20-C = {amounts[2]}" in done["answer"]
     assert all(forbidden not in str(event) for event in events if event[0] in ("done", "chunk"))
     return events, done

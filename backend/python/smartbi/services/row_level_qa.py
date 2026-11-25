@@ -901,6 +901,7 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
     except (TypeError, ValueError):
         out["limit"] = 10
     out["limit_explicit"] = bool(plan.get("limit"))
+    out["sort_explicit"] = bool(plan.get("sort_by"))
     if plan.get("judgement") is True:
         out["judgement"] = True
     bb = plan.get("breakdown_by")
@@ -1920,7 +1921,9 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         pct_cols = {m["name"] for m in metrics if m["func"] == "ratio"}
         sb = plan["sort_by"] if plan["sort_by"] in cols else (metrics[0]["name"])
         # A listing or trend over a date column (no explicit top-N) is read in time order.
-        time_order = (len(gb) == 1 and not plan.get("limit_explicit") and not plan.get("all_week_groups")
+        ranked = bool(plan.get("sort_explicit")) and plan["sort_by"] not in gb
+        time_order = (len(gb) == 1 and not ranked and not plan.get("limit_explicit") and not plan.get("include_ties")
+                      and not plan.get("all_week_groups")
                       and _has_date_role(work[gb[0]], roles.get(gb[0])))
         if time_order:
             when = pd.to_datetime(out[gb[0]], errors="coerce")
