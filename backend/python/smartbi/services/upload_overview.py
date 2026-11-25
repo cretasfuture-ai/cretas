@@ -110,6 +110,12 @@ def overview_upload_text(frame: pd.DataFrame, field_meta, locale: str) -> str | 
             )[lang]))
             continue
         measure = _measure_values(body, col, roles, legacy=True)
+        if measure.issue == "mixed_notation":
+            entries.append((False, f"- {label}{'：' if lang == 0 else ': '}" + (
+                f"{measure.cells} 格表示不一致，不显示最大值和合计",
+                f"{measure.cells} cells have an inconsistent notation; no maximum or total",
+                f"{measure.cells} celle con notazione incoerente; nessun massimo né totale")[lang]))
+            continue
         if measure.issue == "mixed_units":
             entries.append((False, f"- {label}{'：' if lang == 0 else ': '}" + (
                 "各行单位不一致，未汇总", "row units differ; not summed", "unità diverse tra le righe; non sommato")[lang]))

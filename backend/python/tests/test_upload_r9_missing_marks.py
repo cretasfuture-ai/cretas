@@ -97,3 +97,27 @@ async def test_small_decimals_are_shown_with_the_places_the_data_carries(monkeyp
     assert "= 0.0037" in mean["answer"] and "= 0.00 " not in mean["answer"]
     low = await ask(monkeypatch, "合格率最低", rows[2:], {"metrics": [{"name": "最低", "func": "min", "col": "合格率"}]})
     assert "= 0.951" in low["answer"]
+
+
+async def test_consistent_thousands_commas_are_read_as_before(monkeypatch):
+    rows = [{"产品": "甲", "产量kg": "1,200"}, {"产品": "甲", "产量kg": "2,350"}, {"产品": "乙", "产量kg": "40"}]
+    done = await ask(monkeypatch, "各产品产量分别是多少", rows, by_group("产量kg"))
+    assert "= 3,550.00 kg" in done["answer"] and "= 40.00 kg" in done["answer"]
+
+
+async def test_mixed_notation_column_shows_no_figure_and_names_the_cells(monkeypatch):
+    rows = [{"产品": "甲", "产量kg": 31}, {"产品": "乙", "产量kg": 43.2}, {"产品": "丙", "产量kg": "1,200"}]
+    done = await ask(monkeypatch, "各产品产量分别是多少", rows, by_group("产量kg"))
+    answer = done["answer"]
+    assert "「产量kg」" in answer and "1 格表示不一致" in answer and "mixed_notation" in answer
+    assert "1,200" not in answer and "43.20" not in answer
+
+
+def test_overview_withholds_a_mixed_notation_column():
+    import pandas as pd
+
+    from smartbi.services.upload_overview import overview_upload_text
+
+    text = overview_upload_text(pd.DataFrame([{"产量kg": 31}, {"产量kg": 43.2}, {"产量kg": "1,200"}]),
+                                [{"original_name": "产量kg", "is_measure": True}], "zh-CN")
+    assert "1 格表示不一致，不显示最大值和合计" in text and "合计 1" not in text

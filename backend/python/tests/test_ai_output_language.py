@@ -335,11 +335,17 @@ async def test_italian_upload_stream_keeps_verified_numbers(entry, monkeypatch, 
         assert "Minimo" not in events["chunk"] and "Non ho potuto calcolare" in events["chunk"]
         assert not events["done"].get("cacheHit")
         chat._capture_qa_distillation.assert_not_awaited()
+    elif finish == "mixed":
+        # As on main: a column that mixes notations ("1,200" next to 43.2) shows no maximum
+        # (and no number that depends on the cell); the reason names the column and the cell count.
+        chunk = events["chunk"]
+        assert "Massimo" not in chunk and "1.200" not in chunk and "1200" not in chunk and "43,20" not in chunk
+        assert "«温度℃»" in chunk and "1 celle con notazione incoerente" in chunk and "mixed_notation" in chunk
+        assert "charts" not in events and not events["done"].get("cacheHit")
+        assert events["done"].get("incompleteReason") == "no_usable_plan"
     else:
-        # Facts recomputed from the rows: range 31 .. 43.2 (or 1200 once the text cell
-        # "1,200" is read as a thousands separator), in Italian number format.
-        highest = "1.200,00" if finish == "mixed" else "43,20"
-        assert "31,00" in events["chunk"] and f"Massimo · 温度℃ = {highest}" in events["chunk"]
+        # Facts recomputed from the rows: range 31 .. 43.2, in Italian number format.
+        assert "31,00" in events["chunk"] and "Massimo · 温度℃ = 43,20" in events["chunk"]
         assert "43.2" not in events["chunk"] and "999" not in events["chunk"]
         assert events["done"]["success"] and not events["done"].get("incomplete")
         if finish == "names":

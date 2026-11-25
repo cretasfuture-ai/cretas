@@ -1,7 +1,7 @@
 """Publish upload answers from this turn's executed plan and source rows."""
 
 import asyncio
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 import json
 import logging
@@ -119,6 +119,13 @@ _REFUSAL_DETAILS = {
         "「{col}」的行单位不一致（{cells} 格），不能相加（原因码 mixed_units）。",
         "Column “{col}” mixes units across rows ({cells} cells), so it cannot be added (reason code mixed_units).",
         "La colonna «{col}» ha unità diverse tra le righe ({cells} celle): non sommabile (codice mixed_units).",
+    ),
+    "mixed_notation": (
+        "「{col}」有 {cells} 格表示不一致（千分位逗号与小数点混用），不显示最大值和合计（原因码 mixed_notation）。",
+        "Column “{col}” has {cells} cells with an inconsistent notation (thousands comma mixed with decimal point), "
+        "so no maximum or total is shown (reason code mixed_notation).",
+        "La colonna «{col}» ha {cells} celle con notazione incoerente (virgola delle migliaia e punto decimale): "
+        "nessun massimo né totale (codice mixed_notation).",
     ),
     "plan_invalid": (
         "该计划不能在当前表上执行（原因码 plan_invalid）。",
@@ -335,8 +342,30 @@ Use {"decision":"match","selections":[]} only when the sole executed operation i
 the main question. Otherwise return {"decision":"unavailable"}. No prose, values or new calculations."""
 
 
-async def bind_upload_answer(outcome, question, locale, select, *, timeout, previous_question=None,
-                             source_id=None, restricted=False, frame=None, field_meta=None):
+_JUDGEMENT_NOTICE = (
+    "这个问题需要判断，表里的数据不能直接得出结论，下面是可核实的数据。",
+    "This question calls for judgement and the data in the table cannot answer it directly. "
+    "Below is the data that can be verified.",
+    "Questa domanda richiede una valutazione e i dati della tabella non permettono di rispondere direttamente. "
+    "Di seguito i dati verificabili.",
+)
+
+
+async def bind_upload_answer(outcome, question, locale, select, **kwargs):
+    """Bind the answer; a question the planner marked as needing judgement is prefixed with a plain notice.
+
+    The planner (not a rule on the sentence) sets judgement=true. The text after the notice is whatever
+    the server verified: the table overview or the calculation the planner chose.
+    """
+    bound = await _bind_upload_answer(outcome, question, locale, select, **kwargs)
+    marked = outcome is not None and (outcome.plan or {}).get("judgement") is True
+    if marked and bound.computed and not bound.reason:
+        return replace(bound, text=f"{_JUDGEMENT_NOTICE[_LOCALES[locale]]}\n{bound.text}")
+    return bound
+
+
+async def _bind_upload_answer(outcome, question, locale, select, *, timeout, previous_question=None,
+                              source_id=None, restricted=False, frame=None, field_meta=None):
     if outcome is None:
         return unavailable_upload_answer(locale, "no_usable_plan")
     if outcome.kind == "none" and outcome.overview and frame is not None:

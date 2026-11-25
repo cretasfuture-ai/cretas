@@ -901,6 +901,8 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
     except (TypeError, ValueError):
         out["limit"] = 10
     out["limit_explicit"] = bool(plan.get("limit"))
+    if plan.get("judgement") is True:
+        out["judgement"] = True
     bb = plan.get("breakdown_by")
     out["breakdown_by"] = _resolve_col(bb, cols) if bb else None
     breakdown_groups = _plan_list(plan, "breakdown_groups")
@@ -1392,6 +1394,21 @@ def _is_blank_mark(value) -> bool:
     return isinstance(value, str) and unicodedata.normalize("NFKC", value).strip() in _BLANK_MARKS
 
 
+def _notation_conflicts(series, has_value) -> int:
+    """Cells written with a comma-grouped number in a column that also uses decimal points.
+
+    "1,200" next to 43.2 can be twelve hundred or one point two: the column does not say, so no
+    figure that depends on it is shown. A column that is consistent (all grouped, or no decimals) is read as before.
+    """
+    from smartbi.services.upload_ask.schema_card import GROUPED
+
+    cells = series[has_value]
+    grouped = cells.map(lambda v: isinstance(v, str) and bool(GROUPED.fullmatch(v.strip())))
+    point = cells.map(lambda v: (isinstance(v, float) and v % 1 != 0)
+                      or (isinstance(v, str) and bool(re.fullmatch(r"[+-]?\d*\.\d+", v.strip()))))
+    return int(grouped.sum()) if grouped.any() and point.any() else 0
+
+
 class UnreadableReading(PlanError):
     """A measure column has cells that cannot be read as numbers: names the column, the cells and the code."""
 
@@ -1471,6 +1488,9 @@ def _measure_values(frame, col, roles, *, legacy=False):
         return None
 
     values = series.map(parse)
+    conflicting = _notation_conflicts(series, has_value)
+    if conflicting:
+        return NumericMeasure(series[[]], unit, "mixed_notation", skipped=skipped, cells=conflicting)
     invalid = has_value & values.isna()
     if legacy and invalid.any() and invalid.equals(has_value) and not unit and (
         series[has_value].astype(str).str.strip().str.fullmatch(r"[+\-]?[\d.,]+%").all()
@@ -1659,6 +1679,9 @@ _FACT_UNAVAILABLE = {
                     "Unità incompatibili nelle righe selezionate"),
     "invalid_reading": ("存在无法解析或与源单位不兼容的读数", "Invalid readings or incompatible source units",
                        "Valori non validi o incompatibili con l’unità della fonte"),
+    "mixed_notation": ("同一列里数字的写法不一致（如千分位逗号与小数点混用）",
+                       "The column mixes number notations (thousands comma and decimal point)",
+                       "La colonna mescola notazioni numeriche (virgola delle migliaia e punto decimale)"),
     "no_coverage": ("不可算：没有有效数据", "Unavailable: no valid data", "Non calcolabile: mancano dati validi"),
     "zero_denominator": ("不可算：分母为零", "Unavailable: zero denominator", "Non calcolabile: denominatore zero"),
     "adjusted_workdays": ("无法确定调休工作日：当前数据不含调休工作日历",
@@ -2354,7 +2377,6 @@ class RowLevelOutcome:
     exact_plan: bool = False
     native_refusal: bool = False
     overview: bool = False          # 规划器显式选择 intent="overview"（kind 仍为 none）
-    judgement: bool = False         # 规划器标明这是需要判断的问题（为什么/建议/安排/关系）
     refusal: Optional[dict] = None  # 拒答的具体原因：{"code", "col", "cells", "detail"}
 
 
@@ -2626,7 +2648,7 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
                                    refusal=_refusal_of(error))
         if intent == "overview":
             # Only an explicit planner choice; intent=none stays "no usable plan" for bound answers.
-            return RowLevelOutcome("none", plan=plan, overview=True, judgement=plan.get("judgement") is True)
+            return RowLevelOutcome("none", plan=plan, overview=True)
         if intent == "none":
             return RowLevelOutcome("none", plan=plan)
         if intent == "no_metric":
