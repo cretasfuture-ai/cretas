@@ -1406,10 +1406,14 @@ def _notation_conflicts(series, has_value) -> int:
     from smartbi.services.upload_ask.schema_card import GROUPED
 
     cells = series[has_value]
-    grouped = cells.map(lambda v: isinstance(v, str) and bool(GROUPED.fullmatch(v.strip())))
+    text = cells.map(lambda v: v.strip() if isinstance(v, str) else None)
+    # "1,200" (a comma and exactly three digits, no decimals) can be twelve hundred or one point two.
+    ambiguous = text.map(lambda v: bool(v) and bool(re.fullmatch(r"[+-]?\d{1,3},\d{3}", v)))
+    # A cell like "1,234.50" proves the comma is a thousands separator for the whole column.
+    proven = text.map(lambda v: bool(v) and bool(GROUPED.fullmatch(v)) and "." in v)
     point = cells.map(lambda v: (isinstance(v, float) and v % 1 != 0)
                       or (isinstance(v, str) and bool(re.fullmatch(r"[+-]?\d*\.\d+", v.strip()))))
-    return int(grouped.sum()) if grouped.any() and point.any() else 0
+    return int(ambiguous.sum()) if ambiguous.any() and point.any() and not proven.any() else 0
 
 
 class UnreadableReading(PlanError):

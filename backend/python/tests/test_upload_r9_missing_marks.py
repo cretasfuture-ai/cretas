@@ -121,3 +121,42 @@ def test_overview_withholds_a_mixed_notation_column():
     text = overview_upload_text(pd.DataFrame([{"产量kg": 31}, {"产量kg": 43.2}, {"产量kg": "1,200"}]),
                                 [{"original_name": "产量kg", "is_measure": True}], "zh-CN")
     assert "1 格表示不一致，不显示最大值和合计" in text and "合计 1" not in text
+
+
+async def test_grouped_decimals_prove_the_comma_is_a_thousands_separator(monkeypatch):
+    """Round 10: "1,234.50" / "56.80" / "2,000.00" is one consistent notation, not a conflict."""
+    rows = [{"产品": "甲", "产量kg": "1,234.50"}, {"产品": "乙", "产量kg": "56.80"}, {"产品": "丙", "产量kg": "2,000.00"}]
+    done = await ask(monkeypatch, "产量一共多少", rows,
+                     {"metrics": [{"name": "合计", "func": "sum", "col": "产量kg"}]})
+    assert "3,291.30" in done["answer"] and "表示不一致" not in done["answer"]
+    # the same column with a bare "2,000" next to the decimals is still proven by "1,234.50"
+    rows[2] = {"产品": "丙", "产量kg": "2,000"}
+    done = await ask(monkeypatch, "产量一共多少", rows,
+                     {"metrics": [{"name": "合计", "func": "sum", "col": "产量kg"}]})
+    assert "3,291.30" in done["answer"]
+
+
+def test_notation_conflict_counts_only_the_ambiguous_cells():
+    import pandas as pd
+
+    from smartbi.services.row_level_qa import _notation_conflicts
+
+    def conflicts(values):
+        series = pd.Series(values, dtype=object)
+        return _notation_conflicts(series, pd.Series(True, index=series.index))
+
+    assert conflicts(["1,234.50", "56.80", "2,000.00"]) == 0
+    assert conflicts(["1,234.50", "56.80", "2,000"]) == 0
+    assert conflicts(["1,200", "43.2"]) == 1
+    assert conflicts(["1,200", "2,350", "40"]) == 0
+    assert conflicts([31, 43.2, "1,200", "2,350"]) == 2
+
+
+def test_overview_reads_a_consistent_grouped_decimal_column_as_before():
+    import pandas as pd
+
+    from smartbi.services.upload_overview import overview_upload_text
+
+    text = overview_upload_text(pd.DataFrame([{"产量kg": "1,234.50"}, {"产量kg": "56.80"}, {"产量kg": "2,000.00"}]),
+                                [{"original_name": "产量kg", "is_measure": True}], "zh-CN")
+    assert "合计 3,291.3" in text and "表示不一致" not in text
