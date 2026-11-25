@@ -35,11 +35,11 @@ class ImportReconEngineContractTest {
     private static final LocalDate D14 = LocalDate.of(2026, 10, 14);
     private static final String NOTE = "PS：另试包装：生产5箱 测试包A L:261013 5箱。";
 
-    private static Map<String, Product> catalog() {
+    static Map<String, Product> catalog() {
         return catalog(new BigDecimal("5.32"));
     }
 
-    private static Map<String, Product> catalog(BigDecimal kgPerBoxA) {
+    static Map<String, Product> catalog(BigDecimal kgPerBoxA) {
         Map<String, Product> m = new HashMap<>();
         m.put("TA001", new Product("pt-a", "TA001", "测试包 A", kgPerBoxA));
         m.put("TB002", new Product("pt-b", "TB002", "测试包 B", new BigDecimal("4.2")));
@@ -57,7 +57,7 @@ class ImportReconEngineContractTest {
     }
 
     /** 周生产表: 日期是序列号, 只在每日首行, 其余行留空 (需向下填充)。10-13 有 TB002 10 箱 + TA001 5 箱。 */
-    private static SourceSheet weekly(long uploadId) {
+    static SourceSheet weekly(long uploadId) {
         List<Row> rows = new ArrayList<>();
         rows.add(new Row(0, row("Data", serial(D13), "编码", "TB002", "批号", "261013-TB002", "箱数", 10)));
         rows.add(new Row(1, row("Data", null, "编码", "TA001", "批号", "261013-TA001", "箱数", 5)));
@@ -66,7 +66,7 @@ class ImportReconEngineContractTest {
     }
 
     /** 产能分析表 10-13 那一页: 没有 TA001, 末尾有一行备注原文。日期只在 sheet 名里。 */
-    private static SourceSheet capacity13(long uploadId, boolean withTa001) {
+    static SourceSheet capacity13(long uploadId, boolean withTa001) {
         List<Row> rows = new ArrayList<>();
         rows.add(new Row(0, row("产品编号", "TB002", "早", 6, "晚", 4, "合计", 10, "折合公斤数", 42.0)));
         if (withTa001) {
@@ -76,7 +76,7 @@ class ImportReconEngineContractTest {
         return new SourceSheet(uploadId, CAPACITY, "2026年10月13日", rows);
     }
 
-    private static SourceSheet capacity14(long uploadId) {
+    static SourceSheet capacity14(long uploadId) {
         List<Row> rows = new ArrayList<>();
         rows.add(new Row(0, row("产品编号", "TB002", "早", 5, "晚", 3, "合计", 8, "折合公斤数", 33.6)));
         return new SourceSheet(uploadId, CAPACITY, "2026年10月14日", rows);

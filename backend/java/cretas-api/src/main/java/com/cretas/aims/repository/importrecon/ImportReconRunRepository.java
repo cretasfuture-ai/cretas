@@ -31,11 +31,16 @@ public interface ImportReconRunRepository extends JpaRepository<ImportReconRun, 
 
     List<ImportReconRun> findByStatusOrderByStartedAtAsc(ImportReconRun.Status status, Pageable pageable);
 
-    /** 认领: 只有仍是 PENDING 的才能变 RUNNING; 返回 1 = 认领成功。 */
+    /** 条件更新: 只有当前状态仍是 {@code from} 才改成 {@code to}; 返回 1 = 改成功。 */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ImportReconRun r SET r.status = com.cretas.aims.entity.importrecon.ImportReconRun$Status.RUNNING, "
-            + "r.updatedAt = :now WHERE r.id = :id AND r.status = com.cretas.aims.entity.importrecon.ImportReconRun$Status.PENDING")
-    int claim(@Param("id") String id, @Param("now") LocalDateTime now);
+    @Query("UPDATE ImportReconRun r SET r.status = :to, r.updatedAt = :now WHERE r.id = :id AND r.status = :from")
+    int transition(@Param("id") String id, @Param("from") ImportReconRun.Status from,
+                   @Param("to") ImportReconRun.Status to, @Param("now") LocalDateTime now);
+
+    /** 认领: 只有仍是 PENDING 的才能变 RUNNING; 返回 1 = 认领成功。 */
+    default int claim(String id, LocalDateTime now) {
+        return transition(id, ImportReconRun.Status.PENDING, ImportReconRun.Status.RUNNING, now);
+    }
 
     /** 卡在 RUNNING 太久的 (Worker 进程中途退出) 要能被发现并标 FAILED。 */
     List<ImportReconRun> findByStatusAndUpdatedAtBefore(ImportReconRun.Status status, LocalDateTime before);
