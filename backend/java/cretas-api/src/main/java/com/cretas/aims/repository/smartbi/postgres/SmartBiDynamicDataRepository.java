@@ -39,6 +39,10 @@ public interface SmartBiDynamicDataRepository extends JpaRepository<SmartBiDynam
     Page<SmartBiDynamicData> findByFactoryIdAndUploadIdOrderByRowIndex(
             String factoryId, Long uploadId, Pageable pageable);
 
+    /** 同上, 但不跑 count (对账逐页读, 大表上 count 很贵)。 */
+    org.springframework.data.domain.Slice<SmartBiDynamicData> findSliceByFactoryIdAndUploadIdOrderByRowIndex(
+            String factoryId, Long uploadId, Pageable pageable);
+
     /**
      * Find data by upload ID with pagination (no factory constraint)
      */

@@ -37,7 +37,7 @@ public class ImportReconRun {
     @Column(name = "trigger_source", length = 32, nullable = false)
     private Trigger triggerSource;
 
-    /** JSON 数组 [uploadId, ...]; 空数组 = 本厂全部来源 (手动跑)。 */
+    /** JSON 数组 [uploadId, ...]; 空数组 = 本厂全部来源 (手动跑); 上传触发的一定非空。 */
     @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "upload_ids", columnDefinition = "jsonb", nullable = false)
     private String uploadIds = "[]";
@@ -52,7 +52,7 @@ public class ImportReconRun {
     @Column(name = "status", length = 16, nullable = false)
     private Status status;
 
-    /** JSON 数组 [{source, reason}]: 没量到的来源及原因。 */
+    /** JSON 数组 [{code, reason, count, examples}]: 没核的东西按类合并 (ImportReconNotMeasured)。 */
     @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "not_measured", columnDefinition = "jsonb", nullable = false)
     private String notMeasured = "[]";

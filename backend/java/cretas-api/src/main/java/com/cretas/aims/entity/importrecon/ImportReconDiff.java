@@ -49,7 +49,8 @@ public class ImportReconDiff {
     @Column(name = "product_type_id", length = 100)
     private String productTypeId;
 
-    @Column(name = "lot_no", length = 200)
+    /** 两侧全部批号逗号拼接, 长度不封顶。 */
+    @Column(name = "lot_no", columnDefinition = "TEXT")
     private String lotNo;
 
     /** {kind, uploadId, fileName, sheetName, rows:[{index,text}], value, unit, present}。 */
@@ -67,7 +68,7 @@ public class ImportReconDiff {
     @Column(name = "unit", length = 16)
     private String unit;
 
-    /** JSON 数组 [{type, sheet, quote}]: 可能原因线索, 只陈述不下结论。 */
+    /** JSON 数组: 可能原因线索, 只陈述不下结论。S1 恒为空 (不引用备注原文, 备注里可能有金额)。 */
     @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "causes", columnDefinition = "jsonb", nullable = false)
     private String causes = "[]";

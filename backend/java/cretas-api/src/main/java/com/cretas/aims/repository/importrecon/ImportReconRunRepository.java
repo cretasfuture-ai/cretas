@@ -29,17 +29,22 @@ public interface ImportReconRunRepository extends JpaRepository<ImportReconRun, 
 
     long countByFactoryIdAndStatus(String factoryId, ImportReconRun.Status status);
 
-    List<ImportReconRun> findByStatusOrderByStartedAtAsc(ImportReconRun.Status status, Pageable pageable);
+    /** 已静默 (最后一次合并不晚于 settledBefore) 的待执行运行, 先排队的先跑。 */
+    List<ImportReconRun> findByStatusAndUpdatedAtLessThanEqualOrderByStartedAtAsc(
+            ImportReconRun.Status status, LocalDateTime settledBefore, Pageable pageable);
 
-    /** 条件更新: 只有当前状态仍是 {@code from} 才改成 {@code to}; 返回 1 = 改成功。 */
+    /** 条件更新: 只有当前状态仍是 {@code from} 且此后没有新的合并才改成 {@code to}; 返回 1 = 改成功。 */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE ImportReconRun r SET r.status = :to, r.updatedAt = :now WHERE r.id = :id AND r.status = :from")
+    @Query("UPDATE ImportReconRun r SET r.status = :to, r.updatedAt = :now "
+            + "WHERE r.id = :id AND r.status = :from AND r.updatedAt <= :settledBefore")
     int transition(@Param("id") String id, @Param("from") ImportReconRun.Status from,
-                   @Param("to") ImportReconRun.Status to, @Param("now") LocalDateTime now);
+                   @Param("to") ImportReconRun.Status to, @Param("settledBefore") LocalDateTime settledBefore,
+                   @Param("now") LocalDateTime now);
 
-    /** 认领: 只有仍是 PENDING 的才能变 RUNNING; 返回 1 = 认领成功。 */
-    default int claim(String id, LocalDateTime now) {
-        return transition(id, ImportReconRun.Status.PENDING, ImportReconRun.Status.RUNNING, now);
+    /** 认领: 只有仍是 PENDING 且已静默的才能变 RUNNING; 返回 1 = 认领成功。 */
+    default int claim(String id, LocalDateTime settledBefore) {
+        return transition(id, ImportReconRun.Status.PENDING, ImportReconRun.Status.RUNNING, settledBefore,
+                LocalDateTime.now());
     }
 
     /** 卡在 RUNNING 太久的 (Worker 进程中途退出) 要能被发现并标 FAILED。 */

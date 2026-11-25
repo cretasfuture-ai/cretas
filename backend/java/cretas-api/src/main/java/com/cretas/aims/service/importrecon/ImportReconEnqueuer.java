@@ -17,7 +17,7 @@ public class ImportReconEnqueuer {
 
     private final ImportReconRunStore store;
 
-    /** @return 入队后的 run id; 入队失败返回 null (已记日志)。 */
+    /** @return 入队后的 run id; 本厂没有启用的来源配置, 或入队失败 (已记日志) 返回 null。 */
     public String enqueue(String factoryId, Long uploadId, ImportReconRun.Trigger trigger) {
         try {
             try {
@@ -27,7 +27,7 @@ public class ImportReconEnqueuer {
             }
         } catch (RuntimeException e) {
             log.warn("导入对账入队失败 (上传不受影响) factory={} upload={} trigger={}: {}",
-                    factoryId, uploadId, trigger, e.getMessage());
+                    factoryId, uploadId, trigger, ImportReconService.safeError(e));
             return null;
         }
     }

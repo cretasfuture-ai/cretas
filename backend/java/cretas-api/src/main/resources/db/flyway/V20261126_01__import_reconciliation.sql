@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS import_recon_diffs (
     biz_date          DATE,
     product_code      VARCHAR(64),
     product_type_id   VARCHAR(100),
-    lot_no            VARCHAR(200),
+    lot_no            TEXT,
     side_a            JSONB        NOT NULL,
     side_b            JSONB        NOT NULL,
     diff_value        NUMERIC(18,4),
@@ -64,7 +64,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uk_import_recon_diffs_factory_dedup
 CREATE INDEX IF NOT EXISTS idx_import_recon_diffs_factory_state_date
     ON import_recon_diffs (factory_id, state, biz_date);
 
--- 来源映射 (按「厂 + 表头签名」记住用户改过的角色 / 列)。S1 的自动识别不读它, 先把表建好给 S3 的映射页用。
+-- 要核对的来源 (厂 + 表头签名 → 角色 + 哪一列是什么)。没有 enabled 的行 ⇒ 该厂不入队、不读任何数据 (默认全厂关)。
+--   S1 只核 OUTPUT_BY_LOT / OUTPUT_BY_DAY; column_map 的写法见 ImportReconColumnMap。
 CREATE TABLE IF NOT EXISTS import_recon_source_profiles (
     id                VARCHAR(36)  PRIMARY KEY,
     factory_id        VARCHAR(50)  NOT NULL,

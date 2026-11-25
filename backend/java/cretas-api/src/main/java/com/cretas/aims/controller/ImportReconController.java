@@ -4,7 +4,9 @@ import com.cretas.aims.annotation.RequirePermission;
 import com.cretas.aims.dto.common.ApiResponse;
 import com.cretas.aims.entity.importrecon.ImportReconDiff;
 import com.cretas.aims.entity.importrecon.ImportReconRun;
+import com.cretas.aims.entity.importrecon.ImportReconSourceProfile;
 import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.service.importrecon.ImportReconProfileService;
 import com.cretas.aims.service.importrecon.ImportReconService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -20,7 +22,8 @@ import java.util.List;
  * 文件导入后对账 (B468 S1): 运行记录 / 差异 / 汇总 / 手动跑。只读展示 + 触发一次对账, ⛔ 不改批次、不改文件。
  * 处置 (关闭 / 转待办) 走 /issues/dispositions, 来源类型 IMPORT_RECON_DIFF。
  *
- * <p>读权限 = 生产 / 质检 / 财务读; 手动跑 = 生产 / 质检写。别厂的差异 id 一律 404。
+ * <p>读权限 = 生产 / 质检 / 财务读; 手动跑 = 生产 / 质检写; 改来源配置 = 工厂配置写 (与工厂设置同一权限)。
+ * 别厂的差异 id / 上传 id 一律 404。
  */
 @RestController
 @RequiredArgsConstructor
@@ -29,6 +32,7 @@ import java.util.List;
 public class ImportReconController {
 
     private final ImportReconService service;
+    private final ImportReconProfileService profileService;
 
     public record TriggerRequest(LocalDate dateFrom, LocalDate dateTo) {
     }
@@ -94,6 +98,26 @@ public class ImportReconController {
         LocalDate from = body == null ? null : body.dateFrom();
         LocalDate to = body == null ? null : body.dateTo();
         return ApiResponse.success("已排队, 稍后在运行记录里看结果", new TriggerResult(service.triggerManual(factoryId, from, to)));
+    }
+
+    @RequirePermission({"production:read", "production:read_write", "quality:read", "quality:read_write",
+            "finance:read", "finance:read_write"})
+    @GetMapping("/profiles")
+    @Operation(summary = "对账来源配置", description = "本厂配置了哪几种表头要互相核")
+    public ApiResponse<List<ImportReconSourceProfile>> listProfiles(@PathVariable String factoryId,
+                                                                   HttpServletRequest http) {
+        ShortageCaseActionController.actor(http, factoryId);
+        return ApiResponse.success("获取成功", profileService.list(factoryId));
+    }
+
+    @RequirePermission("system:read_write")
+    @PutMapping("/profiles")
+    @Operation(summary = "保存一种来源配置", description = "按本厂一次上传的表头; 同一种表头再存是修改")
+    public ApiResponse<ImportReconSourceProfile> saveProfile(@PathVariable String factoryId,
+                                                             @RequestBody ImportReconProfileService.SaveRequest body,
+                                                             HttpServletRequest http) {
+        ShortageCaseActionController.actor(http, factoryId);
+        return ApiResponse.success("已保存", profileService.save(factoryId, body));
     }
 
     private static ImportReconDiff.State parseState(String state) {

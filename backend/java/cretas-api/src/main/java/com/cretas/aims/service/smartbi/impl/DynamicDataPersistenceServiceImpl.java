@@ -522,6 +522,8 @@ public class DynamicDataPersistenceServiceImpl implements DynamicDataPersistence
 
     /**
      * B468 S1: 上传提交之后才入队「文件导入后对账」(smartbi 库回滚 ⇒ 不入队)。
+     * 单文件路径外层还有 cretas 的 @Transactional 时, afterCommit 挂在外层事务上: smartbi 已提交而外层回滚 ⇒ 这次不入队
+     * (手动跑补); 外层提交而 smartbi 提交期失败 ⇒ 空入队 (运行记 NOT_MEASURED, 不误报)。与既有 γ-1c 钩子相同。
      * 入队本身在 cretas 库 REQUIRES_NEW 里做; ⛔ 这里的任何失败只记日志, 绝不让上传失败 —
      * Spring 的 afterCommit 里抛出的异常会冒到调用方, 所以必须在这里兜住。
      */
@@ -538,7 +540,7 @@ public class DynamicDataPersistenceServiceImpl implements DynamicDataPersistence
                         try {
                             importReconEnqueuer.enqueue(factoryId, uploadId, trigger);
                         } catch (Exception e) {
-                            log.warn("导入对账入队抛异常 (上传不受影响) upload={}: {}", uploadId, e.getMessage());
+                            log.warn("导入对账入队抛异常 (上传不受影响) upload={}: {}", uploadId, e.getClass().getName());
                         }
                     }
                 });
@@ -573,6 +575,11 @@ public class DynamicDataPersistenceServiceImpl implements DynamicDataPersistence
                     .map(this::featureToMap)
                     .collect(Collectors.toList());
             contextInfo.put("dataFeatures", features);
+        }
+
+        // B468: 同一张 sheet 分区域上传是不同的来源段, 记下来免得互相当成重传
+        if (parseResponse.getSourceRegion() != null) {
+            contextInfo.put("sourceRegion", parseResponse.getSourceRegion());
         }
 
         String sheetName = getSheetName(parseResponse);

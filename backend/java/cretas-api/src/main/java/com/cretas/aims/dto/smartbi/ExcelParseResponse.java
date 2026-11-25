@@ -98,6 +98,9 @@ public class ExcelParseResponse {
      */
     private StructureInfo structureInfo;
 
+    /** 只解析了 sheet 的一段时的「起-止」行 (分区域上传); 整张 sheet 为 null。 */
+    private String sourceRegion;
+
     /**
      * 结构信息
      */

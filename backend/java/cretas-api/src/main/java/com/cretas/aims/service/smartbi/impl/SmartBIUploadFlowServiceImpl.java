@@ -205,6 +205,9 @@ public class SmartBIUploadFlowServiceImpl implements SmartBIUploadFlowService {
                 log.warn("Excel 解析失败: {}", parseResult.getErrorMessage());
                 return UploadFlowResult.failure("解析失败: " + parseResult.getErrorMessage());
             }
+            if (selectedRegionStart != null || selectedRegionEnd != null) {
+                parseResult.setSourceRegion(selectedRegionStart + "-" + selectedRegionEnd);
+            }
 
             log.info("Excel 解析成功: headers={}, rows={}",
                     parseResult.getHeaders().size(), parseResult.getRowCount());

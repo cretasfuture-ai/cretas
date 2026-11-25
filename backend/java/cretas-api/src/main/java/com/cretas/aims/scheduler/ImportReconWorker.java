@@ -22,6 +22,8 @@ public class ImportReconWorker {
 
     static final int BATCH = 20;
     static final long STALE_MINUTES = 30;
+    /** 入队后静默这么久才认领: 一份文件的多张 sheet 各自提交, 没传完就核会误报。 */
+    static final long SETTLE_SECONDS = 60;
 
     private final ImportReconRunStore store;
     private final ImportReconService service;
@@ -34,14 +36,19 @@ public class ImportReconWorker {
 
     /** 拆出来方便不带调度器直接调 (测试 / 手动)。返回本轮执行的条数。 */
     public int drainOnce() {
-        int stale = store.failStale(LocalDateTime.now().minusMinutes(STALE_MINUTES));
+        return drainOnce(LocalDateTime.now());
+    }
+
+    public int drainOnce(LocalDateTime now) {
+        int stale = store.failStale(now.minusMinutes(STALE_MINUTES));
         if (stale > 0) {
             log.warn("导入对账: {} 条运行卡在 RUNNING 超过 {} 分钟, 已标 FAILED", stale, STALE_MINUTES);
         }
-        List<String> ids = store.pendingRunIds(BATCH);
-        for (String id : ids) {
-            service.execute(id);
+        LocalDateTime settledBefore = now.minusSeconds(SETTLE_SECONDS);
+        int executed = 0;
+        for (String id : store.settledRunIds(settledBefore, BATCH)) {
+            if (service.execute(id, settledBefore)) executed++;
         }
-        return ids.size();
+        return executed;
     }
 }

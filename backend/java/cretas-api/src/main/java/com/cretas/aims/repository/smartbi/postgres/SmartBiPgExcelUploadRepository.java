@@ -70,6 +70,28 @@ public interface SmartBiPgExcelUploadRepository extends JpaRepository<SmartBiPgE
     Optional<SmartBiPgExcelUpload> findByFactoryIdAndFileName(String factoryId, String fileName);
 
     /**
+     * B468 导入对账: 本厂已完成的上传头 [id, file_name, sheet_name, row_count, 区域, factory_id], 新的在前。
+     * 不取 JSONB 大列 (只取 context_info 里的区域文字)。
+     */
+    @Query(nativeQuery = true, value = "SELECT u.id, u.file_name, u.sheet_name, u.row_count, "
+            + "u.context_info ->> 'sourceRegion', u.factory_id FROM smart_bi_pg_excel_uploads u "
+            + "WHERE u.factory_id = :factoryId AND u.upload_status = 'COMPLETED' "
+            + "AND COALESCE(u.updated_at, u.created_at) >= :since ORDER BY u.id DESC LIMIT :max")
+    List<Object[]> findReconHeads(@Param("factoryId") String factoryId, @Param("since") LocalDateTime since,
+                                  @Param("max") int max);
+
+    @Query("SELECT DISTINCT u.fileName FROM SmartBiPgExcelUpload u WHERE u.factoryId = :factoryId AND u.id IN :ids "
+            + "AND u.fileName IS NOT NULL")
+    List<String> findFileNames(@Param("factoryId") String factoryId, @Param("ids") java.util.Collection<Long> ids);
+
+    boolean existsByFactoryIdAndUploadStatusInAndUpdatedAtAfter(
+            String factoryId, java.util.Collection<UploadStatus> statuses, LocalDateTime after);
+
+    boolean existsByFactoryIdAndUploadStatusInAndUpdatedAtAfterAndFileNameIn(
+            String factoryId, java.util.Collection<UploadStatus> statuses, LocalDateTime after,
+            java.util.Collection<String> fileNames);
+
+    /**
      * Update upload status
      */
     @Modifying
