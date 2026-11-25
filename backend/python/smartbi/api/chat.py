@@ -1296,7 +1296,7 @@ _PLAIN_NUMBER = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
 
 def _bound_text_digest(text) -> str:
     """A stored bound answer is replayed only if its text still matches what was stored with it."""
-    return hashlib.sha256(f"upload-bound-result-v5|{text}".encode("utf-8")).hexdigest() if isinstance(text, str) else ""
+    return hashlib.sha256(f"upload-bound-result-v6|{text}".encode("utf-8")).hexdigest() if isinstance(text, str) else ""
 
 
 # Whole-cell shapes a caller without price access may still see in a text cell.
@@ -3586,13 +3586,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         key = result_key(
                             cache_scope, "chat-upload-bound-result",
                             (row_upload_id, row_data_version, _rl_fm, question_context, locale),
-                            question=request.effective_query, prompt_version="upload-bound-result-v5",
+                            question=request.effective_query, prompt_version="upload-bound-result-v6",
                             model_version="insights-routing-v1",
                         )
                         bound_cache = await leases.enter_async_context(analysis_result(key))
                         if bound_cache.entry.hit:
                             cached_bound = bound_cache.entry.value
-                            if (cached_bound.get("schema") == "upload-bound-result-v5"
+                            if (cached_bound.get("schema") == "upload-bound-result-v6"
                                     and cached_bound.get("digest") == _bound_text_digest(cached_bound.get("text"))):
                                 bound = BoundUploadAnswer(cached_bound["text"], computed=True,
                                                           direct=cached_bound["direct"], charts=cached_bound["charts"],
@@ -3742,7 +3742,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         bound = unavailable_upload_answer(locale, "no_source")
                 if bound_cache is not None and bound.computed and not _upload_aggregate_answer and bound.charts_ready:
                     await bound_cache.store({
-                        "schema": "upload-bound-result-v5", "text": bound.text, "direct": bound.direct,
+                        "schema": "upload-bound-result-v6", "text": bound.text, "direct": bound.direct,
                         "digest": _bound_text_digest(bound.text),
                         "daily": _upload_aggregate_answer,
                         "charts": bound.charts,

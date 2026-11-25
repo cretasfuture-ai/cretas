@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 CONNECTORS = {"zh-CN": "另外，", "en-US": "Also, ", "it-IT": "Inoltre, "}
-_SUMMARY_LABELS = {"合计", "小计", "总计", "总合计", "total", "subtotal", "grand total", "totale", "subtotale"}
+_SUMMARY_LABELS = {"合计", "小计", "总计", "总合计", "汇总", "total", "subtotal", "grand total", "totale", "subtotale"}
 _GROUPED_NUMBER = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?\Z")
 _WEEKDAYS = tuple(days.casefold().split() for days in (
     "周一 周二 周三 周四 周五 周六 周日", "Mon Tue Wed Thu Fri Sat Sun", "Lun Mar Mer Gio Ven Sab Dom",

@@ -240,6 +240,17 @@ def _skipped_note(result, locale):
     )[lang] for col, cells in (getattr(result, "skipped_cells", None) or {}).items())
 
 
+def _summary_note(result, locale):
+    """One sentence about total/subtotal rows: left out of a calculation, or still inside a listing."""
+    from smartbi.services.upload_overview import summary_in_listing_text, summary_removed_text
+
+    if getattr(result, "summary_removed", 0):
+        return summary_removed_text(result.summary_removed, locale)
+    if getattr(result, "summary_in_rows", 0):
+        return summary_in_listing_text(result.summary_in_rows, locale)
+    return ""
+
+
 def _cut_note(picked, result, locale):
     """Say how a grouped result or a row listing was cut for display, and total every group."""
     lang = _LOCALES[locale]
@@ -376,6 +387,12 @@ async def _bind_upload_answer(outcome, question, locale, select, *, timeout, pre
         if text:
             return BoundUploadAnswer(text, computed=True, operation="overview")
         return unavailable_upload_answer(locale, "restricted" if restricted else "no_source")
+    if outcome.result is not None and outcome.result.mode == "no_detail":
+        # The table holds only total rows: say so instead of answering 0.
+        from smartbi.services.upload_overview import no_detail_text
+
+        return BoundUploadAnswer(no_detail_text(outcome.result.summary_removed, locale), computed=True,
+                                 operation="no_detail")
     if outcome.native_refusal:
         return BoundUploadAnswer(outcome.text, "missing_metric" if outcome.kind == "refuse" else "no_usable_plan")
     if outcome.kind == "refuse":
@@ -434,7 +451,7 @@ def _render_picked(picked, result, locale, source_id, restricted):
             if (fact.value is None or fact.unavailable) and not _empty_group(fact):
                 return unavailable_upload_answer(locale, "no_usable_plan", issue=fact.unavailable)
     body = "\n".join(_render_selected(item, result, locale) for item in picked)
-    for note in (_cut_note(picked, result, locale), _skipped_note(result, locale)):
+    for note in (_cut_note(picked, result, locale), _skipped_note(result, locale), _summary_note(result, locale)):
         if note:
             body = f"{body}\n{note}"
     if restricted or source_id is None:

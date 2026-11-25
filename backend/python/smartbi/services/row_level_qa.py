@@ -977,6 +977,9 @@ class ExecResult:
     group_descending: bool = True
     group_order_func: str = ""     # server-side operation behind the ranking ("" for a plain column)
     group_order_col: str = ""      # server-side column behind the ranking
+    # Total/subtotal rows left out of the calculation / still inside a row listing / (mode "no_detail") all there is.
+    summary_removed: int = 0
+    summary_in_rows: int = 0
 
 
 def strip_code_hash(s: str) -> str:
@@ -1760,18 +1763,50 @@ def render_upload_facts(facts, locale="zh-CN", *, for_prompt=False):
     return "\n".join(lines)
 
 
+def _note_summary_rows(res: ExecResult) -> None:
+    """Narrative (non-bound) answers read the notes: tell the model to say what was left out or kept."""
+    from smartbi.services.upload_overview import summary_in_listing_text, summary_removed_text
+
+    sentence = (summary_removed_text(res.summary_removed, "zh-CN") if res.summary_removed
+                else summary_in_listing_text(res.summary_in_rows, "zh-CN") if res.summary_in_rows else "")
+    if sentence:
+        res.notes.append(f"{sentence}回答须原样说明这一点")
+
+
 def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
                  field_meta: Optional[Sequence[dict]] = None, strict_values: bool = True) -> ExecResult:
+    from smartbi.services.upload_overview import detail_frame, names_summary_label, summary_mask
+
     roles = {f.get("original_name"): f for f in (field_meta or [])}
+    operation = plan.get("operation")
+    filters = ([*(getattr(side, "filters", ()) for side in (operation.numerator, operation.denominator))]
+               if operation is not None else plan.get("filters"))
+    if operation is not None:
+        filters = [item for group in filters for item in group]
+    listing = operation is None and not plan.get("metrics")
+    removed, listed = 0, None
+    if listing:
+        # A row listing shows the table as it is; the answer says how many total rows it contains.
+        listed = summary_mask(df, field_meta)
+    elif not names_summary_label(filters):
+        # Every calculation runs on the detail rows; asking for the total row itself is the only exception.
+        df, removed = detail_frame(df, field_meta)
+        if removed and df.empty:
+            return ExecResult([], [], 0, 0, mode="no_detail", summary_removed=removed)
     hash_cols = {c for c in df.columns if hash_escaped_column(df[c], roles.get(c))}
-    if "operation" in plan:
-        return _execute_operation(df, plan["operation"], roles, hash_cols)
+    if operation is not None:
+        res = _execute_operation(df, operation, roles, hash_cols)
+        res.summary_removed = removed
+        _note_summary_rows(res)
+        return res
     bag: dict = {}
     token = _SKIPPED_CELLS.set(bag)
     try:
-        res = _execute_plan(df, plan, question, strict_values, roles, hash_cols)
+        res = _execute_plan(df, plan, question, strict_values, roles, hash_cols, listed)
     finally:
         _SKIPPED_CELLS.reset(token)
+    res.summary_removed = removed
+    _note_summary_rows(res)
     res.skipped_cells = dict(bag)
     res.asks_total = asks_total(question)
     res.code_cols = set(identifier_columns(res.columns, field_meta, df))
@@ -1882,7 +1917,7 @@ def _group_filters(filters, columns, keys):
 
 
 def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bool,
-                  roles: dict, hash_cols: set) -> ExecResult:
+                  roles: dict, hash_cols: set, listed_summary=None) -> ExecResult:
     total = len(df)
     notes: List[str] = []
     if plan["note"]:
@@ -2081,6 +2116,7 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         res = ExecResult(show_cols, shown.values.tolist(), total, matched, fdesc, notes, mode="rows",
                          pct_cols=_rate_cols(work, show_cols))
         res.notes.append(f"按「{sb}」{'降序' if plan['descending'] else '升序'}取前 {plan['limit']} 行")
+        res.summary_in_rows = _summary_in(listed_summary, matched_mask)
         if asks_total(question) and _to_num(work[sb]).notna().any():
             tot = float(_legacy_measure(work, sb, roles).sum())
             res.totals[f"{sb}合计"] = int(tot) if tot == int(tot) else tot
@@ -2091,7 +2127,13 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
                      pct_cols=_rate_cols(work, show_cols))
     if matched > len(shown):
         res.notes.append(f"命中 {matched} 行, 仅展示前 {len(shown)} 行")
+    res.summary_in_rows = _summary_in(listed_summary, matched_mask)
     return res
+
+
+def _summary_in(listed, matched_mask) -> int:
+    """Total/subtotal rows among the rows a listing matched."""
+    return int(listed[matched_mask.to_numpy(dtype=bool)].sum()) if listed is not None and len(listed) else 0
 
 
 def _rate_cols(work: pd.DataFrame, cols: Sequence[str]) -> set:
@@ -2562,8 +2604,19 @@ async def answer_row_level(
         return RowLevelOutcome("none")
     if daily_locale is not None and not df.columns.is_unique:
         return RowLevelOutcome("uncomputed")
-    daily_answer = _daily_source_answer(question, df, field_meta)
+    from smartbi.services.upload_overview import detail_frame
+
+    detail, removed = detail_frame(df, field_meta)
+    daily_answer = _daily_source_answer(question, detail, field_meta)
     if daily_answer is not None:
+        if removed:
+            from smartbi.services.upload_overview import summary_removed_text
+
+            note = f"\n{summary_removed_text(removed, 'zh-CN')}"
+            if daily_answer.answer:
+                daily_answer.answer += note
+            elif daily_answer.text:
+                daily_answer.text += note
         return daily_answer
 
     if daily_locale is None:

@@ -574,15 +574,22 @@ def _chart(kind, title, metric, unit, values):
 
 
 async def cached_upload_aggregate(question, frame, field_meta, locale, scope, upload_id, data_version):
+    from smartbi.services.upload_overview import detail_frame
+
+    # The cached answer is computed on the detail rows (data_version still fingerprints the whole table).
+    source = frame
+    frame, removed = detail_frame(frame, field_meta)
     rollup = _prepare_upload_rollup(question, frame, field_meta, locale)
     if scope is None:
-        outcome = rollup() if rollup else answer_upload_aggregate(question, frame, field_meta, locale)
+        outcome = _with_summary_note(rollup(), removed, locale) if rollup else answer_upload_aggregate(
+            question, source, field_meta, locale)
         return outcome, {"cacheHit": False}
     unit_check = any(_UNIT_HEADER.fullmatch(name) for name in frame) and any(_declared_row_unit(name) for name in frame)
     record, cache_fields = await cached_upload_answer(
         scope, question, upload_id, data_version, field_meta,
-        rollup if rollup else lambda: answer_upload_aggregate(question, frame, field_meta, locale),
-        version=_ROLLUP_CACHE_VERSION if rollup else "deterministic-v6-unit-check" if unit_check else None,
+        (lambda: _with_summary_note(rollup(), removed, locale)) if rollup else
+        lambda: answer_upload_aggregate(question, source, field_meta, locale),
+        version=_ROLLUP_CACHE_VERSION if rollup else "deterministic-v7-unit-check" if unit_check else None,
     )
     return RowLevelOutcome(**record) if record is not None else None, cache_fields
 
@@ -1212,7 +1219,7 @@ _ROLLUP_FILTER_PREFIX = re.compile(r"^(?:per la|per il|for|only for)\s+(?P<condi
 _PRODUCT_WORDS = ("产品", "product", "products", "prodotto", "prodotti")
 _PRODUCT_ID_WORDS = ("产品id", "产品编码", "产品代码", "product id", "product ids", "codice prodotto", "id prodotto", "sku")
 _PRODUCTION_WORDS = ("产量", "生产量", "production", "production quantity", "output", "produzione", "quantità prodotta")
-_ROLLUP_CACHE_VERSION = "upload-rollup-r11-review-v2"
+_ROLLUP_CACHE_VERSION = "upload-rollup-r11-review-v3"
 
 
 def upload_rollup_refusal(question, locale):
@@ -1395,7 +1402,36 @@ def _prepare_upload_rollup(question, frame, field_meta, locale) -> Callable[[], 
     return calculate
 
 
+def _with_summary_note(outcome, removed, locale):
+    """Say, in the published text of a computed answer, how many total/subtotal rows were left out."""
+    if not removed or outcome is None or outcome.native_refusal or not (outcome.answer or outcome.blocks):
+        return outcome
+    import dataclasses
+
+    from smartbi.services.upload_overview import summary_removed_text
+
+    note = summary_removed_text(removed, locale)
+    changes = {}
+    if outcome.answer:
+        changes["answer"] = f"{outcome.answer}\n{note}"
+    elif outcome.text:
+        changes["text"] = f"{outcome.text}\n{note}"
+    blocks = outcome.blocks
+    if isinstance(blocks, dict) and isinstance(blocks.get("conclusion"), dict):
+        changes["blocks"] = {**blocks, "conclusion": {
+            **blocks["conclusion"], "text": f"{blocks['conclusion'].get('text', '')}\n{note}"}}
+    return dataclasses.replace(outcome, **changes) if changes else outcome
+
+
 def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutcome | None:
+    from smartbi.services.upload_overview import detail_frame
+
+    # Totals, means and groups are computed on the detail rows only.
+    detail, removed = detail_frame(frame, field_meta)
+    return _with_summary_note(_answer_upload_aggregate(question, detail, field_meta, locale), removed, locale)
+
+
+def _answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutcome | None:
     if frame.empty or not frame.columns.is_unique or locale not in _TEXT:
         return None
     if scoped := _answer_scoped_daily(question, frame, field_meta, locale):
