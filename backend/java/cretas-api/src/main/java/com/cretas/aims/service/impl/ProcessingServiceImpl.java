@@ -1693,6 +1693,8 @@ public class ProcessingServiceImpl implements ProcessingService {
                 .toList();
         Map<String, Object> statistics = new HashMap<>();
         statistics.put("totalInspections", inspections.size());
+        // B469: 没有任何可算的 pass_rate(无检验 / 全待检)时是 null, 不是 0；真 0 仍是 0。
+        statistics.put("averagePassRate", null);
         if (!inspections.isEmpty()) {
             // 过滤掉 passRate 为 null 的记录（如 pending 状态）
             List<BigDecimal> validPassRates = inspections.stream()
@@ -1700,7 +1702,7 @@ public class ProcessingServiceImpl implements ProcessingService {
                     .filter(rate -> rate != null)
                     .collect(Collectors.toList());
 
-            BigDecimal averagePassRate = BigDecimal.ZERO;
+            BigDecimal averagePassRate = null;
             if (!validPassRates.isEmpty()) {
                 averagePassRate = validPassRates.stream()
                         .reduce(BigDecimal.ZERO, BigDecimal::add)
@@ -3118,7 +3120,7 @@ public class ProcessingServiceImpl implements ProcessingService {
         dashboard.put("totalInspections", monthlyStats.getOrDefault("totalInspections", 0));
         dashboard.put("passedInspections", monthlyStats.getOrDefault("passedBatches", 0));
         dashboard.put("failedInspections", monthlyStats.getOrDefault("failedBatches", 0));
-        dashboard.put("avgPassRate", monthlyStats.getOrDefault("averagePassRate", BigDecimal.ZERO));
+        dashboard.put("avgPassRate", monthlyStats.get("averagePassRate"));
 
         // B3-fix (2026-07-06): web-admin 首页质量统计卡片 (DashboardAdmin.vue) 读取
         // qualityStats.todayInspections / qualityStats.failedBatches, 但本方法此前从未
@@ -3132,14 +3134,17 @@ public class ProcessingServiceImpl implements ProcessingService {
         dashboard.put("failedBatches", monthlyStats.getOrDefault("failedBatches", 0));
 
         // 计算缺陷率 (defectRate = 100 - passRate)
-        BigDecimal passRate = (BigDecimal) monthlyStats.getOrDefault("averagePassRate", BigDecimal.ZERO);
-        BigDecimal defectRate = BigDecimal.valueOf(100).subtract(passRate);
+        // B469: 无可算合格率(本月无检验/全待检)时 passRate/defectRate/qualityGrade 一律 null, 不当 0 参与运算。
+        BigDecimal passRate = (BigDecimal) monthlyStats.get("averagePassRate");
+        BigDecimal defectRate = passRate == null ? null : BigDecimal.valueOf(100).subtract(passRate);
         dashboard.put("defectRate", defectRate);
         dashboard.put("passRate", passRate);
 
         // 添加质量等级 (基于 passRate)
         String qualityGrade;
-        if (passRate.compareTo(BigDecimal.valueOf(95)) >= 0) {
+        if (passRate == null) {
+            qualityGrade = null;
+        } else if (passRate.compareTo(BigDecimal.valueOf(95)) >= 0) {
             qualityGrade = "A";
         } else if (passRate.compareTo(BigDecimal.valueOf(90)) >= 0) {
             qualityGrade = "B";
