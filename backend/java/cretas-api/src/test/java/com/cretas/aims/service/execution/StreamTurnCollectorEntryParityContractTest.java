@@ -7,6 +7,8 @@ import com.cretas.aims.ai.capability.FactoryCapabilityPackSelector;
 import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.client.F006BossQuestionClient;
 import com.cretas.aims.ai.dto.ChatCompletionResponse;
+import com.cretas.aims.ai.dto.ToolCall;
+import com.cretas.aims.ai.tool.impl.indicator.IndicatorQueryTool;
 import com.cretas.aims.ai.dto.ChatCompletionFixture;
 import com.cretas.aims.ai.grounding.ChatBusinessFactGuard;
 import com.cretas.aims.ai.tool.ToolExecutor;
@@ -24,6 +26,7 @@ import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.ai.IntentExecuteResponse;
 import com.cretas.aims.dto.ai.ProcessingMode;
 import com.cretas.aims.dto.ai.RAGRouteResult;
+import com.cretas.aims.dto.skill.SkillResult;
 import com.cretas.aims.dto.cache.SemanticCacheHit;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.dto.intent.ValidationResult;
@@ -500,19 +503,22 @@ class StreamTurnCollectorEntryParityContractTest {
 
     // ------------------------------------------------------------------ PR-3 复审 M2: 分析流准入 (两入口共用一处)
 
-    private static final String ANALYSIS_INPUT = "为什么这个月成本高";
+    private static final String ANALYSIS_INPUT = "分析近期原料损耗上升的原因";
     private static final String ANALYSIS_TEXT = "分析结论：成本上升主要来自包材与能耗。";
     /** 存档经营报告里的一句 (兜底时会被拼进模型提示词); 模型桩把系统提示词原样回出来, 报告进没进回复一看便知。 */
     private static final String REPORT_MARKER = "日报存档采购单价九九八八元每公斤";
 
     /**
-     * 早期判为分析问法 → 分析流。权限按真实角色矩阵判 ({@link PermissionServiceImpl} + {@link ToolRbacGuard} +
+     * 决策未选出业务功能时，可进入原分析流。权限按真实角色矩阵判 ({@link PermissionServiceImpl} + {@link ToolRbacGuard} +
      * {@link IntentPermissionGate}, 只桩用户仓库): 分析流准入那一次检查交给真实的门, 其它意图检查照旧放行。
      */
     private static void analysisTurn(Harness h, String role, boolean analysisSucceeds, boolean seesFinanceFigures) {
-        h.recognizerAnswers(PythonDecisionResponses.read("analysis", ANALYSIS_INPUT));
-        when(h.analysisRouter.isAnalysisRequest(ANALYSIS_INPUT, QuestionType.GENERAL_QUESTION)).thenReturn(true);
-        when(h.analysisRouter.detectAnalysisTopic(ANALYSIS_INPUT)).thenReturn(AnalysisTopic.values()[0]);
+        h.recognizerAnswers(PythonDecisionResponses.read("analysis-material-loss", ANALYSIS_INPUT));
+        var router = new com.cretas.aims.service.impl.AnalysisRouterServiceImpl(null, null, null, h.knowledgeBase);
+        when(h.analysisRouter.isAnalysisRequest(ANALYSIS_INPUT, QuestionType.GENERAL_QUESTION))
+                .thenAnswer(call -> router.isAnalysisRequest(call.getArgument(0), call.getArgument(1)));
+        when(h.analysisRouter.detectAnalysisTopic(ANALYSIS_INPUT))
+                .thenAnswer(call -> router.detectAnalysisTopic(call.getArgument(0)));
         when(h.complexityRouter.route(eq(ANALYSIS_INPUT), any())).thenReturn(ProcessingMode.MULTI_AGENT);
         when(h.agents.executeCollaborativeAnalysis(any())).thenReturn(analysisSucceeds
                 ? AnalysisResult.builder().success(true).formattedAnalysis(ANALYSIS_TEXT).build()
@@ -533,23 +539,66 @@ class StreamTurnCollectorEntryParityContractTest {
 
     @Test
     void recordedAnalysisDecisionReachesExistingAnalysisRouter() throws Exception {
-        String input = "分析近期原料损耗上升的原因";
-        Map<Entry, Harness> runs = runAll(h -> {
-            analysisTurn(h, "finance_manager", true, true);
-            h.recognizerAnswers(PythonDecisionResponses.read("analysis-material-loss", input));
-            var router = new com.cretas.aims.service.impl.AnalysisRouterServiceImpl(
-                    null, null, null, h.knowledgeBase);
-            when(h.analysisRouter.isAnalysisRequest(input, QuestionType.GENERAL_QUESTION))
-                    .thenAnswer(call -> router.isAnalysisRequest(call.getArgument(0), call.getArgument(1)));
-            when(h.analysisRouter.detectAnalysisTopic(input)).thenAnswer(call -> router.detectAnalysisTopic(input));
-            when(h.complexityRouter.route(eq(input), any())).thenReturn(ProcessingMode.MULTI_AGENT);
-        }, req(input));
+        Map<Entry, Harness> runs = runAll(h -> analysisTurn(h, "finance_manager", true, true),
+                req(ANALYSIS_INPUT));
         assertSameStatusAndIntent(runs, "ANALYSIS_COMPLETED");
         for (Harness h : runs.values()) {
             assertThat(h.recognitionCalls()).isEqualTo(1);
             assertThat(h.shown.getFormattedText()).contains(ANALYSIS_TEXT);
             verify(h.agents).executeCollaborativeAnalysis(any());
         }
+    }
+
+    @Test
+    void recordedCostQuestionExecutesSelectedReadToolInsteadOfConsultation() throws Exception {
+        String input = "为什么这个月成本高";
+        String indicator = "FACTORY_LU_UNIT_COST";
+        String skill = "smart-indicator-query";
+        var repository = mock(com.cretas.aims.repository.indicator.IndicatorRepository.class);
+        when(repository.findByCodeAndFactoryIdAndDeletedAtIsNull(indicator, FACTORY)).thenReturn(Optional.empty());
+        var tool = new IndicatorQueryTool();
+        var mapper = new ObjectMapper();
+        ReflectionTestUtils.setField(tool, "objectMapper", mapper);
+        ReflectionTestUtils.setField(tool, "indicatorRepository", repository);
+        Map<Entry, Harness> runs = runAll(h -> {
+            var analysis = new com.cretas.aims.service.impl.AnalysisRouterServiceImpl(null, null, null, h.knowledgeBase);
+            assertThat(analysis.isAnalysisRequest(input, QuestionType.GENERAL_QUESTION)).isFalse();
+            when(h.analysisRouter.isAnalysisRequest(input, QuestionType.GENERAL_QUESTION))
+                    .thenAnswer(call -> analysis.isAnalysisRequest(call.getArgument(0), call.getArgument(1)));
+            var chosen = PythonDecisionResponses.read("cost-read", input);
+            assertThat(chosen.getTimingMs()).containsEntry("purposeReadOnly", 1L);
+            assertThat(chosen.getBestMatch().getToolName()).isNull();
+            h.recognizerAnswers(chosen);
+            when(h.recognizer.hasPermission("SMART_INDICATOR_QUERY", ROLE)).thenReturn(true);
+
+            var router = mock(com.cretas.aims.service.skill.SkillRouterService.class);
+            when(router.isSkillsEnabled()).thenReturn(true);
+            when(router.executeSkill(eq(skill), any())).thenAnswer(call -> {
+                com.cretas.aims.dto.skill.SkillContext context = call.getArgument(1);
+                assertThat(context.getUserQuery()).isEqualTo(input);
+                assertThat(context.getFactoryId()).isEqualTo(FACTORY);
+                assertThat(context.getUserId()).isEqualTo(String.valueOf(USER));
+                assertThat(tool.getAccessMode()).isEqualTo(ToolExecutor.AccessMode.READ);
+                var data = mapper.readTree(tool.execute(
+                        ToolCall.of("m3-cost-read", tool.getToolName(), "{\"indicator_code\":\"" + indicator + "\"}"),
+                        Map.of("factoryId", context.getFactoryId(), "userId", USER, "userRole", context.getUserRole())));
+                assertThat(data.path("success").asBoolean()).isTrue();
+                assertThat(data.at("/data/data/status").asText()).isEqualTo("NOT_FOUND");
+                return SkillResult.success(skill, Map.of("indicator_result", data), List.of(tool.getToolName()), 0L);
+            });
+            ReflectionTestUtils.setField(h.dynamicTools, "skillRouterService", router);
+            when(h.dynamicTools.isSkillsEnabled()).thenCallRealMethod();
+            when(h.dynamicTools.tryExplicitSkillRouteForIntent(any(), eq(input), eq(FACTORY), any(), any()))
+                    .thenCallRealMethod();
+        }, req(input));
+        assertSameStatusAndIntent(runs, "SUCCESS");
+        for (Harness h : runs.values()) {
+            assertThat(h.shown.getIntentCode()).isEqualTo("SMART_INDICATOR_QUERY");
+            assertThat(h.recognitionCalls()).isEqualTo(1);
+            assertThat(h.llmChatCalls()).isZero();
+            verify(h.analysisRouter, org.mockito.Mockito.never()).isAnalysisRequest(any(), any());
+        }
+        verify(repository, org.mockito.Mockito.times(2)).findByCodeAndFactoryIdAndDeletedAtIsNull(indicator, FACTORY);
     }
 
     private static IntentPermissionGate realPermissionGate(String role) {
