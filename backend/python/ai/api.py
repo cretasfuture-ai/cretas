@@ -129,7 +129,6 @@ async def _do_match(
     # mirrors AIConfig.min_confidence_default; honour caller's value as-is.
     # 意图飞轮: 这次给决策层的候选集合摘要 (同一句话候选集合变了, 蒸馏时不能当同一道题)
     from ai.legacy_exit_metrics import note_trace
-    note_trace("optionSetHash", option_set_hash(visible_rows))
 
     # B355-S1A: 请求带了 Java 验过的上传源才多一个 UPLOAD_ANALYSIS 候选 (读能力, 读写过滤之后加, 不是写意图);
     # 没带 = 候选集与改动前逐字相同。选不选由决策层定, 这里不判句子。
@@ -138,6 +137,8 @@ async def _do_match(
         from ai.upload_candidate import has_upload_candidate, upload_analysis_row
         if not has_upload_candidate(visible_rows):
             visible_rows = [*visible_rows, upload_analysis_row(body.factoryId, body.businessType)]
+    # 候选集合摘要含上传候选 (同一句话候选集合变了, 蒸馏 / 飞轮不能当同一道题)
+    note_trace("optionSetHash", option_set_hash(visible_rows))
 
     options = body.options
     min_confidence = options.minConfidence

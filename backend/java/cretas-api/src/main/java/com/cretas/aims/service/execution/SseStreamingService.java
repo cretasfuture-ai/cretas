@@ -489,17 +489,6 @@ public class SseStreamingService {
 
             String userInput = request.getUserInput();
 
-            // B355-S1A 单一入口: 新契约 + 已选上传表 + 本厂开关打开时, 上传表是决策模型的一个能力候选。
-            // 选中即经上传流给出终态; 选了系统能力 / 先问 / 没答出来则原样交给下面的原流程。旧客户端与开关关时不进来。
-            if (uploadAnalysisEntry != null && uploadAnalysisEntry.applies(factoryId, request)) {
-                UploadAnalysisEntryService.Outcome uploadOutcome =
-                        uploadAnalysisEntry.run(factoryId, request, userId, userRole);
-                if (uploadOutcome.isTerminal()) {
-                    streamTerminalResponse(emitter, uploadOutcome.terminal(), startTime);
-                    return;
-                }
-            }
-
             if (isPaginationRequest(request)) {
                 executePaginationRequest(emitter, factoryId, request, userId, userRole, startTime);
                 return;
@@ -666,8 +655,22 @@ public class SseStreamingService {
                     "message", "正在识别意图..."
             ));
 
+            // B355-S1A 单一入口: 新契约 + 已选上传表 + 本厂开关打开时, 已验证的上传源并进下面这一次正常识别
+            // (不单独再识别); 归属 / 状态不过 = 同一句拒绝、零模型请求。位置在会话续问 / 点选 / 确认 / 分页之后。
+            Long verifiedUpload = null;
+            if (uploadAnalysisEntry != null && trustedFactoryActor && uploadAnalysisEntry.applies(factoryId, request)) {
+                UploadAnalysisEntryService.Verification verification =
+                        uploadAnalysisEntry.verify(factoryId, request.getUploadId());
+                if (!verification.ok()) {
+                    streamTerminalResponse(emitter, verification.denial(), startTime);
+                    return;
+                }
+                verifiedUpload = verification.uploadId();
+            }
+
             IntentMatchResult matchResult;
-            try {
+            try (UploadRecognitionScope uploadScope = verifiedUpload == null ? null
+                    : UploadRecognitionScope.open(verifiedUpload)) {
                 // spec §8.2 洞②: 流式路径同样把 tab 模式带进识别层, 否则咨询 tab 走 SSE 时
                 // 候选集里仍然留着写意图 (多意图执行/兜底重排会用到它们)。
                 Long recognizerUserId = trustedFactoryActor ? userId : null;
@@ -702,6 +705,15 @@ public class SseStreamingService {
                 sendSseEvent(emitter, "ai_turn", Map.of("turnId", levelTicket));
             }
             com.cretas.aims.service.intent.flywheel.IntentFlywheelTurnContext.noteRecognition(matchResult);
+
+            // 这一次识别选了上传表: 逐块转发上传流, 恰好一个终态; 选了系统能力 / 先问则照原流程用这一次结果继续
+            if (verifiedUpload != null && UploadAnalysisEntryService.choseUpload(matchResult)) {
+                IntentExecuteResponse uploadResult = uploadAnalysisEntry.stream(
+                        factoryId, request, userId, userRole, verifiedUpload,
+                        (eventName, eventData) -> sendSseEvent(emitter, eventName, eventData));
+                streamTerminalResponse(emitter, uploadResult, startTime);
+                return;
+            }
 
             if (negationVetoWrite && matchResult.hasMatch()
                     && IntentExecutionOrchestrator.isWriteIntentDeclarationAware(

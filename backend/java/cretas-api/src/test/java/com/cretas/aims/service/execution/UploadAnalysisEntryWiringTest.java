@@ -11,9 +11,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -21,8 +18,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** B355-S1A 接线: 契约字段从控制器的 JSON 进来; 流入口真的在 SseStreamingService 里调用新入口。 */
-@DisplayName("上传表入口接线: 控制器收契约字段 / 流入口调用入口服务")
+/** B355-S1A 接线: 契约字段从控制器的 JSON 进来。 */
+@DisplayName("上传表入口接线: 控制器收契约字段")
 class UploadAnalysisEntryWiringTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -59,22 +56,5 @@ class UploadAnalysisEntryWiringTest {
         assertThat(fresh.getSourceScope()).isEqualTo("current_upload");
         // 伪造的 intentCode 只是个普通字段: UploadAnalysisEntryService.applies 看到它就不进新入口 (见服务测试)
         assertThat(fresh.getIntentCode()).isEqualTo("UPLOAD_ANALYSIS");
-    }
-
-    @Test
-    @DisplayName("SseStreamingService 流入口里确实先调 applies/run, 且发生在翻页分支之前、终态走 streamTerminalResponse")
-    void streamingServiceCallsTheEntryBeforeAnyOtherRouting() throws Exception {
-        Path source = Path.of("src/main/java/com/cretas/aims/service/execution/SseStreamingService.java");
-        String text = Files.readString(source, StandardCharsets.UTF_8);
-        int worker = text.indexOf("F006BossQuestionClient.Cancellation miniCancellation) {");
-        assertThat(worker).as("找到流 worker").isPositive();
-        int applies = text.indexOf("uploadAnalysisEntry.applies(factoryId, request)", worker);
-        int run = text.indexOf("uploadAnalysisEntry.run(factoryId, request, userId, userRole)", worker);
-        int terminal = text.indexOf("streamTerminalResponse(emitter, uploadOutcome.terminal(), startTime)", worker);
-        int pagination = text.indexOf("if (isPaginationRequest(request)) {", worker);
-        assertThat(applies).isPositive();
-        assertThat(run).isGreaterThan(applies);
-        assertThat(terminal).isGreaterThan(run);
-        assertThat(pagination).as("入口先于翻页 / 识别 / 工具路由").isGreaterThan(terminal);
     }
 }

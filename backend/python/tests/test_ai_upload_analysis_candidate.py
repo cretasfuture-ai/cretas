@@ -136,3 +136,11 @@ def test_legacy_path_never_returns_upload_candidate(monkeypatch):
     codes = [c['intentCode'] for c in data.get('topCandidates') or []]
     assert 'UPLOAD_ANALYSIS' not in codes
     assert (data.get('bestMatch') or {}).get('intentCode') != 'UPLOAD_ANALYSIS'
+
+
+def test_option_set_hash_includes_upload_candidate(monkeypatch):
+    # 候选集合变了 ⇒ 摘要必须变 (飞轮按它分题); 不带上传源的摘要与改动前相同
+    with_upload = _post(_client(monkeypatch, {'SALES_REPORT': 0.9}, []))['decisionTrace']['optionSetHash']
+    without = _post(_client(monkeypatch, {'SALES_REPORT': 0.9}, []), upload=False)['decisionTrace']['optionSetHash']
+    assert without == api.option_set_hash(ROWS)
+    assert with_upload != without

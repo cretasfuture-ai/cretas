@@ -1,20 +1,16 @@
 package com.cretas.aims.service.execution;
 
-import com.cretas.aims.client.PythonAiMatcherClient;
 import com.cretas.aims.client.PythonSmartBIClient;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.ai.IntentExecuteResponse;
 import com.cretas.aims.dto.intent.IntentMatchResult;
-import com.cretas.aims.dto.intent.PythonIntentMatchRequest;
 import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.entity.smartbi.enums.UploadStatus;
 import com.cretas.aims.entity.smartbi.postgres.SmartBiPgExcelUpload;
 import com.cretas.aims.repository.smartbi.postgres.SmartBiPgExcelUploadRepository;
 import com.cretas.aims.service.canvas.ThresholdKeys;
 import com.cretas.aims.service.canvas.ThresholdResolverService;
-import com.cretas.aims.service.consent.LlmEgressGuard;
-import com.cretas.aims.service.consent.LlmEgressRedactor;
-import com.cretas.aims.service.intent.IntentConfigManagementService;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.TextNode;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,62 +21,54 @@ import org.springframework.beans.factory.ObjectProvider;
 
 import java.io.IOException;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * B355-S1A: 上传表作为决策候选的服务端红线。入口是真实的 {@link UploadAnalysisEntryService#applies} / {@link
- * UploadAnalysisEntryService#run} (SseStreamingService 在流入口里按这两个方法调它, 接线见
- * {@link UploadAnalysisEntryWiringTest}); 只替换最外层的库、Python HTTP、脱敏器。
+ * B355-S1A (第 2 轮): 上传表作为正常识别里的一个候选。入口是真实的 {@link UploadAnalysisEntryService}
+ * (applies / verify / choseUpload / stream, SseStreamingService 在流入口的正常识别处按这几个方法调它);
+ * 只替换最外层的库与 Python HTTP。
  */
-@DisplayName("上传表分析入口: 归属 / 逾期 / 伪造 intentCode / 开关 / 写零执行 / 断流不补投")
+@DisplayName("上传表分析入口: 开关 / 归属 / 识别结果 / 逐块转发 / 恰好一个终态")
 class UploadAnalysisEntryServiceTest {
 
     private static final String FACTORY = "F006";
     private static final long UPLOAD_ID = 77L;
     private static final long USER = 1707L;
     private static final String ROLE = "factory_super_admin";
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private ThresholdResolverService thresholds;
     private SmartBiPgExcelUploadRepository uploads;
-    private PythonAiMatcherClient matcher;
     private PythonSmartBIClient smartBi;
-    private LlmEgressGuard guard;
-    private LlmEgressRedactor.Result redacted;
     private UploadAnalysisEntryService entry;
 
     @BeforeEach
+    @SuppressWarnings("unchecked")
     void setUp() {
         thresholds = mock(ThresholdResolverService.class);
         when(thresholds.getString(eq(FACTORY), eq(ThresholdKeys.AI_UPLOAD_ENTRY_ENABLED), anyString()))
                 .thenReturn("true");
         uploads = mock(SmartBiPgExcelUploadRepository.class);
-        matcher = mock(PythonAiMatcherClient.class);
         smartBi = mock(PythonSmartBIClient.class);
-        guard = mock(LlmEgressGuard.class);
-        redacted = mock(LlmEgressRedactor.Result.class);
-        when(redacted.refused()).thenReturn(false);
-        when(redacted.text(0)).thenReturn("各产品的销售额占比");
-        when(guard.texts(anyString(), eq(FACTORY), any(Map.class), anyList())).thenReturn(redacted);
-        IntentConfigManagementService config = mock(IntentConfigManagementService.class);
-        when(config.resolveBusinessDomain(FACTORY)).thenReturn("FACTORY");
         ObjectProvider<SmartBiPgExcelUploadRepository> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(uploads);
-        entry = new UploadAnalysisEntryService(thresholds, provider, matcher, smartBi, guard, config);
+        entry = new UploadAnalysisEntryService(thresholds, provider, smartBi);
         when(uploads.findById(UPLOAD_ID)).thenReturn(Optional.of(upload(FACTORY, UploadStatus.COMPLETED)));
     }
 
@@ -104,12 +92,16 @@ class UploadAnalysisEntryServiceTest {
                 .requiresConfirmation(confirm).build();
     }
 
-    private void streams(String answer) throws IOException {
+    private static PythonSmartBIClient.GeneralAnalysisStreamEvent ev(String name, JsonNode data) {
+        return new PythonSmartBIClient.GeneralAnalysisStreamEvent(name, data);
+    }
+
+    private void upstream(List<PythonSmartBIClient.GeneralAnalysisStreamEvent> events) throws IOException {
         doAnswer(call -> {
             PythonSmartBIClient.GeneralAnalysisEventConsumer consumer = call.getArgument(4);
-            consumer.onEvent(new PythonSmartBIClient.GeneralAnalysisStreamEvent("chunk", TextNode.valueOf(answer)));
-            consumer.onEvent(new PythonSmartBIClient.GeneralAnalysisStreamEvent("done",
-                    new ObjectMapper().createObjectNode().put("answer", answer)));
+            for (PythonSmartBIClient.GeneralAnalysisStreamEvent e : events) {
+                consumer.onEvent(e);
+            }
             return null;
         }).when(smartBi).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
     }
@@ -121,15 +113,13 @@ class UploadAnalysisEntryServiceTest {
     void legacyAndDisabledAndForgedIntentCodeDoNotApply() {
         assertThat(entry.applies(FACTORY, IntentExecuteRequest.builder().userInput("x").build())).isFalse();
         assertThat(entry.applies(FACTORY, newContract().sourceScope("system").build())).isFalse();
-        // 伪造: 客户端自己写 intentCode=UPLOAD_ANALYSIS 想绕过决策 ⇒ 不进入口, 更不会被当决策
         assertThat(entry.applies(FACTORY, newContract().intentCode("UPLOAD_ANALYSIS").build())).isFalse();
         when(thresholds.getString(eq(FACTORY), eq(ThresholdKeys.AI_UPLOAD_ENTRY_ENABLED), anyString()))
                 .thenReturn("false");
         assertThat(entry.applies(FACTORY, newContract().build())).isFalse();
-        // 阳性对照: 同一请求开关打开才进
         when(thresholds.getString(eq(FACTORY), eq(ThresholdKeys.AI_UPLOAD_ENTRY_ENABLED), anyString()))
                 .thenReturn("true");
-        assertThat(entry.applies(FACTORY, newContract().build())).isTrue();
+        assertThat(entry.applies(FACTORY, newContract().build())).isTrue();   // 阳性对照
     }
 
     @Test
@@ -140,113 +130,113 @@ class UploadAnalysisEntryServiceTest {
         assertThat(entry.applies(FACTORY, newContract().build())).isFalse();
     }
 
-    // ---------- 归属 / 状态 / 逾期: 都在发模型之前 ----------
+    // ---------- 归属 / 状态 ----------
 
     @Test
-    @DisplayName("他厂 / 不存在的 uploadId: 同一句拒绝, 不调决策模型, 不调上传流")
-    void crossFactoryAndMissingUploadAreDeniedIdentically() {
+    @DisplayName("他厂 / 不存在 / 没处理完的 uploadId: 同一句拒绝, 上传流 0 次")
+    void crossFactoryMissingAndNotReadyAreDeniedIdentically() {
         when(uploads.findById(UPLOAD_ID)).thenReturn(Optional.of(upload("F999", UploadStatus.COMPLETED)));
-        IntentExecuteResponse other = entry.run(FACTORY, newContract().build(), USER, ROLE).terminal();
+        IntentExecuteResponse other = entry.verify(FACTORY, UPLOAD_ID).denial();
         when(uploads.findById(UPLOAD_ID)).thenReturn(Optional.empty());
-        IntentExecuteResponse missing = entry.run(FACTORY, newContract().build(), USER, ROLE).terminal();
-
-        assertThat(other.getStatus()).isEqualTo("FAILED");
-        assertThat(other.getMessage()).isEqualTo(missing.getMessage());   // 不泄露某 id 是否存在
-        assertThat(other.getMetadata()).containsEntry("reasonCode", "UPLOAD_SOURCE_DENIED");
-        verifyNoInteractions(matcher, smartBi, guard);
-    }
-
-    @Test
-    @DisplayName("逾期的上传源拒绝; 没处理完的上传源拒绝")
-    void expiredAndNotReadySourcesAreRefusedBeforeAnyModelCall() {
-        SmartBiPgExcelUpload old = upload(FACTORY, UploadStatus.COMPLETED);
-        old.setCreatedAt(LocalDateTime.now().minusHours(48));
-        when(uploads.findById(UPLOAD_ID)).thenReturn(Optional.of(old));
-        entry.setSourceMaxAgeHours(24);
-        IntentExecuteResponse expired = entry.run(FACTORY, newContract().build(), USER, ROLE).terminal();
-        assertThat(expired.getMetadata()).containsEntry("reasonCode", "UPLOAD_EXPIRED");
-
-        entry.setSourceMaxAgeHours(0);   // 阴性对照: 不限期时同一张表不再逾期
+        IntentExecuteResponse missing = entry.verify(FACTORY, UPLOAD_ID).denial();
         when(uploads.findById(UPLOAD_ID)).thenReturn(Optional.of(upload(FACTORY, UploadStatus.FAILED)));
-        IntentExecuteResponse notReady = entry.run(FACTORY, newContract().build(), USER, ROLE).terminal();
-        assertThat(notReady.getMetadata()).containsEntry("reasonCode", "UPLOAD_NOT_READY");
-        verifyNoInteractions(matcher, smartBi);
+        IntentExecuteResponse notReady = entry.verify(FACTORY, UPLOAD_ID).denial();
+
+        assertThat(other.getMetadata()).containsEntry("reasonCode", "UPLOAD_SOURCE_DENIED");
+        assertThat(other.getMessage()).isEqualTo(missing.getMessage()).isEqualTo(notReady.getMessage());
+        when(uploads.findById(UPLOAD_ID)).thenReturn(Optional.of(upload(FACTORY, UploadStatus.COMPLETED)));
+        assertThat(entry.verify(FACTORY, UPLOAD_ID).ok()).isTrue();   // 阳性对照
+        verifyNoInteractions(smartBi);
     }
 
     @Test
-    @DisplayName("脱敏不了: 不发模型、不发上传流")
-    void redactionFailureSendsNothing() {
-        when(redacted.refused()).thenReturn(true);
-        IntentExecuteResponse r = entry.run(FACTORY, newContract().build(), USER, ROLE).terminal();
-        assertThat(r.getMetadata()).containsEntry("reasonCode", "EGRESS_REFUSED");
-        verifyNoInteractions(matcher, smartBi);
+    @DisplayName("执行前再验一次归属: 识别后 uploadId 被换成他厂的表, 上传流 0 次")
+    void streamReverifiesOwnership() {
+        when(uploads.findById(UPLOAD_ID)).thenReturn(Optional.of(upload("F999", UploadStatus.COMPLETED)));
+        IntentExecuteResponse r = entry.stream(FACTORY, newContract().build(), USER, ROLE, UPLOAD_ID, (e, d) -> { });
+        assertThat(r.getMetadata()).containsEntry("reasonCode", "UPLOAD_SOURCE_DENIED");
+        verifyNoInteractions(smartBi);
     }
 
-    // ---------- 决策: 只有模型选了上传表才执行 ----------
+    // ---------- 这一次识别结果 ----------
 
     @Test
-    @DisplayName("模型选上传表: 决策请求只带 uploadId; 上传流用服务端已验身份, 不用客户端写的身份; 恰好各调一次")
-    void modelPicksUploadAnalysis() throws Exception {
-        when(matcher.match(any())).thenReturn(picked("UPLOAD_ANALYSIS", false));
-        streams("A 产品占 60%");
-        IntentExecuteRequest forged = newContract().mode("READ")
-                .context(Map.of("userId", "999", "role", "boss")).build();
+    @DisplayName("只有「选了上传表且不先问」才执行上传流; 系统能力 / 先问 / 写意图 / 空结果都不是")
+    void onlyAConfidentUploadPickExecutes() {
+        assertThat(UploadAnalysisEntryService.choseUpload(picked("UPLOAD_ANALYSIS", false))).isTrue();
+        assertThat(UploadAnalysisEntryService.choseUpload(picked("UPLOAD_ANALYSIS", true))).isFalse();
+        assertThat(UploadAnalysisEntryService.choseUpload(picked("SALES_REPORT", false))).isFalse();
+        assertThat(UploadAnalysisEntryService.choseUpload(picked("WORK_REPORT_SUBMIT", false))).isFalse();
+        assertThat(UploadAnalysisEntryService.choseUpload(IntentMatchResult.empty("q"))).isFalse();
+        assertThat(UploadAnalysisEntryService.choseUpload(null)).isFalse();
+    }
 
-        IntentExecuteResponse r = entry.run(FACTORY, forged, USER, ROLE).terminal();
+    // ---------- 上传流: 逐块转发, 恰好一个终态 ----------
 
+    @Test
+    @DisplayName("逐块转发 status/chunk/charts 按到达顺序先到客户端, 图表保留在终态 resultData; 追问带历史; 身份是服务端已验身份")
+    void forwardsChunksAndChartsThenOneTerminal() throws Exception {
+        upstream(List.of(
+                ev("status", TextNode.valueOf("正在分析")),
+                ev("chunk", TextNode.valueOf("A 占 ")),
+                ev("chunk", TextNode.valueOf("60%")),
+                ev("charts", JSON.readTree("[{\"type\":\"pie\"}]")),
+                ev("done", JSON.readTree("{\"success\":true,\"answer\":\"A 占 60%\",\"charts\":[{\"type\":\"pie\"}]}"))));
+        List<String> seen = new ArrayList<>();
+        IntentExecuteRequest req = newContract().sessionId("s1").context(Map.of("recentTurns",
+                List.of(Map.of("role", "user", "content", "各产品的销售额占比")))).build();
+
+        IntentExecuteResponse r = entry.stream(FACTORY, req, USER, ROLE, UPLOAD_ID, (e, d) -> seen.add(e));
+
+        assertThat(seen).containsExactly("progress", "chunk", "chunk", "charts");   // 终态由调用方发
         assertThat(r.getStatus()).isEqualTo("COMPLETED");
-        assertThat(r.getMessage()).isEqualTo("A 产品占 60%");
-        ArgumentCaptor<PythonIntentMatchRequest> decision = ArgumentCaptor.forClass(PythonIntentMatchRequest.class);
-        verify(matcher, times(1)).match(decision.capture());
-        assertThat(decision.getValue().getUploadSource().getUploadId()).isEqualTo(UPLOAD_ID);
-        assertThat(decision.getValue().getMode()).isEqualTo("READ");
-        assertThat(decision.getValue().getUserId()).isEqualTo(String.valueOf(USER));
+        assertThat(r.getMessage()).isEqualTo("A 占 60%");
+        assertThat(String.valueOf(r.getResultData())).contains("pie");
         ArgumentCaptor<PythonSmartBIClient.GeneralAnalysisCall> call =
                 ArgumentCaptor.forClass(PythonSmartBIClient.GeneralAnalysisCall.class);
-        verify(smartBi, times(1)).streamGeneralAnalysis(eq(FACTORY), eq(String.valueOf(USER)), eq(ROLE),
-                call.capture(), any());
+        verify(smartBi, times(1)).streamGeneralAnalysis(eq(FACTORY), eq(String.valueOf(USER)), eq(ROLE), call.capture(), any());
         assertThat(call.getValue().sheetId()).isEqualTo(String.valueOf(UPLOAD_ID));
         assertThat(call.getValue().uploadExplicitlySelected()).isTrue();
+        assertThat(String.valueOf(call.getValue().context())).contains("各产品的销售额占比");
     }
 
     @Test
-    @DisplayName("模型选系统能力 / 要先问 / 没答出来 / 决策不可用: 一律交回原流程, 上传流 0 次")
-    void anythingButUploadAnalysisPassesThrough() throws Exception {
-        for (IntentMatchResult other : new IntentMatchResult[]{
-                picked("SALES_REPORT", false),          // 系统能力
-                picked("UPLOAD_ANALYSIS", true),        // 要先问: 不默认抢进上传表
-                picked("WORK_REPORT_SUBMIT", false),    // 写意图: 本类没有写执行依赖, 交原流程按原规则确认
-                IntentMatchResult.empty("q")}) {        // 熔断 / 没答出来
-            when(matcher.match(any())).thenReturn(other);
-            assertThat(entry.run(FACTORY, newContract().build(), USER, ROLE).isTerminal()).isFalse();
-        }
-        when(matcher.match(any())).thenThrow(new IllegalStateException("python down"));
-        assertThat(entry.run(FACTORY, newContract().build(), USER, ROLE).isTerminal()).isFalse();
-        verify(smartBi, never()).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+    @DisplayName("断流 / 没有 done / done.success=false: 各是一个失败终态, 断流时上传流只调 1 次")
+    void brokenIncompleteAndUnsuccessfulStreamsAreOneFailureEach() throws Exception {
+        doThrow(new IOException("down")).when(smartBi)
+                .streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+        assertThat(entry.stream(FACTORY, newContract().build(), USER, ROLE, UPLOAD_ID, (e, d) -> { }).getStatus())
+                .isEqualTo("FAILED");
+        verify(smartBi, times(1)).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+
+        reset(smartBi);
+        upstream(List.of(ev("chunk", TextNode.valueOf("半截"))));   // 无 done
+        assertThat(entry.stream(FACTORY, newContract().build(), USER, ROLE, UPLOAD_ID, (e, d) -> { }).getStatus())
+                .isEqualTo("FAILED");
+
+        reset(smartBi);
+        upstream(List.of(ev("done", JSON.readTree("{\"success\":false,\"answer\":\"x\"}"))));
+        assertThat(entry.stream(FACTORY, newContract().build(), USER, ROLE, UPLOAD_ID, (e, d) -> { }).getStatus())
+                .isEqualTo("FAILED");
     }
 
     @Test
-    @DisplayName("上传流断了: 一个失败终态, 决策 1 次、上传流 1 次, 不补发别的分析")
-    void brokenStreamIsOneFailureAndNoSecondRequest() throws Exception {
-        when(matcher.match(any())).thenReturn(picked("UPLOAD_ANALYSIS", false));
-        doThrow(new IOException("Python SmartBI general analysis stream is unavailable"))
-                .when(smartBi).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
-
-        IntentExecuteResponse r = entry.run(FACTORY, newContract().build(), USER, ROLE).terminal();
-
+    @DisplayName("客户端断开(转发抛错): 失败终态, 不重试")
+    void clientGoneStopsWithoutRetry() throws Exception {
+        upstream(List.of(ev("chunk", TextNode.valueOf("a")), ev("chunk", TextNode.valueOf("b"))));
+        IntentExecuteResponse r = entry.stream(FACTORY, newContract().build(), USER, ROLE, UPLOAD_ID,
+                (e, d) -> { throw new IOException("client gone"); });
         assertThat(r.getStatus()).isEqualTo("FAILED");
-        assertThat(r.getMetadata()).containsEntry("reasonCode", "UPLOAD_STREAM_FAILED");
-        verify(matcher, times(1)).match(any());
         verify(smartBi, times(1)).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
     }
 
     @Test
-    @DisplayName("流里没有任何正文: 失败, 不把空答案当成功")
-    void emptyStreamIsFailureNotSuccess() throws Exception {
-        when(matcher.match(any())).thenReturn(picked("UPLOAD_ANALYSIS", false));
-        doAnswer(call -> null).when(smartBi)
-                .streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
-        IntentExecuteResponse r = entry.run(FACTORY, newContract().build(), USER, ROLE).terminal();
-        assertThat(r.getStatus()).isEqualTo("FAILED");
+    @DisplayName("识别范围: 打开时本线程可见已验证的 id, 关闭后还原 (旧请求读到 null)")
+    void recognitionScopeOpensAndRestores() {
+        assertThat(UploadRecognitionScope.current()).isNull();
+        try (UploadRecognitionScope scope = UploadRecognitionScope.open(UPLOAD_ID)) {
+            assertThat(UploadRecognitionScope.current()).isEqualTo(UPLOAD_ID);
+        }
+        assertThat(UploadRecognitionScope.current()).isNull();
     }
 }
