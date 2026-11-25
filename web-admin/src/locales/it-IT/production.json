@@ -192,7 +192,7 @@
   "production.workflow_completeness.whole_graph": "Intero flusso di lavoro",
   "production.workflow_completeness.confirm_issues": "Problemi rilevati: {count}. Correggili o prosegui. Compila tutti i campi obbligatori.",
   "production.workflow_completeness.confirm_failed": "Controllo incompleto. Torna indietro per riprovare o prosegui.",
-  "production.workflow_ai.permission_required": "Per usare l’IA del flusso di lavoro serve il ruolo di amministratore principale dello stabilimento o di amministratore delle autorizzazioni. Contatta un amministratore per assistenza.",
+  "production.workflow_ai.permission_required": "Per usare l’AI del flusso di lavoro serve il ruolo di amministratore principale dello stabilimento o di amministratore delle autorizzazioni. Contatta un amministratore per assistenza.",
   "production.workflow_ai.check": "Verifica",
   "production.workflow_ai.propose": "Proponi modifiche",
   "production.workflow_ai.placeholder": "Descrivi cosa verificare o modificare",
