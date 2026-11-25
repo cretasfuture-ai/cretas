@@ -1205,16 +1205,7 @@ public class IntentExecutionOrchestrator {
             }
         }
 
-        // Sprint 12 P0 defense-in-depth — any phrase match WITH configured intent should win
-        // over LLM conversational fallback. Without this, the LLM at line ~700 hijacks all
-        // "帮我X / 怎么X / 哪个X" inputs that lack OUT_OF_DOMAIN/CONTEXT_CONTINUE wiring.
-        // (Fix 1 at execute() #0.25 catches most cases; this is the safety net if a request
-        // somehow bypasses the earlier check — e.g. via explicit GENERAL_QUESTION classification
-        // path while phrase shortcut returned null due to factory-scoped intent absence.)
-        // 2026-08-06: 这里曾自己写 factoryId.startsWith("RES_") —— 餐饮判定六处承载点里
-        // 最后一处漏掉 domain 的。MOCK_REST 的 id 无 RES_/REST_ 前缀, 只能靠
-        // factories.type='RESTAURANT' 认出来, 于是它在这条兜底路径上被标成 "FACTORY",
-        // 匹到的是工厂短语表。改用同文件下方那条已有的、给 matchPhrase 专用的解析。
+        // 仅处理既有会话控制意图。业务短语由识别链交给决策层。
         String businessDomain = resolvePhraseBusinessDomain(factoryId);
         Optional<String> conversationalPhraseMatch = knowledgeBase.matchPhrase(userInput, businessDomain);
         if (conversationalPhraseMatch.isPresent()) {
@@ -1229,24 +1220,6 @@ public class IntentExecutionOrchestrator {
                         .previewOnly(request.getPreviewOnly())
                         .build();
                 return executeWithExplicitIntent(factoryId, interceptRequest, userId, userRole);
-            }
-            // Sprint 12 P0 — any other phrase-matched intent that exists in this factory
-            // should route to executeWithExplicitIntent (NOT fall through to LLM conversational).
-            Optional<AIIntentConfig> existingIntent = aiIntentService.getIntentByCode(factoryId, matchedIntent);
-            if (existingIntent.isPresent()) {
-                log.info("[Sprint12-DefenseInDepth] handleEarlyQuestionTypeDetection phrase route: input='{}', intentCode={}",
-                        userInput, matchedIntent);
-                IntentExecuteRequest phraseRequest = IntentExecuteRequest.builder()
-                        .userInput(userInput)
-                        .intentCode(matchedIntent)
-                        .sessionId(request.getSessionId())
-                        // 卡1 修复: 与上面 interceptRequest 一致 — 写意图可经此转发,
-                        // mode(READ 拦截)与 previewOnly(预览契约)必须随行, 否则 READ
-                        // 模式下写意图会绕过 READ_MODE_WRITE_BLOCKED 拦截。
-                        .mode(request.getMode())
-                        .previewOnly(request.getPreviewOnly())
-                        .build();
-                return executeWithExplicitIntent(factoryId, phraseRequest, userId, userRole);
             }
         }
 

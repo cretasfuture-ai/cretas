@@ -394,6 +394,21 @@ class StreamTurnCollectorEntryParityContractTest {
         }
     }
 
+    @Test
+    void retiredSprint12FallbackDoesNotTurnAConsultationIntoAnExplicitIntent() throws Exception {
+        String input = "库存查询";
+        Harness h = new Harness(Entry.EXECUTE);
+        assertThat(h.knowledgeBase.matchPhrase(input, "FACTORY")).contains(INVENTORY_INTENT);
+        assertThat(h.recognizer.getIntentByCode(FACTORY, INVENTORY_INTENT)).isPresent();
+        h.build();
+        try (AuthenticatedActor.ActorScope ignored = AuthenticatedActor.trustedAsyncScope(h.actor())) {
+            assertThat(h.orchestrator.routeEarlyGeneralQuestion(
+                    FACTORY, input, QuestionType.GENERAL_QUESTION,
+                    IntentExecuteRequest.builder().userInput(input).build(), USER, ROLE)).isNull();
+        }
+        assertThat(h.executedIntents).isEmpty();
+    }
+
     // ------------------------------------------------------------------ PR-3 复审 M2: 分析流准入 (两入口共用一处)
 
     private static final String ANALYSIS_INPUT = "分析一下最近的成本走势";
