@@ -42,3 +42,8 @@ def without_upload_candidate(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 def has_upload_candidate(rows: Optional[List[Dict[str, Any]]]) -> bool:
     return any(str(r.get("intent_code")) == UPLOAD_ANALYSIS_CODE for r in (rows or []))
+
+
+def upload_first(codes: List[str], limit: int) -> List[str]:
+    """上传候选放最前再按上限截断: 选项表按前 k-特殊选项数个截取, 放末尾会被静默截掉。"""
+    return list(dict.fromkeys([UPLOAD_ANALYSIS_CODE, *codes]))[: max(int(limit), 1)]

@@ -38,7 +38,7 @@ async def test_java_shaped_upload_request_hides_amounts_without_price_permission
     # 与 Java 序列化一致: 无 data, 带 sheet_id / upload_explicitly_selected, 追问历史在 context.history (只含用户自己的话)
     body = {"query": "按「产品ID」汇总「毛利金额元」", "enable_thinking": False, "allow_tenant_data_fallback": False,
             "sheet_id": "77", "upload_explicitly_selected": True,
-            "context": {"history": [{"role": "user", "content": "上次提到已报金额 71234 元"}]}}
+            "context": {"history": [{"role": "user", "content": "上次提到已报金额 71234 元", "upload_id": 77}]}}
     path = "/api/chat/general-analysis-stream"
     auth = headers(role="viewer", stream=True)
 
@@ -53,3 +53,18 @@ async def test_java_shaped_upload_request_hides_amounts_without_price_permission
     values = [row[1]["value"] for row in visible["blocks"]["items"][0]["rows"]]
     assert 96170 in values and 70185 in values          # 阳性对照: 授权后同一张表金额才出现
     assert json.dumps(visible, ensure_ascii=False).count("仅分析非金额经营数据") == 0
+
+
+def test_java_history_shape_reaches_the_prompt_only_for_the_same_upload():
+    # M6: Java 发的历史条目带整数 upload_id; 这个形状必须进得了提示词, 他表的 / 没标记的 / 布尔 / 字符串的不进。
+    java_shape = {"history": [{"role": "user", "content": "各产品的销售额占比", "upload_id": 77}]}
+    kept = chat._selected_upload_context(java_shape, 77)
+    assert kept == {"history": [{"role": "user", "content": "各产品的销售额占比", "upload_id": 77}]}
+    assert "各产品的销售额占比" in chat._build_analysis_ctx("那第二名呢", kept)
+    for foreign in (5, None, True, "77"):   # 阴性: 同一条内容, 标记不对 -> 不进 (True 是 bool 不是 int)
+        item = {"role": "user", "content": "旧表的问题"}
+        if foreign is not None:
+            item["upload_id"] = foreign
+        picked = chat._selected_upload_context({"history": [item]}, 77)
+        assert picked is None, foreign
+        assert "旧表的问题" not in chat._build_analysis_ctx("那第二名呢", picked)

@@ -41,7 +41,7 @@ from ai.dto import (
 from ai.matcher import fusion as fusion_module
 from ai.matcher import semantic as semantic_module
 from ai.matcher.candidates import BlendRetriever
-from ai.upload_candidate import UPLOAD_ANALYSIS_CODE, has_upload_candidate, without_upload_candidate
+from ai.upload_candidate import UPLOAD_ANALYSIS_CODE, has_upload_candidate, upload_first, without_upload_candidate
 from ai.matcher.decision import domain_scope, intent_domain_of, with_task_state
 
 
@@ -303,7 +303,8 @@ class Orchestrator:
         if getattr(self.config, "decision_merged", False) and not phrase_hints:
             use_scope()
             merged = await self._match_merged(query, factoryId, businessType, role, visible_intents, history,
-                                              retriever, by_code, timing, t0, state, llm_visible=llm_visible)
+                                              retriever, by_code, timing, t0, state, llm_visible=llm_visible,
+                                              upload_row=upload_row)
             if merged is not None:
                 return merged
             # 合并调用拿不到合法输出 ⇒ 回落下面原来的分开调用 (留痕, 不猜)
@@ -352,13 +353,13 @@ class Orchestrator:
                     codes.append(c)
                 if len(codes) >= self.config.decision_k:
                     break
-        if upload_row is not None and codes is not None and UPLOAD_ANALYSIS_CODE not in codes:
-            # 粗选 / 召回只认库里的意图: 上传候选由请求带来, 必须保证决策层看得到 (选不选仍由模型定)
-            codes = [*codes, UPLOAD_ANALYSIS_CODE]
         if phrase_hints:
             limit = self.config.decision_k
             hint_limit = min(3, max(1, limit - 1))
             codes = list(dict.fromkeys([*phrase_hints[:hint_limit], *(codes or [])]))[:limit]
+        if upload_row is not None and codes is not None:
+            # 粗选 / 召回只认库里的意图: 上传候选由请求带来, 放最前、在截断之内, 决策层才一定看得到 (选不选仍由模型定)
+            codes = upload_first(codes, self.config.decision_k)
         if not codes:
             exit_metrics.set_decision_none_reason("decision_no_candidates")
 
@@ -526,7 +527,8 @@ class Orchestrator:
 
     async def _match_merged(self, query, factoryId, businessType, role, visible_intents, history,
                             retriever, by_code, timing, t0, state,
-                            llm_visible: Optional[List[Dict[str, Any]]] = None) -> Optional[IntentMatchResultDto]:
+                            llm_visible: Optional[List[Dict[str, Any]]] = None,
+                            upload_row: Optional[Dict[str, Any]] = None) -> Optional[IntentMatchResultDto]:
         """合并理解 (1 次) → 只在需要时 Choice (第 2 次)。返回 None = 合并输出不可用, 调用方走分开调用。
 
         Choice 触发条件 (INTENT-DISTILL E, 门槛来由见 config / PR 回执):
@@ -563,6 +565,8 @@ class Orchestrator:
                 codes.append(c)
             if len(codes) >= self.config.decision_k:
                 break
+        if upload_row is not None and codes:
+            codes = upload_first(codes, self.config.decision_k)  # 与分开调用同一保证: 上传候选放最前、在截断之内
         timing["decisionMs"] = timing["understandMs"]
 
         def finish(result, probabilities):

@@ -11,6 +11,9 @@
 import json
 import math
 import re
+from types import SimpleNamespace
+
+import pytest
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -36,26 +39,35 @@ ROWS = [_row('SALES_REPORT', '销售报表', '查询系统内的销售统计'), 
 
 
 class _Conn:
+    def __init__(self, rows):
+        self.rows = rows
+
     async def fetch(self, sql, *args):
-        return ROWS if 'FROM ai_intent_configs' in sql else []
+        return self.rows if 'FROM ai_intent_configs' in sql else []
 
 
 class _Pool:
+    def __init__(self, rows=None):
+        self.rows = ROWS if rows is None else rows
+
     def acquire(self):
+        rows = self.rows
+
         class Ctx:
             async def __aenter__(self):
-                return _Conn()
+                return _Conn(rows)
 
             async def __aexit__(self, *a):
                 pass
         return Ctx()
 
 
-def _client(monkeypatch, weights, prompts, decision_enabled=True):
+def _client(monkeypatch, weights, prompts, decision_enabled=True, rows=None, merged=False, recall_all=False):
+    rows = ROWS if rows is None else rows
     async def embedding(_q):
         return [0.0] * 768
     monkeypatch.setattr(candidates, 'get_embedding_cached', embedding)
-    monkeypatch.setattr(api, 'get_current_snapshot', lambda: IntentSnapshot(rows=ROWS))
+    monkeypatch.setattr(api, 'get_current_snapshot', lambda: IntentSnapshot(rows=rows))
     monkeypatch.setattr(registry, 'get_registry', lambda: registry.RegistrySnapshot())
     dec = DecisionMatcher()
 
@@ -63,8 +75,13 @@ def _client(monkeypatch, weights, prompts, decision_enabled=True):
         prompts.append(json.dumps(payload['messages'], ensure_ascii=False))
         if payload['max_tokens'] == 32:  # 目的分类: 当前请求
             return {'choices': [{'message': {'content': '{"purpose": "CURRENT"}'}}]}
+        if payload['max_tokens'] == 600:  # 合并理解: 只会列出库里的意图 (8 个候选 + 8 个备选), 不认识上传候选
+            codes = [r['intent_code'] for r in rows]
+            return {'choices': [{'message': {'content': json.dumps({
+                'purpose': 'CURRENT', 'dialogue_act': 'NEW_TASK', 'confidence': 0.2, 'clarify_probability': 0.0,
+                'candidates': codes[:8], 'alternatives': codes[8:16], 'parameters': []})}}]}
         if payload['max_tokens'] != 1:  # 粗选: 只会列出库里的意图, 不认识上传候选
-            return {'choices': [{'message': {'content': json.dumps({'candidates': [r['intent_code'] for r in ROWS]})}}]}
+            return {'choices': [{'message': {'content': json.dumps({'candidates': [r['intent_code'] for r in rows]})}}]}
         text = payload['messages'][1]['content']
         top = []
         for letter, code in re.findall(r'^([A-T])\. (\w+)：', text, re.M):
@@ -72,7 +89,11 @@ def _client(monkeypatch, weights, prompts, decision_enabled=True):
                 top.append({'token': letter, 'logprob': math.log(weights[code])})
         return {'choices': [{'logprobs': {'content': [{'top_logprobs': top}]}}]}
     monkeypatch.setattr(dec, '_call', model)
-    retriever = BlendRetriever(_Pool())
+    retriever = BlendRetriever(_Pool(rows))
+    if recall_all:
+        async def recall(query, factoryId=None, businessType=None, top_k=None):  # 向量召回把库里的意图全列出来 (不含上传表)
+            return [SimpleNamespace(intentCode=r['intent_code']) for r in rows]
+        retriever.match = recall
     app = FastAPI()
 
     @app.middleware('http')
@@ -83,13 +104,16 @@ def _client(monkeypatch, weights, prompts, decision_enabled=True):
     app.include_router(api.router)
     app.state.ai_orchestrator = Orchestrator(
         retriever, None, None, decision_matcher=dec if decision_enabled else None, candidate_retriever=retriever,
-        config=AIConfig(decision_business_types='FACTORY', decision_special_options=True, decision_fallback='legacy'))
+        config=AIConfig(decision_business_types='FACTORY', decision_special_options=True, decision_fallback='legacy',
+                        decision_merged=merged))
     return TestClient(app)
 
 
-def _post(client, upload=True):
+def _post(client, upload=True, phrase_codes=None):
     body = {'query': QUERY, 'factoryId': 'F006', 'businessType': 'FACTORY', 'userId': '1',
             'role': 'factory_super_admin', 'history': []}
+    if phrase_codes:
+        body['phraseCandidateCodes'] = phrase_codes
     if upload:
         body['uploadSource'] = {'uploadId': 77}
     r = client.post('/api/ai/intent/match', json=body, headers={'X-Factory-Id': 'F006'})
@@ -144,3 +168,24 @@ def test_option_set_hash_includes_upload_candidate(monkeypatch):
     without = _post(_client(monkeypatch, {'SALES_REPORT': 0.9}, []), upload=False)['decisionTrace']['optionSetHash']
     assert without == api.option_set_hash(ROWS)
     assert with_upload != without
+
+
+def _many_rows(n):
+    return [_row(f'ROW_{i:02d}', f'功能{i:02d}', f'系统里的第 {i} 个功能') for i in range(n)]
+
+
+@pytest.mark.parametrize('n', [17, 18, 30])
+@pytest.mark.parametrize('path', ['normal', 'phrase_hints', 'merged'])
+def test_upload_candidate_survives_the_option_cutoff_on_every_path(monkeypatch, n, path):
+    # M1: 候选行数 17 / 18 / 30 三档; 粗选 / 合并理解 / 向量召回都不列上传表。选项表只留前 k-特殊选项数个,
+    # 上传候选放末尾会被静默截掉, 模型看不到它, 系统能力直接抢答。同一组模型概率, 只有行数和路径不同。
+    rows = _many_rows(n)
+    prompts = []
+    weights = {'UPLOAD_ANALYSIS': 0.9, 'ROW_00': 0.05}
+    client = _client(monkeypatch, weights, prompts, rows=rows, merged=(path == 'merged'), recall_all=True)
+    data = _post(client, phrase_codes=['ROW_01', 'ROW_02'] if path == 'phrase_hints' else None)
+    choice_prompts = [p for p in prompts if 'UPLOAD_ANALYSIS' in p and 'ROW_00' in p]
+    assert choice_prompts, (path, n, '决策层没看到上传候选')
+    assert (data.get('bestMatch') or {}).get('intentCode') == 'UPLOAD_ANALYSIS', (path, n, data.get('bestMatch'))
+    assert data['requiresConfirmation'] is False
+    assert prompts, '阳性对照: 模型确实被调用过'
