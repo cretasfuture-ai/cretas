@@ -1524,7 +1524,7 @@ class SalesOrderFinanceLinkagePostgresContractTest {
 
     /** A shipment of the order without batch allocations. */
     private String unallocated(String orderId, String quantity) {
-        String record = shipment(orderId, "0");
+        String record = shipment(orderId, "0", new String[0]);
         jdbc.update("UPDATE sales_delivery_records SET delivery_number = ? WHERE id = ?",
                 "SHIP-" + UUID.randomUUID().toString().substring(0, 12), record);
         jdbc.update("UPDATE sales_delivery_items SET delivered_quantity = ? WHERE delivery_record_id = ?",
