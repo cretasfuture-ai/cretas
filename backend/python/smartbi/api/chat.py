@@ -2160,7 +2160,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 payload["operation"] = bound.operation
             if blocks is not None:
                 payload["blocks"] = blocks
-            elif bound.direct and outcome and outcome.blocks:
+            elif bound.computed and not bound.reason and outcome and outcome.blocks:
                 payload["blocks"] = outcome.blocks
             if bound.computed and _session_can_persist:
                 if turn:
@@ -3601,7 +3601,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         "daily": _upload_aggregate_answer,
                         "charts": bound.charts,
                         "chart_source_id": bound.chart_source_id,
-                        "blocks": _rl_out.blocks if bound.direct and _rl_out else None,
+                        "blocks": _rl_out.blocks if bound.computed and _rl_out else None,
                     })
                     row_cache_fields = bound_cache.response_fields
                 for event in publish_upload(bound, source_upload_id, _rl_out, row_cache_fields,

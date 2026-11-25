@@ -333,3 +333,31 @@ async def test_blocks_cache_version_and_legacy_text_fallback(monkeypatch, source
                                            answer="不会使用这段正文。", plans=[{"intent": "overview"}])
     assert_complete(events, again)
     assert not prompts and again["answer"] == plain["answer"] and "blocks" not in again
+
+
+async def test_planned_computed_answer_publishes_the_outcome_blocks(monkeypatch, source_rows):
+    # main attaches the outcome's blocks to every computed answer; a planned (non-direct)
+    # answer must too, and a refusal must never carry the outcome's blocks.
+    from smartbi.services import row_level_qa
+
+    marker = {"schema": 1, "conclusion": {"text": "MARKER", "emphasis": []}, "items": []}
+    original = row_level_qa.answer_row_level
+
+    async def with_blocks(*args, **kwargs):
+        outcome = await original(*args, **kwargs)
+        outcome.blocks = marker
+        return outcome
+
+    monkeypatch.setattr(row_level_qa, "answer_row_level", with_blocks)
+    question = "产量最高的一条记录是什么？"
+    plan = {"intent": "compute", "publish": "exact", "columns": ["日期", "产品ID", "产量"], "sort_by": "产量",
+            "descending": True, "limit": 1}
+    events, done, prompts, _ = await post(monkeypatch, question, source_rows, plans=[plan], answer="MODEL-PROSE")
+    assert_complete(events, done)
+    assert not prompts and done["blocks"] == marker and done["source"] == "upload_bound_facts"
+    top = max(source_rows, key=lambda row: row["产量"])
+    assert f"产量: {top['产量']}" in done["answer"] and top["日期"] in done["answer"]
+
+    events, refused, _, _ = await post(monkeypatch, question, source_rows,
+                                       plans=[{"intent": "none"}], answer="MODEL-PROSE")
+    assert "blocks" not in refused or refused["blocks"] != marker
