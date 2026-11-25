@@ -209,7 +209,7 @@ public class SalesDeliveryBatchAllocationServiceImpl implements SalesDeliveryBat
             BigDecimal orderReservedNative = prestockedCustomerStock
                     ? reservationLedgerService.getActiveReservedForOrderAndBatch(
                             salesOrder.getId(), batch.getId())
-                    : BigDecimal.ZERO;
+                    : ownReserved(salesOrder, batch);
             SalesFinishedGoodsOwnershipGuard.assertBatchAllowed(
                     salesOrder,
                     batch,
@@ -235,9 +235,10 @@ public class SalesDeliveryBatchAllocationServiceImpl implements SalesDeliveryBat
             }
             BigDecimal availableNative = prestockedCustomerStock
                     ? orderReservedNative
-                    : batch.getAvailableQuantity();
+                    : batch.getAvailableQuantity().add(orderReservedNative);
             BigDecimal activeAllocatedNative = activeAllocatedNativeExcludingCurrent(
-                    factoryId, batch, deliveryItemId, item.getProductTypeId(), gramsPerUnit);
+                    factoryId, batch, deliveryItemId, item.getProductTypeId(), gramsPerUnit,
+                    salesOrder != null ? salesOrder.getId() : null);
             BigDecimal allocatableNative = availableNative.subtract(activeAllocatedNative).max(BigDecimal.ZERO);
             // O-309-1: 规格不一致要人确认换算。排在可售闸之后 (隔离批仍然先报 NOT_SALEABLE)。
             if (packagingMismatch(batch, item) && !Boolean.TRUE.equals(dto.getPackagingConversionConfirmed())) {
@@ -439,8 +440,13 @@ public class SalesDeliveryBatchAllocationServiceImpl implements SalesDeliveryBat
         //     into WH-WKS / FINISHED / transferred to WH-LOG is discoverable. Fixes Steve #1 bug
         //     where a blank source hard-defaulted to a single WH-LOG and returned empty.
         boolean hasExplicitSource = sourceWarehouseCode != null && !sourceWarehouseCode.isBlank();
+        // 本单有预留时，整批被自己预留 (可用=0) 的批次也要能推荐 —— 换成与发货扣减相同的候选 (不减预留)。
+        boolean hasOwnReservation = !prestockedCustomerStock && salesOrder != null
+                && !reservationLedgerService.findActiveRows(factoryId, salesOrder.getId()).isEmpty();
         List<FinishedGoodsBatch> batches;
-        if (hasExplicitSource) {
+        if (hasOwnReservation) {
+            batches = shippableForReservedOrder(factoryId, salesOrder, productTypeId, sourceWarehouseCode);
+        } else if (hasExplicitSource) {
             String warehouseId = warehouseResolver.resolveId(factoryId, sourceWarehouseCode);
             batches = prestockedCustomerStock
                     ? finishedGoodsBatchRepository.findShippablePrestockedBatchesByWarehouse(
@@ -482,7 +488,7 @@ public class SalesDeliveryBatchAllocationServiceImpl implements SalesDeliveryBat
             BigDecimal availableNative = prestockedCustomerStock
                     ? reservationLedgerService.getActiveReservedForOrderAndBatch(
                             salesOrder.getId(), batch.getId())
-                    : batch.getAvailableQuantity();
+                    : batch.getAvailableQuantity().add(ownReserved(salesOrder, batch));
             if (availableNative.compareTo(BigDecimal.ZERO) <= 0) continue;
 
             // 🔴 C1: convert this batch's native available quantity into targetUnit BEFORE it's
@@ -580,6 +586,35 @@ public class SalesDeliveryBatchAllocationServiceImpl implements SalesDeliveryBat
         return order;
     }
 
+    /** 本单在该批的 ACTIVE 预留；没有关联订单的发货没有预留。 */
+    private BigDecimal ownReserved(SalesOrder order, FinishedGoodsBatch batch) {
+        if (order == null) return BigDecimal.ZERO;
+        BigDecimal own = reservationLedgerService.ownReservedIn(order.getId(), batch);
+        return own != null ? own : BigDecimal.ZERO;
+    }
+
+    /** 与 {@code SalesServiceImpl.deductFinishedGoodsAmounts} 的候选相同；指定来源仓时保持原推荐的生产日期序。 */
+    private List<FinishedGoodsBatch> shippableForReservedOrder(String factoryId, SalesOrder order,
+            String productTypeId, String sourceWarehouseCode) {
+        boolean customerOwned = SalesFinishedGoodsOwnershipGuard.requiresCustomerOwnedStock(order);
+        if (sourceWarehouseCode == null || sourceWarehouseCode.isBlank()) {
+            return customerOwned
+                    ? finishedGoodsBatchRepository.findShippableCustomerOwnedBatchesAllWarehousesExcluding(
+                            factoryId, productTypeId, WarehouseCodes.WH_RD, order.getCustomerId(), order.getId())
+                    : finishedGoodsBatchRepository.findShippableBatchesAllWarehousesExcluding(
+                            factoryId, productTypeId, WarehouseCodes.WH_RD);
+        }
+        String warehouseId = warehouseResolver.resolveId(factoryId, sourceWarehouseCode);
+        return customerOwned
+                ? finishedGoodsBatchRepository.findShippableCustomerOwnedBatchesByWarehouse(
+                        factoryId, productTypeId, warehouseId, order.getCustomerId(), order.getId())
+                : finishedGoodsBatchRepository.findShippableBatchesByWarehouse(
+                        factoryId, productTypeId, warehouseId).stream()
+                        .sorted(java.util.Comparator.comparing(FinishedGoodsBatch::getProductionDate,
+                                java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
+                        .toList();
+    }
+
     private boolean isPrestockedCustomerStock(SalesOrder order) {
         return order != null
                 && order.getCustomerStockFulfillmentMode()
@@ -589,14 +624,18 @@ public class SalesDeliveryBatchAllocationServiceImpl implements SalesDeliveryBat
     /**
      * Counts soft allocations held by other active delivery lines while the batch row is locked.
      * This serializes concurrent allocators without mutating the order-reservation ledger.
+     * Another order's allocation covered by that order's own reservation is already missing
+     * from this batch's free stock, so only the excess counts.
      */
     private BigDecimal activeAllocatedNativeExcludingCurrent(
             String factoryId,
             FinishedGoodsBatch batch,
             String currentDeliveryItemId,
             String expectedProductTypeId,
-            BigDecimal gramsPerUnit) {
+            BigDecimal gramsPerUnit,
+            String currentSalesOrderId) {
         BigDecimal total = BigDecimal.ZERO;
+        Map<String, BigDecimal> byOtherOrder = new LinkedHashMap<>();
         List<SalesDeliveryItemBatchAllocation> existing = allocationRepository
                 .findByFactoryIdAndFinishedGoodsBatchId(factoryId, batch.getId());
         for (SalesDeliveryItemBatchAllocation allocation : existing) {
@@ -645,7 +684,17 @@ public class SalesDeliveryBatchAllocationServiceImpl implements SalesDeliveryBat
                         .withCode("ACTIVE_BATCH_ALLOCATION_UNIT_UNRESOLVED")
                         .withHint("请更换其他成品批次进行分配；该批次现有占用记录的计量单位无法与本次发货单位换算");
             }
-            total = total.add(nativeQuantity);
+            String otherOrderId = delivery != null ? delivery.getSalesOrderId() : null;
+            if (otherOrderId == null || otherOrderId.equals(currentSalesOrderId)) {
+                total = total.add(nativeQuantity);
+            } else {
+                byOtherOrder.merge(otherOrderId, nativeQuantity, BigDecimal::add);
+            }
+        }
+        for (Map.Entry<String, BigDecimal> other : byOtherOrder.entrySet()) {
+            BigDecimal covered = reservationLedgerService.ownReservedIn(other.getKey(), batch);
+            total = total.add(other.getValue()
+                    .subtract(covered != null ? covered : BigDecimal.ZERO).max(BigDecimal.ZERO));
         }
         return total;
     }

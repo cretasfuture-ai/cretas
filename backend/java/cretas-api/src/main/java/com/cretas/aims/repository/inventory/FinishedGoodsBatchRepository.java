@@ -147,36 +147,43 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             @Param("warehouseId") String warehouseId);
 
     /**
-     * First read of all reservation candidates for one order. This is the union
-     * of the per-product matching queries for the selected sales pool. Only
-     * batch rows are locked. Availability and FEFO use the returned rows.
+     * 销售订单可预留的成品 —— 加锁读与普通读共用这一段条件。仓库集合由调用方按
+     * {@code WarehouseResolver.salesShipmentWarehouseIds} 给出；归属分三种，与发货扣减一致：
+     * COMPANY 公司自有，CUSTOMER_ORDER 本客户本订单的代加工成品，PRESTOCKED 本客户未挂订单的预存成品。
+     * 集团联销 (crossFactory，默认关) 仍只看各厂 WH-LOG：发货不会发别厂的货，没有可对齐的发货仓。
      */
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("""
+    String SALES_RESERVATION_POOL = """
             SELECT b FROM FinishedGoodsBatch b
             WHERE b.productTypeId IN :productIds AND b.deletedAt IS NULL AND b.status = 'AVAILABLE'
               AND b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity > 0
-              AND (
-                (:prestocked = true AND b.factoryId = :factoryId
-                  AND b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED
-                  AND b.ownerCustomerId = :customerId AND b.sourceSalesOrderId IS NULL
-                  AND EXISTS (SELECT 1 FROM FactoryWarehouse w WHERE w.id = b.warehouseId
-                    AND (w.code IS NULL OR w.code <> :excludedWarehouseCode)))
-                OR
-                (:prestocked = false
-                  AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED)
-                  AND ((:crossFactory = false AND b.factoryId = :factoryId AND b.warehouseId = :warehouseId)
-                    OR (:crossFactory = true AND EXISTS (SELECT 1 FROM FactoryWarehouse w
-                      WHERE w.id = b.warehouseId AND w.code = :logisticsWarehouseCode))))
-              )
+              AND ((:crossFactory = false AND b.factoryId = :factoryId AND b.warehouseId IN :warehouseIds)
+                OR (:crossFactory = true AND EXISTS (SELECT 1 FROM FactoryWarehouse w
+                  WHERE w.id = b.warehouseId AND w.code = :groupWarehouseCode)))
+              AND ((:pool = 'COMPANY' AND (b.ownership IS NULL
+                  OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED))
+                OR (b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.CUSTOMER_OWNED
+                  AND b.ownerCustomerId = :customerId
+                  AND ((:pool = 'PRESTOCKED' AND b.sourceSalesOrderId IS NULL)
+                    OR (:pool = 'CUSTOMER_ORDER' AND b.sourceSalesOrderId = :salesOrderId))))
             ORDER BY b.id
-            """)
+            """;
+
+    /** First read of all reservation candidates for one order: locked in ID order. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query(SALES_RESERVATION_POOL)
     List<FinishedGoodsBatch> lockReservationCandidates(
             @Param("factoryId") String factoryId, @Param("productIds") Collection<String> productIds,
-            @Param("warehouseId") String warehouseId, @Param("crossFactory") boolean crossFactory,
-            @Param("prestocked") boolean prestocked, @Param("customerId") String customerId,
-            @Param("logisticsWarehouseCode") String logisticsWarehouseCode,
-            @Param("excludedWarehouseCode") String excludedWarehouseCode);
+            @Param("warehouseIds") Collection<String> warehouseIds, @Param("crossFactory") boolean crossFactory,
+            @Param("groupWarehouseCode") String groupWarehouseCode, @Param("pool") String pool,
+            @Param("customerId") String customerId, @Param("salesOrderId") String salesOrderId);
+
+    /** Same candidates without locks, for availability reads. */
+    @Query(SALES_RESERVATION_POOL)
+    List<FinishedGoodsBatch> findReservationCandidates(
+            @Param("factoryId") String factoryId, @Param("productIds") Collection<String> productIds,
+            @Param("warehouseIds") Collection<String> warehouseIds, @Param("crossFactory") boolean crossFactory,
+            @Param("groupWarehouseCode") String groupWarehouseCode, @Param("pool") String pool,
+            @Param("customerId") String customerId, @Param("salesOrderId") String salesOrderId);
 
     /** An order can reserve across factories only via its own ledger rows. */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
@@ -640,35 +647,26 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
             @Param("id") String id, @Param("factoryId") String factoryId);
 
     /**
-     * WH-LOG 可发量汇总（单工厂，按 warehouse code + unit 双过滤）。备货看板 T134 用。
+     * 备货看板「可发」：发货认的仓 ({@code WarehouseResolver.salesShipmentWarehouseIds}) 里、
+     * 未过期（到期日当天仍可发）、公司自有、指定单位的可用量。
      *
-     * <p>物流仓（WH-LOG）是唯一参与销售发货的仓库（InventoryMatchingService 固定 WH-LOG）。
-     * 车间仓（WH-WKS）成品不能直接发货，需先通过反向调拨转入 WH-LOG。此方法仅统计
-     * WH-LOG 中单位为 '盒' 的可用成品，作为「可发量」展示给运营人员判断是否需要催调拨。
-     *
-     * <p>注意：此方法 {@code NOT} 替代 {@link #sumAvailableQuantityByProductTypeAndUnit} —— 后者
-     * 统计全仓库（用于覆盖率计算），此方法仅统计 WH-LOG（用于可发量展示）。两个字段并存。
-     *
-     * @param factoryId      工厂 ID
-     * @param productTypeId  产品类型 ID
-     * @param warehouseCode  仓库 code，传 {@link com.cretas.aims.entity.factory.WarehouseCodes#WH_LOG}
-     * @param unit           库存单位，传 {@code "盒"}
-     * @since T134 (2026-06-08, feat/restock-wh-log-split)
+     * <p>与 {@link #sumSaleableQuantityByProductTypeAndUnitExcludeRd}（覆盖率用，不看到期日）并存。
      */
     @Query("SELECT COALESCE(SUM(b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity), 0) " +
-            "FROM FinishedGoodsBatch b, com.cretas.aims.entity.factory.FactoryWarehouse w " +
-            "WHERE b.warehouseId = w.id AND w.factoryId = :factoryId AND w.code = :warehouseCode " +
-            "AND b.factoryId = :factoryId " +
+            "FROM FinishedGoodsBatch b " +
+            "WHERE b.factoryId = :factoryId AND b.warehouseId IN :warehouseIds " +
             "AND b.productTypeId = :productTypeId " +
             "AND b.unit = :unit " +
             "AND b.status = 'AVAILABLE' " +
+            "AND (b.expireDate IS NULL OR b.expireDate >= :today) " +
             "AND (b.ownership IS NULL OR b.ownership = com.cretas.aims.entity.enums.InventoryOwnership.COMPANY_OWNED) " +
             "AND (b.producedQuantity - b.shippedQuantity - b.sampleConsumedQuantity - b.reservedQuantity) > 0")
-    BigDecimal sumShippableQuantityByProductTypeAndWarehouseCodeAndUnit(
+    BigDecimal sumShippableQuantityByProductTypeAndWarehousesAndUnit(
             @Param("factoryId") String factoryId,
             @Param("productTypeId") String productTypeId,
-            @Param("warehouseCode") String warehouseCode,
-            @Param("unit") String unit);
+            @Param("warehouseIds") Collection<String> warehouseIds,
+            @Param("unit") String unit,
+            @Param("today") java.time.LocalDate today);
 
     /**
      * SP10 §RD-1: 汇总可售成品库存，排除研发/中试库 (warehouse code = WH-RD).

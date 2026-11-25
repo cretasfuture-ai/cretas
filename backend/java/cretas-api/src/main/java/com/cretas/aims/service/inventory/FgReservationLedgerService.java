@@ -140,6 +140,25 @@ public class FgReservationLedgerService {
         return quantity != null ? quantity : BigDecimal.ZERO;
     }
 
+    /**
+     * 本单在该批可动用的预留：只认本单 ACTIVE 台账，封顶到批次预留量和实物余量。
+     * 别的订单的预留不在内。
+     */
+    @Transactional(readOnly = true)
+    public BigDecimal ownReservedIn(String salesOrderId, FinishedGoodsBatch batch) {
+        BigDecimal reserved = batch.getReservedQuantity() != null ? batch.getReservedQuantity() : BigDecimal.ZERO;
+        return getActiveReservedForOrderAndBatch(salesOrderId, batch.getId())
+                .min(reserved).min(batch.physicalBalance()).max(BigDecimal.ZERO);
+    }
+
+    /** 批次预留里没有任何台账行对应的部分（台账上线前的历史预留）。 */
+    @Transactional(readOnly = true)
+    public BigDecimal unledgeredReservedIn(FinishedGoodsBatch batch) {
+        BigDecimal reserved = batch.getReservedQuantity() != null ? batch.getReservedQuantity() : BigDecimal.ZERO;
+        BigDecimal ledgered = ledgerRepository.sumActiveReservedByBatch(batch.getId());
+        return reserved.subtract(ledgered != null ? ledgered : BigDecimal.ZERO).max(BigDecimal.ZERO);
+    }
+
     @Transactional(readOnly = true)
     public boolean hasActiveReservation(String salesOrderId, String batchId) {
         return getActiveReservedForOrderAndBatch(salesOrderId, batchId)

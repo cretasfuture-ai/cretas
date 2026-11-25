@@ -5312,11 +5312,19 @@ public class SalesServiceImpl implements SalesService {
         if (remaining.compareTo(BigDecimal.ZERO) > 0) {
             for (FinishedGoodsBatch batch : batches) {
                 if (remaining.compareTo(BigDecimal.ZERO) <= 0) break;
-                BigDecimal orderReserved = prestockedCustomerStock
-                        ? reservationLedgerService.getActiveReservedForOrderAndBatch(
-                                salesOrderId, batch.getId())
-                        : (batch.getReservedQuantity() != null
-                                ? batch.getReservedQuantity() : BigDecimal.ZERO);
+                // 普通单只动本单预留 + 没有台账对应的历史预留，⛔ 不动别的订单的预留。
+                BigDecimal ownReserved = reservationLedgerService == null ? BigDecimal.ZERO
+                        : reservationLedgerService.ownReservedIn(salesOrderId, batch);
+                BigDecimal orderReserved;
+                if (prestockedCustomerStock) {
+                    orderReserved = reservationLedgerService.getActiveReservedForOrderAndBatch(
+                            salesOrderId, batch.getId());
+                } else if (reservationLedgerService != null) {
+                    orderReserved = ownReserved.add(reservationLedgerService.unledgeredReservedIn(batch));
+                } else {
+                    orderReserved = batch.getReservedQuantity() != null
+                            ? batch.getReservedQuantity() : BigDecimal.ZERO;
+                }
                 SalesFinishedGoodsOwnershipGuard.assertBatchAllowed(
                         salesOrder, batch,
                         !prestockedCustomerStock || orderReserved.compareTo(BigDecimal.ZERO) > 0,
@@ -5342,7 +5350,8 @@ public class SalesServiceImpl implements SalesService {
                 // 台账镜像: applyShipment 已把 batch.reserved 减了 deductNative, 这里同步削掉本 SO
                 // 在该批的 ACTIVE 台账行 (只削台账, 不再动 reserved), 维持 reserved == Σ台账 不变式。
                 if (reservationLedgerService != null && salesOrderId != null) {
-                    reservationLedgerService.syncReleaseOnShipment(salesOrderId, batch.getId(), deductNative);
+                    reservationLedgerService.syncReleaseOnShipment(salesOrderId, batch.getId(),
+                            prestockedCustomerStock ? deductNative : deductNative.min(ownReserved));
                 }
                 recordDeductedBatch(item, batch);
                 remaining = remaining.subtract(deductInTargetUnit);
@@ -5376,7 +5385,7 @@ public class SalesServiceImpl implements SalesService {
      * loud-fail, 绝不裸误扣。
      *
      * <p><b>容量</b>: 只扣该批<b>可用量</b> (available = produced − shipped − reserved, 与 FIFO Pass1
-     * 同口径, releaseReserved=0, 守 available≥0 不变式)。分配时 (allocateBatches) 已校验 可用≥分配,
+     * 同口径) 加上<b>本单自己</b>在该批的 ACTIVE 预留 (发出时同步释放, 守 available≥0 不变式)。分配时 (allocateBatches) 已校验 可用≥分配,
      * 但发货时可能因并发/其它单发货导致可用下降 → 若某批可用已不足以覆盖其分配量 (超出亚单位换算漂移),
      * loud-fail 409 提示重新分配, <b>绝不静默少发或超发</b>。
      */
@@ -5413,6 +5422,8 @@ public class SalesServiceImpl implements SalesService {
             BigDecimal orderReservedNative = prestockedCustomerStock
                     ? reservationLedgerService.getActiveReservedForOrderAndBatch(
                             salesOrder.getId(), batch.getId())
+                    : salesOrder != null && reservationLedgerService != null
+                    ? reservationLedgerService.ownReservedIn(salesOrder.getId(), batch)
                     : BigDecimal.ZERO;
             SalesFinishedGoodsOwnershipGuard.assertBatchAllowed(
                     salesOrder,
@@ -5434,11 +5445,11 @@ public class SalesServiceImpl implements SalesService {
             if (allocQtyInTarget.compareTo(BigDecimal.ZERO) <= 0) {
                 continue;
             }
-            // 批次可用量 (与 FIFO Pass1 同口径: produced − shipped − reserved)。
+            // 批次可用量 = 未预留 (与 FIFO Pass1 同口径) + 本单自己的预留；别的单的预留不加回。
             BigDecimal physicalUnshipped = batch.physicalBalance();
             BigDecimal availableNative = prestockedCustomerStock
                     ? orderReservedNative.min(physicalUnshipped)
-                    : batch.getAvailableQuantity();
+                    : batch.getAvailableQuantity().add(orderReservedNative);
             BigDecimal availableInTarget = convertBatchToDeliveryUnit(
                     availableNative, batch, item, gramsPerUnit);
             if (availableInTarget == null) {
@@ -5462,12 +5473,12 @@ public class SalesServiceImpl implements SalesService {
             if (shipNative == null || shipNative.compareTo(BigDecimal.ZERO) <= 0) {
                 continue;
             }
-            // PRESTOCKED 发的是本订单台账预留；普通订单仍扣未预留可用量。
-            applyShipment(item, batch, shipNative,
-                    prestockedCustomerStock ? shipNative : BigDecimal.ZERO, operatorId,deductions);
-            if (prestockedCustomerStock) {
+            // PRESTOCKED 只发本订单台账预留；普通订单先发本单预留 (预留转已发)，不够再扣未预留可用量。
+            BigDecimal releaseNative = prestockedCustomerStock ? shipNative : shipNative.min(orderReservedNative);
+            applyShipment(item, batch, shipNative, releaseNative, operatorId,deductions);
+            if (releaseNative.signum() > 0) {
                 reservationLedgerService.syncReleaseOnShipment(
-                        salesOrder.getId(), batch.getId(), shipNative);
+                        salesOrder.getId(), batch.getId(), releaseNative);
             }
             recordDeductedBatch(item, batch);
             remaining = remaining.subtract(shipInTarget);

@@ -234,7 +234,7 @@ public class SupplyChainOrchestrator {
                                 match.getSalesOrderItemId(),
                                 match.getProductTypeId(),
                                 match.getRequiredQuantity(),
-                                lockedBatches.getOrDefault(match.getProductTypeId(), List.of()));
+                                lockedBatches.getOrDefault(String.valueOf(match.getSalesOrderItemId()), List.of()));
                     }
                     return;
                 }
@@ -259,7 +259,7 @@ public class SupplyChainOrchestrator {
                     inventoryMatchingService.reserveStock(
                             event.getFactoryId(), event.getSalesOrderId(), match.getSalesOrderItemId(),
                             match.getProductTypeId(), match.getRequiredQuantity(),
-                            lockedBatches.getOrDefault(match.getProductTypeId(), List.of()));
+                            lockedBatches.getOrDefault(String.valueOf(match.getSalesOrderItemId()), List.of()));
                     log.info("库存满足并预留: product={}, qty={}", match.getProductTypeId(), match.getRequiredQuantity());
                 } else if (canBecomeAProductionPlan(event.getFactoryId(), event.getSalesOrderId(), match)) {
                     // ③b 库存不足 → 创建生产计划草稿
