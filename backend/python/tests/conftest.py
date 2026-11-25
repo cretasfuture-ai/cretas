@@ -509,7 +509,7 @@ def _postgres_reachability_gate():
 
 # ── Analysis-cache isolation (round 9) ─────────────────────────
 @pytest.fixture(autouse=True)
-def _isolated_analysis_cache_namespace(monkeypatch):
+def _isolated_analysis_cache_namespace():
     """Each test gets its own Redis key namespace for the analysis cache, whatever the env says.
 
     A leftover hash from an earlier test (or another run on the same db) can no longer turn a miss
@@ -524,8 +524,11 @@ def _isolated_analysis_cache_namespace(monkeypatch):
         return
     tag = "{cretas:smartbi:analysis:v1:t" + uuid.uuid4().hex[:12] + "}"
     suffix = {"_VALUES": "values", "_INDEX": "insertion-order", "_SEQUENCE": "sequence", "_REVOKED": "revoked"}
+    # Own MonkeyPatch: requesting the shared `monkeypatch` from an autouse fixture would set it up
+    # first and undo it last, after other fixtures' teardown checks have already run.
+    mp = pytest.MonkeyPatch()
     for name, tail in suffix.items():
-        monkeypatch.setattr(cache, name, f"{tag}:{tail}")
+        mp.setattr(cache, name, f"{tag}:{tail}")
     yield
     url = os.environ.get("SMARTBI_ANALYSIS_REDIS_URL")
     if url:
@@ -537,6 +540,7 @@ def _isolated_analysis_cache_namespace(monkeypatch):
             client.close()
         except Exception:  # cleanup only; no Redis means nothing was written
             pass
+    mp.undo()
 
 
 @pytest.fixture
