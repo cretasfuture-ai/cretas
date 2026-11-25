@@ -7,6 +7,7 @@ _SAFE_MODELS 注册表自身的闸。
 import asyncio
 import datetime
 import importlib.util
+import json
 import sys
 from unittest import mock
 
@@ -26,8 +27,9 @@ def _liveness_module():
     return module
 
 
-def _run_liveness(monkeypatch, tmp_path, pairs, behavior):
+def _run_liveness(monkeypatch, tmp_path, pairs, behavior, skip_reason=lambda pair: None):
     module = _liveness_module()
+    monkeypatch.setattr(module, "skip_reason", skip_reason)
     slots = [module.R.SLOT.REVIEW, module.R.SLOT.CHART, module.R.SLOT.REASONING]
     monkeypatch.setattr(module.R, "SLOT_MODELS", {slot: list(pairs) for slot in slots})
     monkeypatch.setattr(module.R, "_MINIMAL_SAFE_SET", frozenset(pairs))
@@ -83,6 +85,38 @@ def test_liveness_probe_distinguishes_partial_and_instrument_failure(monkeypatch
     assert rc == 2
 
 
+def test_liveness_probe_skips_expired_and_keyless_entries_and_all_skipped_is_not_measured(monkeypatch, tmp_path):
+    """2026-11-25 Steve 定 (B467): 到期当天、没配 key、不允许的型号都不发请求; 全跳过 = rc 2。"""
+    real = _liveness_module().skip_reason
+    pair = ("aliyun_a_vl", "deepseek-v4.1-flash-1017")
+    expiry = llm_router._SAFE_MODELS[pair]
+    monkeypatch.setattr(llm_router, "_registry_stale", lambda *a, **k: False)
+    monkeypatch.setattr(llm_router, "_provider_config", lambda a: ("https://llm.test/v1", "k"))
+
+    def good(_pair, _slot, payload):
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    def run(today, key="k", pairs=(pair,)):
+        # _run_liveness 把 _SAFE_MODELS 换成集合, 判定先按真注册表算好
+        with monkeypatch.context() as m:
+            m.setattr(llm_router, "_today", lambda: today)
+            m.setattr(llm_router, "_provider_config", lambda a: ("https://llm.test/v1", key))
+            verdict = {p: real(p) for p in pairs}
+            return verdict, *_run_liveness(m, tmp_path, list(pairs), good, skip_reason=verdict.get)
+
+    verdict, rc, out, calls = run(expiry)
+    assert verdict == {pair: "expired"} and calls == [] and rc == 2
+    assert json.loads(out.read_text(encoding="utf-8"))["skipped"] == {"aliyun_a_vl/deepseek-v4.1-flash-1017": "expired"}
+    verdict, rc, out, calls = run(expiry - datetime.timedelta(days=1), key="")
+    assert verdict == {pair: "empty_key"} and calls == [] and rc == 2
+    # 对照: 前一天、有 key 照常探; 同场另一条不允许的只记跳过, 不算 dead
+    refused = ("aliyun_b_vl", "qwen4-max")
+    verdict, rc, out, calls = run(expiry - datetime.timedelta(days=1), pairs=(pair, refused))
+    assert rc == 0 and calls and {c[0] for c in calls} == {pair}
+    body = json.loads(out.read_text(encoding="utf-8"))
+    assert body["dead"] == 0 and list(body["skipped"]) == ["aliyun_b_vl/qwen4-max"]
+
+
 def test_liveness_probe_rejects_orphan_malformed_json_and_output_failure(monkeypatch, tmp_path):
     pair = ("aliyun_a_vl", "deepseek-v4.1-flash-1017")
     orphan = ("orphan", "not-on-chain")
@@ -95,6 +129,7 @@ def test_liveness_probe_rejects_orphan_malformed_json_and_output_failure(monkeyp
 
     # The orphan is in the allowlist but absent from every slot chain.
     module = _liveness_module()
+    monkeypatch.setattr(module, "skip_reason", lambda pair: None)
     monkeypatch.setattr(module.R, "SLOT_MODELS", {slot: [pair] for slot, _ in module.PROFILE_REPS})
     monkeypatch.setattr(module.R, "_MINIMAL_SAFE_SET", frozenset([pair, orphan]))
     monkeypatch.setattr(module.R, "_SAFE_MODELS", frozenset([pair, orphan]))

@@ -30,6 +30,11 @@ PAID_NAMES = [
     "qwen/qwen3.8-flash",
     "qwen3.7-flash",
     "qwen3.7-flash-2026-07-15",
+    # 大小写不能绕过
+    "QWEN3.8-FLASH",
+    "Qwen3.8-Flash-Latest",
+    "Qwen/QWEN3.7-flash",
+    "QWEN-MAX",
 ]
 
 ALLOWED_NAMES = [

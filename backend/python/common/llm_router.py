@@ -120,7 +120,7 @@ _PAID_MODEL_PREFIX_DENYLIST: tuple = ("qwen3-max", "qwen-max", "qwen3.8-flash", 
 
 
 def is_paid_denied(model: str) -> bool:
-    """单一判定入口: 精确名单 ∪ 禁用前缀。call_chain / call_chain_stream / vl_client 都用它。"""
+    """单一判定入口: 精确名单 ∪ 禁用前缀。call_chain / call_chain_stream 与直连判定都用它。"""
     m = (model or "").strip().lower().rsplit("/", 1)[-1]  # 「供应商/型号」写法也认得
     return m in _PAID_MODEL_DENYLIST or m.startswith(_PAID_MODEL_PREFIX_DENYLIST)
 
@@ -977,6 +977,36 @@ def _refuse_reason(account: str, model: str,
     if exp is not None and today >= exp:
         return "expired"                 # free grant lapsed → may bill → hard-drop
     return None
+
+
+class DirectCallRefused(RuntimeError):
+    """不经路由器、自己直连阿里云的调用, 型号或账号不在允许范围 ⇒ 不发请求。"""
+
+
+def direct_call_refusal(api_key: str, model: str) -> Optional[str]:
+    """不经 call_chain 直连阿里云的地方(看图)发送前的判定; None = 可以发, 否则是拒绝原因。
+
+    2026-11-25 Steve 定 (B467): 阿里云只用 A、C 账号还有免费额度的模型。
+    账号按 key 反查(与用量归账同一个函数); 认不出的 key 按 A 判 —— 线上 LLM_API_KEY 就是 A 的。B 一律拒。
+    """
+    key = (api_key or "").strip()
+    if not key:
+        return "empty_api_key"
+    from common.llm_metrics import _guess_provider
+    owner = _guess_provider("dashscope.aliyuncs.com", f"Bearer {key}")
+    account = "aliyun_a_vl" if owner == "dashscope" else f"{owner}_vl"
+    if account in _DISABLED_ACCOUNTS:
+        return "provider_disabled"
+    if (account, model) not in _SAFE_MODELS:
+        return "not_allowlisted"
+    return _refuse_reason(account, model)
+
+
+def require_direct_call_allowed(api_key: str, model: str) -> None:
+    """不允许就抛 DirectCallRefused。调用方必须放在发送前, 且不要放进会吞异常的 try 里。"""
+    reason = direct_call_refusal(api_key, model)
+    if reason is not None:
+        raise DirectCallRefused(f"模型 {model} 没有发送请求: {reason} (只允许阿里云 A、C 账号还有免费额度的模型)")
 
 
 def _configured_candidate_refusal(account: str, model: str) -> Optional[str]:

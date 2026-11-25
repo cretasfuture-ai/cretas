@@ -4,10 +4,14 @@
   1. 源码 (AST): 生产 Python 的字符串常量里没有停用型号、没有 B 账号。docstring 与注释不算, 那是说明文字。
   2. 运行期: 每个槽真正展开的链、VL 缺省链、环境变量覆盖、直接点名, 都到不了停用型号和 B 账号。
 
+  3. 写死的型号名(不止停用的那几个)必须在允许清单; 直连 /chat/completions 的地方必须登记并先过判定。
+
 每一层都有阳性对照: 故意造一个会红的输入, 证明仪器照得出。
 """
 import ast
+import functools
 import importlib
+import re
 from pathlib import Path
 
 import pytest
@@ -27,7 +31,6 @@ ALLOWED = {
     ("common/llm_router.py", "_PAID_MODEL_PREFIX_DENYLIST"),
     ("common/llm_router.py", "_DISABLED_ACCOUNTS"),
     ("common/llm_router.py", "ALIYUN_DECISION_PAIR"),
-    ("common/vl_client.py", "is_paid_denied"),
     ("common/llm_metrics.py", "_guess_provider"),
 }
 
@@ -177,3 +180,201 @@ def test_the_gate_refuses_them_even_if_someone_registers_them(monkeypatch, pair,
 def test_liveness_positive_control_is_not_a_banned_model():
     module = importlib.import_module("smartbi.scripts.minimal_safe_set_liveness")
     assert _offenders([module.POSITIVE_CONTROL]) == []
+
+
+# ── 3. 写死的型号与直连 ──────────────────────────────────────────────
+
+#: 云端型号名的写法。带冒号的是本地 ollama 标签(qwen3:8b), 不算; qwen_only / deepseek 这类不带版本的不算。
+_MODEL_NAME = re.compile(r"^(?:[\w.-]+/)?(?:(?:qwen|qwq|qvq)[\d.]*-|qwen\d|(?:deepseek|kimi|glm|minimax)-)[\w.\-]*$", re.I)
+
+#: 允许写死清单外型号名的地方: 价目 / 历史标签 / 没人拿去发请求的设置项。逐条写明为什么不会发出去。
+_NAME_ONLY = {
+    ("common/llm_budget.py", "DEEPSEEK_PRICING_USD_PER_MILLION"): "价目表",
+    ("efficiency_recognition/services/cost_monitor.py", "MODEL_PRICING"): "价目表(历史记录要能算价)",
+    ("efficiency_recognition/api/cost_routes.py", "recommendations"): "价目表的中文说明",
+    ("scripts/backfill_teacher_model.py", "run_backfill"): "改历史语料的来源标签, 不发请求",
+    ("scripts/backfill_teacher_model.py", "main"): "同上",
+    # smartbi 设置: 只用于启动日志、缓存键、版本串和信息参数; 发请求一律经 call_chain, 型号由链注入。
+    # 不改值: insight / llm_model 进了缓存键, 改了会让全部分析缓存失效。
+    ("smartbi/config.py", "llm_model"): "缓存键 / 信息参数",
+    ("smartbi/config.py", "llm_vl_model"): "没有读取方",
+    ("smartbi/config.py", "llm_fast_model"): "版本串 / ai_proxy 忽略的参数",
+    ("smartbi/config.py", "llm_reasoning_model"): "没有读取方",
+    ("smartbi/config.py", "llm_insight_model"): "缓存键",
+    ("smartbi/config.py", "llm_chart_model"): "没有读取方",
+    ("smartbi/config.py", "llm_mapper_model"): "没有读取方",
+    ("smartbi/config.py", "kb_chat_model"): "没有读取方",
+}
+#: 路由器自己: 它的登记表就是清单, 由 _refuse_reason 与上面第 2 层守。
+_REGISTRY_FILE = "common/llm_router.py"
+_ALLOWED_ALIYUN = {m for a, m in llm_router._SAFE_MODELS if a.startswith("aliyun")}
+
+#: 会直连 /chat/completions 的函数 → 发送前必须先调的判定。新增直连必须登记在这里。
+_DIRECT_SENDERS = {
+    ("common/llm_router.py", "_call_chain_attempts"): "_refuse_reason",
+    ("common/llm_router.py", "_call_chain_stream_attempts"): "_refuse_reason",
+    ("common/vl_client.py", "analyze"): "require_direct_call_allowed",
+    ("common/vl_client.py", "analyze_with_context"): "require_direct_call_allowed",
+    ("efficiency_recognition/services/video_analyzer.py", "analyze_frame"): "require_direct_call_allowed",
+    ("efficiency_recognition/services/video_analyzer.py", "analyze_ocr"): "require_direct_call_allowed",
+    ("efficiency_recognition/services/video_analyzer.py", "analyze_counting"): "require_direct_call_allowed",
+    ("scripts/probe_llm_registry.py", "_probe"): "skip_reason",
+    ("scripts/generate_synonyms.py", "generate_synonyms"): "require_direct_call_allowed",
+}
+_SEND_ATTRS = {"post", "stream", "send", "request", "build_request", "urlopen"}
+
+
+def _stray_models(source):
+    """[(行号, 型号, 所在名字)]: 写死的、不在允许清单里的云端型号。"""
+    tree = ast.parse(source)
+    prose = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    found = []
+
+    def walk(node, owners):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            owners = owners + [node.name]
+        elif isinstance(node, ast.Assign):
+            owners = owners + [t.id for t in node.targets if isinstance(t, ast.Name)]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            owners = owners + [node.target.id]
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose \
+                and _MODEL_NAME.match(node.value.strip()) and node.value.strip() not in _ALLOWED_ALIYUN:
+            found.append((node.lineno, node.value, owners))
+        for child in ast.iter_child_nodes(node):
+            walk(child, owners)
+
+    walk(tree, [])
+    return found
+
+
+def _senders(source):
+    """{函数名: (发送行号, {调用过的函数名: 最早行号})}: 函数里既写了 /chat/completions 又有发送调用。"""
+    out = {}
+
+    def own_nodes(fn):
+        stack = list(ast.iter_child_nodes(fn))
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            yield node
+            stack.extend(ast.iter_child_nodes(node))
+
+    def called(node):
+        f = node.func
+        return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+
+    tree = ast.parse(source)
+    for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))] + [tree]:
+        nodes = list(own_nodes(fn))
+        calls = [n for n in nodes if isinstance(n, ast.Call)]
+        url = any(isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.endswith("/chat/completions")
+                  for n in nodes)
+        sends = [n.lineno for n in calls if url and (called(n) in _SEND_ATTRS or "_post" in called(n))]
+        # OpenAI SDK: client.chat.completions.create(...)
+        sends += [n.lineno for n in calls if called(n) == "create" and isinstance(n.func, ast.Attribute)
+                  and isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "completions"]
+        if sends:
+            first = {}
+            for n in calls:
+                first[called(n)] = min(n.lineno, first.get(called(n), n.lineno))
+            out[getattr(fn, "name", "<module>")] = (min(sends), first)
+    return out
+
+
+def _unguarded(rel, source):
+    bad = []
+    for name, (line, calls) in _senders(source).items():
+        guard = _DIRECT_SENDERS.get((rel, name))
+        if guard is None:
+            bad.append(f"{rel}:{line} {name} 直连 /chat/completions, 没有登记")
+        elif calls.get(guard, line + 1) >= line:
+            bad.append(f"{rel}:{line} {name} 发送前没有调 {guard}")
+    return bad
+
+
+@functools.lru_cache(maxsize=1)
+def _python_root_sources():
+    return [(rel, path.read_text(encoding="utf-8-sig")) for root, path, rel in _production_files() if root == PY_ROOT]
+
+
+def test_hardcoded_cloud_models_are_on_the_allowlist():
+    seen, bad, scanned = set(), [], 0
+    for rel, source in _python_root_sources():
+        if rel == _REGISTRY_FILE:
+            continue
+        scanned += 1
+        for line, value, owners in _stray_models(source):
+            key = next(((rel, o) for o in owners if (rel, o) in _NAME_ONLY), None)
+            if key:
+                seen.add(key)
+            else:
+                bad.append(f"{rel}:{line} {value!r} (在 {owners})")
+    assert scanned > 300
+    assert not bad, "写死了清单外的型号:\n" + "\n".join(bad)
+    assert seen == set(_NAME_ONLY), f"登记与实际不一致: {sorted(set(_NAME_ONLY) - seen)}"
+
+
+def test_every_direct_chat_call_is_registered_and_guarded():
+    seen, bad = set(), []
+    for rel, source in _python_root_sources():
+        if "completions" not in source:
+            continue
+        seen |= {(rel, name) for name in _senders(source)}
+        bad += _unguarded(rel, source)
+    assert not bad, "\n".join(bad)
+    assert seen == set(_DIRECT_SENDERS), f"登记与实际不一致: {sorted(set(_DIRECT_SENDERS) ^ seen)}"
+
+
+#: 2026-11-25 修之前的真实写法(B1 看图直连、B2 启动预热), 闸必须照得出。
+_OLD_VIDEO = '''
+VL_MODEL = os.getenv("LLM_VL_MODEL", "qwen3-vl-plus-2025-12-19")
+class V:
+    def analyze_ocr(self, image):
+        try:
+            response = self.client.post(f"{self.base_url}/chat/completions", json={"model": self.model})
+        except Exception as e:
+            return {"error": str(e)}
+'''
+_OLD_VL = '''
+class Q:
+    def analyze(self, image, prompt, model=None):
+        use_model = model or "qwen3-vl-plus-2025-12-19"
+        if is_paid_denied(use_model):
+            raise RuntimeError(use_model)
+        return self.client.post(f"{self.base_url}/chat/completions", json={"model": use_model})
+'''
+_OLD_WARMUP = '''
+async def init_llm_client(base_url, api_key):
+    if api_key:
+        await _client.post(f"{base_url}/chat/completions", json={"model": "qwen3.5-flash"})
+'''
+
+
+@pytest.mark.parametrize("rel,src", [
+    ("efficiency_recognition/services/video_analyzer.py", _OLD_VIDEO),
+    ("common/vl_client.py", _OLD_VL),
+    ("common/llm_client.py", _OLD_WARMUP),
+])
+def test_the_gate_catches_the_old_direct_calls(rel, src):
+    assert _unguarded(rel, src), rel
+    assert _stray_models(src), rel
+
+
+@pytest.mark.parametrize("rel,src", [
+    # 判定放在发送之后 / 用 SDK 直连 / 新文件直连 / url 先存变量
+    ("common/vl_client.py", "def analyze(s):\n    s.client.post(f'{u}/chat/completions')\n    require_direct_call_allowed(k, m)"),
+    ("new_module.py", "def f(c):\n    c.chat.completions.create(model=m)"),
+    ("new_module.py", "async def f(c, b):\n    url = b + '/chat/completions'\n    await c.post(url, json={})"),
+    ("new_module.py", "requests.post('https://x/v1/chat/completions', json={})"),
+])
+def test_the_gate_catches_other_direct_shapes(rel, src):
+    assert _unguarded(rel, src)
+
+
+@pytest.mark.parametrize("src", [
+    'MODEL = "qwen4-max"', 'MODEL = "qwen3:8b"', 'MODEL = "qwen3.8:27b"', 'x = "qwen_only"', 'x = "deepseek"',
+    '"""qwen3.5-flash"""', '# qwen3.5-flash\nx = 1', 'x = "QwenVLClient"',
+])
+def test_the_model_scan_leaves_allowed_and_local_names_alone(src):
+    assert not _stray_models(src), src
