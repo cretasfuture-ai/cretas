@@ -272,13 +272,25 @@ class AlertEngineServiceImplTest {
     }
 
     @Test
-    @DisplayName("acknowledge: 事件不存在 → throw IllegalArgumentException")
+    @DisplayName("acknowledge: 事件不存在 → throw NoSuchElementException")
     void acknowledge_eventNotFound_throws() {
         UUID eventId = UUID.randomUUID();
         when(eventRepository.findByIdAndFactoryId(eventId, FACTORY_ID)).thenReturn(Optional.empty());
 
-        assertThrows(IllegalArgumentException.class,
+        assertThrows(java.util.NoSuchElementException.class,
                 () -> service.acknowledge(eventId, FACTORY_ID, 99L));
+        verify(eventRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("resolve: 事件不存在 → throw NoSuchElementException")
+    void resolve_eventNotFound_throws() {
+        UUID eventId = UUID.randomUUID();
+        when(eventRepository.findByIdAndFactoryId(eventId, FACTORY_ID)).thenReturn(Optional.empty());
+
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> service.resolve(eventId, FACTORY_ID, 99L));
+        verify(eventRepository, never()).save(any());
     }
 
     // ==================== resolve ====================

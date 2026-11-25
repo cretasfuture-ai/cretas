@@ -152,15 +152,35 @@ class CanvasAlertEventTenantContractTest {
     }
 
     @Test
-    @DisplayName("规则别厂 id 与不存在同一答复, 不回显对方厂, 不写")
-    void foreignRuleDoesNotEchoOtherFactory() {
+    @DisplayName("规则 put/patch/delete/toggle: 别厂 id 与不存在同一答复(400), 不回显对方厂, 不写")
+    void foreignRuleEqualsMissingOnEveryWritePath() {
         AlertRule rule = AlertRule.builder().id(UUID.randomUUID()).factoryId(OTHER).build();
+        String id = rule.getId().toString();
+        java.util.Map<String, Object> body = new java.util.HashMap<>();
+        body.put("ruleName", "hijack");
+        java.util.Map<String, java.util.function.Supplier<ApiResponse<?>>> paths = new java.util.LinkedHashMap<>();
+        paths.put("put", () -> controller.updateRule(MINE, id, body));
+        paths.put("patch", () -> controller.patchRule(MINE, id, body));
+        paths.put("delete", () -> controller.deleteRule(MINE, id));
+        paths.put("toggle", () -> controller.toggleRule(MINE, id));
+
+        java.util.Map<String, ApiResponse<?>> foreign = new java.util.LinkedHashMap<>();
         when(ruleRepository.findById(rule.getId())).thenReturn(Optional.of(rule));
+        paths.forEach((name, call) -> foreign.put(name, call.get()));
 
-        ApiResponse<?> r = controller.toggleRule(MINE, rule.getId().toString());
-
-        assertFalse(r.getSuccess());
-        assertFalse(String.valueOf(r.getMessage()).contains(OTHER));
+        when(ruleRepository.findById(rule.getId())).thenReturn(Optional.empty());
+        paths.forEach((name, call) -> {
+            ApiResponse<?> missing = call.get();
+            ApiResponse<?> other = foreign.get(name);
+            assertFalse(other.getSuccess(), name);
+            assertEquals(400, other.getCode(), name);
+            assertEquals(400, missing.getCode(), name);
+            assertEquals(missing.getMessage(), other.getMessage(), name + " message foreign==missing");
+            assertEquals(missing.getActionHint(), other.getActionHint(), name + " hint foreign==missing");
+            assertFalse(String.valueOf(other.getMessage()).contains(OTHER), name);
+        });
         verify(ruleRepository, never()).save(any());
+        verify(ruleRepository, never()).flush();
+        assertNull(rule.getDeletedAt());
     }
 }
