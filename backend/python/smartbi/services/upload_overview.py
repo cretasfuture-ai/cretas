@@ -17,7 +17,7 @@ import pandas as pd
 
 from smartbi.services.answer_blocks import _display_label
 from smartbi.services.insights.chart_facts import is_summary_label
-from smartbi.services.row_level_qa import _format_fact_number, _measure_values
+from smartbi.services.row_level_qa import _format_fact_number, _is_blank_mark, _measure_values
 from smartbi.services.upload_ask.schema_card import build_card, present
 
 _MAX_METRICS = 5
@@ -151,8 +151,8 @@ def overview_upload_text(frame: pd.DataFrame, field_meta, locale: str) -> str | 
             f"min {number(low, unit, precision)}, max {number(high, unit, precision)}",
             f"minimo {number(low, unit, precision)}, massimo {number(high, unit, precision)}",
         )[lang])
-        if measure.issue == "invalid_reading":
-            unreadable = int((present(body[col]) & measure.values.isna()).sum())
+        unreadable = int((present(body[col]) & measure.values.isna()).sum())
+        if unreadable:
             parts.append((f"{number(unreadable)} 格不可读未计入", f"{number(unreadable)} cells unreadable, not counted",
                           f"{number(unreadable)} celle illeggibili, non conteggiate")[lang])
         entries.append((additive, f"- {label}：{sep.join(parts)}" if lang == 0 else f"- {label}: {sep.join(parts)}"))
@@ -165,7 +165,8 @@ def overview_upload_text(frame: pd.DataFrame, field_meta, locale: str) -> str | 
 
     missing = []
     for col in frame.columns:
-        count = int((~present(frame[col])).sum()) - restricted.get(col, 0)
+        # An empty cell and a blank mark (无, -, —, /, 空) are both missing, in any column.
+        count = int((~present(frame[col]) | frame[col].map(_is_blank_mark).astype(bool)).sum()) - restricted.get(col, 0)
         if count > 0:
             missing.append((col, count))
     if missing:
