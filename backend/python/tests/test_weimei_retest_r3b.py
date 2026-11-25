@@ -225,14 +225,27 @@ def test_4_plan_outside_listing_picks_the_detail_table(question, expected):
 
 
 async def test_4_stream_entry_lists_every_actual_row_and_marks_missing_code(monkeypatch):
-    plan = {"intent": "compute", "filters": [{"col": "结论", "op": "==", "value": "计划外生产"}]}
+    rows = plan_rows()
+    plan = {"intent": "compute", "publish": "exact", "columns": ["日期", "产品编码", "结论", "实产良品kg"],
+            "filters": [{"col": "结论", "op": "==", "value": "计划外生产"},
+                        {"col": "日期", "op": "==", "value": "2026-10"}]}
     events, done, prompts = await ask_stream(
-        monkeypatch, "10月哪些产品是计划外生产的", {5323: (plan_rows(), PLAN_FIELDS)}, "（桩）", plan)
+        monkeypatch, "10月哪些产品是计划外生产的", {5323: (rows, PLAN_FIELDS)}, "（桩）", plan)
     sel = [d for e, d in events if e == "data_source"]
     assert sel and sel[0]["uploadId"] == 5323, sel
-    block = prompts[0]
-    assert "命中 9 / 12 行" in block
-    for code in ("21003", "210021", "210016", "260066", "23006", "23004", "23002"):
-        assert f"| {code} |" in block, code
-    assert block.count("计划外生产 |") == 9                      # 表里实际 9 行, 不凑 10
-    assert "编码缺失" in block                                  # 产品编码为空的 1 行也列出并标注
+    expected = [row for row in rows if row["结论"] == "计划外生产" and row["日期"].startswith("2026-10")]
+    assert len(expected) == 9 and len(rows) == 12
+    body = done["answer"]
+    assert not prompts and not done.get("incompleteReason")
+    assert "命中 9 / 12 行" in body and "日期 == 2026-10" in body
+    lines = body.splitlines()[1:]
+    for row in expected:
+        code = f"{int(row['产品编码'])}" if row["产品编码"] is not None else "(空)"
+        weight = row["实产良品kg"]
+        amount = f"{weight:,.0f}" if weight == int(weight) else f"{weight:,.2f}"
+        assert any(row["日期"] in line and f"产品编码: {code} ·" in line
+                   and f"实产良品kg: {amount}" in line for line in lines), row
+    assert len(lines) == 9 and sum("结论: 计划外生产" in line for line in lines) == 9
+    assert sum("产品编码: (空)" in line for line in lines) == 1
+    assert all("按计划产出" not in text for kind, text in events if kind == "chunk")
+    assert "".join(text for kind, text in events if kind == "chunk") == body
