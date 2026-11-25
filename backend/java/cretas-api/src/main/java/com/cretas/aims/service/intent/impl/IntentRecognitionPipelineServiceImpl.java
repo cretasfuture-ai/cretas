@@ -1257,7 +1257,7 @@ public class IntentRecognitionPipelineServiceImpl implements IntentRecognitionPi
         // 这修复了 "创建原料批次" 被短语匹配到 MATERIAL_BATCH_QUERY 的问题
         // 因为语义识别能正确检测到 "创建" 动词
 
-        IntentKnowledgeBase.QuestionType questionType = IntentKnowledgeBase.QuestionType.OPERATIONAL_COMMAND;
+        IntentKnowledgeBase.QuestionType questionType = null;
 
         // ========== v11.12: 移除写操作拦截 ==========
         // 写操作意图（如 PROCESSING_BATCH_CREATE, USER_CREATE 等）应被正常识别

@@ -52,7 +52,8 @@ public final class IntentTurnSharedSteps {
         if (matchResult == null || matchResult.hasMatch()) {
             return false;
         }
-        if (matchResult.getMatchMethod() == IntentMatchResult.MatchMethod.REJECTED) {
+        if (matchResult.getMatchMethod() == IntentMatchResult.MatchMethod.REJECTED
+                || Boolean.TRUE.equals(matchResult.getRequiresConfirmation())) {
             return false;
         }
         QuestionType type = matchResult.getQuestionType();

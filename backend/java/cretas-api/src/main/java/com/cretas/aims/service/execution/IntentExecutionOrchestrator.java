@@ -1120,37 +1120,34 @@ public class IntentExecutionOrchestrator {
 
     /** (意图码, 参数名) → 绑定工具的参数说明, 恢复/重问时不把字段名说给用户 (两个入口同一个来源)。 */
     /**
-     * 早期即判为通用咨询 / 闲聊的句子 (识别之前) 的路由 —— 唯一实现, 流式管线 (App 与 /execute 同一条) 调它
-     * (意图蒸馏③ PR-3, 原先只有普通入口有; PR-2b C 类 #16):
-     * 分析请求 → 分析流 (复杂度路由: 单代理 / 多代理协作); 食品知识 → FOOD_KNOWLEDGE_QUERY (本厂配了且在用);
-     * RAG 路由 (知识检索 / 联网 / 溯源转意图); 短语表里有本厂配置的意图 → 显式意图路径。
+     * Routes consultation after recognition in the shared stream pipeline (App and /execute).
      *
-     * @return 这一轮的回答; null = 不归这里: 业务问法交给识别, 其余由调用方做闲聊回复 (流式模型)
+     * @return a routed response, or null to let the stream handle the remaining reply
      */
     public IntentExecuteResponse routeEarlyGeneralQuestion(String factoryId, String userInput,
-                                                           QuestionType earlyQuestionType,
+                                                           QuestionType questionType,
                                                            IntentExecuteRequest request,
                                                            Long userId, String userRole) {
         if (userInput == null || userInput.isBlank()
-                || (earlyQuestionType != QuestionType.GENERAL_QUESTION
-                && earlyQuestionType != QuestionType.CONVERSATIONAL)) {
+                || (questionType != QuestionType.GENERAL_QUESTION
+                && questionType != QuestionType.CONVERSATIONAL)) {
             return null;
         }
 
         // Analysis request check
-        if (earlyQuestionType == QuestionType.GENERAL_QUESTION &&
-            analysisRouterService.isAnalysisRequest(userInput, earlyQuestionType)) {
+        if (questionType == QuestionType.GENERAL_QUESTION &&
+            analysisRouterService.isAnalysisRequest(userInput, questionType)) {
             return executeAnalysisFlow(factoryId, userInput, request, userId, userRole);
         }
 
         // Food knowledge intercept (本厂配了且在用才接, 否则交给识别 —— 原流式口径, 不回「未找到意图配置」)
-        if (earlyQuestionType == QuestionType.GENERAL_QUESTION && foodKnowledgeIntentActive(factoryId)) {
+        if (questionType == QuestionType.GENERAL_QUESTION && foodKnowledgeIntentActive(factoryId)) {
             Optional<String> foodPhraseMatch = knowledgeBase.matchPhrase(userInput);
             if (foodPhraseMatch.isPresent() && "FOOD_KNOWLEDGE_QUERY".equals(foodPhraseMatch.get())) {
                 IntentExecuteRequest foodRequest = IntentExecuteRequest.builder()
                         .userInput(userInput)
                         .intentCode("FOOD_KNOWLEDGE_QUERY")
-                        .mode(request.getMode())
+                        .mode("READ")
                         .previewOnly(request.getPreviewOnly())
                         .build();
                 return executeWithExplicitIntent(factoryId, foodRequest, userId, userRole);
@@ -1159,7 +1156,7 @@ public class IntentExecutionOrchestrator {
                 IntentExecuteRequest foodRequest = IntentExecuteRequest.builder()
                         .userInput(userInput)
                         .intentCode("FOOD_KNOWLEDGE_QUERY")
-                        .mode(request.getMode())
+                        .mode("READ")
                         .previewOnly(request.getPreviewOnly())
                         .build();
                 return executeWithExplicitIntent(factoryId, foodRequest, userId, userRole);
@@ -1167,7 +1164,7 @@ public class IntentExecutionOrchestrator {
         }
 
         // Agentic RAG routing
-        RAGRouteResult ragRouteResult = earlyQuestionType == QuestionType.GENERAL_QUESTION
+        RAGRouteResult ragRouteResult = questionType == QuestionType.GENERAL_QUESTION
                 ? agenticRAGRouterService.route(userInput) : null;
         if (ragRouteResult != null && ragRouteResult.getConsultationType() != null) {
             switch (ragRouteResult.getConsultationType()) {
@@ -1193,7 +1190,7 @@ public class IntentExecutionOrchestrator {
                                 .userInput(userInput)
                                 .intentCode(ragRouteResult.getSuggestedIntent())
                                 .context(traceabilityContext)
-                                .mode(request.getMode())
+                                .mode("READ")
                                 .previewOnly(request.getPreviewOnly())
                                 .build();
                         return executeWithExplicitIntent(factoryId, traceabilityRequest, userId, userRole);
@@ -1215,8 +1212,7 @@ public class IntentExecutionOrchestrator {
                         .userInput(userInput)
                         .intentCode(matchedIntent)
                         .sessionId(request.getSessionId())
-                        // P1.5b: 写意图可经此转发 — mode(READ 拦截)与 previewOnly(预览契约)必须随行
-                        .mode(request.getMode())
+                        .mode("READ")
                         .previewOnly(request.getPreviewOnly())
                         .build();
                 return executeWithExplicitIntent(factoryId, interceptRequest, userId, userRole);

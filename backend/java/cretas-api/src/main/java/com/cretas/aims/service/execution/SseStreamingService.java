@@ -688,21 +688,31 @@ public class SseStreamingService {
                                 conversationService, clarification, factoryId, userId, userInput);
                     }
                     streamTerminalResponse(emitter, clarification, startTime);
-                } else if (IntentTurnSharedSteps.answersGeneralQuestionDirectly(matchResult, userInput)) {
-                    // 识别不出 + 通用咨询/闲聊 + 非业务问法 → 直答, 与普通入口 2b 同一个判定 (「怎么降低成本？」)
-                    log.info("Stream: 识别后判为{}且无匹配，使用流式 LLM 回复", matchResult.getQuestionType());
-                    streamConversationalResponse(emitter, factoryId, userId, userRole,
-                            request.getSessionId(), userInput, matchResult.getQuestionType(),
-                            request.getEnableThinking(), request.getThinkingBudget(), startTime, miniCancellation);
                 } else {
-                    IntentExecuteResponse noMatchResponse = buildNoMatchResponseForStream(matchResult, factoryId);
-                    sendSseEvent(emitter, "result", noMatchResponse);
-                    sendSseEvent(emitter, "complete", Map.of(
-                            "status", noMatchCompleteStatus(matchResult),
-                            "cacheHit", false,
-                            "totalLatencyMs", System.currentTimeMillis() - startTime
-                    ));
-                    emitter.complete();
+                    if (!negationVetoWrite && turnSteps != null
+                            && matchResult.getMatchMethod() != IntentMatchResult.MatchMethod.REJECTED
+                            && !Boolean.TRUE.equals(matchResult.getRequiresConfirmation())) {
+                        IntentExecuteResponse routed = turnSteps.routeEarlyGeneralQuestion(
+                                factoryId, userInput, matchResult.getQuestionType(), request, userId, userRole);
+                        if (routed != null) {
+                            streamTerminalResponse(emitter, routed, startTime);
+                            return;
+                        }
+                    }
+                    if (IntentTurnSharedSteps.answersGeneralQuestionDirectly(matchResult, userInput)) {
+                        streamConversationalResponse(emitter, factoryId, userId, userRole,
+                                request.getSessionId(), userInput, matchResult.getQuestionType(),
+                                request.getEnableThinking(), request.getThinkingBudget(), startTime, miniCancellation);
+                    } else {
+                        IntentExecuteResponse noMatchResponse = buildNoMatchResponseForStream(matchResult, factoryId);
+                        sendSseEvent(emitter, "result", noMatchResponse);
+                        sendSseEvent(emitter, "complete", Map.of(
+                                "status", noMatchCompleteStatus(matchResult),
+                                "cacheHit", false,
+                                "totalLatencyMs", System.currentTimeMillis() - startTime
+                        ));
+                        emitter.complete();
+                    }
                 }
                 return;
             }

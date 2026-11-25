@@ -1,5 +1,7 @@
 package com.cretas.aims.service.impl;
 
+import com.cretas.aims.config.IntentKnowledgeBase;
+
 import com.cretas.aims.cache.IntentResultCache;
 import com.cretas.aims.client.PythonAiMatcherClient;
 import com.cretas.aims.dto.intent.IntentFeedbackRequest;
@@ -581,6 +583,11 @@ public class AIIntentServiceImpl implements AIIntentService {
                 // 决策层明确判「以上都不是」(2026-10-03, 防曲解): 这是一个结论, 不是「没答出来」——
                 // 回落旧路径会让它去猜一个意图 (「先别入库」被猜成入库)。不缓存, 原样返回。
                 if (isDecisionNone(pyResult)) {
+                    // Older Python versions labeled all NONE replies as casual chat.
+                    if (pyResult.getQuestionType() == IntentKnowledgeBase.QuestionType.CONVERSATIONAL
+                            && !Long.valueOf(1L).equals(pyResult.getTimingMs().get("requestPurposeSocial"))) {
+                        pyResult.setQuestionType(null);
+                    }
                     recordStageHit("PYTHON_DECISION_NONE");
                     exitPass(com.cretas.aims.service.intent.LegacyIntentExitMetrics.SITE_RECOGNIZE_PIPELINE);
                     com.cretas.aims.service.intent.flywheel.IntentFlywheelTurnContext.noteRecognition(pyResult);

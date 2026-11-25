@@ -379,7 +379,7 @@ class Orchestrator:
             probs = await self.decision_matcher.choose(query, role, [by_code[c] for c in codes], history)
         timing["decisionMs"] = int((time.time() - t) * 1000)
         purpose = await purpose_task if purpose_task is not None else None
-        if not probs and phrase_hints:
+        if not probs and phrase_hints and purpose not in (RequestPurpose.CONSULTATION, RequestPurpose.SOCIAL):
             return None
         result = None
         if fallback is not None:
@@ -430,6 +430,24 @@ class Orchestrator:
         if restricted:
             # Keep a second purpose classification from authorizing a write on a wide retry.
             state["purposeRestricted"] = True
+
+        # The independently classified response mode never authorizes a business function.
+        # Preserve explicit cancellation from the decision chain.
+        question_type = {
+            RequestPurpose.CONSULTATION: QuestionType.GENERAL_QUESTION,
+            RequestPurpose.SOCIAL: QuestionType.CONVERSATIONAL,
+        }.get(purpose)
+        if question_type is not None and not timing.get("mergedCancel") and not (
+                result is not None and result.conversationMessage == CANCEL_REPLY):
+            answer = self._none_result(query, timing, t0)
+            answer.questionType = question_type
+            answer.conversationMessage = None
+            answer.timingMs["requestPurposeConsultation" if purpose == RequestPurpose.CONSULTATION
+                            else "requestPurposeSocial"] = 1
+            return answer
+
+        if result is not None and purpose == RequestPurpose.CURRENT:
+            result.questionType = QuestionType.OPERATIONAL_COMMAND
         if result is not None and timing.get("decisionNone"):
             return result
 
@@ -578,7 +596,6 @@ class Orchestrator:
             return None
         result = IntentMatchResultDto.empty(userInput=query)
         result.matchMethod = MatchMethod.LLM
-        result.questionType = QuestionType.CONVERSATIONAL
         # Java recognizes this as an explicit no-business-action conclusion,
         # rather than falling back to its legacy keyword/vector guesses.
         timing["decisionNone"] = 1
@@ -602,7 +619,6 @@ class Orchestrator:
         timing["totalMs"] = int((time.time() - t0) * 1000)
         result = IntentMatchResultDto.empty(userInput=query)
         result.matchMethod = MatchMethod.LLM
-        result.questionType = QuestionType.CONVERSATIONAL
         result.conversationMessage = message
         result.timingMs = timing
         return result
