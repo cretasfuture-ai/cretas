@@ -35,7 +35,7 @@ except Exception:  # pragma: no cover - defensive only
 
     def is_paid_denied(model: str) -> bool:
         m = (model or "").strip().lower()
-        return m in _FALLBACK_PAID or m.startswith(("qwen3-max", "qwen-max"))
+        return m in _FALLBACK_PAID or m.rsplit("/", 1)[-1].startswith(("qwen3-max", "qwen-max", "qwen3.8-flash", "qwen3.7-flash"))
 
 
 def load_env():

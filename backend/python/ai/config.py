@@ -32,6 +32,8 @@ class AIConfig:
     # 第②层: 首选概率 >= 此值才自动执行, 否则 requiresConfirmation=true 交给按钮澄清。
     # 0.80 是 2026-10-02 在模拟流量 history 段 (1,647 句, 未用验收段) 上选的:
     #   τ=0.70 自动 55% / 准 80.2% / 读写方向错 100;  τ=0.80 自动 43% / 准 84.1% / 方向错 30
+    #   ⚠️ 2026-11-25 (B467): 换成 A、C 免费额度模型后概率更尖, 0.80 拦不住 —— 33 句该问的里有 15 句首选 >= 0.80。
+    #   缺省走 combo 不用它; 要切 AI_DECISION_FALLBACK=legacy, 先把它提到 >= 0.99 并重新量。
     decision_auto_threshold: float = 0.80
     decision_timeout_s: float = 6.0
     decision_k: int = 20
