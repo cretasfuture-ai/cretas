@@ -109,7 +109,7 @@ async def test_json_and_sse_overview_are_the_same_text_with_registered_dimension
 # ---- restricted caller (no price access): the projection keeps the readable business data ----
 RESTRICTED = [
     {"日期": f"2026-10-0{i}", "产品": product, "产量": qty, "金额": 99000 + i, "单价": 77, "备注": "单价88元"}
-    for i, (product, qty) in enumerate([("B01", 10), ("500g鸡胸", "1,200"), ("鸡胸10元装", 30), ("A02", "40")], 1)
+    for i, (product, qty) in enumerate([("B01", 10), ("500g", "1,200"), ("鸡胸10元装", 30), ("A02", "40")], 1)
 ]
 LEAK = ("99001", "99002", "99003", "99004", "99,00", "单价", "金额", "88元", "77")
 

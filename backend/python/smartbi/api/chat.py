@@ -22,6 +22,7 @@ from functools import partial
 import re
 from datetime import date
 import time
+import unicodedata
 from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Sequence, Tuple
 from uuid import UUID
 
@@ -1298,8 +1299,46 @@ def _bound_text_digest(text) -> str:
     return hashlib.sha256(f"upload-bound-result-v5|{text}".encode("utf-8")).hexdigest() if isinstance(text, str) else ""
 
 
+# Whole-cell shapes a caller without price access may still see in a text cell.
+_PHYSICAL_UNITS = frozenset(
+    {unit.casefold() for unit in (
+        "g", "kg", "t", "ml", "l", "m", "cm", "mm", "小时", "分钟", "个", "箱", "袋", "件", "批", "卷", "托盘",
+        "升", "毫升", "米", "厘米", "毫米", "公斤", "千克", "克", "吨", "秒", "度", "千瓦时", "kwh", "wh", "pcs",
+    )}
+)
+_CELL_NUMBER = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_CELL_NUMBER_UNIT = re.compile(r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*([^\d\s,.+-]+)")
+_CELL_DATE = re.compile(
+    r"\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?|\d{4}年(?:\d{1,2}月(?:\d{1,2}[日号])?)?|\d{1,2}月(?:\d{1,2}[日号])?"
+)
+_CELL_CODE = re.compile(r"([A-Za-z]{1,4})[-_]?\d+")
+# Letter prefixes that name a currency or a price list are not business codes.
+_PRICE_CODE_PREFIXES = frozenset({"P", "RMB", "CNY", "USD", "EUR", "HKD", "JPY", "GBP", "PHP", "RS", "INR", "KRW"})
+
+
+_CN_NUMERALS = "零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟"
+_CN_NUMBER_CELL = re.compile(rf"[{_CN_NUMERALS}]+")
+_CN_MONEY_UNIT = re.compile(rf"[{_CN_NUMERALS}\d]\s*圆")
+
+
+def _restricted_text_has_amount(text) -> bool:
+    """One amount judgement for projected cells and the exit check."""
+    return bool(contains_amount_label(text) or contains_amount(text)
+                or _CN_MONEY_UNIT.search(text) or _CN_NUMBER_CELL.fullmatch(text.strip()))
+
+
+def _is_number_with_physical_unit(text) -> bool:
+    match = _CELL_NUMBER_UNIT.fullmatch(text)
+    return bool(match) and match.group(2).strip().casefold() in _PHYSICAL_UNITS
+
+
 def _restricted_cell(field, value):
-    """Classify one cell for a caller without price access: keep / missing / drop (restricted)."""
+    """Classify one cell for a caller without price access: keep / missing / drop (restricted).
+
+    Text with an unqualified number is dropped unless the whole cell is a date, a code
+    (1-4 letters + digits, never a currency/price prefix) or a number with a registered
+    physical unit. Operating-measure text is kept only as a whole number or number+unit.
+    """
     if value is None or (isinstance(value, float) and not math.isfinite(value)):
         return "missing"
     if isinstance(value, str) and not value.strip():
@@ -1311,11 +1350,21 @@ def _restricted_cell(field, value):
         return "keep" if measure else "drop"
     if not isinstance(value, str):
         return "drop"
-    if contains_amount_label(value) or contains_amount(value):
+    text = unicodedata.normalize("NFKC", value).strip()
+    if _restricted_text_has_amount(text):
         return "drop"
-    if not measure and _PLAIN_NUMBER.fullmatch(value.strip()):
-        return "drop"
-    return "keep"
+    if measure:
+        if not re.search(r"\d", text):
+            return "keep"
+        return "keep" if _CELL_NUMBER.fullmatch(text) or _is_number_with_physical_unit(text) else "drop"
+    if not contains_amount(text, include_unqualified=True):
+        return "keep"
+    if _CELL_DATE.fullmatch(text) or _is_number_with_physical_unit(text):
+        return "keep"
+    code = _CELL_CODE.fullmatch(text)
+    if code and code.group(1).upper() not in _PRICE_CODE_PREFIXES:
+        return "keep"
+    return "drop"
 
 
 def _restricted_upload_frame(frame):
@@ -1461,7 +1510,7 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                     # scopes. Legacy direct renderers still need the full text mask.
                     # The projection above removed every restricted column, so
                     # "missing field" for this caller means "not permitted".
-                    if restricted and (contains_amount_label(bound.text)
+                    if restricted and (_restricted_text_has_amount(bound.text)
                                        or (bound.direct and _has_restricted_price_text(bound.text))
                                        or bound.reason in ("missing_metric", "no_usable_plan")):
                         bound = unavailable_upload_answer(locale, "restricted")
