@@ -65,7 +65,7 @@ class ShortageCaseServiceContractTest {
         so.setId("SO-1");
         so.setFactoryId("F1");
         so.setMaterialSupplyMode(MaterialSupplyMode.FACTORY_SUPPLIED);
-        when(orders.findById("SO-1")).thenReturn(Optional.of(so));
+        when(orders.findByIdAndFactoryIdForUpdate("SO-1", "F1")).thenReturn(Optional.of(so));
 
         when(analysis.analyzeForSalesOrder("F1", "SO-1")).thenAnswer(i -> report());
         when(supply.sumInspectingQuantity(eq("F1"), anyString())).thenAnswer(i -> inspecting);
@@ -148,10 +148,8 @@ class ShortageCaseServiceContractTest {
         SalesOrder customer = new SalesOrder();
         customer.setId("SO-C"); customer.setFactoryId("F1");
         customer.setMaterialSupplyMode(MaterialSupplyMode.CUSTOMER_SUPPLIED);
-        when(orders.findById("SO-C")).thenReturn(Optional.of(customer));
-        SalesOrder foreign = new SalesOrder();
-        foreign.setId("SO-X"); foreign.setFactoryId("F2");
-        when(orders.findById("SO-X")).thenReturn(Optional.of(foreign));
+        when(orders.findByIdAndFactoryIdForUpdate("SO-C", "F1")).thenReturn(Optional.of(customer));
+        when(orders.findByIdAndFactoryIdForUpdate("SO-X", "F1")).thenReturn(Optional.empty());
 
         assertThat(service.refreshForSalesOrder("F1", "SO-C", "SO_FINANCE_APPROVED")).isEmpty();
         assertThat(service.refreshForSalesOrder("F1", "SO-X", "SO_FINANCE_APPROVED")).isEmpty();

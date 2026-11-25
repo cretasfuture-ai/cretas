@@ -34,7 +34,7 @@ public class SalesOrderReservationReleaseListener {
     public void onSalesOrderCancelled(SalesOrderCancelledEvent event) {
         try {
             java.math.BigDecimal released =
-                    reservationLedgerService.releaseAllForOrder(event.getSalesOrderId());
+                    reservationLedgerService.releaseAllForOrder(event.getFactoryId(), event.getSalesOrderId());
             if (released != null && released.signum() > 0) {
                 log.info("✅ SO {} 取消 → 释放成品预留 {}", event.getSalesOrderId(), released);
             } else {

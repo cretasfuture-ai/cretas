@@ -3,6 +3,7 @@ package com.cretas.aims.service.shortage;
 import com.cretas.aims.dto.orchestration.MaterialRequirement;
 import com.cretas.aims.dto.orchestration.MaterialShortfall;
 import com.cretas.aims.entity.enums.MaterialSupplyMode;
+import com.cretas.aims.entity.enums.SalesOrderStatus;
 import com.cretas.aims.entity.shortage.ShortageCase;
 import com.cretas.aims.entity.shortage.ShortageCase.Stage;
 import com.cretas.aims.entity.shortage.ShortageCaseEvent;
@@ -52,6 +53,9 @@ public class ShortageCaseService {
     public static final String ROLE_QUALITY = "quality_inspector";
     public static final String ROLE_WAREHOUSE = "warehouse_manager";
     public static final String ROLE_PRODUCTION = "production_manager";
+    private static final Set<SalesOrderStatus> TERMINAL_ORDERS = EnumSet.of(
+            SalesOrderStatus.CANCELLED, SalesOrderStatus.COMPLETED, SalesOrderStatus.SHORT_CLOSED,
+            SalesOrderStatus.FINANCE_REJECTED);
 
     private final ShortageAnalysisService shortageAnalysisService;
     private final ShortageCaseRepository caseRepository;
@@ -77,11 +81,13 @@ public class ShortageCaseService {
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public int refreshForMaterial(String factoryId, String materialTypeId, String reason) {
         int n = 0;
-        for (ShortageCase c : caseRepository.findOpenByFactoryIdAndMaterial(factoryId, materialTypeId)) {
-            if (c.getSourceType() == ShortageCase.SourceType.SALES_ORDER) {
-                refreshInCurrentTransaction(factoryId, c.getSourceId(), reason);
-                n++;
-            }
+        List<String> orderIds = caseRepository.findOpenByFactoryIdAndMaterial(factoryId, materialTypeId)
+                .stream()
+                .filter(c -> c.getSourceType() == ShortageCase.SourceType.SALES_ORDER)
+                .map(ShortageCase::getSourceId).distinct().sorted().toList();
+        for (String orderId : orderIds) {
+            refreshInCurrentTransaction(factoryId, orderId, reason);
+            n++;
         }
         return n;
     }
@@ -89,8 +95,9 @@ public class ShortageCaseService {
     // ---------------------------------------------------------------- internals
 
     private Optional<ShortageCase> refreshInCurrentTransaction(String factoryId, String salesOrderId, String reason) {
-        var order = salesOrderRepository.findById(salesOrderId)
-                .filter(o -> factoryId.equals(o.getFactoryId()))
+        // Same order -> case lock order as cancellation. A refresh that sees
+        // an active order either commits first or reads the terminal state.
+        var order = salesOrderRepository.findByIdAndFactoryIdForUpdate(salesOrderId, factoryId)
                 .orElse(null);
         if (order == null) {
             log.warn("[ShortageCase] 销售订单不存在或不属于本厂, 不建实例: factory={}, SO={}", factoryId, salesOrderId);
@@ -105,6 +112,9 @@ public class ShortageCaseService {
                 .orElse(null);
         if (existing != null && existing.getStage().isTerminal()) {
             return Optional.of(existing);
+        }
+        if (existing == null && TERMINAL_ORDERS.contains(order.getStatus())) {
+            return Optional.empty();
         }
         Map<String, ShortageCaseLine> lines = new LinkedHashMap<>();
         if (existing != null) {
