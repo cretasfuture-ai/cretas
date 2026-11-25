@@ -131,6 +131,14 @@ async def _do_match(
     from ai.legacy_exit_metrics import note_trace
     note_trace("optionSetHash", option_set_hash(visible_rows))
 
+    # B355-S1A: 请求带了 Java 验过的上传源才多一个 UPLOAD_ANALYSIS 候选 (读能力, 读写过滤之后加, 不是写意图);
+    # 没带 = 候选集与改动前逐字相同。选不选由决策层定, 这里不判句子。
+    upload_candidate = body.uploadSource is not None
+    if upload_candidate:
+        from ai.upload_candidate import has_upload_candidate, upload_analysis_row
+        if not has_upload_candidate(visible_rows):
+            visible_rows = [*visible_rows, upload_analysis_row(body.factoryId, body.businessType)]
+
     options = body.options
     min_confidence = options.minConfidence
     enable_llm = options.enableLlmFallback
@@ -150,6 +158,7 @@ async def _do_match(
         catalog_version=body.catalogVersion,
         **({"phrase_candidate_codes": body.phraseCandidateCodes} if body.phraseCandidateCodes else {}),
         **({"require_decision": True} if body.requireDecision else {}),
+        **({"upload_candidate": True} if upload_candidate else {}),
         min_confidence=min_confidence,
         enable_llm=enable_llm,
     )
