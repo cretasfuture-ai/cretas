@@ -291,8 +291,6 @@ class StreamTurnCollectorEntryParityContractTest {
         String input = "HACCP 是什么";
         Map<Entry, Harness> runs = runAll(h -> {
             h.intent("FOOD_KNOWLEDGE_QUERY", "食品知识", "food_knowledge_query", ToolExecutor.AccessMode.READ);
-            org.mockito.Mockito.doReturn(Optional.of("FOOD_KNOWLEDGE_QUERY"))
-                    .when(h.knowledgeBase).matchPhrase(input);
             h.recognizerAnswers(PythonDecisionResponses.read("food", input));
         }, req(input));
         assertSameStatusAndIntent(runs, "SUCCESS");
@@ -306,10 +304,13 @@ class StreamTurnCollectorEntryParityContractTest {
     @Test
     void recordedSocialDecisionUsesChatWithoutAnalysisOrTools() throws Exception {
         String input = "谢谢";
-        Map<Entry, Harness> runs = runAll(h -> {
-            h.recognizerAnswers(PythonDecisionResponses.read("thanks", input));
-            h.chatReplies("不客气，有问题随时问我。");
-        }, IntentExecuteRequest.builder().userInput(input).build());
+        Map<Entry, Harness> runs;
+        try (var ignored = com.cretas.aims.i18n.RequestLocaleContext.bind("zh-CN")) {
+            runs = runAll(h -> {
+                h.recognizerAnswers(PythonDecisionResponses.read("thanks", input));
+                h.chatReplies("不客气，有问题随时问我。");
+            }, IntentExecuteRequest.builder().userInput(input).build());
+        }
         assertSameStatusAndIntent(runs, "COMPLETED");
         for (Harness h : runs.values()) {
             assertThat(h.shown.getFormattedText()).contains("不客气");
@@ -528,6 +529,27 @@ class StreamTurnCollectorEntryParityContractTest {
         when(h.priceView.seesFinanceFigures(USER)).thenReturn(seesFinanceFigures);
         when(h.businessRowScope.creatorIdsForExecution(eq(FACTORY), eq(USER), any())).thenReturn(null);
         when(h.llm.chat(anyString(), anyString())).thenAnswer(inv -> "建议：" + inv.getArgument(0));
+    }
+
+    @Test
+    void recordedAnalysisDecisionReachesExistingAnalysisRouter() throws Exception {
+        String input = "分析近期原料损耗上升的原因";
+        Map<Entry, Harness> runs = runAll(h -> {
+            analysisTurn(h, "finance_manager", true, true);
+            h.recognizerAnswers(PythonDecisionResponses.read("analysis-material-loss", input));
+            var router = new com.cretas.aims.service.impl.AnalysisRouterServiceImpl(
+                    null, null, null, h.knowledgeBase);
+            when(h.analysisRouter.isAnalysisRequest(input, QuestionType.GENERAL_QUESTION))
+                    .thenAnswer(call -> router.isAnalysisRequest(call.getArgument(0), call.getArgument(1)));
+            when(h.analysisRouter.detectAnalysisTopic(input)).thenAnswer(call -> router.detectAnalysisTopic(input));
+            when(h.complexityRouter.route(eq(input), any())).thenReturn(ProcessingMode.MULTI_AGENT);
+        }, req(input));
+        assertSameStatusAndIntent(runs, "ANALYSIS_COMPLETED");
+        for (Harness h : runs.values()) {
+            assertThat(h.recognitionCalls()).isEqualTo(1);
+            assertThat(h.shown.getFormattedText()).contains(ANALYSIS_TEXT);
+            verify(h.agents).executeCollaborativeAnalysis(any());
+        }
     }
 
     private static IntentPermissionGate realPermissionGate(String role) {

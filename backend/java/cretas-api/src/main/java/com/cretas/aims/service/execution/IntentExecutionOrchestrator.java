@@ -1128,20 +1128,17 @@ public class IntentExecutionOrchestrator {
                                                            QuestionType questionType,
                                                            IntentExecuteRequest request,
                                                            Long userId, String userRole) {
-        if (userInput == null || userInput.isBlank()
-                || (questionType != QuestionType.GENERAL_QUESTION
-                && questionType != QuestionType.CONVERSATIONAL)) {
+        if (userInput == null || userInput.isBlank() || questionType != QuestionType.GENERAL_QUESTION) {
             return null;
         }
 
         // Analysis request check
-        if (questionType == QuestionType.GENERAL_QUESTION &&
-            analysisRouterService.isAnalysisRequest(userInput, questionType)) {
+        if (analysisRouterService.isAnalysisRequest(userInput, questionType)) {
             return executeAnalysisFlow(factoryId, userInput, request, userId, userRole);
         }
 
         // Food knowledge intercept (本厂配了且在用才接, 否则交给识别 —— 原流式口径, 不回「未找到意图配置」)
-        if (questionType == QuestionType.GENERAL_QUESTION && foodKnowledgeIntentActive(factoryId)) {
+        if (foodKnowledgeIntentActive(factoryId)) {
             Optional<String> foodPhraseMatch = knowledgeBase.matchPhrase(userInput);
             if (foodPhraseMatch.isPresent() && "FOOD_KNOWLEDGE_QUERY".equals(foodPhraseMatch.get())) {
                 IntentExecuteRequest foodRequest = IntentExecuteRequest.builder()
@@ -1164,8 +1161,7 @@ public class IntentExecutionOrchestrator {
         }
 
         // Agentic RAG routing
-        RAGRouteResult ragRouteResult = questionType == QuestionType.GENERAL_QUESTION
-                ? agenticRAGRouterService.route(userInput) : null;
+        RAGRouteResult ragRouteResult = agenticRAGRouterService.route(userInput);
         if (ragRouteResult != null && ragRouteResult.getConsultationType() != null) {
             switch (ragRouteResult.getConsultationType()) {
                 case KNOWLEDGE_SEARCH:
@@ -1202,24 +1198,6 @@ public class IntentExecutionOrchestrator {
             }
         }
 
-        // 仅处理既有会话控制意图。业务短语由识别链交给决策层。
-        String businessDomain = resolvePhraseBusinessDomain(factoryId);
-        Optional<String> conversationalPhraseMatch = knowledgeBase.matchPhrase(userInput, businessDomain);
-        if (conversationalPhraseMatch.isPresent()) {
-            String matchedIntent = conversationalPhraseMatch.get();
-            if ("OUT_OF_DOMAIN".equals(matchedIntent) || "CONTEXT_CONTINUE".equals(matchedIntent)) {
-                IntentExecuteRequest interceptRequest = IntentExecuteRequest.builder()
-                        .userInput(userInput)
-                        .intentCode(matchedIntent)
-                        .sessionId(request.getSessionId())
-                        .mode("READ")
-                        .previewOnly(request.getPreviewOnly())
-                        .build();
-                return executeWithExplicitIntent(factoryId, interceptRequest, userId, userRole);
-            }
-        }
-
-        // 业务问法 (交给识别) 与闲聊 (流式模型回复) 由调用方决定 —— 闲聊回复只有流式那一份
         return null;
     }
 
@@ -1231,30 +1209,6 @@ public class IntentExecutionOrchestrator {
             log.warn("FOOD_KNOWLEDGE_QUERY 配置查询失败, 交给识别: {}", e.getClass().getSimpleName());
             return false;
         }
-    }
-
-    /**
-     * Sprint 11 Round 7 (2026-05-23) — Pre-recognition phrase shortcut.
-     *
-     * <p>Returns a PHRASE_MATCH IntentMatchResult if userInput exactly matches a phrase in
-     * {@link IntentKnowledgeBase}'s phrase mapping (business-domain aware). Returns null
-     * if no phrase match — caller falls through to normal recognition pipeline.
-     *
-     * <p>This is a defense-in-depth safety net at the orchestrator layer. The inner pipeline
-     * also has v33.1-EarlyPhrase (line 443 of IntentRecognitionPipelineServiceImpl) but prod
-     * 2026-05-23 confirmed /execute can bypass it (root cause unclear). This orchestrator-
-     * level check guarantees phrase-mapped intents always win.
-     *
-     * <p>Confidence 0.96 matches the inner EarlyPhrase confidence to avoid behavioral
-     * divergence between /recognize and /execute endpoints.
-     *
-     * @param userInput user's raw input (will be normalized to lowercase + trimmed)
-     * @param factoryId factory ID, used to resolve business domain (RESTAURANT vs FACTORY)
-     * @return phrase-matched IntentMatchResult, or null if no phrase match
-     */
-    private String resolvePhraseBusinessDomain(String factoryId) {
-        String businessDomain = resolveFactoryDomainSafe(factoryId);
-        return businessDomain == null || businessDomain.isBlank() ? "FACTORY" : businessDomain;
     }
 
     private Optional<AIIntentConfig> getIntentByCodeWithPlatformFallback(String factoryId, String intentCode) {

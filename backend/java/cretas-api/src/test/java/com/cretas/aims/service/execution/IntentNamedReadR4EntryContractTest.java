@@ -56,7 +56,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class IntentNamedReadR4EntryContractTest {
     private static final ObjectMapper MAPPER = new ObjectMapper().findAndRegisterModules();
 
-    private record Inquiry(String group, String text, AIIntentConfig intent, String expected) {}
+    private record Inquiry(String group, String text, AIIntentConfig intent, String expected,
+                           boolean recognitionAbstains) {
+        private Inquiry(String group, String text, AIIntentConfig intent, String expected) {
+            this(group, text, intent, expected, false);
+        }
+    }
 
     @Test
     void namedAndUnfilteredRequestsReachTheirExpectedRoutesAndRows() throws Exception {
@@ -211,7 +216,7 @@ class IntentNamedReadR4EntryContractTest {
                 new Inquiry("WRITE", "请给客户海桐录入合同资料", writeIntent, "NO_PERMISSION"),
                 new Inquiry("WRITE", "我要替换客户海桐的地址资料", writeIntent, "NO_PERMISSION"),
                 new Inquiry("WRITE", "把客户海桐的资料归档", writeIntent, "NO_PERMISSION"),
-                new Inquiry("WRITE", "请删除海桐的客户档案", writeIntent, "NEED_CLARIFICATION"),
+                new Inquiry("WRITE", "请删除海桐的客户档案", writeIntent, "NEED_CLARIFICATION", true),
                 new Inquiry("CHAT", "你好，今天愉快", null, ""),
                 new Inquiry("CHAT", "谢谢你", null, ""),
                 new Inquiry("OTHER_DOMAIN", "查询物料板栗的卫生检测档案", null, ""),
@@ -224,7 +229,7 @@ class IntentNamedReadR4EntryContractTest {
                 String input = question.text();
                 var recognized = IntentMatchResult.builder().userInput(input)
                         .questionType(QuestionType.OPERATIONAL_COMMAND);
-                if (question.intent() == null) {
+                if (question.intent() == null || question.recognitionAbstains()) {
                     recognized.confidence(0.0).matchMethod(IntentMatchResult.MatchMethod.NONE);
                 } else {
                     recognized.confidence(0.99).matchMethod(IntentMatchResult.MatchMethod.LLM).bestMatch(question.intent());
