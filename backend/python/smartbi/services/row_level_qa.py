@@ -199,7 +199,9 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
  "sort_by": "结果列名或字段名", "descending": true, "limit": 10, "include_ties": false,
  "columns": ["需要展示的原始列名，仅用于明细查询"],
  "include_total": false,
+ "include_group_share": false,
  "breakdown_by": "对排名第一的分组再按该字段拆解 (如问原因)",
+ "breakdown_groups": ["用户明确点名、要求合并小计及占比的分项原值；未点名则省略"],
  "note": "口径说明 (如原表没有该数量, 改按品项数回答)"
 }}
 规则:
@@ -213,6 +215,7 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 8. is_null 匹配空白、空串和 null；present 匹配有值（零也有值）。两者都不带 value。明细可以选择源表的文字列。
 9. 同时询问排名和覆盖范围的整体合计时，设置 include_total=true。只问每组的合计时不要设置。
 10. 超限筛选只能用问题中给的界限或绑定源表阈值列：范围外用 outside 且 value={{"lower": 下限, "upper": 上限}}；逐行阈值比较用 >、< 等且 value={{"column":"源表阈值列名"}}。要列超限行和计数时用明细计划，服务端给出命中数。无依据的判定只给所测量的主数据。
+11. 明确要求各组的合计或计数占整个筛选范围的比例时，设置 include_group_share=true。
 {_OPERATION_PROMPT}
 {answer_contract}"""
 
@@ -876,6 +879,10 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
         out["columns"] = list(dict.fromkeys(_resolve_col(c, cols) for c in _plan_list(plan, "columns")))
     if plan.get("include_total") is True:
         out["include_total"] = True
+    if plan.get("include_group_share") is True:
+        if not out["group_by"] or not metrics or any(m["func"] not in ("sum", "count") for m in metrics):
+            raise PlanError("各组占比需要分组和可加指标")
+        out["include_group_share"] = True
     sb = plan.get("sort_by")
     if sb is not None and not isinstance(sb, str):
         raise PlanError("排序列必须是字符串")
@@ -889,6 +896,13 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
         out["limit"] = 10
     bb = plan.get("breakdown_by")
     out["breakdown_by"] = _resolve_col(bb, cols) if bb else None
+    breakdown_groups = _plan_list(plan, "breakdown_groups")
+    if breakdown_groups:
+        if (not bb or not out["group_by"] or not metrics or metrics[0]["func"] not in ("sum", "count")
+                or len(breakdown_groups) > 8
+                or any(not isinstance(label, str) or not label.strip() for label in breakdown_groups)):
+            raise PlanError("分项小计需要有效的分项原值、分组及可加指标")
+        out["breakdown_groups"] = tuple(dict.fromkeys(breakdown_groups))
     if out["sort_by"]:
         known = set(cols) | {m["name"] for m in metrics}
         if out["sort_by"] not in known:
@@ -937,6 +951,7 @@ class ExecResult:
     total_columns: Dict[str, str] = field(default_factory=dict)
     metric_functions: Dict[str, str] = field(default_factory=dict)
     breakdown_values: Optional[tuple[str, Any, list]] = None
+    supplemental_facts: dict[str, list[UploadFact]] = field(default_factory=dict)
     verification_scope: Optional[tuple[pd.DataFrame, dict]] = field(default=None, repr=False, compare=False)
     all_group_labels: Optional[list] = None
     asks_total: bool = False
@@ -1004,6 +1019,8 @@ def _apply_filter(
         from smartbi.services.upload_ask.schema_card import present
 
         return ~present(s) if op == "is_null" else present(s)
+    if op == "in":  # Internal scopes only, built from actual grouped keys.
+        return s.isin(val)
     if op == "outside":
         values = s.map(_numeric_literal)
         return values.lt(val["lower"]) | values.gt(val["upper"])
@@ -1474,6 +1491,13 @@ def _upload_fact(source, operation, numerator, denominator, value, unit, precisi
     return replace(fact, id="upload-" + fingerprint(asdict(fact)))
 
 
+def _scoped_ratio_fact(source, operation, num, den, unit, factor, issue, precision, **kwargs):
+    reason = issue or ("no_coverage" if not num.valid_rows or not den.valid_rows else
+                       "zero_denominator" if not den.value else "")
+    value = None if reason else Decimal(str(num.value)) * factor / Decimal(str(den.value))
+    return _upload_fact(source, operation, num, den, value, unit, precision, unavailable=reason, **kwargs)
+
+
 def _execute_operation(frame, operation, roles, hash_cols):
     from smartbi.services.upload_ask.schema_card import present
 
@@ -1512,13 +1536,10 @@ def _execute_operation(frame, operation, roles, hash_cols):
             left, right = left.loc[paired], right.loc[paired]
         num = operand(scope, mask, days, sum(left) if len(left) and not issue else None, len(left), left_unit)
         den = operand(other, den_mask, den_days, sum(right) if len(right) and not issue else None, len(right), right_unit)
-        reason = issue or ("no_coverage" if not num.valid_rows or not den.valid_rows else
-                           "zero_denominator" if not den.value else "")
         unit = "%" if operation.kind == "share" else operation.output_unit
         factor = _rate_factor(operation.source_unit, operation.output_unit) if operation.kind == "rate" else 1
-        value = None if reason else num.value * factor / den.value
-        facts = [_upload_fact(source, operation.kind, num, den, value, unit, 2, coverage=operation.coverage,
-                              source_dates=_date_range(days), unavailable=reason)]
+        facts = [_scoped_ratio_fact(source, operation.kind, num, den, unit, factor, issue, 2,
+                                    coverage=operation.coverage, source_dates=_date_range(days))]
     elif operation.aggregate in ("mean_day_total", "max_day_total", "min_day_total"):
         measure = _measure_values(frame.loc[mask], scope.col, roles)
         values = measure.values.dropna()
@@ -1725,6 +1746,48 @@ def _legacy_aggregate_facts(df, groups, metrics, filters, roles):
     return facts
 
 
+def _breakdown_facts(df, parent, top_filters, top, column, metric, groups, details, named, roles):
+    is_code = bool(identifier_columns([column], list(roles.values()), df))
+    display = {key: _fmt(key, code=is_code) for key in groups}
+    selected = [key for key, label in display.items() if label in named]
+    chosen = named and len(selected) == len(named) and {display[key] for key in selected} == set(named)
+    visible = list(dict.fromkeys([key for key, _, _ in details[:8]] + (selected if chosen else [])))
+    amounts = {key: amount for key, amount, _ in details}
+    facts = _legacy_aggregate_facts(
+        df, [(parent.group + ((column, display[key]),), groups[key], [amounts[key]]) for key in visible],
+        [metric], top_filters, roles,
+    )
+    if not chosen:
+        return facts
+
+    selected_scope = UploadScope(column, ((column, "in", tuple(selected)),))
+    selected_mask, _ = _select_upload_scope(top, selected_scope, roles, set(), None)
+    selected_frame = top[selected_mask]
+    selected_filters = [*top_filters, {"col": column, "op": "in", "value": tuple(selected)}]
+    [subtotal] = _legacy_aggregate_facts(
+        df, [(parent.group, selected_frame, [_metric_value(selected_frame, metric, roles)])],
+        [metric], selected_filters, roles,
+    )
+    source = (parent.sheet, parent.source_fingerprint)
+    total_scope = replace(parent.numerator.scope,
+                          filters=tuple((f["col"], f["op"], f["value"]) for f in top_filters))
+    total = replace(parent.numerator, scope=total_scope)
+    issue = subtotal.unavailable or parent.unavailable
+    if subtotal.unit != total.unit:
+        issue = "mixed_units"
+    facts.extend((
+        _upload_fact(source, "subtotal", subtotal.numerator, None, subtotal.value, subtotal.unit, subtotal.precision,
+                     group=parent.group, source_dates=parent.source_dates, unavailable=subtotal.unavailable),
+        _scoped_ratio_fact(source, "share", subtotal.numerator, total, "%", 1, issue, 1,
+                           group=parent.group, source_dates=parent.source_dates, coverage="independent"),
+    ))
+    return facts
+
+
+def _group_filters(filters, columns, keys):
+    return [*filters, *({"col": col, "op": "in", "value": (key,)} for col, key in zip(columns, keys))]
+
+
 def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bool,
                   roles: dict, hash_cols: set) -> ExecResult:
     total = len(df)
@@ -1787,10 +1850,27 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
             groups.append((labels, grouped_frames[key], row[len(gb):]))
         res.facts = _legacy_aggregate_facts(
             df, groups, metrics, plan["filters"], roles)
-        if plan.get("include_total"):
+        if plan.get("include_total") or plan.get("include_group_share"):
             additive = [metric for metric in metrics if metric["func"] in ("sum", "count")]
             values = [_metric_value(work, metric, roles) for metric in additive]
-            res.facts.extend(_legacy_aggregate_facts(df, [((), work, values)], additive, plan["filters"], roles))
+            total_facts = _legacy_aggregate_facts(df, [((), work, values)], additive, plan["filters"], roles)
+            if plan.get("include_group_share"):
+                for index, row in enumerate(res.rows):
+                    filters = _group_filters(plan["filters"], gb, row[:len(gb)])
+                    conditions = tuple((f["col"], f["op"], f["value"]) for f in filters)
+                    group_facts = res.facts[index * len(metrics):(index + 1) * len(metrics)]
+                    for part, whole in zip(group_facts, total_facts):
+                        operand = replace(part.numerator, scope=replace(part.numerator.scope, filters=conditions))
+                        issue = part.unavailable or whole.unavailable
+                        if part.unit != whole.unit:
+                            issue = "mixed_units"
+                        share = _scoped_ratio_fact(
+                            (part.sheet, part.source_fingerprint), "share", operand, whole.numerator, "%", 1, issue, 2,
+                            group=part.group, source_dates=part.source_dates, coverage="independent",
+                        )
+                        res.supplemental_facts.setdefault(part.id, []).append(share)
+            if plan.get("include_total"):
+                res.facts.extend(total_facts)
         if len(gb) == len(metrics) == 1 and metrics[0]["func"] == "count" and metrics[0]["col"] is None:
             res.verification_scope = (work, metrics[0])
         if asks_total(question):
@@ -1803,24 +1883,31 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
                 res.totals[m["name"]] = int(t) if float(t) == int(t) else float(t)
                 res.total_columns[m["name"]] = m["col"] or ""
         res.notes.append(f"全部 {len(out)} 个分组共 {matched} 行")
-        if plan["breakdown_by"] and len(out):
-            top_key = out.iloc[0][gb].tolist()
-            mask = pd.Series(True, index=work.index)
-            for g, k in zip(gb, top_key):
-                mask &= work[g] == k
-            top = work[mask]
+        if plan["breakdown_by"] and len(shown):
             bcol = plan["breakdown_by"]
             first = metrics[0]
-            lines = []
-            for bval, sub in top.groupby(bcol, dropna=True, sort=False):
-                lines.append((bval, _metric_value(sub, first, roles), len(sub)))
-            lines.sort(key=lambda t: (t[1] is None, -(t[1] or 0)))
-            res.breakdown_values = (first["name"], out.iloc[0][first["name"]], lines[:8])
-            res.breakdown = (
-                f"排名第一 ({', '.join(str(k) for k in top_key)}) 按「{bcol}」拆解 "
-                f"({first['name']}): "
-                + "; ".join(f"{b}={_fmt(v)} (行数 {c})" for b, v, c in lines[:8])
-            )
+            named = plan.get("breakdown_groups", ())
+            if any(label not in question for label in named):
+                raise PlanError("分项小计只允许使用用户点名的原值")
+            top_rows = shown[shown[sb].eq(shown[sb].iloc[0])] if plan.get("include_ties") else shown.iloc[:1]
+            for rank, row in enumerate(top_rows.astype(object).values.tolist()):
+                top_key = tuple(row[:len(gb)])
+                top = grouped_frames[top_key]
+                by_component = dict(tuple(top.groupby(bcol, dropna=True, sort=False)))
+                lines = [(key, _metric_value(sub, first, roles), len(sub)) for key, sub in by_component.items()]
+                lines.sort(key=lambda t: (t[1] is None, -(t[1] or 0)))
+                parent = res.facts[rank * len(metrics)]
+                top_filters = _group_filters(plan["filters"], gb, top_key)
+                res.supplemental_facts.setdefault(parent.id, []).extend(_breakdown_facts(
+                    df, parent, top_filters, top, bcol, first, by_component, lines, named, roles,
+                ))
+                if rank == 0:
+                    res.breakdown_values = (first["name"], parent.value, lines[:8])
+                    res.breakdown = (
+                        f"排名第一 ({', '.join(str(k) for k in top_key)}) 按「{bcol}」拆解 "
+                        f"({first['name']}): "
+                        + "; ".join(f"{b}={_fmt(v)} (行数 {c})" for b, v, c in lines[:8])
+                    )
         return res
 
     if metrics:  # 无分组: 对筛选后全表求一行汇总

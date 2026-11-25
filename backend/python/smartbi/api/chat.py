@@ -3427,13 +3427,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         key = result_key(
                             cache_scope, "chat-upload-bound-result",
                             (row_upload_id, row_data_version, _rl_fm, question_context, locale),
-                            question=request.effective_query, prompt_version="upload-bound-result-v2",
+                            question=request.effective_query, prompt_version="upload-bound-result-v3",
                             model_version="insights-routing-v1",
                         )
                         bound_cache = await leases.enter_async_context(analysis_result(key))
                         if bound_cache.entry.hit:
                             cached_bound = bound_cache.entry.value
-                            if cached_bound.get("schema") == "upload-bound-result-v2":
+                            if cached_bound.get("schema") == "upload-bound-result-v3":
                                 bound = BoundUploadAnswer(cached_bound["text"], computed=True,
                                                           direct=cached_bound["direct"])
                                 for event in publish_upload(
@@ -3592,7 +3592,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         charts = []
                 if bound_cache is not None and bound.computed and not _upload_aggregate_answer and charts_verified:
                     await bound_cache.store({
-                        "schema": "upload-bound-result-v2", "text": bound.text, "direct": bound.direct,
+                        "schema": "upload-bound-result-v3", "text": bound.text, "direct": bound.direct,
                         "daily": _upload_aggregate_answer,
                         "charts": charts if charts is not None else _rl_out.charts if bound.direct and _rl_out else [],
                         "blocks": _rl_out.blocks if bound.direct and _rl_out else None,

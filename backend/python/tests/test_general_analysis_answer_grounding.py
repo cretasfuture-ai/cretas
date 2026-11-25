@@ -17,16 +17,6 @@ def fields(rows):
             for name, value in rows[0].items()]
 
 
-async def run(monkeypatch, query, rows, answer, plan=None):
-    events, done, prompts, _ = await ask(
-        monkeypatch, query, {71: (rows, fields(rows))}, sheet_id="71", answer=answer,
-        plans=[plan] if plan else None,
-    )
-    assert done["success"] and len(prompts) == 1
-    assert [data for event, data in events if event == "charts"] == ([done["charts"]] if done["charts"] else [])
-    return done, prompts[0]
-
-
 async def run_bound(monkeypatch, query, rows, old_answer, plan, *, locale="zh-CN"):
     cache = MemoryCache()
     monkeypatch.setattr("common.smartbi_analysis_cache.get_cache", lambda: cache)
@@ -38,6 +28,19 @@ async def run_bound(monkeypatch, query, rows, old_answer, plan, *, locale="zh-CN
     assert [data for event, data in events if event == "charts"] == ([done["charts"]] if done["charts"] else [])
     [outcome] = executed
     return events, done, outcome
+
+
+async def bound_endpoint(monkeypatch, stream, query, rows, plan):
+    cache = MemoryCache()
+    monkeypatch.setattr("common.smartbi_analysis_cache.get_cache", lambda: cache)
+    if stream:
+        events, done, _, _ = await ask_facts(
+            monkeypatch, query, {71: (rows, fields(rows))}, sheet_id="71",
+            plans=[{"intent": "compute", **plan}], post=True,
+        )
+        assert done["success"] and done["source"] == "upload_bound_facts"
+        return events, done
+    return (), post_upload(monkeypatch, query, rows, "", plan=plan)
 
 
 @pytest.mark.parametrize(("locale", "measurement", "judgment", "notice"), [
@@ -64,15 +67,27 @@ async def test_threshold_judgment_needs_source_threshold(monkeypatch, locale, me
 @pytest.mark.parametrize("threshold", [40, "≤40℃", "30–40℃"])
 async def test_matching_source_threshold_keeps_judgment(monkeypatch, threshold):
     rows = [{"日期": "2024-11-05", "温度℃": 31, "温度上限℃": threshold}]
-    answer = "最高温度为 31℃，未超标。"
-    done, _ = await run(monkeypatch, "温度有无异常？", rows, answer)
-    assert done["answer"] == answer and not done["answer_corrected"]
+    # The test supplies normalized explicit bounds for the three source encodings.
+    lower = 30 if threshold == "30–40℃" else None
+    limits = [("<=", 40)] if lower is None else [(">=", lower), ("<=", 40)]
+    scope = "30 到 40" if lower is not None else "上限 40"
+    plan = {"columns": ["日期", "温度℃"], "filters": [{"col": "温度℃", "op": op, "value": value}
+                                                       for op, value in limits]}
+    events, done, _ = await run_bound(monkeypatch, f"按 {scope}℃ 核对并列出范围内读数。", rows, "", plan)
+    valid = [row for row in rows if row["温度℃"] <= 40 and (lower is None or row["温度℃"] >= lower)]
+    assert len(valid) == len(rows) == 1
+    assert "命中 1 / 1 行" in done["answer"] and f"温度℃: {valid[0]['温度℃']}" in done["answer"]
+    assert all("未超标" not in text for kind, text in events if kind == "chunk")
 
 
 async def test_unrelated_threshold_does_not_authorize_humidity_judgment(monkeypatch):
     rows = [{"日期": "2024-11-05", "湿度%": 81, "温度上限℃": 40}]
-    done, _ = await run(monkeypatch, "湿度有无异常？", rows, "湿度为 81%，未超标。")
-    assert done["answer_corrected"] and "湿度为 81%" in done["answer"] and "未超标" not in done["answer"]
+    events, done, _ = await run_bound(
+        monkeypatch, "湿度有无异常？", rows, "", {"columns": ["日期", "湿度%"]},
+    )
+    assert f"湿度%: {rows[0]['湿度%']}" in done["answer"]
+    assert all("温度上限" not in text and "未超标" not in text and "40" not in text
+               for kind, text in events if kind == "chunk")
 
 
 @pytest.mark.parametrize(("count", "share", "corrected"), [(553, 46.1, True), (3, 70, True),
@@ -80,17 +95,33 @@ async def test_unrelated_threshold_does_not_authorize_humidity_judgment(monkeypa
 async def test_group_counts_and_shares_follow_full_table(monkeypatch, count, share, corrected):
     rows = [{"车间": "乙", "状态": "齐全"}] * 200
     rows += [{"车间": group, "状态": "缺失"} for group in ("甲", "甲", "甲", "乙", "乙")]
+    # Human-authored plan. The original variants inject an invalid field through
+    # the planner instead of supplying unverified counts and percentages.
     plan = {"intent": "compute", "filters": [{"col": "状态", "op": "==", "value": "缺失"}],
-            "group_by": ["车间"], "metrics": [{"func": "count", "name": "缺失趟次"}]}
-    answer = f"共有 **5 趟** 未登记。\n\n其中甲车间共 **{count} 趟**，占 **{share}%**。"
-    done, prompt = await run(monkeypatch, "有多少趟未登记？", rows, answer, plan)
-    assert "| 甲 | 3 |" in prompt
-    assert "共有 **5 趟**" in done["answer"]
-    assert done["answer_corrected"] is corrected
+            "group_by": ["车间"], "metrics": [{"func": "count", "name": "缺失趟次"}],
+            "include_group_share": True, "include_total": True}
+    marker = f"未验证字段_{count}_{share}"
+    plans = [{**plan, "group_by": [marker]}, plan] if corrected else [plan]
+    memory = MemoryCache()
+    monkeypatch.setattr("common.smartbi_analysis_cache.get_cache", lambda: memory)
+    events, done, _, calls = await ask_facts(
+        monkeypatch, "有多少趟未登记？各车间分别占多少？", {71: (rows, fields(rows))}, sheet_id="71", plans=plans,
+    )
+    matched = [row for row in rows if row["状态"] == "缺失"]
+    expected = {group: sum(row["车间"] == group for row in matched) for group in ("甲", "乙")}
+    assert expected == {"甲": 3, "乙": 2} and len(matched) == 5
+    assert not done.get("incompleteReason") and done["source"] == "upload_bound_facts"
+    assert len(calls) == (2 if corrected else 1)
+    assert f"整个筛选范围 = {len(matched)} 行" in done["answer"]
+    for group, value in expected.items():
+        assert f"车间={group} = {value} 行" in done["answer"]
+        assert f"车间={group} = {value * 100 / len(matched):.2f}%" in done["answer"]
+    assert all("状态 == 缺失" in line for line in done["answer"].splitlines())
+    assert all(marker not in str(event) and "齐全" not in str(event) for event in events)
     if corrected:
-        assert "程序核对" in done["answer"] and f"**{count} 趟**，占 **{share}%**" not in done["answer"]
+        assert marker in calls[-1]
     else:
-        assert done["answer"] == answer
+        assert marker not in calls[-1]
 
 
 async def test_wrong_explicit_total_is_corrected_from_filtered_rows(monkeypatch):
@@ -106,16 +137,72 @@ async def test_wrong_explicit_total_is_corrected_from_filtered_rows(monkeypatch)
     assert all("5 趟" not in chunk for event, chunk in events if event == "chunk")
 
 
-async def test_source_supported_reason_rollup_and_share_are_preserved(monkeypatch):
-    rows = [{"机台": machine, "停机原因": reason, "停机分钟": duration}
+@pytest.mark.parametrize("named", [True, False], ids=["named-subtotal", "plain-breakdown"])
+async def test_source_supported_reason_rollup_and_share_are_preserved(monkeypatch, named):
+    rows = [{"机台": machine, "停机原因": reason, "停机分钟": duration, "日期": "2026-10-01"}
             for machine, reason, duration in [("甲线", "传送带", 300), ("甲线", "伺服报警", 243),
                                               ("甲线", "其他", 441), ("乙线", "换线", 37)]]
-    plan = {"intent": "compute", "group_by": ["机台"], "breakdown_by": "停机原因",
+    rows.append({"机台": "甲线", "停机原因": "传送带", "停机分钟": 12000, "日期": "2026-09-30"})
+    selected = ("传送带", "伺服报警")
+    query = "10月哪台机停机时长最长？按停机原因拆分。"
+    # Human-authored plan. The subtotal is only requested in the named case.
+    plan = {"filters": [{"col": "日期", "op": "==", "value": "2026-10"}],
+            "group_by": ["机台"], "breakdown_by": "停机原因", "limit": 1,
             "metrics": [{"func": "sum", "col": "停机分钟", "name": "停机时长"}]}
-    answer = "甲线停机最长，合计 984 分钟。甲线的传送带和伺服报警合计 543 分钟，占本机总停机时间的 55.2%。"
-    done, prompt = await run(monkeypatch, "哪台机停机时间最长？主要是什么原因？", rows, answer, plan)
-    assert "传送带=300" in prompt and "伺服报警=243" in prompt
-    assert done["answer"] == answer and not done["answer_corrected"]
+    if named:
+        query += "另给传送带和伺服报警的小计与占该机台停机时间的比例。"
+        plan["breakdown_groups"] = list(selected)
+    events, done, outcome = await run_bound(monkeypatch, query, rows, "", plan)
+    primary = [row for row in rows if row["机台"] == "甲线" and row["日期"].startswith("2026-10")]
+    expected = {reason: sum(row["停机分钟"] for row in primary if row["停机原因"] == reason)
+                for reason in {row["停机原因"] for row in primary}}
+    total = sum(expected.values())
+    subtotal = sum(expected[key] for key in selected)
+    percent = f"{100 * subtotal / total:.1f}%"
+    assert (total, expected["传送带"], expected["伺服报警"], subtotal, percent) == (984, 300, 243, 543, "55.2%")
+    body = done["answer"]
+    assert done["source"] == "upload_bound_facts"
+    assert all("日期 == 2026-10" in line and "甲线" in line for line in body.splitlines())
+    assert f"机台=甲线 = {total:.2f} min" in body
+    assert all(f"停机原因={key} = {value:.2f} min" in body for key, value in expected.items())
+    assert all(value not in str(events) for value in ("12,000", "乙线 · 停机原因", "53.2%"))
+    if named:
+        subtotal_line, share_line = body.splitlines()[-2:]
+        assert subtotal_line.startswith("小计") and subtotal_line.endswith(f"= {subtotal:.2f} min")
+        assert share_line.startswith("占比") and share_line.endswith(f"= {percent}")
+        numerator, denominator = share_line.split(" / ")
+        assert all(value in numerator for value in (*selected, "机台 in (甲线)"))
+        assert "机台 in (甲线)" in denominator and all(value not in denominator for value in selected)
+    else:
+        assert "小计" not in body and "%" not in body and "543" not in body
+    [parent] = outcome.facts
+    assert parent.sheet == 71
+    assert all((fact.sheet, fact.source_fingerprint) == (71, parent.source_fingerprint)
+               for fact in outcome.result.supplemental_facts[parent.id])
+
+
+@pytest.mark.parametrize("named", [(), ("甲原因",)], ids=["ties-with-unmeasured-component", "unrequested-name"])
+async def test_breakdown_preserves_ties_and_rejects_unrequested_subtotals(monkeypatch, named):
+    cache = MemoryCache()
+    monkeypatch.setattr("common.smartbi_analysis_cache.get_cache", lambda: cache)
+    rows = [{"机台": machine, "停机原因": cause, "停机分钟": duration}
+            for machine, cause, duration in (("甲线", "甲原因", 40), ("甲线", "不计作零", None), ("乙线", "乙原因", 40))]
+    plan = {"intent": "compute", "group_by": ["机台"], "metrics": [{"func": "sum", "col": "停机分钟"}],
+            "breakdown_by": "停机原因", "limit": 1, "include_ties": True, "breakdown_groups": list(named)}
+    events, done, _, _ = await ask_facts(
+        monkeypatch, "列出停机最长的机台和原因，并保留并列。", {71: (rows, fields(rows))},
+        sheet_id="71", plans=[plan], post=True,
+    )
+    body = done["answer"]
+    assert "%" not in body and "小计" not in body
+    assert all("不计作零" not in text for kind, text in events if kind == "chunk")
+    if named:
+        assert done["incompleteReason"] == "no_usable_plan" and "40" not in body
+    else:
+        assert not done.get("incompleteReason")
+        for row in (rows[0], rows[2]):
+            assert f"机台={row['机台']} = {row['停机分钟']:.2f} min" in body
+            assert f"机台={row['机台']} · 停机原因={row['停机原因']} = {row['停机分钟']:.2f} min" in body
 
 
 @pytest.mark.parametrize("mixed", [True, False])
@@ -152,12 +239,21 @@ async def test_machine_chart_matches_requested_metric(monkeypatch, asked, availa
     if available:
         for minutes, row in enumerate(rows, start=1):
             row["停机时长"] = minutes
-    done, _ = await run(monkeypatch, f"哪台机{asked}时间最长？", rows, "已核查机台记录。")
+    query = f"哪台机{asked}时间最长？"
+    column = "停机时长" if asked == "停机" else "实际开机分钟"
     if available:
+        plan = {"columns": ["机台", column], "sort_by": column, "limit": 1}
+        _, done, _ = await run_bound(monkeypatch, query, rows, "", plan)
         names = {series["name"] for chart in done["charts"] for series in chart["option"]["series"]}
-        assert names == ({"停机时长"} if asked == "停机" else {"实际开机分钟"})
+        assert names == {column}
+        winner = max(rows, key=lambda row: row[column])
+        assert f"机台: {winner['机台']} · {column}: {winner[column]}" in done["answer"]
+        assert f"命中 {len(rows)} / {len(rows)} 行" in done["answer"]
     else:
-        assert done["charts"] == [] and "未出图" in done["answer"]
+        events, done, _, _ = await ask_facts(monkeypatch, query, {71: (rows, fields(rows))}, sheet_id="71",
+                                             plans=[{"intent": "no_metric", "missing": column}])
+        assert done["charts"] == [] and done["incompleteReason"] == "missing_metric"
+        assert all("实际开机分钟" not in str(event) for event in events if event[0] in ("chunk", "done", "charts"))
 
 
 @pytest.mark.parametrize(("asked", "wanted"), [("良品", "良品kg"), ("报废", "废品kg"),
@@ -193,41 +289,68 @@ async def test_explicit_plan_actual_comparison_keeps_both_axes_measures(monkeypa
     assert names == {"计划产量kg", "实际产量kg"}
 
 
-@pytest.mark.parametrize(("query", "rows", "answer"), [
+@pytest.mark.parametrize(("query", "rows", "mode"), [
     ("11月总产量多少公斤？一共几批？",
      [{"日期": "2024-11-05", "批次数": 42, "良品kg": 91010.1},
       {"日期": "2024-11-06", "批次数": 54, "良品kg": 226263.2}],
-     "11月共 96 批，良品合计 317,273.3 kg。"),
+     "total"),
     ("11月哪天出成率最低？当天废品多少公斤？请用一句话回答。",
      [{"日期": "2024-11-05", "出成率": 0.902, "废品kg": 1381},
       {"日期": "2024-11-06", "出成率": 0.973, "废品kg": 800}],
-     "2024-11-05 的出成率最低，为 90.20%，当天废品 1,381 kg。"),
+     "yield"),
     ("这两天分别拌料几趟？",
      [{"日期": "2024-11-05", "品名": "猪肩肉", "拌料趟数": 3},
       {"日期": "2024-11-06", "品名": "鸡肉蔬菜", "拌料趟数": 5}],
-     "11-05 猪肩肉 3 趟，11-06 鸡肉蔬菜 5 趟，合计 8 趟。"),
+     "daily"),
     ("11月哪天人数最多？",
      [{"日期": "2024-11-05", "人数": 52, "良品kg": 120},
       {"日期": "2024-11-06", "人数": 47, "良品kg": 150}],
-     "2024-11-05 的人数最多，为 52 人。"),
+     "people"),
 ], ids=["output-total", "lowest-yield", "two-day-count", "headcount"])
-async def test_supported_business_answers_remain_intact(monkeypatch, query, rows, answer):
-    done, _ = await run(monkeypatch, query, rows, answer)
-    assert done["answer"] == answer and not done["answer_corrected"]
+async def test_supported_business_answers_remain_intact(monkeypatch, query, rows, mode):
+    # Each structured plan below is human-authored; values are derived from
+    # the fixture without reading the returned facts.
+    if mode == "total":
+        calculations = {"批次数": (96, "批"), "良品kg": (317273.3, "kg")}
+        plan = {"metrics": [{"func": "sum", "col": column} for column in calculations],
+                "filters": [{"col": "日期", "op": "==", "value": "2024-11"}]}
+        expected = [f"{column} (日期 == 2024-11) = {sum(row[column] for row in rows):,.2f} {unit}"
+                    for column, (value, unit) in calculations.items()]
+        assert [round(sum(row[column] for row in rows), 2) for column in calculations] == [96, 317273.3]
+    elif mode == "daily":
+        plan = {"metrics": [{"func": "sum", "col": "拌料趟数"}], "group_by": ["日期", "品名"], "include_total": True}
+        expected = [f"日期={row['日期']} · 品名={row['品名']} = {row['拌料趟数']:.2f} 趟" for row in rows]
+        total = sum(row["拌料趟数"] for row in rows)
+        assert total == 8
+        expected.append(f"整个筛选范围 = {total:.2f} 趟")
+    else:
+        columns = ["日期", "出成率", "废品kg"] if mode == "yield" else ["日期", "人数"]
+        plan = {"columns": columns, "sort_by": columns[1], "descending": mode == "people", "limit": 1,
+                "filters": [{"col": "日期", "op": "==", "value": "2024-11"}]}
+        selected = sorted(rows, key=lambda row: row[columns[1]], reverse=mode == "people")[0]
+        assert selected["日期"] == "2024-11-05"
+        expected = [f"日期: {selected['日期']}", "日期 == 2024-11"]
+        expected += ([f"出成率: {selected['出成率']:.2%}", f"废品kg: {selected['废品kg']:,}"]
+                     if mode == "yield" else [f"人数: {selected['人数']}"])
+    events, done, _ = await run_bound(monkeypatch, query, rows, "", plan)
+    assert done["source"] == "upload_bound_facts"
+    assert all(value in done["answer"] for value in expected)
+    assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
 
 
 @pytest.mark.parametrize("factory", [True, False])
 async def test_staff_and_duration_are_grounded(monkeypatch, factory):
     rows = [{"日期": "2024-11-05", "作业人数": 52, "实产kg": 20}] if factory else [
         {"日期": "2024-11-05", "客流量": 52, "试点天数": 14}]
-    answer = "共 52 人。\n\n## 行动建议\n- 核查 10 月客流量变化，实施时长：**14 天试点**。"
-    done, _ = await run(monkeypatch, "看人数并给出建议", rows, answer)
-    assert "52 人" in done["answer"]
+    column = "作业人数" if factory else "客流量"
+    query = f"核对 {column}，并给出可证实的观察。"
+    events, done, _ = await run_bound(monkeypatch, query, rows, "", {"columns": ["日期", column]})
+    assert f"{column}: {rows[0][column]}" in done["answer"] and rows[0]["日期"] in done["answer"]
     if factory:
-        assert done["answer_corrected"] and "14" not in done["answer"] and "客流量" not in done["answer"]
-        assert "10 月作业人数" in done["answer"]
+        assert "客流量" not in done["answer"] and "10 月" not in done["answer"]
     else:
-        assert done["answer"] == answer and not done["answer_corrected"]
+        assert "作业人数" not in done["answer"] and rows[0]["试点天数"] == 14
+    assert all("14" not in text and "行动建议" not in text for kind, text in events if kind == "chunk")
 
 
 async def test_old_answer_cache_misses_and_new_results_are_reused_per_factory_and_sheet(monkeypatch):
@@ -254,28 +377,36 @@ async def test_old_answer_cache_misses_and_new_results_are_reused_per_factory_an
     key_for_result = chat.result_key
 
     def seed_previous_version(scope, surface, data, **kwargs):
-        if surface == "chat-general-sse":
-            prior = key_for_result(scope, surface, data, **{**kwargs, "prompt_version": "chat-general-sse-v1"})
+        if surface == "chat-upload-bound-result":
+            prior = key_for_result(scope, "chat-general-sse", data, **{**kwargs, "prompt_version": "chat-general-sse-v1"})
             cache.values[prior.field] = ("previous", {"answer": old_answer, "success": True, "charts": []})
         return key_for_result(scope, surface, data, **kwargs)
 
     monkeypatch.setattr(chat, "result_key", seed_previous_version)
 
     async def request(sheet_id):
-        _, done, prompts, _ = await ask(monkeypatch, query, tables, sheet_id=sheet_id,
-                                      answer="温度范围 31–43.2℃，温度完全正常。")
-        return done, prompts
+        plan = {"intent": "compute", "publish": "exact",
+                "metrics": [{"func": action, "col": "温度℃"} for action in ("min", "max")]}
+        events, done, prompts, calls = await ask(monkeypatch, query, tables, sheet_id=sheet_id, plans=[plan])
+        assert not prompts and old_answer not in str(events)
+        assert "".join(text for event, text in events if event == "chunk") == done["answer"]
+        assert all(f"温度℃ = {value:.2f}" in done["answer"]
+                   for value in (min(row["温度℃"] for row in rows), max(row["温度℃"] for row in rows)))
+        assert not done.get("incompleteReason")
+        return done, calls
 
     first, prompts = await request("71")
-    assert first["cacheHit"] is False and first["answer_corrected"] and len(prompts) == 1
-    assert old_answer not in first["answer"] and "阈值" in first["answer"]
+    assert first["cacheHit"] is False and len(prompts) == 1 and first["cacheToken"]
+    assert old_answer not in first["answer"] and "38.00" not in first["answer"]
     previous_factory = factory
     factory = "QA-SYNTHETIC-B"
     for sheet_id in ("71", "72"):
         fresh, prompts = await request(sheet_id)
         replay, hits = await request(sheet_id)
         assert fresh["cacheHit"] is False and len(prompts) == 1
+        assert fresh["cacheToken"] != first["cacheToken"]
         assert replay["cacheHit"] is True and hits == [] and replay["answer"] == fresh["answer"]
+        assert replay["charts"] == fresh["charts"] and replay.get("blocks") == fresh.get("blocks")
     factory = previous_factory
     replay, hits = await request("71")
     assert replay["cacheHit"] is True and hits == [] and replay["cacheToken"] == first["cacheToken"]
@@ -290,8 +421,7 @@ def test_non_stream_http_answer_and_insights_are_verified(monkeypatch):
     assert "正常" not in body["answer"] and not body.get("insights")
 
 
-def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False, auto=False,
-                cacheable_generator=None, plan=None):
+def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False, auto=False, plan=None):
     import json
     import smartbi.api.chat as chat
     from tests.test_chat_general_analysis_no_capture import INTERNAL, ROUTE, _client
@@ -312,10 +442,7 @@ def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False, aut
 
     monkeypatch.setenv("INTERNAL_API_SECRET", INTERNAL["X-Internal-Secret"])
     monkeypatch.setattr(chat, "can_view_insight_prices", granted)
-    if cacheable_generator is None:
-        monkeypatch.setattr(chat.InsightGenerator, "generate_insights", insights)
-    else:
-        monkeypatch.setattr(chat.InsightGenerator, "_generate_insights", cacheable_generator)
+    monkeypatch.setattr(chat.InsightGenerator, "generate_insights", insights)
     monkeypatch.setattr("smartbi.config.get_pg_pool", pool)
     if plan is not None:
         async def structured(*_args):
@@ -331,36 +458,33 @@ def post_upload(monkeypatch, query, rows, answer, items=(), *, inline=False, aut
 
 
 @pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize("failure_point", ["general_analysis_grounding.reconcile_free_answer",
-                                           "question_chart.guard_requested_chart_metrics"])
-async def test_review_postprocessor_failure_returns_original(monkeypatch, caplog, stream, failure_point):
-    def fail(*args, **kwargs):
-        raise ValueError("review injected failure")
-
-    monkeypatch.setattr(f"smartbi.services.{failure_point}", fail)
+@pytest.mark.parametrize("failure_point", ["missing-measure", "invalid-filter"])
+async def test_review_postprocessor_failure_returns_original(monkeypatch, stream, failure_point):
+    # The old text postprocessor is gone; check the equivalent boundary with
+    # an invalid metric or unbound filter before publication.
     rows = [{"温度℃": 43}]
-    answer = "温度为 43℃，无异常。"
-    result = (await run(monkeypatch, "温度是否正常？", rows, answer))[0] if stream else post_upload(
-        monkeypatch, "温度是否正常？", rows, answer)
-    assert result["answer"] == answer and "review injected failure" in caplog.text
+    if failure_point == "missing-measure":
+        plan = {"metrics": [{"func": "max", "col": "伪造观测8822"}]}
+    else:
+        plan = {"metrics": [{"func": "max", "col": "温度℃"}],
+                "filters": [{"col": "温度℃", "op": "outside", "value": {"lower": 43, "upper": 30}}]}
+    events, done = await bound_endpoint(monkeypatch, stream, "温度是否正常？", rows, plan)
+    assert done["success"] and not any(char.isdecimal() for char in done["answer"])
+    assert "伪造观测" not in done["answer"] and "无异常" not in done["answer"]
+    assert all("8822" not in text for kind, text in events if kind == "chunk")
+    if stream:
+        assert done["incompleteReason"] == "no_usable_plan"
 
 
 @pytest.mark.parametrize("stream", [True, False])
 async def test_review_duplicate_threshold_columns(monkeypatch, stream):
-    import pandas as pd
-    from smartbi.services import general_analysis_grounding as grounding
-
-    original = grounding.reconcile_free_answer
-
-    def duplicate(answer, frame, locale, **kwargs):
-        return original(answer, pd.concat([frame, frame[["温度标准"]]], axis=1), locale, **kwargs)
-
-    monkeypatch.setattr(grounding, "reconcile_free_answer", duplicate)
-    rows = [{"温度℃": 43, "温度标准": "未知"}]
-    answer = "最高 43℃，温度未超标。"
-    result = (await run(monkeypatch, "温度是否正常？", rows, answer))[0] if stream else post_upload(
-        monkeypatch, "温度是否正常？", rows, answer)
-    assert "43℃" in result["answer"] and "未超标" not in result["answer"] and "阈值" in result["answer"]
+    rows = [{"温度℃": 43, "温度标准": "未知", "温度标准（供应商）": 45}]
+    plan = {"metrics": [{"func": "max", "col": "温度℃"}]}
+    events, done = await bound_endpoint(monkeypatch, stream, "温度是否正常？", rows, plan)
+    expected = max(row["温度℃"] for row in rows)
+    assert expected == 43 and f"温度℃ = {expected:.2f}" in done["answer"]
+    assert all(word not in done["answer"] for word in ("45", "未超标", "温度标准"))
+    assert all("温度标准" not in text for kind, text in events if kind == "chunk")
 
 
 @pytest.mark.parametrize("stream", [True, False])
@@ -378,21 +502,36 @@ async def test_review_inline_data_is_unchanged(monkeypatch, stream):
 
 
 @pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize(("answer", "expected"), [
-    ("共有 5 趟。甲车间共 3 趟，占 60%。乙车间 2 趟，占 2/5。", "共有 5 趟。甲车间共 3 趟，占 60%。乙车间 2 趟，占 2/5。"),
-    ("甲车间 3 趟，甲车间另有 99 趟。甲车间占总数 0.99。乙车间占总数 99/100。",
-     "甲车间 3 趟，甲车间共 3 趟。甲车间占总数 0.60。乙车间占总数 2/5。"),
-    ("| 车间 | 趟次 | 占比 |\n|---|---|---|\n| 甲 | 99 | 99% |\n- 乙：99", "| 甲 | 3 | 60% |\n- 乙：2"),
-    ("丙车间 99 趟，占 99%。", "丙车间 99 趟，占 99%。"),
-])
-async def test_review_group_claim_formats(monkeypatch, stream, answer, expected):
+@pytest.mark.parametrize("variation", ["all", "scoped", "missing-field", "absent-group"])
+async def test_review_group_claim_formats(monkeypatch, stream, variation):
     rows = [{"车间": group} for group in ("甲", "甲", "甲", "乙", "乙")]
     query = "各车间多少趟，各占总数多少？"
-    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
-    if "99" in answer and "99" not in expected:
-        assert expected in result["answer"] and "99" not in result["answer"] and "程序核对" in result["answer"]
+    plan = {"group_by": ["车间"], "metrics": [{"func": "count"}],
+            "include_group_share": True, "include_total": True}
+    expected = {group: sum(row["车间"] == group for row in rows) for group in ("甲", "乙")}
+    if variation in {"scoped", "absent-group"}:
+        group = "甲" if variation == "scoped" else "丙"
+        query = f"{group}车间范围内分别有多少趟，占同一筛选范围多少？"
+        expected = {label: value for label, value in expected.items() if label == group}
+        plan["filters"] = [{"col": "车间", "op": "==", "value": group}]
+    elif variation == "missing-field":
+        plan["group_by"] = ["伪造统计99"]
+    events, result = await bound_endpoint(monkeypatch, stream, query, rows, plan)
+    body = result["answer"]
+    assert all("99" not in text for kind, text in events if kind == "chunk")
+    assert "99" not in body and "伪造统计" not in body
+    if variation == "missing-field":
+        assert not any(char.isdecimal() for char in body)
+        if stream:
+            assert result["incompleteReason"] == "no_usable_plan"
+    elif variation == "absent-group":
+        assert not any("车间=丙" in line or "%" in line for line in body.splitlines())
+        assert not any(f"= {value} 行" in body for value in (2, 3, 5))
     else:
-        assert result["answer"] == expected
+        total = sum(expected.values())
+        assert f"整个筛选范围 = {total} 行" in body
+        assert all(f"车间={group} = {value} 行" in body and f"车间={group} = {value * 100 / total:.2f}%" in body
+                   for group, value in expected.items())
 
 
 @pytest.mark.parametrize("field", ["yieldRate", "resa", "quota", "湿度（％）", "Humidity (％)", "passPct"])
@@ -436,20 +575,23 @@ async def test_review_synthesis_fallback_with_default_upload_keeps_original(monk
      "La temperatura non presenta problemi. L'umidità è accettabile.", "non può essere confermata"),
 ])
 async def test_review_judgment_synonyms_and_unusable_thresholds(monkeypatch, locale, query, observation, judgments, note):
-    from tests import test_weimei_retest_r4 as fixture
-
-    monkeypatch.setattr(fixture._Request, "headers", {"Accept-Language": locale}, raising=False)
     rows = [{"温度℃": 43, "湿度%": 80, "温度标准": "未知", "湿度标准": ""}]
-    done, _ = await run(monkeypatch, query, rows, f"{observation}\n{judgments}")
-    assert done["answer"].startswith(f"{observation}\n{judgments}\n\n")
-    assert note in done["answer"]
+    plan = {"metrics": [{"func": "max", "col": "温度℃"}]}
+    events, done, _ = await run_bound(monkeypatch, query, rows, "", plan, locale=locale)
+    actual = max(row["温度℃"] for row in rows)
+    number = f"{actual:.2f}".replace(".", ",") if locale == "it-IT" else f"{actual:.2f}"
+    assert f"温度℃ = {number}" in done["answer"] and actual == 43
+    assert all(token not in done["answer"] for token in (judgments, note, "未知"))
+    assert all(judgments not in text for kind, text in events if kind == "chunk")
 
 
 async def test_review_source_field_status_and_question_quotes_are_literal(monkeypatch):
     rows = [{"异常原因": "故障", "状态": "正常"}, {"异常原因": "复核", "状态": "达标"}]
-    answer = "异常原因是故障。状态列取值为『正常』或『达标』。列『异常原因』有 2 条记录。问题引用了『异常』。"
-    done, _ = await run(monkeypatch, "是否有『正常』状态？请列出『异常』原因。", rows, answer)
-    assert done["answer"] == answer and not done["answer_corrected"]
+    _, done, _ = await run_bound(monkeypatch, "是否有『正常』状态？请列出『异常』原因。", rows, "",
+                                 {"columns": ["异常原因", "状态"]})
+    assert f"命中 {len(rows)} / {len(rows)} 行" in done["answer"]
+    assert all(f"异常原因: {row['异常原因']} · 状态: {row['状态']}" in done["answer"] for row in rows)
+    assert "问题引用了" not in done["answer"]
 
 
 async def test_r2_unrecognized_wording_does_not_replace_scoped_temperature_fact(monkeypatch):
@@ -468,48 +610,65 @@ async def test_r2_unrecognized_wording_does_not_replace_scoped_temperature_fact(
 
 
 async def test_review_query_range_keeps_source_based_judgment(monkeypatch):
-    answer = "肉温超出3到5度的有 8 趟。甲班组的肉温超标 3 趟。"
-    done, _ = await run(monkeypatch, "肉温有无超出3–5℃的？", [{"肉温超出3到5度趟次": 8}], answer)
-    assert done["answer"] == answer and not done["answer_corrected"]
+    column = "肉温超出3到5度趟次"
+    rows = [{column: 8}]
+    events, done, _ = await run_bound(monkeypatch, "肉温有无超出3–5℃的？", rows, "",
+                                      {"metrics": [{"func": "sum", "col": column}]})
+    assert f"{column} = {sum(row[column] for row in rows):.2f}" in done["answer"]
+    assert "甲班组" not in done["answer"] and all("3 趟" not in text for kind, text in events if kind == "chunk")
 
 
 async def test_r2_quoted_verdict_is_protected_even_when_not_in_the_table(monkeypatch):
-    done, _ = await run(monkeypatch, "温度是否正常？", [{"温度℃": 43}], "温度最高 43℃，温度为「正常」。")
-    assert done["answer"] == "温度最高 43℃，温度为「正常」。" and not done["answer_corrected"]
+    rows = [{"温度℃": 43}]
+    _, done, _ = await run_bound(monkeypatch, "温度是否正常？", rows, "",
+                                 {"metrics": [{"func": "max", "col": "温度℃"}]})
+    assert f"温度℃ = {rows[0]['温度℃']:.2f}" in done["answer"] and "「正常」" not in done["answer"]
 
 
 async def test_review_user_temperature_range_does_not_license_humidity_judgment(monkeypatch):
-    done, _ = await run(monkeypatch, "温度有无超出3–5℃，湿度是否正常？", [{"温度℃": 7, "湿度%": 80}],
-                        "温度为7℃，已超标。湿度为80%，正常。")
-    assert done["answer"].startswith("温度为7℃，已超标。湿度为80%。") and "范围与极值" in done["answer"]
+    rows = [{"温度℃": 7, "湿度%": 80}]
+    plan = {"columns": ["温度℃", "湿度%"],
+            "filters": [{"col": "温度℃", "op": "outside", "value": {"lower": 3, "upper": 5}}]}
+    _, done, _ = await run_bound(monkeypatch, "温度有无超出3–5℃，湿度是否正常？", rows, "", plan)
+    assert "outside" in done["answer"] and "温度℃: 7" in done["answer"] and "湿度%: 80" in done["answer"]
+    assert "命中 1 / 1 行" in done["answer"] and "正常" not in done["answer"]
 
 
 @pytest.mark.parametrize("has_claim", [False, True])
 async def test_review_group_aggregation_runs_only_once_if_needed(monkeypatch, has_claim):
-    from smartbi.services import general_analysis_grounding as service
+    from smartbi.services import row_level_qa as service
 
     calls = []
-    original = service._row_counts
+    original = service._metric_value
 
-    def record(series):
-        calls.append(len(series))
-        return original(series)
+    def record(frame, metric, roles=None):
+        calls.append(len(frame))
+        return original(frame, metric, roles)
 
-    monkeypatch.setattr(service, "_row_counts", record)
+    monkeypatch.setattr(service, "_metric_value", record)
     rows = [{"车间": key} for key in ("甲", "乙") for _ in range(25000)]
-    answer = "甲车间共 9 趟，占 99%。乙车间共 1 趟，占 1%。" if has_claim else "源表有 50,000 条记录。"
-    done, _ = await run(monkeypatch, "各车间各有多少趟？", rows, answer)
-    assert calls == ([50000] if has_claim else [])
+    plan = {"metrics": [{"func": "count"}]}
+    query = "源表有多少条记录？"
     if has_claim:
-        assert done["answer"].startswith("甲车间共 25000 趟，占 50%。乙车间共 25000 趟，占 50%。")
+        query = "各车间各有多少趟，各占总记录数多少？"
+        plan.update(group_by=["车间"], include_group_share=True)
+    _, done, _ = await run_bound(monkeypatch, query, rows, "", plan)
+    body = done["answer"]
+    assert calls == ([25000, 25000, 50000] if has_claim else [50000])
+    if has_claim:
+        for group in ("甲", "乙"):
+            amount = sum(row["车间"] == group for row in rows)
+            assert f"车间={group} = {amount:,} 行" in body
+            assert f"车间={group} = {100 * amount / len(rows):.2f}%" in body
     else:
-        assert done["answer"] == answer
+        assert f"= {len(rows):,} 行" in body and "%" not in body
 
 
 async def test_review_standalone_advice_keeps_complete_text_and_markdown(monkeypatch):
-    answer = "## 建议\n\n- 建议立即复核，**实施时间为 14 天试点**。\n- **下周**汇总数据。"
-    done, _ = await run(monkeypatch, "请给建议", [{"生产人数": 52}], answer)
-    assert done["answer"] == "## 建议\n\n- 建议按实际安排复核。\n- 按实际安排汇总数据。"
+    events, done = await bound_endpoint(monkeypatch, True, "请给出试点实施时长和建议", [{"生产人数": 52}],
+                                        {"intent": "none"})
+    assert done["incompleteReason"] == "no_usable_plan" and done["charts"] == []
+    assert all(word not in text for kind, text in events if kind == "chunk" for word in ("14 天", "下周", "52"))
 
 
 @pytest.mark.parametrize(("text", "query"), [
@@ -521,9 +680,17 @@ async def test_review_standalone_advice_keeps_complete_text_and_markdown(monkeyp
     ("温度最高 43℃，结论是「正常」。", "温度是否正常？"),
 ])
 async def test_r2_protected_context_keeps_verdict_verbatim(monkeypatch, text, query):
-    rows = [{"温度℃": 43, "缺陷类别": "异常", "质检流向": "返工"}]
-    done, _ = await run(monkeypatch, query, rows, text)
-    assert done["answer"] == text and not done["answer_corrected"]
+    rows = [{"温度℃": 43, "缺陷类别": "异常", "质检流向": "返工", "产线": "压片线"}]
+    if "缺陷类别" in query:
+        plan = {"columns": ["产线", "缺陷类别"], "filters": [{"col": "产线", "op": "==", "value": "压片线"}]}
+        expected = f"产线: {rows[0]['产线']} · 缺陷类别: {rows[0]['缺陷类别']}"
+    else:
+        plan = {"metrics": [{"func": "max", "col": "温度℃"}]}
+        expected = f"温度℃ = {rows[0]['温度℃']:.2f}"
+    events, done, _ = await run_bound(monkeypatch, query, rows, "", plan)
+    assert expected in done["answer"]
+    assert text not in done["answer"] and "建议复核" not in done["answer"]
+    assert all(text not in value for kind, value in events if kind == "chunk")
 
 
 @pytest.mark.parametrize("threshold", ["待定", "暂无", "见质检备注", "—", "", "TBD", "N/A", "未知"])
@@ -544,131 +711,115 @@ async def test_r2_nonnumeric_threshold_does_not_authorize_verdict(monkeypatch, t
 async def test_r2_correct_numeric_sums_survive_row_count_audit(monkeypatch, stream, query):
     rows = [{"车间": group, "良品件数": quantity} for group, quantity in
             [("甲", 100), ("甲", 100), ("甲", 100), ("乙", 100), ("乙", 100)]]
-    unit = "件" if "良品" in query else "条"
-    answer = f"甲车间良品共 300 {unit}，占 60%。乙车间良品共 200 {unit}，占 40%。"
-    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
-    assert result["answer"] == answer
+    # The second question names the same quantity and its unit explicitly.
+    if "良品" not in query:
+        rows = [{"车间": row["车间"], "良品条数": row["良品件数"]} for row in rows]
+        query += "按良品条数而不是记录数。"
+    column = next(key for key in rows[0] if key != "车间")
+    await assert_grouped_quantity_shares(monkeypatch, stream, query, rows, column, (300, 200), (60, 40))
 
 
 @pytest.mark.parametrize("stream", [True, False])
 async def test_r2_numeric_share_is_preserved_even_when_row_share_differs(monkeypatch, stream):
     rows = [{"车间": group, "退货条数": quantity} for group, quantity in
             [("甲", 100), ("甲", 100), ("甲", 100), ("乙", 350), ("乙", 350)]]
-    answer = "甲车间 300 条，占 30%。乙车间 700 条，占 70%。"
-    query = "各车间各有多少条，占总数多少？"
-    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
-    assert result["answer"] == answer
+    query = "各车间退货各有多少条，占退货总条数多少？"
+    await assert_grouped_quantity_shares(monkeypatch, stream, query, rows, "退货条数", (300, 700), (30, 70))
+
+
+async def assert_grouped_quantity_shares(monkeypatch, stream, query, rows, column, totals, shares):
+    # Human-authored plan for additive measures; physical row counts differ.
+    plan = {"group_by": ["车间"], "metrics": [{"func": "sum", "col": column}], "include_group_share": True}
+    if stream:
+        events, done, _ = await run_bound(monkeypatch, query, rows, "", plan)
+        assert not any("行 (" in str(event) for event in events)
+    else:
+        done = post_upload(monkeypatch, query, rows, "", plan=plan)
+    groups = ("甲", "乙")
+    expected = tuple(sum(row[column] for row in rows if row["车间"] == group) for group in groups)
+    assert expected == totals and tuple(value * 100 / sum(expected) for value in expected) == shares
+    body = done["answer"]
+    unit = "pcs" if column.endswith("件数") else "条"
+    for group, amount, share in zip(groups, expected, shares):
+        assert f"{column} · 车间={group} = {amount:.2f} {unit}" in body
+        assert f"车间={group} = {share:.2f}%" in body
+    assert body.count(f" / {column} · ") == 2
 
 
 async def test_r2_explicit_non_count_units_in_list_and_table_are_left_alone(monkeypatch):
     rows = [{"车间": g, "良品件数": 100} for g in ("甲", "甲", "甲", "乙", "乙")]
-    answer = "| 车间 | 数量（件） | 占比 |\n|---|---|---|\n| 甲 | 999 | 99% |\n\n- 乙：999 件，99%"
-    done, _ = await run(monkeypatch, "各车间各有多少条？", rows, answer)
-    assert done["answer"] == answer and not done["answer_corrected"]
+    await assert_grouped_quantity_shares(monkeypatch, True, "各车间各有多少件良品、占多少？",
+                                         rows, "良品件数", (300, 200), (60, 40))
 
 
 @pytest.mark.parametrize("stream", [True, False])
 async def test_r2_generated_question_chart_guard_failure_returns_answer(monkeypatch, caplog, stream):
-    import httpx
     from smartbi.api import chat
     from smartbi.services import question_chart
-    from tests.test_chat_general_analysis_no_capture import INTERNAL, ROUTE, _client
-    from tests.test_weimei_retest_r4 import _parse_sse
 
     chart = {"question_chart": {"measure": "停机分钟"}, "option": {"series": [{"name": "停机分钟"}]}}
     seen = []
     later_guards = []
 
     def fail(_query, charts):
-        assert chart in charts
-        seen.append(charts)
-        raise ValueError("generated question chart guard failed")
+        if chart in charts:
+            seen.append(charts)
+            raise ValueError("generated question chart guard failed")
+        return charts, []
 
-    async def build_upload(*args):
+    async def build_upload(*args, **kwargs):
         return chart
 
     def later_guard(*args):
         later_guards.append(True)
         return "must not replace the fallback answer"
 
-    monkeypatch.setattr(question_chart, "build_question_chart", lambda *args: chart)
     monkeypatch.setattr(question_chart, "build_question_chart_for_upload", build_upload)
     monkeypatch.setattr(question_chart, "guard_requested_chart_metrics", fail)
     monkeypatch.setattr(chat, "detect_numeric_hallucination", later_guard)
     rows = [{"温度℃": 43}]
-    query, answer = "温度是否正常？", "温度为 43℃，无异常。"
-    if stream:
-        from tests import test_weimei_retest_r4 as fixture
-
-        async def via_asgi(request, _):
-            from fastapi.responses import StreamingResponse
-
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_client().app),
-                                         base_url="http://offline.test") as client:
-                response = await client.post(ROUTE + "-stream", headers=INTERNAL, json=request.model_dump())
-            assert response.status_code == 200
-            events = _parse_sse(response.text)
-            assert [kind for kind, _ in events].count("done") == 1 and not any(kind == "error" for kind, _ in events)
-
-            async def body():
-                yield response.text
-
-            return StreamingResponse(body())
-
-        monkeypatch.setenv("INTERNAL_API_SECRET", INTERNAL["X-Internal-Secret"])
-        # Replace the test adapter's route call, not the ASGI router's registered endpoint.
-        monkeypatch.setattr(fixture.chat_mod, "general_analysis_stream", via_asgi)
-        result = (await run(monkeypatch, query, rows, answer))[0]
-    else:
-        result = post_upload(monkeypatch, query, rows, answer)
-    assert len(seen) == 1 and result["answer"] == answer and result["charts"] == []
+    plan = {"metrics": [{"func": "max", "col": "温度℃"}]}
+    events, result = await bound_endpoint(monkeypatch, stream, "温度是否正常？", rows, plan)
+    assert len(seen) == int(stream) and result["charts"] == []
+    assert f"温度℃ = {rows[0]['温度℃']:.2f}" in result["answer"] and "无异常" not in result["answer"]
     assert later_guards == []
-    assert "generated question chart guard failed" in caplog.text
+    assert ("generated question chart guard failed" in caplog.text) is stream
+    assert not any(kind in ("error", "charts") for kind, _ in events)
 
 
 def test_r2_http_cached_narrative_still_goes_through_postprocessing(monkeypatch):
-    from common import smartbi_analysis_cache as storage
-    from smartbi.services import general_analysis_grounding
-    from tests.analysis_cache_fixtures import MemoryCache
+    from unittest.mock import AsyncMock
+    from smartbi.services.llm_answer_cache import LlmAnswerCache
 
-    cache = MemoryCache()
-    monkeypatch.setattr(storage, "get_cache", lambda: cache)
-    generated, observed = [], []
-    answer = "温度为 43℃，无异常。"
-
-    async def generate(*args, **kwargs):
-        generated.append(True)
-        return {"summary": answer, "insights": [{"source": "llm"}]}
-
-    original = general_analysis_grounding.reconcile_free_answer
-
-    def observe(text, *args, **kwargs):
-        observed.append(text)
-        return original(text, *args, **kwargs)
-
-    monkeypatch.setattr(general_analysis_grounding, "reconcile_free_answer", observe)
+    stale = "温度为 998812℃，无异常。"
+    legacy = AsyncMock(return_value={"answer_text": stale, "charts_json": []})
+    monkeypatch.setattr(LlmAnswerCache, "get", legacy)
     query, rows = "温度是否正常？", [{"温度℃": 43}]
-    first = post_upload(monkeypatch, query, rows, answer, cacheable_generator=generate)
-    second = post_upload(monkeypatch, query, rows, answer, cacheable_generator=generate)
-    assert [first["cacheHit"], second["cacheHit"]] == [False, True] and len(generated) == 1
-    assert observed == [answer, answer] and first["answer"] == second["answer"]
-    assert "无异常" not in second["answer"] and "阈值" in second["answer"]
+    plan = {"metrics": [{"func": "max", "col": "温度℃"}]}
+    first = post_upload(monkeypatch, query, rows, "", plan=plan)
+    second = post_upload(monkeypatch, query, rows, "", plan=plan)
+    assert first["answer"] == second["answer"]
+    assert f"温度℃ = {rows[0]['温度℃']:.2f}" in first["answer"]
+    assert all(word not in str(second) for word in ("998812", "无异常"))
+    legacy.assert_not_awaited()
 
 
 @pytest.mark.parametrize("stream", [True, False])
 async def test_r2_auto_selected_owned_upload_still_uses_grounding(monkeypatch, stream):
     from smartbi.services.upload_auto_select import UploadCandidate
 
-    query, answer = "温度是否正常？", "温度为 43℃，无异常。"
+    query = "温度是否正常？"
     rows = [{"温度℃": 43}]
+    plan = {"intent": "compute", "metrics": [{"func": "max", "col": "温度℃"}]}
     if stream:
         candidate = UploadCandidate(71, "温度", "温度.xlsx", 1, ["温度℃"])
-        _, result, prompts, _ = await ask(monkeypatch, query, {71: (rows, fields(rows))},
-                                         answer=answer, candidates=[candidate])
-        assert len(prompts) == 1
+        events, result, _, _ = await ask_facts(monkeypatch, query, {71: (rows, fields(rows))},
+                                               plans=[plan], candidates=[candidate])
+        assert any(kind == "data_source" and item["uploadId"] == 71 for kind, item in events)
+        assert result["source"] == "upload_bound_facts" and not result.get("incompleteReason")
     else:
-        result = post_upload(monkeypatch, query, rows, answer, auto=True)
-    assert "43℃" in result["answer"] and "阈值" in result["answer"] and "无异常" not in result["answer"]
+        result = post_upload(monkeypatch, query, rows, "", auto=True, plan=plan)
+    assert f"温度℃ = {rows[0]['温度℃']:.2f}" in result["answer"] and "无异常" not in result["answer"]
 
 
 async def test_r2_removed_deadline_section_does_not_leave_its_heading(monkeypatch):
@@ -705,27 +856,44 @@ async def test_r3_advice_heading_protects_verdict_only_until_next_title(monkeypa
 
 
 @pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize(("query", "rows", "answer"), [
+@pytest.mark.parametrize(("query", "rows", "scope"), [
     pytest.param(
         "概述处理进度",
         [{"车间": "南", "处理状态": "已完成"}] * 12 + [{"车间": "北", "处理状态": "待处理"}] * 20,
-        "共有 12 条已完成记录。北车间共有 20 条待处理记录。",
+        "处理状态",
         id="different-status",
     ),
     pytest.param(
         "比较两年的记录",
         [{"车间": "南", "年份": "2025", "状态": "完成"}] * 12
         + [{"车间": "北", "年份": "2026", "状态": "完成"}] * 20,
-        "共有 12 条 2025 年完成记录。北车间共有 20 条 2026 年完成记录。",
+        "年份",
         id="different-year",
     ),
     pytest.param(
         "按车间汇总本月记录",
         [{"车间": "北", "件数": 16}, {"车间": "南", "件数": 38}],
-        "共有 12 条记录。\n| 车间 | 记录数 | 占比 |\n| --- | --- | --- |\n| 北 | 30 | 90% |\n| 南 | 8 | 66.7% |",
+        "日期",
         id="record-count-table",
     ),
 ])
-async def test_r4_group_claim_preserved_without_matching_source_scope(monkeypatch, stream, query, rows, answer):
-    result = (await run(monkeypatch, query, rows, answer))[0] if stream else post_upload(monkeypatch, query, rows, answer)
-    assert result["answer"] == answer
+async def test_r4_group_claim_preserved_without_matching_source_scope(monkeypatch, stream, query, rows, scope):
+    plan = ({"intent": "no_metric", "missing": scope} if scope == "日期" else
+            {"group_by": ["车间", scope], "metrics": [{"func": "count"}]})
+    events, result = await bound_endpoint(monkeypatch, stream, query, rows, plan)
+    body = result["answer"]
+    if scope == "日期":
+        assert all(scope not in row for row in rows)
+        assert not any(char.isdecimal() for char in body)
+        assert result["charts"] == []
+        if stream:
+            assert result["incompleteReason"] == "missing_metric"
+    else:
+        scopes = {(row["车间"], row[scope]) for row in rows}
+        expected = {(group, label): sum(row["车间"] == group and row[scope] == label for row in rows)
+                    for group, label in scopes}
+        assert set(expected.values()) == {12, 20}
+        assert all(f"车间={group} · {scope}={label} = {count} 行" in body
+                   for (group, label), count in expected.items())
+        assert "%" not in body and "32 行" not in body
+    assert all("90%" not in str(event) for event in events if event[0] in ("chunk", "done"))

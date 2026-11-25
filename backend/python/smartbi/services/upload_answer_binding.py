@@ -51,6 +51,7 @@ _REFUSALS = {
 _LOCALES = {"zh-CN": 0, "en-US": 1, "it-IT": 2}
 _OPERATIONS = {
     "sum": ("合计", "Total", "Totale"), "mean": ("平均", "Average", "Media"),
+    "subtotal": ("小计", "Subtotal", "Subtotale"),
     "count": ("计数", "Count", "Conteggio"), "nunique": ("去重计数", "Distinct count", "Conteggio distinto"),
     "min": ("最小值", "Minimum", "Minimo"), "max": ("最大值", "Maximum", "Massimo"),
     "share": ("占比", "Share", "Quota"), "ratio": ("比率", "Ratio", "Rapporto"),
@@ -96,7 +97,8 @@ def _executed_selections(outcome: RowLevelOutcome):
         return []
 
     def make(scope, facts=()):
-        return ExecutedSelection("upload-" + fingerprint((scope, [fact.id for fact in facts])), scope, tuple(facts))
+        fact_ids = [item.id for fact in facts for item in (fact, *result.supplemental_facts.get(fact.id, ()))]
+        return ExecutedSelection("upload-" + fingerprint((scope, fact_ids)), scope, tuple(facts))
 
     # A group series is indivisible. Selecting a single winning group cannot
     # turn a filtered subtotal into a total or silently drop a tied result.
@@ -121,6 +123,10 @@ def _executed_selections(outcome: RowLevelOutcome):
                 "source_dates": facts[0].source_dates,
                 "all_values_available": all(fact.value is not None and not fact.unavailable for fact in facts),
             }
+            if plan.get("breakdown_groups"):
+                scope["breakdown_groups"] = plan["breakdown_groups"]
+            if plan.get("include_group_share"):
+                scope["include_group_share"] = True
             selections.append(make(scope, facts))
         return selections
     if result.mode == "rows":
@@ -134,6 +140,8 @@ def _executed_selections(outcome: RowLevelOutcome):
 def _filter_label(col, op, value):
     if op == "outside":
         value = f"[{value['lower']}, {value['upper']}]"
+    elif op == "in":
+        value = "(" + ", ".join(_fmt(item, code=True) for item in value) + ")"
     elif isinstance(value, dict):
         value = value["column"]
     return f"{col} {op}" + (f" {value}" if value is not None else "")
@@ -152,7 +160,9 @@ def _render_selected(selection, result, locale):
     lang = _LOCALES[locale]
     if selection.facts:
         lines = []
-        for fact in selection.facts:
+        facts = [item for fact in selection.facts for item in (fact, *result.supplemental_facts.get(fact.id, ()))
+                 if item.value is not None and not item.unavailable]
+        for fact in facts:
             operation = _OPERATIONS.get(fact.operation, (fact.operation,) * 3)[lang]
             label = _scope_label(fact.numerator, locale)
             if fact.denominator:
