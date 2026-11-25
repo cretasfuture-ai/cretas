@@ -3,6 +3,11 @@ package com.cretas.aims.service.execution;
 import com.cretas.aims.client.PythonSmartBIClient;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.ai.IntentExecuteResponse;
+import com.cretas.aims.dto.conversation.ConversationContext;
+import com.cretas.aims.dto.conversation.ConversationMessage;
+import com.cretas.aims.service.ClarificationChoiceMatcher;
+import com.cretas.aims.service.ConversationMemoryService;
+import com.cretas.aims.service.ConversationService;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.entity.smartbi.enums.UploadStatus;
 import com.cretas.aims.entity.smartbi.postgres.SmartBiPgExcelUpload;
@@ -23,6 +28,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 
 /**
  * 「问数据」单一入口第一片 (B355-S1A): 已选上传表是正常识别那一次请求里的一个能力候选 ({@value #CODE})。
@@ -51,6 +58,14 @@ public class UploadAnalysisEntryService {
     /** smartbi.postgres.enabled=false 的部署里没有这个库: 取不到就按「找不到表」拒绝, 不让整个应用起不来。 */
     private final ObjectProvider<SmartBiPgExcelUploadRepository> uploads;
     private final PythonSmartBIClient smartBi;
+    /** 对话记忆: 记下「这一轮问的是哪张表」, 换表后只带同一张表的历史。缺席时上传流不带历史。 */
+    @Autowired(required = false)
+    private ConversationMemoryService memory;
+
+    /** 澄清选项里「分析已选的表」: 展示名固定; 会话里存的意图码带 uploadId, 点选时服务端按它重验。 */
+    public static final String CHOICE_NAME = "分析已选的表";
+    static final String CHOICE_PREFIX = CODE + ":";
+    static final String UPLOAD_ID_KEY = "uploadId";
 
     @Autowired
     public UploadAnalysisEntryService(ThresholdResolverService thresholds,
@@ -122,7 +137,7 @@ public class UploadAnalysisEntryService {
         try {
             PythonSmartBIClient.GeneralAnalysisCall call = new PythonSmartBIClient.GeneralAnalysisCall(
                     request.getUserInput(), null, null, null, request.getSessionId(),
-                    Boolean.FALSE, null, Boolean.FALSE, historyContext(request),
+                    Boolean.FALSE, null, Boolean.FALSE, historyContext(factoryId, userId, request, source.getId()),
                     String.valueOf(source.getId()), Boolean.TRUE);
             smartBi.streamGeneralAnalysis(factoryId, String.valueOf(userId), userRole, call, event -> {
                 JsonNode data = event.data();
@@ -160,18 +175,136 @@ public class UploadAnalysisEntryService {
                 .build();
     }
 
-    /** 同一张表的追问带服务端已有的对话历史 (与识别同一来源); 换表后旧表的历史不在这里 (按会话+表隔离由调用方保证)。 */
-    private static Map<String, Object> historyContext(IntentExecuteRequest request) {
-        List<Map<String, String>> turns = RecognitionHistoryResolver.effective(request);
-        if (turns == null || turns.isEmpty()) return null;
+    /**
+     * 同一张表的追问带服务端记得的历史: 只取本人本会话里<b>记过 uploadId 且等于这张表</b>的用户话 (没有记录的旧回合不带,
+     * 换表后旧表的话不会进新表的分析); 取完把这一轮的用户话连同 uploadId 记进去。历史只含用户自己说过的话。
+     */
+    private Map<String, Object> historyContext(String factoryId, Long userId, IntentExecuteRequest request,
+                                               Long uploadId) {
+        String sessionId = request.getSessionId();
+        if (memory == null || sessionId == null || sessionId.isBlank() || userId == null) return null;
         List<Map<String, String>> history = new ArrayList<>();
-        for (Map<String, String> turn : turns) {
-            if (turn != null && turn.get("content") != null) {
-                history.add(Map.of("role", String.valueOf(turn.getOrDefault("role", "user")),
-                        "content", turn.get("content")));
+        try {
+            ConversationContext owner = memory.getContext(sessionId);
+            if (owner != null && Objects.equals(factoryId, owner.getFactoryId())
+                    && Objects.equals(userId, owner.getUserId()) && Objects.equals(sessionId, owner.getSessionId())
+                    && owner.getRecentMessages() != null) {
+                LocalDateTime cutoff = LocalDateTime.now().minus(RecognitionHistoryResolver.SERVER_MEMORY_WINDOW);
+                for (ConversationMessage m : owner.getRecentMessages()) {
+                    if (m == null || m.getRole() != ConversationMessage.Role.USER || m.getContent() == null
+                            || m.getContent().isBlank() || m.getTimestamp() == null || m.getTimestamp().isBefore(cutoff)
+                            || m.getMetadata() == null
+                            || !String.valueOf(uploadId).equals(String.valueOf(m.getMetadata().get(UPLOAD_ID_KEY)))) {
+                        continue;
+                    }
+                    String text = m.getContent().strip();
+                    history.add(Map.of("role", "user", "content", text.length() > RecognitionHistoryResolver.MAX_TURN_CHARS
+                            ? text.substring(0, RecognitionHistoryResolver.MAX_TURN_CHARS) : text));
+                }
             }
+            ConversationMessage turn = ConversationMessage.user(request.getUserInput());
+            turn.setMetadata(new LinkedHashMap<>(Map.of(UPLOAD_ID_KEY, uploadId)));
+            memory.addMessage(sessionId, turn);
+        } catch (RuntimeException e) {
+            log.warn("上传分析历史读写失败, 本轮不带历史: failureType={}", e.getClass().getSimpleName());
+        }
+        if (history.size() > RecognitionHistoryResolver.MAX_RECENT_TURNS) {
+            history = new ArrayList<>(history.subList(
+                    history.size() - RecognitionHistoryResolver.MAX_RECENT_TURNS, history.size()));
         }
         return history.isEmpty() ? null : Map.of("history", history);
+    }
+
+    /** 点选的是「分析已选的表」: 会话里存的 uploadId (不是客户端传的) + 这次回复的文字。 */
+    public record Pick(Long uploadId, String reply) { }
+
+    /**
+     * 只看不改: 这次请求是不是在点澄清选项里的「分析已选的表」。按钮点选 (客户端 intentCode 以 UPLOAD_ANALYSIS 开头,
+     * 其后的 id 一概不看) 与文字回复 (「1」/名称, 无 intentCode) 都按<b>选项会话</b>里存的码判断;
+     * 会话找不到 / 别人的 / 没选中这一项 → null, 请求原样走原流程。
+     */
+    public Pick peekPick(ConversationService conversations, IntentExecuteRequest request, String factoryId, Long userId) {
+        if (conversations == null || request == null || userId == null
+                || request.getSessionId() == null || request.getSessionId().isBlank()) {
+            return null;
+        }
+        String code = request.getIntentCode();
+        boolean button = code != null && code.startsWith(CODE);
+        String reply;
+        if (button) {
+            reply = CHOICE_NAME;
+        } else if ((code == null || code.isBlank()) && request.getUserInput() != null
+                && !request.getUserInput().isBlank()
+                && request.getUserInput().strip().length() <= ClarificationChoiceMatcher.MAX_REPLY_CHARS) {
+            reply = request.getUserInput();
+        } else {
+            return null;
+        }
+        Optional<String> chosen;
+        try {
+            chosen = conversations.peekClarificationChoice(factoryId, userId, request.getSessionId(), reply);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (chosen == null || chosen.isEmpty() || !chosen.get().startsWith(CHOICE_PREFIX)) return null;
+        try {
+            return new Pick(Long.valueOf(chosen.get().substring(CHOICE_PREFIX.length())), reply);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** 点选时重验: 开关仍开 + 归属 + 状态; 不过 = 同一句拒绝。 */
+    public Verification verifyPick(String factoryId, Long uploadId) {
+        return enabledFor(factoryId) ? verify(factoryId, uploadId) : new Verification(null, denied());
+    }
+
+    /**
+     * 上传源已验证的那一轮, Python 把 UPLOAD_ANALYSIS 列进了候选, 但它在本厂没有意图配置行、会被澄清收集丢掉:
+     * 用服务端合成的「分析已选的表」按钮补回 (读能力, 无权限码; 候选是否出现仍由决策层说了算, 这里不加不减)。
+     * 选项会话里存的码带 uploadId, 点选时按它重验。最多保留 3 个业务选项。
+     */
+    public IntentExecuteResponse withUploadChoice(IntentExecuteResponse clarification, IntentMatchResult match,
+                                                  String factoryId, Long uploadId) {
+        if (clarification == null || uploadId == null || match == null || match.getTopCandidates() == null
+                || clarification.getSuggestedActions() == null
+                || !"NEED_CLARIFICATION".equals(clarification.getStatus())) {
+            return clarification;
+        }
+        List<String> order = new ArrayList<>();
+        for (IntentMatchResult.CandidateIntent c : match.getTopCandidates()) {
+            if (c != null && c.getIntentCode() != null) order.add(c.getIntentCode());
+        }
+        int uploadRank = order.indexOf(CODE);
+        if (uploadRank < 0) return clarification;
+        List<IntentExecuteResponse.SuggestedAction> before = clarification.getSuggestedActions();
+        List<IntentExecuteResponse.SuggestedAction> actions = new ArrayList<>(before);
+        int at = 0;
+        for (int i = 0; i < actions.size(); i++) {
+            IntentExecuteResponse.SuggestedAction a = actions.get(i);
+            if (a != null && "SELECT_INTENT".equals(a.getActionCode()) && a.getParameters() != null) {
+                int rank = order.indexOf(String.valueOf(a.getParameters().get("intentCode")));
+                if (rank >= 0 && rank < uploadRank) at = i + 1;
+            }
+        }
+        actions.add(at, ClarificationCandidateService.toSelectAction(
+                factoryId, CHOICE_PREFIX + uploadId, CHOICE_NAME, null, null));
+        long business = actions.stream().filter(a -> a != null && "SELECT_INTENT".equals(a.getActionCode())).count();
+        if (business > 3) {
+            for (int i = actions.size() - 1; i >= 0; i--) {
+                if (i != at && actions.get(i) != null && "SELECT_INTENT".equals(actions.get(i).getActionCode())) {
+                    actions.remove(i);
+                    break;
+                }
+            }
+        }
+        if (Objects.equals(clarification.getMessage(), ClarificationCandidateService.clarificationMessage(before))) {
+            String message = ClarificationCandidateService.clarificationMessage(actions);
+            clarification.setMessage(message);
+            clarification.setFormattedText(message);
+        }
+        clarification.setSuggestedActions(actions);
+        return clarification;
     }
 
     private SmartBiPgExcelUpload ownedUsable(String factoryId, Long uploadId) {

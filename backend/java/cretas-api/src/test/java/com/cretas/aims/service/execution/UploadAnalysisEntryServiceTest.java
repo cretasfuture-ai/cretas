@@ -3,7 +3,10 @@ package com.cretas.aims.service.execution;
 import com.cretas.aims.client.PythonSmartBIClient;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.ai.IntentExecuteResponse;
+import com.cretas.aims.dto.conversation.ConversationContext;
+import com.cretas.aims.dto.conversation.ConversationMessage;
 import com.cretas.aims.dto.intent.IntentMatchResult;
+import com.cretas.aims.service.ConversationMemoryService;
 import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.entity.smartbi.enums.UploadStatus;
 import com.cretas.aims.entity.smartbi.postgres.SmartBiPgExcelUpload;
@@ -57,6 +60,9 @@ class UploadAnalysisEntryServiceTest {
     private SmartBiPgExcelUploadRepository uploads;
     private PythonSmartBIClient smartBi;
     private UploadAnalysisEntryService entry;
+    /** 对话记忆 (内存): getContext 返回当前消息表, addMessage 追加, 与生产同一份契约。 */
+    private ConversationMemoryService memory;
+    private final List<ConversationMessage> memoryMessages = new ArrayList<>();
 
     @BeforeEach
     @SuppressWarnings("unchecked")
@@ -69,6 +75,11 @@ class UploadAnalysisEntryServiceTest {
         ObjectProvider<SmartBiPgExcelUploadRepository> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(uploads);
         entry = new UploadAnalysisEntryService(thresholds, provider, smartBi);
+        memory = mock(ConversationMemoryService.class);
+        when(memory.getContext("s1")).thenAnswer(inv -> ConversationContext.builder()
+                .sessionId("s1").factoryId(FACTORY).userId(USER).recentMessages(List.copyOf(memoryMessages)).build());
+        doAnswer(inv -> { memoryMessages.add(inv.getArgument(1)); return null; }).when(memory).addMessage(eq("s1"), any());
+        org.springframework.test.util.ReflectionTestUtils.setField(entry, "memory", memory);
         when(uploads.findById(UPLOAD_ID)).thenReturn(Optional.of(upload(FACTORY, UploadStatus.COMPLETED)));
     }
 
@@ -183,8 +194,8 @@ class UploadAnalysisEntryServiceTest {
                 ev("charts", JSON.readTree("[{\"type\":\"pie\"}]")),
                 ev("done", JSON.readTree("{\"success\":true,\"answer\":\"A 占 60%\",\"charts\":[{\"type\":\"pie\"}]}"))));
         List<String> seen = new ArrayList<>();
-        IntentExecuteRequest req = newContract().sessionId("s1").context(Map.of("recentTurns",
-                List.of(Map.of("role", "user", "content", "各产品的销售额占比")))).build();
+        memoryMessages.add(tagged("上一问同一张表", UPLOAD_ID));
+        IntentExecuteRequest req = newContract().sessionId("s1").build();
 
         IntentExecuteResponse r = entry.stream(FACTORY, req, USER, ROLE, UPLOAD_ID, (e, d) -> seen.add(e));
 
@@ -197,7 +208,49 @@ class UploadAnalysisEntryServiceTest {
         verify(smartBi, times(1)).streamGeneralAnalysis(eq(FACTORY), eq(String.valueOf(USER)), eq(ROLE), call.capture(), any());
         assertThat(call.getValue().sheetId()).isEqualTo(String.valueOf(UPLOAD_ID));
         assertThat(call.getValue().uploadExplicitlySelected()).isTrue();
-        assertThat(String.valueOf(call.getValue().context())).contains("各产品的销售额占比");
+        assertThat(String.valueOf(call.getValue().context())).contains("上一问同一张表");
+    }
+
+    private static ConversationMessage tagged(String text, Long uploadId) {
+        ConversationMessage m = ConversationMessage.user(text);
+        if (uploadId != null) {
+            m.setMetadata(Map.of("uploadId", uploadId));
+        }
+        return m;
+    }
+
+    private String historyOfLastCall() {
+        ArgumentCaptor<PythonSmartBIClient.GeneralAnalysisCall> call =
+                ArgumentCaptor.forClass(PythonSmartBIClient.GeneralAnalysisCall.class);
+        verify(smartBi, org.mockito.Mockito.atLeastOnce())
+                .streamGeneralAnalysis(anyString(), anyString(), anyString(), call.capture(), any());
+        return String.valueOf(call.getValue().context());
+    }
+
+    @Test
+    @DisplayName("换表(阴性): 记在别的 uploadId 下的回合 / 没有记录的旧回合, 都不进这张表的分析历史")
+    void historyOfAnotherUploadOrUnrecordedTurnsIsNotCarried() throws Exception {
+        upstream(List.of(ev("done", JSON.readTree("{\"success\":true,\"answer\":\"ok\"}"))));
+        memoryMessages.add(tagged("旧表的问题", 99L));
+        memoryMessages.add(tagged("没有记录的旧回合", null));
+
+        entry.stream(FACTORY, newContract().sessionId("s1").userInput("这张表怎么样").build(),
+                USER, ROLE, UPLOAD_ID, (e, d) -> { });
+
+        assertThat(historyOfLastCall()).doesNotContain("旧表的问题").doesNotContain("没有记录的旧回合");
+    }
+
+    @Test
+    @DisplayName("同一张表(阳性): 本轮用的 uploadId 记进会话历史, 下一轮追问带得到; 记的是用户自己的话")
+    void thisTurnIsRecordedUnderItsUploadIdAndCarriedToTheNextTurn() throws Exception {
+        upstream(List.of(ev("done", JSON.readTree("{\"success\":true,\"answer\":\"ok\"}"))));
+
+        entry.stream(FACTORY, newContract().sessionId("s1").userInput("第一问").build(), USER, ROLE, UPLOAD_ID, (e, d) -> { });
+        assertThat(memoryMessages).hasSize(1);
+        assertThat(memoryMessages.get(0).getMetadata()).containsEntry("uploadId", UPLOAD_ID);
+        entry.stream(FACTORY, newContract().sessionId("s1").userInput("第二问").build(), USER, ROLE, UPLOAD_ID, (e, d) -> { });
+
+        assertThat(historyOfLastCall()).contains("第一问");
     }
 
     @Test
@@ -228,6 +281,20 @@ class UploadAnalysisEntryServiceTest {
                 (e, d) -> { throw new IOException("client gone"); });
         assertThat(r.getStatus()).isEqualTo("FAILED");
         verify(smartBi, times(1)).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+    }
+
+    @Test
+    @DisplayName("发 Python 的识别 JSON: 旧客户端 (无上传源) 不含 uploadSource 字段; 有已验证上传源时才带 {uploadId}")
+    void oldClientRecognitionJsonHasNoUploadSourceField() throws Exception {
+        // 类上 @JsonInclude(NON_NULL) 即生产序列化配置 (RestTemplate 用默认 ObjectMapper 属性)
+        com.cretas.aims.dto.intent.PythonIntentMatchRequest old = com.cretas.aims.dto.intent.PythonIntentMatchRequest.builder()
+                .query("查库存").factoryId(FACTORY).build();
+        assertThat(JSON.writeValueAsString(old)).doesNotContain("uploadSource");
+        com.cretas.aims.dto.intent.PythonIntentMatchRequest with = com.cretas.aims.dto.intent.PythonIntentMatchRequest.builder()
+                .query("查库存").factoryId(FACTORY)
+                .uploadSource(com.cretas.aims.dto.intent.PythonIntentMatchRequest.UploadSource.builder().uploadId(UPLOAD_ID).build())
+                .build();
+        assertThat(JSON.writeValueAsString(with)).contains("\"uploadSource\":{\"uploadId\":77}");   // 阳性对照
     }
 
     @Test
