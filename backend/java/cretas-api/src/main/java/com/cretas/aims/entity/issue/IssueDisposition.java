@@ -24,7 +24,8 @@ public class IssueDisposition {
 
     /** 来源对象类型。新增来源要同时改迁移里的 CHECK 和 {@code IssueDispositionService} 的来源校验。 */
     public enum SourceType {
-        SHORTAGE_CASE, DELIVERY_RISK, PROCESS_PARAM_DEVIATION, COST_DEVIATION, COLD_CHAIN_ALERT, DAILY_RECONCILE_RUN
+        SHORTAGE_CASE, DELIVERY_RISK, PROCESS_PARAM_DEVIATION, COST_DEVIATION, COLD_CHAIN_ALERT, DAILY_RECONCILE_RUN,
+        IMPORT_RECON_DIFF
     }
 
     public enum Status { OPEN, CLOSED, CONVERTED }

@@ -9,6 +9,7 @@ import com.cretas.aims.entity.shortage.ShortageCase;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.repository.foodsafety.ColdChainAlertRepository;
+import com.cretas.aims.repository.importrecon.ImportReconDiffRepository;
 import com.cretas.aims.repository.issue.IssueDispositionRepository;
 import com.cretas.aims.repository.shortage.DailyReconcileRunRepository;
 import com.cretas.aims.repository.shortage.ShortageCaseRepository;
@@ -58,7 +59,8 @@ public class IssueDispositionService {
             SourceType.PROCESS_PARAM_DEVIATION, List.of("quality:read_write", "production:read_write"),
             SourceType.COST_DEVIATION, List.of("finance:read_write", "production:read_write"),
             SourceType.COLD_CHAIN_ALERT, List.of("quality:read_write"),
-            SourceType.DAILY_RECONCILE_RUN, List.of("finance:read_write", "production:read_write")));
+            SourceType.DAILY_RECONCILE_RUN, List.of("finance:read_write", "production:read_write"),
+            SourceType.IMPORT_RECON_DIFF, List.of("production:read_write", "quality:read_write")));
 
     /** 各来源的读权限 (任一即可) = 来源列表接口的 @RequirePermission。读处置时据此过滤。 */
     public static final Map<SourceType, List<String>> READ_PERMISSIONS = new EnumMap<>(Map.of(
@@ -74,12 +76,15 @@ public class IssueDispositionService {
             SourceType.COLD_CHAIN_ALERT, List.of("quality:read_write", "quality:read", "warehouse:read",
                     "warehouse:read_write"),
             SourceType.DAILY_RECONCILE_RUN, List.of("finance:read", "finance:read_write", "procurement:price:view",
-                    "production:read", "production:read_write")));
+                    "production:read", "production:read_write"),
+            SourceType.IMPORT_RECON_DIFF, List.of("production:read", "production:read_write", "quality:read",
+                    "quality:read_write", "finance:read", "finance:read_write")));
 
     private final IssueDispositionRepository repository;
     private final ShortageCaseRepository caseRepository;
     private final ColdChainAlertRepository coldChainAlertRepository;
     private final DailyReconcileRunRepository dailyRunRepository;
+    private final ImportReconDiffRepository importReconDiffRepository;
     private final UserRepository userRepository;
     private final PermissionService permissionService;
 
@@ -280,6 +285,7 @@ public class IssueDispositionService {
                     && coldChainAlertRepository.findByIdAndFactoryId(parseLong(sourceId), factoryId).isPresent();
             case DAILY_RECONCILE_RUN -> dailyRunRepository.findById(sourceId)
                     .filter(r -> factoryId.equals(r.getFactoryId())).isPresent();
+            case IMPORT_RECON_DIFF -> importReconDiffRepository.findByIdAndFactoryId(sourceId, factoryId).isPresent();
         };
         if (!found) throw new BusinessException(404, "本厂没有这条问题的来源记录");
     }

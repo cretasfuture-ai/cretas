@@ -53,7 +53,8 @@ import static org.mockito.Mockito.when;
 @EnableJpaRepositories(basePackages = "com.cretas.aims.repository", includeFilters = @ComponentScan.Filter(
         type = FilterType.ASSIGNABLE_TYPE,
         classes = {IssueDispositionRepository.class, ShortageCaseRepository.class,
-                ColdChainAlertRepository.class, DailyReconcileRunRepository.class}))
+                ColdChainAlertRepository.class, DailyReconcileRunRepository.class,
+                com.cretas.aims.repository.importrecon.ImportReconDiffRepository.class}))
 @Import(IssueDispositionService.class)
 class IssueDispositionRepositoryQueryValidationTest {
 

@@ -31,7 +31,8 @@ class IssueDispositionPermissionParityContractTest {
             SourceType.PROCESS_PARAM_DEVIATION, new Ref(ProcessParamDeviationCaseController.class, List.of("resolve")),
             SourceType.COST_DEVIATION, new Ref(CostDeviationCaseController.class, List.of("resolve")),
             SourceType.COLD_CHAIN_ALERT, new Ref(ColdChainExposureController.class, List.of("hold")),
-            SourceType.DAILY_RECONCILE_RUN, new Ref(CostDeviationCaseController.class, List.of("scan")));
+            SourceType.DAILY_RECONCILE_RUN, new Ref(CostDeviationCaseController.class, List.of("scan")),
+            SourceType.IMPORT_RECON_DIFF, new Ref(ImportReconController.class, List.of("triggerRun")));
 
     private static final Map<SourceType, Ref> READ_SOURCES = Map.of(
             SourceType.SHORTAGE_CASE, new Ref(ShortageCaseController.class, List.of("list")),
@@ -39,7 +40,8 @@ class IssueDispositionPermissionParityContractTest {
             SourceType.PROCESS_PARAM_DEVIATION, new Ref(ProcessParamDeviationCaseController.class, List.of("list")),
             SourceType.COST_DEVIATION, new Ref(CostDeviationCaseController.class, List.of("list")),
             SourceType.COLD_CHAIN_ALERT, new Ref(ColdChainExposureController.class, List.of("listAlerts")),
-            SourceType.DAILY_RECONCILE_RUN, new Ref(CostDeviationCaseController.class, List.of("dailyRuns")));
+            SourceType.DAILY_RECONCILE_RUN, new Ref(CostDeviationCaseController.class, List.of("dailyRuns")),
+            SourceType.IMPORT_RECON_DIFF, new Ref(ImportReconController.class, List.of("listDiffs")));
 
     private static Set<String> annotated(Ref ref) {
         Set<String> out = new TreeSet<>();

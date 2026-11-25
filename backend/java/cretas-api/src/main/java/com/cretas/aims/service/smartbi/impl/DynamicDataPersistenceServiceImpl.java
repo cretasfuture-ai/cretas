@@ -3,6 +3,8 @@ package com.cretas.aims.service.smartbi.impl;
 import com.cretas.aims.dto.smartbi.DataFeatureResult;
 import com.cretas.aims.dto.smartbi.ExcelParseResponse;
 import com.cretas.aims.dto.smartbi.FieldMappingResult;
+import com.cretas.aims.entity.importrecon.ImportReconRun;
+import com.cretas.aims.service.importrecon.ImportReconEnqueuer;
 import com.cretas.aims.entity.smartbi.enums.UploadStatus;
 import com.cretas.aims.entity.smartbi.postgres.AggStrategy;
 import com.cretas.aims.entity.smartbi.postgres.SmartBiDynamicData;
@@ -47,6 +49,14 @@ public class DynamicDataPersistenceServiceImpl implements DynamicDataPersistence
 
     @jakarta.persistence.PersistenceContext(unitName = "smartbiPostgres")
     private jakarta.persistence.EntityManager smartbiEntityManager;
+
+    /** B468 S1 导入后对账入队 (字段注入, 不进构造器: 既有测试用 4 参构造; 没有这个 bean 就不入队)。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ImportReconEnqueuer importReconEnqueuer;
+
+    void setImportReconEnqueuer(ImportReconEnqueuer enqueuer) {
+        this.importReconEnqueuer = enqueuer;
+    }
 
     /**
      * Chunk size for batched persistence — 60MB+ uploads with 600K rows used to
@@ -270,6 +280,8 @@ public class DynamicDataPersistenceServiceImpl implements DynamicDataPersistence
             upload.setRowCount(savedRows);
             uploadRepository.save(upload);
 
+            enqueueImportReconAfterCommit(factoryId, uploadId, ImportReconRun.Trigger.UPLOAD);
+
             return DynamicPersistenceResult.success(uploadId,
                     upload.getDetectedTableType(), savedRows, fieldDefs);
 
@@ -489,6 +501,8 @@ public class DynamicDataPersistenceServiceImpl implements DynamicDataPersistence
             upload.setUpdatedAt(LocalDateTime.now());
             uploadRepository.save(upload);
 
+            enqueueImportReconAfterCommit(factoryId, existingUploadId, ImportReconRun.Trigger.RETRY);
+
             return DynamicPersistenceResult.success(existingUploadId,
                     upload.getDetectedTableType(), savedRows, fieldDefs);
 
@@ -505,6 +519,30 @@ public class DynamicDataPersistenceServiceImpl implements DynamicDataPersistence
     }
 
     // ==================== Private Helper Methods ====================
+
+    /**
+     * B468 S1: 上传提交之后才入队「文件导入后对账」(smartbi 库回滚 ⇒ 不入队)。
+     * 入队本身在 cretas 库 REQUIRES_NEW 里做; ⛔ 这里的任何失败只记日志, 绝不让上传失败 —
+     * Spring 的 afterCommit 里抛出的异常会冒到调用方, 所以必须在这里兜住。
+     */
+    private void enqueueImportReconAfterCommit(String factoryId, Long uploadId, ImportReconRun.Trigger trigger) {
+        if (importReconEnqueuer == null) return;
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            log.warn("导入对账: 没有活动事务同步, 本次上传 {} 不入队 (由手动跑补)", uploadId);
+            return;
+        }
+        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                new org.springframework.transaction.support.TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        try {
+                            importReconEnqueuer.enqueue(factoryId, uploadId, trigger);
+                        } catch (Exception e) {
+                            log.warn("导入对账入队抛异常 (上传不受影响) upload={}: {}", uploadId, e.getMessage());
+                        }
+                    }
+                });
+    }
 
     private String getSheetName(ExcelParseResponse parseResponse) {
         if (parseResponse.getMetadata() != null) {
