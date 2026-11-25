@@ -431,14 +431,16 @@ class Orchestrator:
             # Keep a second purpose classification from authorizing a write on a wide retry.
             state["purposeRestricted"] = True
 
-        # The independently classified response mode never authorizes a business function.
-        # Preserve explicit cancellation from the decision chain.
+        # Keep a selected read on the normal permission-checked path. The
+        # response mode only handles unselected requests and holds writes.
         question_type = {
             RequestPurpose.CONSULTATION: QuestionType.GENERAL_QUESTION,
             RequestPurpose.SOCIAL: QuestionType.CONVERSATIONAL,
         }.get(purpose)
-        if question_type is not None and not timing.get("mergedCancel") and not (
-                result is not None and result.conversationMessage == CANCEL_REPLY):
+        selected_read = selected is not None and not _is_write_row(by_code[selected])
+        if (question_type is not None and not selected_read
+                and not timing.get("mergedCancel") and not (
+                    result is not None and result.conversationMessage == CANCEL_REPLY)):
             answer = self._none_result(query, timing, t0)
             answer.questionType = question_type
             answer.conversationMessage = None
