@@ -281,6 +281,27 @@ class ImportReconPostgresContractTest {
                 Integer.class, factory)).isEqualTo(2);
     }
 
+    /** 实体带 @Where 又带 @Version: 删除必须落成软删 (绑 id、version 两个参数), 不能把行真删掉。 */
+    @Test
+    void deletingADiffThroughTheRepositoryOnlySoftDeletesIt() {
+        insertDiff("K-DEL");
+        ImportReconDiff d = diffs.findByFactoryIdAndDedupKey(factory, "K-DEL").orElseThrow();
+
+        diffs.delete(d);
+
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM import_recon_diffs WHERE id = ? AND deleted_at IS NOT NULL",
+                Integer.class, d.getId())).as("行还在, 且标了删除时间").isEqualTo(1);
+        assertThat(diffs.findById(d.getId())).isEmpty();
+        assertThat(diffs.findByFactoryIdAndDedupKey(factory, "K-DEL")).isEmpty();
+
+        // 同一个 dedup_key 可以再建一条
+        String runId = enqueuer.enqueue(factory, 1L, ImportReconRun.Trigger.UPLOAD);
+        store.finish(runId, new ImportReconEngine.Result(List.of(new ImportReconEngine.DiffDraft("K-DEL",
+                ImportReconEngine.RULE_F3, LocalDate.of(2026, 10, 13), "TB002", "pt-b", null, "{\"present\":true}",
+                "{\"present\":false}", new BigDecimal("6"), "箱", "[]", "f".repeat(64))), 1, Set.of(), List.of()));
+        assertThat(diffs.findByFactoryIdAndDedupKey(factory, "K-DEL").orElseThrow().getId()).isNotEqualTo(d.getId());
+    }
+
     /** 带锁查询与认领更新都要在事务里 (生产由 ImportReconRunStore 的 @Transactional 提供)。 */
     @Test
     void newRepositoryQueriesRunOnARealJpaContext() {

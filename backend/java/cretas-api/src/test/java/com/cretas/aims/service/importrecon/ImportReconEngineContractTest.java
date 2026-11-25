@@ -429,7 +429,7 @@ class ImportReconEngineContractTest {
         assertThat(r.diffs()).isEmpty();
         assertThat(r.comparedCount()).isEqualTo(3);
         assertThat(counts(r)).containsExactlyEntriesOf(Map.of(Code.ROW_UNKNOWN_CODE, 1));
-        assertThat(r.notMeasured().get(0).examples()).singleElement().asString().contains("NEW99", "第5行");
+        assertThat(r.notMeasured().get(0).examples()).singleElement().asString().contains("NEW99", "#5");
     }
 
     @Test

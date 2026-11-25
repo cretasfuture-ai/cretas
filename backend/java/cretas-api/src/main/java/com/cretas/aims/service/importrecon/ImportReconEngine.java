@@ -311,7 +311,7 @@ public final class ImportReconEngine {
         }
 
         private void drop(Code c, Row r, String code) {
-            dropped.add(c, head.label() + " 第" + (r.index() + 1) + "行" + (code == null ? "" : " " + code));
+            dropped.add(c, head.label() + " #" + (r.index() + 1) + (code == null ? "" : " " + code));
         }
 
         private static Object get(Map<String, Object> byNorm, String column) {
