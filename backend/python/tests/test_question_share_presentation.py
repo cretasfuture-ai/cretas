@@ -7,6 +7,7 @@ from smartbi.services.insights.chart_insight_service import ChartInsightContext,
 from smartbi.services.question_chart import build_question_chart, chart_conclusion
 from tests import test_weimei_retest_r4 as fixture
 from tests.test_weimei_retest_r4 import _clean_agg_cache  # noqa: F401
+from tests.upload_plan_fixtures import OVERVIEW, ask_planned, sum_by, top_row, total_of, true_sum_by
 
 
 QUERIES = {
@@ -49,9 +50,13 @@ async def test_bp_07a2_sse_uses_one_presentation(monkeypatch, locale, first, sec
     monkeypatch.setattr(fixture.FakeConn, "fetch", fetch)
     rows = [{"产品名称": name, MEASURE: value} for name, value in BP_GROUPS]
     fields = [("产品名称", False, True, False), (MEASURE, True, False, False)]
-    events, done, _, _ = await fixture.ask(monkeypatch, QUERIES[locale], {71: (rows, fields)},
-                                           sheet_id="71", locale=locale, post=True, answer=MODEL[locale])
-    assert done["success"] and done["answer_corrected"] and not done["warning"]
+    # The model no longer writes the visible text: the planner picks the grouped share
+    # and the server renders it, so there is no "corrected prose" flag any more.
+    events, done = await ask_planned(
+        monkeypatch, QUERIES[locale], rows, sum_by("产品名称", MEASURE, include_group_share=True),
+        fields=fields, locale=locale,
+    )
+    assert done["success"] and not done.get("warning") and not done.get("incompleteReason")
     assert not any(event == "error" for event, _ in events)
     assert [payload for event, payload in events if event == "charts"] == [done["charts"]]
     assert "".join(payload for event, payload in events if event == "chunk") == done["answer"]
@@ -123,17 +128,41 @@ def test_scaled_chart_insight_amount_stays_grounded(locale, correct, wrong):
     assert _validate_claims({"finding": finding + "123 × 10,000 CNY"}, ctx) is None
 
 
+NONSHARE_ROWS = [{"产品名称": "甲", MEASURE: 123.45}, {"产品名称": "乙", MEASURE: 50}]
+NONSHARE_FIELDS = [("产品名称", False, True, False), (MEASURE, True, False, False)]
+DETAIL = ["产品名称", MEASURE]
+NONSHARE_CASES = [
+    # (question, the plan a decision model would emit, values the answer must state, products that must appear in order)
+    ("哪个产品销售额最高？", top_row(MEASURE, DETAIL), ["123.45"], ["甲"]),
+    ("各产品销售额排名", sum_by("产品名称", MEASURE), ["123.45", "50"], ["甲", "乙"]),
+    ("产品销售额对比", sum_by("产品名称", MEASURE), ["123.45", "50"], ["甲", "乙"]),
+    ("销售额最低的产品", top_row(MEASURE, DETAIL, descending=False), ["50"], ["乙"]),
+    ("列出产品销售记录", {"intent": "compute", "columns": DETAIL}, ["123.45", "50"], ["甲", "乙"]),
+    ("按产品展示销售额", sum_by("产品名称", MEASURE), ["123.45", "50"], ["甲", "乙"]),
+    ("销售总额是多少？", total_of(MEASURE), ["173.45"], []),
+    ("这份表有什么数据？", OVERVIEW, ["173.45", "2"], []),
+    ("Which product sold the most?", top_row(MEASURE, DETAIL), ["123.45"], ["甲"]),
+    ("Quale prodotto ha venduto di più?", top_row(MEASURE, DETAIL), ["123.45"], ["甲"]),
+]
+
+
 @pytest.mark.parametrize("locale", QUERIES)
-@pytest.mark.parametrize("query", [
-    "哪个产品销售额最高？", "各产品销售额排名", "产品销售额对比", "销售额最低的产品",
-    "列出产品销售记录", "按产品展示销售额", "销售总额是多少？", "这份表有什么数据？",
-    "Which product sold the most?", "Quale prodotto ha venduto di più?",
-])
-async def test_nonshare_answer_matches_main(monkeypatch, locale, query):
-    reply = {"zh-CN": "已核对各产品的销售记录。", "en-US": "I checked the sales records for these products.",
-             "it-IT": "Ho controllato i dati delle vendite per questi prodotti."}[locale]
-    rows = [{"产品名称": "甲", MEASURE: 123.45}, {"产品名称": "乙", MEASURE: 50}]
-    fields = [("产品名称", False, True, False), (MEASURE, True, False, False)]
-    _, done, _, _ = await fixture.ask(monkeypatch, query, {71: (rows, fields)}, sheet_id="71", locale=locale,
-                                     post=True, answer=reply)
-    assert done["success"] and done["answer"] == reply
+@pytest.mark.parametrize("query,plan,values,products", NONSHARE_CASES, ids=[case[0] for case in NONSHARE_CASES])
+async def test_nonshare_answer_states_the_recomputed_facts(monkeypatch, locale, query, plan, values, products):
+    """Non-share questions get the server-rendered facts, not model prose.
+
+    Truth is recomputed from the rows here; the product output is only compared to it.
+    """
+    truth = true_sum_by(NONSHARE_ROWS, "产品名称", MEASURE)
+    assert truth == {"甲": Decimal("123.45"), "乙": Decimal("50")}
+    events, done = await ask_planned(monkeypatch, query, NONSHARE_ROWS, plan, fields=NONSHARE_FIELDS, locale=locale)
+    assert done["success"] and not done.get("incompleteReason")
+    answer = done["answer"]
+    localized = lambda text: text.replace(".", ",") if locale == "it-IT" else text  # noqa: E731
+    for value in values:
+        assert localized(value) in answer, (value, answer)
+    positions = [answer.index(name) for name in products]
+    assert positions == sorted(positions)
+    if locale == "it-IT":
+        assert "123.45" not in answer  # decimal comma, never the point form
+    assert "".join(payload for event, payload in events if event == "chunk") == answer
