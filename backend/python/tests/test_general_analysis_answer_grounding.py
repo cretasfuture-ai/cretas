@@ -197,11 +197,14 @@ async def test_breakdown_preserves_ties_and_rejects_unrequested_subtotals(monkey
     )
     body = done["answer"]
     assert "%" not in body and "小计" not in body
-    assert all("不计作零" not in text for kind, text in events if kind == "chunk")
+    # An unmeasured component is never shown as a number (not as zero): it is listed as having no data.
+    chunks = [text for kind, text in events if kind == "chunk"]
+    assert not any(re.search(r"不计作零 = *[-0-9]", text) for text in chunks)
     if named:
         assert done["incompleteReason"] == "no_usable_plan" and "40" not in body
     else:
         assert not done.get("incompleteReason")
+        assert "停机原因=不计作零 = 无数据" in body
         for row in (rows[0], rows[2]):
             assert f"机台={row['机台']} = {row['停机分钟']:.2f} min" in body
             assert f"机台={row['机台']} · 停机原因={row['停机原因']} = {row['停机分钟']:.2f} min" in body

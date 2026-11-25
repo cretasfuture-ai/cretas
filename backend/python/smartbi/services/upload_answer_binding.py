@@ -109,11 +109,43 @@ class ExecutedSelection:
     direction: str = "neutral"
 
 
-def unavailable_upload_answer(locale, reason, *, issue=None):
+_REFUSAL_DETAILS = {
+    "invalid_reading": (
+        "「{col}」有 {cells} 格不能读成数字，未计算（原因码 invalid_reading）。",
+        "Column “{col}” has {cells} cells that cannot be read as numbers, so it was not calculated (reason code invalid_reading).",
+        "La colonna «{col}» ha {cells} celle non leggibili come numeri: non calcolato (codice invalid_reading).",
+    ),
+    "mixed_units": (
+        "「{col}」的行单位不一致（{cells} 格），不能相加（原因码 mixed_units）。",
+        "Column “{col}” mixes units across rows ({cells} cells), so it cannot be added (reason code mixed_units).",
+        "La colonna «{col}» ha unità diverse tra le righe ({cells} celle): non sommabile (codice mixed_units).",
+    ),
+    "plan_invalid": (
+        "该计划不能在当前表上执行（原因码 plan_invalid）。",
+        "The plan cannot be executed on this table (reason code plan_invalid).",
+        "Il piano non è eseguibile su questa tabella (codice plan_invalid).",
+    ),
+}
+
+
+def refusal_detail(refusal, locale):
+    """The concrete reason (column, cells, code) a calculation was refused, in the caller's language."""
+    if not refusal:
+        return ""
+    code = refusal.get("code") or "plan_invalid"
+    template = _REFUSAL_DETAILS.get(code, _REFUSAL_DETAILS["plan_invalid"])[_LOCALES[locale]]
+    return template.format(col=_display_label(str(refusal.get("col") or ""), markdown=False),
+                           cells=refusal.get("cells", 0), detail=refusal.get("detail", ""))
+
+
+def unavailable_upload_answer(locale, reason, *, issue=None, refusal=None):
     lang = _LOCALES[locale]
     text = _REFUSALS[reason][lang]
     if issue in _FACT_UNAVAILABLE:
         text = f"{text} {_FACT_UNAVAILABLE[issue][lang]}."
+    detail = refusal_detail(refusal, locale)
+    if detail:
+        text = f"{text} {detail}"
     return BoundUploadAnswer(text, reason)
 
 
@@ -187,12 +219,26 @@ def _scope_label(operand, locale, *, markdown=True):
     return _display_label(label + (f" ({', '.join(conditions)})" if conditions else ""), markdown=markdown)
 
 
+def _empty_group(fact):
+    """A group whose cells are all missing is listed as "no data" instead of refusing the question."""
+    return bool(fact.group) and fact.value is None and fact.unavailable == "no_coverage"
+
+
+def _skipped_note(result, locale):
+    lang = _LOCALES[locale]
+    return "\n".join((
+        f"「{col}」：{cells} 格不可读未计入（无、-、—、/、空按缺失处理）。",
+        f"“{col}”: {cells} cells unreadable, not counted (无, -, —, / or empty are treated as missing).",
+        f"«{col}»: {cells} celle illeggibili, non conteggiate (无, -, —, / o vuoto sono trattati come mancanti).",
+    )[lang] for col, cells in (getattr(result, "skipped_cells", None) or {}).items())
+
+
 def _render_selected(selection, result, locale):
     lang = _LOCALES[locale]
     if selection.facts:
         lines = []
         facts = [item for fact in selection.facts for item in (fact, *result.supplemental_facts.get(fact.id, ()))
-                 if item.value is not None and not item.unavailable]
+                 if (item.value is not None and not item.unavailable) or _empty_group(item)]
         for fact in facts:
             operation = _OPERATIONS.get(fact.operation, (fact.operation,) * 3)[lang]
             label = _scope_label(fact.numerator, locale)
@@ -202,8 +248,9 @@ def _render_selected(selection, result, locale):
                                for key, value in fact.group)
             if not group and result.group_by:
                 group = ("整个筛选范围", "Entire filtered scope", "Intero ambito filtrato")[lang]
-            value = _format_fact_number(fact.value, fact.unit, fact.precision, locale,
-                                        as_fraction=fact.operation in {"share", "ratio"})
+            value = (("无数据", "no data", "nessun dato")[lang] if _empty_group(fact) else
+                     _format_fact_number(fact.value, fact.unit, fact.precision, locale,
+                                         as_fraction=fact.operation in {"share", "ratio"}))
             lines.append(f"{operation} · {label}{' · ' + group if group else ''} = {value}")
         return "\n".join(lines)
 
@@ -286,7 +333,7 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
     candidates = _executed_selections(outcome)
     if not candidates:
         issue = "adjusted_workdays" if outcome.result and outcome.result.mode == "unsupported_calendar" else None
-        return unavailable_upload_answer(locale, "no_usable_plan", issue=issue)
+        return unavailable_upload_answer(locale, "no_usable_plan", issue=issue, refusal=outcome.refusal)
     if outcome.exact_plan:
         return _render_picked(candidates, outcome.result, locale, source_id, restricted)
     try:
@@ -317,9 +364,11 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
 def _render_picked(picked, result, locale, source_id, restricted):
     for selection in picked:
         for fact in selection.facts:
-            if fact.value is None or fact.unavailable:
+            if (fact.value is None or fact.unavailable) and not _empty_group(fact):
                 return unavailable_upload_answer(locale, "no_usable_plan", issue=fact.unavailable)
     body = "\n".join(_render_selected(item, result, locale) for item in picked)
+    if note := _skipped_note(result, locale):
+        body = f"{body}\n{note}"
     if restricted or source_id is None:
         return BoundUploadAnswer(body, computed=True)
     try:

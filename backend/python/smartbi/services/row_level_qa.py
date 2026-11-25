@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import unicodedata
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from decimal import Decimal
@@ -193,6 +195,7 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 输出 JSON, 字段如下 (不用的可省略):
 {{
  "intent": "compute" | "no_metric" | "overview" | "none",
+ "judgement": true  (问题是在问原因、建议、安排或两件事的关系，表里的数据不能直接得出结论时写 true，否则省略),
  "missing": "intent=no_metric 时写缺的指标名",
  "filters": [{{"col": "字段名", "op": "==|!=|>|>=|<|<=|outside|contains|present|is_null", "value": 值}}],
  "group_by": ["字段名"],
@@ -210,7 +213,7 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 2. 问「哪台/哪个产品 ... 最多/累计」: group_by + metrics(sum/count) + sort_by。
 3. 问「哪些 ... 没/超标/未」: 先用 filters 筛选, 再按需 group_by / 直接列行。
 4. 同范围、同量纲的合计比用 func=ratio，num/den 填组成它的数量列，不对率列求 mean。份额或量纲率用下列 operation。
-5. 字段名必须原样取自上面的列表。数据里没有被问的指标 (如问产量但无产量列、问成本但无成本列): intent=no_metric。问题没有具体的运算对象、只要求概括或描述整张表本身 (表里有什么、整体情况): intent=overview，由服务端按整表事实生成概述，不要自己写数值。问题不需要查具体数据 (闲聊): intent=none。问题要求具体的比较、比值、原因、建议或图表但无法用上述运算表达时，不要用 overview，用 intent=none。
+5. 字段名必须原样取自上面的列表。数据里没有被问的指标 (如问产量但无产量列、问成本但无成本列): intent=no_metric。问题没有具体的运算对象、只要求概括或描述整张表本身 (表里有什么、整体情况): intent=overview，由服务端按整表事实生成概述，不要自己写数值。问题不需要查具体数据 (闲聊): intent=none。问题要求具体的比较、比值或图表但无法用上述运算表达时，不要用 overview，用 intent=none。问题问的是原因、建议、安排或两件事的关系（需要判断）时：设 judgement=true，并选 intent=overview（概述整表），或在上述运算能给出可核实的相关数据时选 intent=compute；服务端会先说明这需要判断，再给出可核实的数据，不要自己写结论。
 6. 全部筛选/聚合都针对整张表, 不要自己估算数值。
 7. 问「一共/总共/合计/总计」: 要的是求和 (sum), 不是最大值; 不要只取排名第一的一项。
 8. is_null 匹配空白、空串和 null；present 匹配有值（零也有值）。两者都不带 value。明细可以选择源表的文字列。
@@ -959,6 +962,8 @@ class ExecResult:
     hash_cols: set = field(default_factory=set)      # 整列带「#」转义前缀的编码列: 展示时去掉一个 #
     incomplete_pair_coverage: Optional[tuple[int, int, int]] = None
     facts: list[UploadFact] = field(default_factory=list)
+    # Cells holding a blank marker (无 - — / 空) that no total counted, per measure column.
+    skipped_cells: Dict[str, int] = field(default_factory=dict)
 
 
 def strip_code_hash(s: str) -> str:
@@ -1367,6 +1372,27 @@ class NumericMeasure:
     unit: str
     issue: str = ""
     explicit_readings: bool = False
+    skipped: int = 0          # blank-marker cells, treated as missing
+    cells: int = 0            # cells behind the issue (unreadable cells / cells with a unit conflict)
+
+
+# A cell that says "nothing here" is a missing value, not an unreadable reading.
+_BLANK_MARKS = frozenset({"无", "-", "—", "–", "/", "空"})
+
+
+def _is_blank_mark(value) -> bool:
+    return isinstance(value, str) and unicodedata.normalize("NFKC", value).strip() in _BLANK_MARKS
+
+
+class UnreadableReading(PlanError):
+    """A measure column has cells that cannot be read as numbers: names the column, the cells and the code."""
+
+    def __init__(self, col, code, cells):
+        self.col, self.code, self.cells = col, code, cells
+        super().__init__(f"字段「{col}」不可算（{code}，{cells} 格），{_FACT_UNAVAILABLE[code][0]}")
+
+
+_SKIPPED_CELLS: ContextVar = ContextVar("upload_skipped_cells", default=None)
 
 
 _READING_WITH_UNIT = re.compile(r"^([+-]?(?:[\d,.]+)(?:[eE][+-]?\d+)?)\s*([^\d\s].*)$")
@@ -1385,27 +1411,30 @@ def _measure_values(frame, col, roles, *, legacy=False):
     from smartbi.services.upload_daily_ask import _declared_unit, _UNIT_HEADER, _USES_ROW_UNIT
 
     series = frame[col]
-    has_value = present(series)
+    marks = series.map(_is_blank_mark).astype(bool)
+    skipped = int((present(series) & marks).sum())
+    has_value = present(series) & ~marks
     declared = roles.get(col, {}).get("unit") or _declared_unit(col)
     if not declared:
         suffix = re.search(r"[（(]([^()（）]+)[）)]\s*$", col)
         declared = _RATE_UNIT_ALIASES.get(suffix[1].strip().casefold(), "") if suffix else ""
     unit = _unit_parts(declared)
     row_columns = [name for name in frame if _UNIT_HEADER.fullmatch(name)]
-    uses_row_unit = (not declared or roles.get(col, {}).get("uses_row_unit")
-                     or _USES_ROW_UNIT.search(col))
+    # A header that states its own unit is not overridden by a unit column that describes another column.
+    uses_row_unit = not declared or roles.get(col, {}).get("uses_row_unit")
     if row_columns and uses_row_unit and has_value.any():
         row_units = frame.loc[has_value, row_columns].apply(lambda col: col.fillna("").map(_unit_parts))
         distinct = set(row_units.to_numpy().flat)
         if distinct != {""}:
             available = distinct - {""}
             if len(row_columns) > 1 or len(available) > 1 or (unit and available != {unit}) or ("" in distinct and not unit):
-                return NumericMeasure(series[[]], unit, "mixed_units")
+                return NumericMeasure(series[[]], unit, "mixed_units", skipped=skipped, cells=int(has_value.sum()))
             unit = unit or next(iter(available))
 
     if legacy and pd.api.types.is_numeric_dtype(series.dtype) and not pd.api.types.is_bool_dtype(series.dtype):
         values = _to_num(series).replace([float("inf"), -float("inf")], float("nan"))
-        return NumericMeasure(values, unit, "invalid_reading" if (has_value & values.isna()).any() else "")
+        return NumericMeasure(values, unit, "invalid_reading" if (has_value & values.isna()).any() else "",
+                              cells=int((has_value & values.isna()).sum()))
 
     has_explicit = False
 
@@ -1439,8 +1468,9 @@ def _measure_values(frame, col, roles, *, legacy=False):
         series[has_value].astype(str).str.strip().str.fullmatch(r"[+\-]?[\d.,]+%").all()
     ):
         # Preserve homogeneous percentage text in existing plans.
-        return NumericMeasure(_to_num(series), "%")
-    return NumericMeasure(values, unit, "invalid_reading" if invalid.any() else "", has_explicit)
+        return NumericMeasure(_to_num(series), "%", skipped=skipped)
+    return NumericMeasure(values, unit, "invalid_reading" if invalid.any() else "", has_explicit,
+                          skipped=skipped, cells=int(invalid.sum()))
 
 
 def _legacy_measure(frame, col, roles=None):
@@ -1448,7 +1478,10 @@ def _legacy_measure(frame, col, roles=None):
     if measure.issue:
         if measure.issue == "invalid_reading" and not measure.values.notna().any() and not _to_num(frame[col]).notna().any():
             return _to_num(frame[col])
-        raise PlanError(f"字段「{col}」不可算，{_FACT_UNAVAILABLE[measure.issue][0]}")
+        raise UnreadableReading(col, measure.issue, measure.cells)
+    bag = _SKIPPED_CELLS.get()
+    if bag is not None and measure.skipped:
+        bag[col] = max(bag.get(col, 0), measure.skipped)
     if measure.explicit_readings:
         return pd.to_numeric(measure.values, errors="coerce")
     return _to_num(frame[col])
@@ -1695,7 +1728,13 @@ def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
     hash_cols = {c for c in df.columns if hash_escaped_column(df[c], roles.get(c))}
     if "operation" in plan:
         return _execute_operation(df, plan["operation"], roles, hash_cols)
-    res = _execute_plan(df, plan, question, strict_values, roles, hash_cols)
+    bag: dict = {}
+    token = _SKIPPED_CELLS.set(bag)
+    try:
+        res = _execute_plan(df, plan, question, strict_values, roles, hash_cols)
+    finally:
+        _SKIPPED_CELLS.reset(token)
+    res.skipped_cells = dict(bag)
     res.asks_total = asks_total(question)
     res.code_cols = set(identifier_columns(res.columns, field_meta, df))
     res.hash_cols = res.code_cols & hash_cols
@@ -1707,6 +1746,16 @@ def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
           and WEEK_ROLLUP_COL not in res.group_by):
         res.notes.append("本结果未按 ISO 周汇总，回答不得把逐日数据或全表合计当作周结果")
     return res
+
+
+def _data_precision(values) -> int:
+    """Places to show: at least 2, and as many as the data itself carries (at most 4), so 0.0032 stays 0.0032."""
+    places = 2
+    for value in values.dropna():
+        value = float(value)
+        if math.isfinite(value) and value % 1:
+            places = max(places, min(4, -Decimal(repr(value)).as_tuple().exponent))
+    return places
 
 
 def _legacy_aggregate_facts(df, groups, metrics, filters, roles):
@@ -1743,7 +1792,9 @@ def _legacy_aggregate_facts(df, groups, metrics, filters, roles):
                          else int(_legacy_measure(sub, col, roles).notna().sum()))
                 num = operand([col] if col else [], value, count, unit)
             reason = ("zero_denominator" if den and den.value == 0 and num.value is not None else "no_coverage") if value is None else ""
-            precision = 0 if func in ("count", "nunique") else 2
+            precision = (0 if func in ("count", "nunique") else
+                         _data_precision(_legacy_measure(sub, metric["col"], roles))
+                         if func in ("sum", "mean", "min", "max") else 2)
             facts.append(_upload_fact(source, func, num, den, value, unit, precision, group=group,
                                       source_dates=source_cover, unavailable=reason,
                                       coverage="independent" if den else ""))
@@ -2285,6 +2336,13 @@ class RowLevelOutcome:
     exact_plan: bool = False
     native_refusal: bool = False
     overview: bool = False          # 规划器显式选择 intent="overview"（kind 仍为 none）
+    judgement: bool = False         # 规划器标明这是需要判断的问题（为什么/建议/安排/关系）
+    refusal: Optional[dict] = None  # 拒答的具体原因：{"code", "col", "cells", "detail"}
+
+
+def _refusal_of(error) -> dict:
+    return {"code": getattr(error, "code", "plan_invalid"), "col": getattr(error, "col", None),
+            "cells": getattr(error, "cells", 0), "detail": str(error)}
 
 
 def _production_detail_answer(
@@ -2546,10 +2604,11 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
         try:
             intent = _plan_intent(plan)
         except PlanError as error:
-            return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(error)), plan=plan)
+            return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(error)), plan=plan,
+                                   refusal=_refusal_of(error))
         if intent == "overview":
             # Only an explicit planner choice; intent=none stays "no usable plan" for bound answers.
-            return RowLevelOutcome("none", plan=plan, overview=True)
+            return RowLevelOutcome("none", plan=plan, overview=True, judgement=plan.get("judgement") is True)
         if intent == "none":
             return RowLevelOutcome("none", plan=plan)
         if intent == "no_metric":
@@ -2596,10 +2655,12 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
                 logger.info("[row-level-qa] plan invalid (%s), retrying once", e)
                 raw = await _ask_planner(f"\n\n上一次的计划无效: {e}。只能使用上面列出的字段, 请重新输出 JSON。")
                 if raw is None:
-                    return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(e)), plan=plan)
+                    return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(e)), plan=plan,
+                                    refusal=_refusal_of(e))
                 attempt = 2
                 continue
-            return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(e)), plan=plan)
+            return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(e)), plan=plan,
+                                    refusal=_refusal_of(e))
         if attempt == 1 and cache_key is not None:
             # 只缓存「严格校验也通过」的计划: 取值确实存在于这份数据。第二次 (非严格) 才跑通的不缓存,
             # 否则同一个零结果问题第二次会因命中缓存而与第一次不同。
