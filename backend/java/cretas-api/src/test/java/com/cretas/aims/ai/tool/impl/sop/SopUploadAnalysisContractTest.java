@@ -56,7 +56,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(OutputCaptureExtension.class)
-class SopUploadAnalysisTest {
+class SopUploadAnalysisContractTest {
     private static final String FACTORY = "F006";
     private static final String ROLE = "production_manager";
     private static final String STORAGE_URL = "https://media.example/F006/files/sop/upload";
