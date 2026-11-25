@@ -126,7 +126,7 @@ public class AlertEventAcknowledgeTool extends AbstractBusinessTool {
                 .orElseThrow(() -> new IllegalArgumentException("告警事件不存在: id=" + eventIdStr));
         if (!event.getFactoryId().equals(factoryId)) {
             throw new IllegalArgumentException(
-                    "告警事件不属于工厂 " + factoryId + " (实际工厂=" + event.getFactoryId() + ")");
+                    "告警事件不存在: id=" + eventIdStr);
         }
         return event;
     }
