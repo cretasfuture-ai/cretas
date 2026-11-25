@@ -58,6 +58,9 @@ class InventoryMatchingServiceCrossFactoryFlagTest {
     @Mock
     private com.cretas.aims.service.inventory.FgReservationLedgerService reservationLedgerService;
 
+    @Mock
+    private com.cretas.aims.service.sales.SalesDeliveryBatchAllocationService deliveryAllocations;
+
     @InjectMocks
     private InventoryMatchingService service;
 

@@ -437,6 +437,25 @@ class InterimSettleServiceTest {
     }
 
     @Test
+    @DisplayName("订单计划生产小结: 成品带来源订单和计划 (别单预留靠它认出这批货是谁的)")
+    void orderPlanInterimFinishedGoodsCarryTheSourceOrder() {
+        ProductionPlan orderPlan = stockPlan(InventoryOwnership.COMPANY_OWNED, null);
+        orderPlan.setSourceType(PlanSourceType.CUSTOMER_ORDER);
+        orderPlan.setSourceOrderId("SO-SOURCE");
+        when(planRepository.findByIdAndFactoryId(PLAN_ID, FACTORY)).thenReturn(Optional.of(orderPlan));
+        ProcessSheetRow finished = row(27L, 1, "CLK-B-ORDER", reqFinished(
+                1, "CLK-B-ORDER", new BigDecimal("3"), new BigDecimal("2.4"), null));
+        when(rowRepository.findByFactoryIdAndPlanId(FACTORY, PLAN_ID)).thenReturn(List.of(finished));
+
+        service.interimSettle(FACTORY, PLAN_ID, 7L);
+
+        ArgumentCaptor<FinishedGoodsBatch> fgCap = ArgumentCaptor.forClass(FinishedGoodsBatch.class);
+        verify(finishedGoodsBatchRepository).save(fgCap.capture());
+        assertThat(fgCap.getValue().getSourceSalesOrderId()).isEqualTo("SO-SOURCE");
+        assertThat(fgCap.getValue().getProductionPlanId()).isEqualTo(PLAN_ID);
+    }
+
+    @Test
     @DisplayName("客户归属存货生产小结: 成品继承同客户归属且不虚构销售订单来源")
     void customerOwnedStockPlanCarriesOwnershipIntoInterimFinishedGoods() {
         ProductionPlan customerPlan = stockPlan(InventoryOwnership.CUSTOMER_OWNED, "CUSTOMER-1");

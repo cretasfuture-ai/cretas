@@ -151,6 +151,34 @@ public class FgReservationLedgerService {
                 .min(reserved).min(batch.physicalBalance()).max(BigDecimal.ZERO);
     }
 
+    /**
+     * 本单在该批能发的量：未预留 + 本单预留，先加再夹到 [0, 实存]。盘亏后未预留可能是负数（预留大于实存），
+     * 先按实存封顶本单预留再相加会把盘亏的量扣两次。
+     */
+    @Transactional(readOnly = true)
+    public BigDecimal shippableIn(String salesOrderId, FinishedGoodsBatch batch) {
+        return batch.getAvailableQuantity()
+                .add(getActiveReservedForOrderAndBatch(salesOrderId, batch.getId()))
+                .min(batch.physicalBalance()).max(BigDecimal.ZERO);
+    }
+
+    /** 每个批次上各订单的 ACTIVE 预留：批次 id → 订单 id → 数量。 */
+    @Transactional(readOnly = true)
+    public java.util.Map<String, java.util.Map<String, BigDecimal>> activeReservedByBatchAndOrder(
+            java.util.Collection<String> batchIds) {
+        java.util.Map<String, java.util.Map<String, BigDecimal>> result = new java.util.HashMap<>();
+        if (batchIds.isEmpty()) {
+            return result;
+        }
+        for (FgReservationLedger row : ledgerRepository.findActiveByBatchIds(batchIds)) {
+            if (row.getReservedQty() != null && row.getSalesOrderId() != null) {
+                result.computeIfAbsent(row.getFinishedGoodsBatchId(), id -> new java.util.HashMap<>())
+                        .merge(row.getSalesOrderId(), row.getReservedQty(), BigDecimal::add);
+            }
+        }
+        return result;
+    }
+
     /** 批次预留里没有任何台账行对应的部分（台账上线前的历史预留）。 */
     @Transactional(readOnly = true)
     public BigDecimal unledgeredReservedIn(FinishedGoodsBatch batch) {

@@ -62,6 +62,9 @@ class InventoryMatchingServiceTest {
     @Mock
     private com.cretas.aims.service.inventory.FgReservationLedgerService reservationLedgerService;
 
+    @Mock
+    private com.cretas.aims.service.sales.SalesDeliveryBatchAllocationService deliveryAllocations;
+
     private WarehouseResolver warehouseResolver;
 
     private InventoryMatchingService service;
@@ -76,9 +79,9 @@ class InventoryMatchingServiceTest {
         // Real WarehouseResolver wired to mock repos (no default-warehouse config → hardcoded fallback)
         warehouseResolver = new WarehouseResolver(factoryWarehouseRepository, factoryWarehouseDefaultRepository);
 
-        // Use ReflectionTestUtils since Lombok @RequiredArgsConstructor builds a 4-arg ctor
+        // Use ReflectionTestUtils since Lombok @RequiredArgsConstructor builds the ctor
         service = new InventoryMatchingService(salesOrderRepository, finishedGoodsBatchRepository,
-                warehouseResolver, reservationLedgerService);
+                warehouseResolver, reservationLedgerService, deliveryAllocations);
         ReflectionTestUtils.setField(service, "crossFactoryEnabled", false);
 
         FactoryWarehouse whLog = new FactoryWarehouse();

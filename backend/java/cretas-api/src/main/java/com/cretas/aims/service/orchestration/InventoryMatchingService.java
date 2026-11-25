@@ -17,6 +17,7 @@ import com.cretas.aims.service.factory.WarehouseResolver;
 import com.cretas.aims.service.inventory.FgQuantityUnitConverter;
 import com.cretas.aims.service.inventory.FgReservationLedgerService;
 import com.cretas.aims.service.quality.FinishedGoodsRecallGuard;
+import com.cretas.aims.service.sales.SalesDeliveryBatchAllocationService;
 import com.cretas.aims.service.sales.FinishedGoodsBatchSaleabilityGuard;
 import com.cretas.aims.service.sales.SalesFinishedGoodsOwnershipGuard;
 import com.cretas.aims.util.InventoryExpiry;
@@ -63,6 +64,7 @@ public class InventoryMatchingService {
     private final FinishedGoodsBatchRepository finishedGoodsBatchRepository;
     private final WarehouseResolver warehouseResolver;
     private final FgReservationLedgerService reservationLedgerService;
+    private final SalesDeliveryBatchAllocationService deliveryAllocations;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private SalesOrderItemRepository salesOrderItemRepository;
@@ -94,6 +96,8 @@ public class InventoryMatchingService {
      * The caller already holds the sales-order lock. PostgreSQL locks a single
      * batch set in ID order across every product before Hibernate reads it.
      * Matching and reservation keep using this set even if new stock appears.
+     * Output made for another open order is dropped after the locks are held, so it
+     * is judged on committed order states; this only ever narrows the locked set.
      *
      * @return 每条订单行（按行 id）可预留的批次，先到期先出；同一批次可出现在多行
      */
@@ -130,8 +134,13 @@ public class InventoryMatchingService {
                         warehouseIds, groupPool, WarehouseCodes.WH_LOG, pool, order.getCustomerId(), order.getId())
                 : finishedGoodsBatchRepository.findReservationCandidates(order.getFactoryId(), productIds,
                         warehouseIds, groupPool, WarehouseCodes.WH_LOG, pool, order.getCustomerId(), order.getId());
+        // 为别的未完结订单生产的批次，是那张订单的差额来源：谁都能先发，但不能被别单预留走。
+        Set<String> producedForOthers = !POOL_COMPANY.equals(pool) || found.isEmpty() ? Set.of()
+                : Set.copyOf(finishedGoodsBatchRepository.findBatchIdsProducedForOtherOpenOrders(
+                        found.stream().map(FinishedGoodsBatch::getId).toList(), order.getId()));
         List<FinishedGoodsBatch> sellable = FinishedGoodsBatchSaleabilityGuard
                 .excludeExpired(found, InventoryExpiry.today()).stream()
+                .filter(batch -> !producedForOthers.contains(batch.getId()))
                 .sorted(Comparator.comparing(FinishedGoodsBatch::getExpireDate,
                                 Comparator.nullsLast(Comparator.naturalOrder()))
                         .thenComparing(FinishedGoodsBatch::getProductionDate,
@@ -211,6 +220,8 @@ public class InventoryMatchingService {
 
         Map<String, List<FinishedGoodsBatch>> candidates =
                 lockedBatches != null ? lockedBatches : candidatesByLine(so, false);
+        Map<String, BigDecimal> heldByOthers = heldByOtherOrders(
+                candidates.values().stream().flatMap(List::stream).distinct().toList(), so.getId());
 
         List<LineItemMatch> matches = new ArrayList<>();
         boolean allSatisfied = true;
@@ -237,9 +248,10 @@ public class InventoryMatchingService {
                     && pendingLinesPerProduct.getOrDefault(item.getProductTypeId(), 0L) > 1;
             BigDecimal available = BigDecimal.ZERO;
             for (FinishedGoodsBatch batch : candidates.getOrDefault(lineKey(item), List.of())) {
-                BigDecimal nativeFree = sharedProduct
-                        ? remainingFreeByBatch.getOrDefault(batch.getId(), batch.getAvailableQuantity())
-                        : batch.getAvailableQuantity();
+                BigDecimal nativeFree = reservable(batch, heldByOthers);
+                if (sharedProduct) {
+                    nativeFree = remainingFreeByBatch.getOrDefault(batch.getId(), nativeFree);
+                }
                 BigDecimal converted = convertBatchToUnit(nativeFree, batch, matchingUnit, gramsPerUnit);
                 if (converted == null) {
                     continue;
@@ -313,12 +325,14 @@ public class InventoryMatchingService {
 
         BigDecimal remaining = quantity.subtract(alreadyReservedForLine(
                 factoryId, salesOrderId, salesOrderItemId, reservationUnit, gramsPerUnit)).max(BigDecimal.ZERO);
+        Map<String, BigDecimal> heldByOthers = remaining.signum() > 0
+                ? heldByOtherOrders(batches, salesOrderId) : Map.of();
         for (FinishedGoodsBatch batch : batches) {
             if (remaining.compareTo(BigDecimal.ZERO) <= 0) {
                 break;
             }
 
-            BigDecimal availableNative = batch.getAvailableQuantity();
+            BigDecimal availableNative = reservable(batch, heldByOthers);
             BigDecimal available = reservationUnit == null
                     ? availableNative
                     : convertBatchToUnit(availableNative, batch, reservationUnit, gramsPerUnit);
@@ -355,6 +369,16 @@ public class InventoryMatchingService {
             log.warn("库存预留不完全: SO={}, productType={}, 仍需={}", salesOrderId, productTypeId, remaining);
         }
         return quantity.subtract(remaining);
+    }
+
+    private Map<String, BigDecimal> heldByOtherOrders(List<FinishedGoodsBatch> batches, String salesOrderId) {
+        return batches.isEmpty() ? Map.of() : deliveryAllocations.heldByOtherOrders(batches, salesOrderId);
+    }
+
+    /** 未预留、且没有被别单已分配或已拣货占住的量（批次单位）。 */
+    private static BigDecimal reservable(FinishedGoodsBatch batch, Map<String, BigDecimal> heldByOthers) {
+        return batch.getAvailableQuantity()
+                .subtract(heldByOthers.getOrDefault(batch.getId(), BigDecimal.ZERO)).max(BigDecimal.ZERO);
     }
 
     private BigDecimal alreadyReservedForLine(String factoryId, String salesOrderId, String salesOrderItemId,

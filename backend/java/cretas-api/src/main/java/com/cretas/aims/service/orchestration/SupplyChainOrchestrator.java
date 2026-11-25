@@ -64,6 +64,10 @@ public class SupplyChainOrchestrator {
 
     private static final Logger log = LoggerFactory.getLogger(SupplyChainOrchestrator.class);
 
+    /** 已结束的订单不再预留、不再建计划。 */
+    private static final java.util.Set<SalesOrderStatus> TERMINAL_ORDER_STATUSES = java.util.Set.of(
+            SalesOrderStatus.COMPLETED, SalesOrderStatus.CANCELLED, SalesOrderStatus.SHORT_CLOSED);
+
     private final InventoryMatchingService inventoryMatchingService;
     private final BomExpansionService bomExpansionService;
     private final ProcurementSuggestionService procurementSuggestionService;
@@ -207,9 +211,9 @@ public class SupplyChainOrchestrator {
                         event.getFactoryId(), event.getSalesOrderId());
                 return;
             }
-            if (sourceOrder.getStatus() == SalesOrderStatus.CANCELLED) {
-                log.info("销售订单已取消，跳过供应链联动: factoryId={}, SO={}",
-                        event.getFactoryId(), event.getSalesOrderId());
+            if (TERMINAL_ORDER_STATUSES.contains(sourceOrder.getStatus())) {
+                log.info("销售订单已结束，跳过供应链联动: factoryId={}, SO={}, status={}",
+                        event.getFactoryId(), event.getSalesOrderId(), sourceOrder.getStatus());
                 return;
             }
             if (sourceOrder.getMaterialSupplyMode() == MaterialSupplyMode.CUSTOMER_SUPPLIED) {
@@ -268,7 +272,8 @@ public class SupplyChainOrchestrator {
                         match.getProductTypeId(), match.getRequiredQuantity(), reserved);
                 // ③b 差额按实际预留算：进循环前的 shortfall 看不到同单前面的行已占走的量。
                 BigDecimal shortfall = match.getRequiredQuantity().subtract(reserved);
-                if (shortfall.signum() <= 0) {
+                // planned_quantity 落库两位小数：差额四舍五入后是 0.00 就不建。
+                if (shortfall.setScale(2, java.math.RoundingMode.HALF_UP).signum() <= 0) {
                     continue;
                 }
                 boolean plannable = !match.isFullySatisfied()
@@ -780,9 +785,7 @@ public class SupplyChainOrchestrator {
                 finishedGoodsReservationLock.beforeBackgroundMultiBatchWrite(factoryId);
             }
             var order = salesOrderRepository.findByIdAndFactoryIdForUpdate(orderId, factoryId).orElse(null);
-            if (order == null || order.getStatus() == SalesOrderStatus.CANCELLED
-                    || order.getStatus() == SalesOrderStatus.COMPLETED
-                    || order.getStatus() == SalesOrderStatus.SHORT_CLOSED) {
+            if (order == null || TERMINAL_ORDER_STATUSES.contains(order.getStatus())) {
                 return;
             }
             var plan = productionPlanRepository.findByIdForUpdate(productionPlanId)

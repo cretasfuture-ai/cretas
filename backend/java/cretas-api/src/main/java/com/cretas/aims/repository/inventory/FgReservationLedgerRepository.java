@@ -57,6 +57,11 @@ public interface FgReservationLedgerRepository extends JpaRepository<FgReservati
             @Param("salesOrderId") String salesOrderId,
             @Param("batchId") String batchId);
 
+    /** 多个批次的 ACTIVE 预留行，一次取回。 */
+    @Query("SELECT l FROM FgReservationLedger l "
+            + "WHERE l.finishedGoodsBatchId IN :batchIds AND l.status = 'ACTIVE'")
+    List<FgReservationLedger> findActiveByBatchIds(@Param("batchIds") java.util.Collection<String> batchIds);
+
     /** 非锁读 —— 只用于测试/查询, 不参与写路径。 */
     @Query("SELECT l FROM FgReservationLedger l "
             + "WHERE l.salesOrderId = :salesOrderId AND l.status = :status")

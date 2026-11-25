@@ -6,11 +6,13 @@ import com.cretas.aims.dto.orchestration.MaterialShortfall;
 import com.cretas.aims.entity.Customer;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.ProductType;
+import com.cretas.aims.entity.ProductionBatch;
 import com.cretas.aims.entity.RawMaterialType;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.CustomerStockFulfillmentMode;
 import com.cretas.aims.entity.enums.InventoryOwnership;
 import com.cretas.aims.entity.enums.MaterialSupplyMode;
+import com.cretas.aims.entity.enums.ProductionBatchStatus;
 import com.cretas.aims.entity.enums.SalesOrderStatus;
 import com.cretas.aims.entity.enums.SalesProcessingMode;
 import com.cretas.aims.entity.factory.FactoryStocktake;
@@ -22,6 +24,7 @@ import com.cretas.aims.entity.inventory.SalesDeliveryRecord;
 import com.cretas.aims.entity.inventory.SalesOrder;
 import com.cretas.aims.entity.inventory.SalesOrderItem;
 import com.cretas.aims.entity.sales.SalesDeliveryItemBatchAllocation;
+import com.cretas.aims.event.BatchCompletedEvent;
 import com.cretas.aims.event.SalesOrderFinanceApprovedEvent;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.listener.inventory.SalesOrderReservationReleaseListener;
@@ -1638,6 +1641,329 @@ class SalesOrderFinanceLinkagePostgresContractTest {
 
         assertThatThrownBy(() -> allocate(tooMuch, stock, "5")).hasMessageContaining("可用库存不足");
         allocate(itemOf(unallocated(other, "4")), stock, "4");
+    }
+
+    /** 先发 6、短交结案：没发的 4 当场放回，下一单能整单预留、不排产、发得走。 */
+    @Test
+    void shortClosingGivesBackWhatWasNotShipped() throws Exception {
+        String stock = batchIn("WH-FG", "10");
+        String first = orderOf("10", stockedProduct);
+        approveAndLink(first);
+        shipBy("AUTO", unallocated(first, "6"), first, stock, "6");
+        assertThat(reservedFor(first)).isEqualByComparingTo("4");
+
+        shortClose(first);
+
+        assertThat(orderStatus(first)).isEqualTo("SHORT_CLOSED");
+        assertThat(batchReserved(stock)).isZero();
+        assertThat(reservedFor(first)).isZero();
+        String next = orderOf("4", stockedProduct);
+        approveAndLink(next);
+        assertThat(reservedFor(next)).isEqualByComparingTo("4");
+        assertThat(plans(next)).isEmpty();
+        shipBy("AUTO", unallocated(next, "4"), next, stock, "4");
+        assertThat(batchQuantity(stock, "shipped_quantity")).isEqualByComparingTo("10");
+    }
+
+    @Test
+    void shortClosingRollsBackWhenTheReservationCannotBeReleased() throws Exception {
+        String stock = batchIn("WH-FG", "10");
+        String id = orderOf("10", stockedProduct);
+        approveAndLink(id);
+        shipBy("AUTO", unallocated(id, "6"), id, stock, "6");
+        doThrow(new IllegalStateException("ledger down")).when(ledger).releaseAllForOrder(factory, id);
+
+        assertThatThrownBy(() -> shortClose(id)).isInstanceOfSatisfying(BusinessException.class,
+                failure -> assertThat(failure.getErrorCode()).isEqualTo("RESERVATION_RELEASE_FAILED"));
+
+        assertThat(orderStatus(id)).isEqualTo("PARTIAL_DELIVERED");
+        assertThat(reservedFor(id)).isEqualByComparingTo("4");
+    }
+
+    @Test
+    void anEventReplayedAfterShortClosingReservesAndPlansNothing() throws Exception {
+        String stock = batchIn("WH-FG", "10");
+        String id = orderOf("10", stockedProduct);
+        approveAndLink(id);
+        shipBy("AUTO", unallocated(id, "6"), id, stock, "6");
+        shortClose(id);
+
+        tx().executeWithoutResult(status ->
+                events.publishEvent(new SalesOrderFinanceApprovedEvent(this, factory, id, userId)));
+        drain();
+
+        assertThat(batchReserved(stock)).isZero();
+        assertThat(reservedFor(id)).isZero();
+        assertThat(plans(id)).isEmpty();
+    }
+
+    /** A 的差额计划报工产出在车间仓、只带计划号：B 不能预留走，A 整单发得完。 */
+    @Test
+    void outputOfAnotherOpenOrdersPlanIsNotReservedByALaterOrder() throws Exception {
+        String stock = batchIn("WH-FG", "6");
+        String first = orderOf("10", stockedProduct);
+        approveAndLink(first);
+        assertThat(planned(first)).isEqualByComparingTo("4");
+        String output = report((String) plans(first).getFirst().get("id"), "4");
+        assertThat(jdbc.queryForObject("SELECT w.code || '/' || COALESCE(b.source_sales_order_id, '-') "
+                + "FROM finished_goods_batches b JOIN factory_warehouses w ON w.id = b.warehouse_id WHERE b.id = ?",
+                String.class, output)).isEqualTo("WH-WKS/-");
+        String second = orderOf("4", stockedProduct);
+        approveAndLink(second);
+
+        assertThat(reservedFor(second)).isZero();
+        assertThat(planned(second)).isEqualByComparingTo("4");
+        assertThat(batchReserved(output)).isZero();
+        assertThat(analysis.analyzeForSalesOrder(factory, second).getFinishedGoodsLineItems()).singleElement()
+                .satisfies(line -> assertThat(line.getShortfallQuantity()).isEqualByComparingTo("4"));
+        assertThat(analysis.analyzeForSalesOrder(factory, first).isFullySatisfied()).isTrue();
+
+        shipBy("AUTO", unallocated(first, "10"), first, stock, "10");
+        assertThat(batchQuantity(stock, "shipped_quantity")).isEqualByComparingTo("6");
+        assertThat(batchQuantity(output, "shipped_quantity")).isEqualByComparingTo("4");
+        assertThat(orderStatus(first)).isEqualTo("COMPLETED");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CANCEL,10", "SHORT_CLOSE,4"})
+    void outputOfAnOrderThatEndedIsReservable(String ending, String free) throws Exception {
+        String stock = batchIn("WH-FG", "6");
+        String first = orderOf("10", stockedProduct);
+        approveAndLink(first);
+        String output = report((String) plans(first).getFirst().get("id"), "4");
+        if (ending.equals("CANCEL")) {
+            cancel(first);
+        } else {
+            shipBy("AUTO", unallocated(first, "6"), first, stock, "6");
+            shortClose(first);
+        }
+        drain();
+        String next = orderOf(free, stockedProduct);
+        approveAndLink(next);
+
+        assertThat(reservedFor(next)).isEqualByComparingTo(free);
+        assertThat(batchReserved(output)).isEqualByComparingTo("4");
+        assertThat(plans(next)).isEmpty();
+    }
+
+    /** 上线前的在途订单没有预留，结单入库的批次直接带来源订单。 */
+    @Test
+    void stockMadeForAnInFlightOrderWithoutReservationsIsNotTaken() throws Exception {
+        String old = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
+        String made = batchIn("WH-FG", "6");
+        sourceOrder(made, old);
+        String later = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct);
+        approveAndLink(later);
+
+        assertThat(reservedFor(later)).isZero();
+        assertThat(planned(later)).isEqualByComparingTo("6");
+        assertThat(analysis.analyzeForSalesOrder(factory, old).isFullySatisfied()).isTrue();
+        shipBy("AUTO", unallocated(old, "6"), old, made, "6");
+        assertThat(batchQuantity(made, "shipped_quantity")).isEqualByComparingTo("6");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SalesOrderStatus.class, names = {"COMPLETED", "CANCELLED", "SHORT_CLOSED"})
+    void stockOfAFinishedOrUnknownSourceOrderIsReservable(SalesOrderStatus ended) throws Exception {
+        String made = batchIn("WH-FG", "6");
+        sourceOrder(made, order(ended, null, stockedProduct));
+        String unknown = batchIn("WH-FG", "2");
+        sourceOrder(unknown, UUID.randomUUID().toString());
+        String own = batchIn("WH-FG", "2");
+        String foreign = batchIn("WH-FG", "1");
+        String foreignOrder = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
+        jdbc.update("UPDATE sales_orders SET factory_id = 'ELSEWHERE' WHERE id = ?", foreignOrder);
+        sourceOrder(foreign, foreignOrder);
+        String id = orderOf("11", stockedProduct);
+        sourceOrder(own, id);
+        approveAndLink(id);
+
+        assertThat(batchReserved(made)).isEqualByComparingTo("6");
+        assertThat(batchReserved(unknown)).isEqualByComparingTo("2");
+        assertThat(batchReserved(own)).isEqualByComparingTo("2");
+        assertThat(batchReserved(foreign)).isEqualByComparingTo("1");
+        assertThat(plans(id)).isEmpty();
+    }
+
+    /** 合并计划：产出批次只带计划号，计划上列了多张订单，列到的订单都能用，没列到的不能。 */
+    @Test
+    void outputOfAMergedPlanBelongsToEveryOrderOnThePlan() throws Exception {
+        String first = orderOf("6", stockedProduct);
+        approveAndLink(first);
+        String plan = (String) plans(first).getFirst().get("id");
+        String merged = orderOf("2", stockedProduct);
+        String outsider = orderOf("2", stockedProduct);
+        jdbc.update("UPDATE production_plans SET source_order_ids = jsonb_build_array(?::text, ?::text) WHERE id = ?",
+                first, merged, plan);
+        String output = report(plan, "8");
+
+        approveAndLink(outsider);
+        assertThat(reservedFor(outsider)).isZero();
+        approveAndLink(merged);
+        assertThat(reservedFor(merged)).isEqualByComparingTo("2");
+        assertThat(batchReserved(output)).isEqualByComparingTo("2");
+        // 结单入库把主订单写在批次上，计划上的其它订单照样能用。
+        sourceOrder(output, first);
+        String third = orderOf("2", stockedProduct);
+        jdbc.update("UPDATE production_plans SET source_order_ids = source_order_ids || jsonb_build_array(?::text) "
+                + "WHERE id = ?", third, plan);
+        approveAndLink(third);
+        assertThat(reservedFor(third)).isEqualByComparingTo("2");
+    }
+
+    /** 调拨拆出的子批不带来源字段，沿调拨行追到来源批次。 */
+    @Test
+    void transferredOutputKeepsBelongingToItsOrder() throws Exception {
+        String first = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct);
+        approveAndLink(first);
+        String output = report((String) plans(first).getFirst().get("id"), "6");
+        jdbc.update("UPDATE finished_goods_batches SET shipped_quantity = 6, status = 'DEPLETED' WHERE id = ?", output);
+        String child = batchIn("WH-FG", "6");
+        transferred(output, child);
+        String grandchild = batchIn("WH-LOG", "6");
+        transferred(child, grandchild);
+        String later = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct);
+        approveAndLink(later);
+
+        assertThat(reservedFor(later)).isZero();
+        assertThat(planned(later)).isEqualByComparingTo("6");
+        assertThat(analysis.analyzeForSalesOrder(factory, first).isFullySatisfied()).isTrue();
+    }
+
+    /** 别单已分配、已拣货的货，不再预留给后来的订单；发货取消了就不算。 */
+    @ParameterizedTest
+    @CsvSource({"DRAFT,4,6", "PENDING_WAREHOUSE_CONFIRM,4,6", "PICKED,4,6", "CANCELLED,10,0"})
+    void stockAllocatedToAnotherShipmentIsNotReserved(String state, String reserved, String planned) throws Exception {
+        String stock = batchIn("WH-FG", "10");
+        String picked = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
+        String shipment = unallocated(picked, "6");
+        allocate(itemOf(shipment), stock, "6");
+        jdbc.update("UPDATE sales_delivery_records SET status = ? WHERE id = ?", state, shipment);
+        String later = orderOf("10", stockedProduct);
+        approveAndLink(later);
+
+        assertThat(reservedFor(later)).isEqualByComparingTo(reserved);
+        assertThat(planned(later)).isEqualByComparingTo(planned);
+        assertThat(analysis.analyzeForSalesOrder(factory, later).getFinishedGoodsLineItems()).singleElement()
+                .satisfies(line -> assertThat(line.getShortfallQuantity()).isEqualByComparingTo(planned));
+        if (state.equals("PICKED")) {
+            sales.shipDelivery(factory, shipment, userId);
+            assertThat(batchQuantity(stock, "shipped_quantity")).isEqualByComparingTo("6");
+        }
+    }
+
+    /** 别单的分配被它自己的预留盖住：这部分已经不在可用量里，不再扣第二次。 */
+    @Test
+    void anAllocationCoveredByItsOwnReservationIsNotSubtractedTwiceWhenReserving() throws Exception {
+        String stock = batchIn("WH-FG", "10");
+        String owner = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct);
+        approveAndLink(owner);
+        allocate(itemOf(unallocated(owner, "6")), stock, "6");
+        String later = orderOf("10", stockedProduct);
+        approveAndLink(later);
+
+        assertThat(reservedFor(later)).isEqualByComparingTo("4");
+        assertThat(planned(later)).isEqualByComparingTo("6");
+    }
+
+    /** 盘亏到 8、预留仍是 10：本单推荐和可发都是 8，不是 6，别的订单仍是 0。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"ALLOCATED", "RECOMMENDED", "AUTO"})
+    void countedDownStockStillShipsToTheOrderThatReservedIt(String path) throws Exception {
+        String stock = batchIn("WH-FG", "10");
+        String owner = orderOf("10", stockedProduct);
+        approveAndLink(owner);
+        jdbc.update("UPDATE finished_goods_batches SET produced_quantity = 8 WHERE id = ?", stock);
+        String other = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
+        String otherItem = itemOf(unallocated(other, "1"));
+
+        assertThat(allocations.recommendFifo(factory, otherItem, stockedProduct, BigDecimal.ONE, "kg", null)).isEmpty();
+        assertThatThrownBy(() -> allocate(otherItem, stock, "1")).hasMessageContaining("可用库存不足");
+        shipBy(path, unallocated(owner, "8"), owner, stock, "8");
+
+        assertThat(batchQuantity(stock, "shipped_quantity")).isEqualByComparingTo("8");
+    }
+
+    /** 历史未入账预留 4 + A 的台账 6：另一张单发走那 4，A 的台账一斤不少。 */
+    @Test
+    void shippingUnledgeredReservationLeavesAnotherOrdersLedgerAlone() {
+        String stock = batchIn("WH-FG", "10");
+        String owner = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
+        reserveFixture(owner, stock, "6");
+        jdbc.update("UPDATE finished_goods_batches SET reserved_quantity = 10 WHERE id = ?", stock);
+        String other = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
+
+        shipBy("DIRECT", unallocated(other, "4"), other, stock, "4");
+
+        assertThat(batchQuantity(stock, "shipped_quantity")).isEqualByComparingTo("4");
+        assertThat(reservedFor(owner)).isEqualByComparingTo("6");
+        assertThat(batchReserved(stock)).isEqualByComparingTo("6");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"10.004,0", "10.005,0.01"})
+    void aDifferenceThatWouldBeStoredAsZeroGetsNoPlan(String ordered, String planned) throws Exception {
+        batchIn("WH-FG", "10");
+        String id = orderOf(ordered, stockedProduct);
+        approveAndLink(id);
+
+        assertThat(reservedFor(id)).isEqualByComparingTo("10");
+        assertThat(plans(id)).hasSize(new BigDecimal(planned).signum());
+        assertThat(planned(id)).isEqualByComparingTo(planned);
+    }
+
+    private void shortClose(String id) {
+        var request = new com.cretas.aims.dto.inventory.CloseShortShipmentRequest();
+        request.setReasonCode(
+                com.cretas.aims.dto.inventory.CloseShortShipmentRequest.ReasonCode.CUSTOMER_WAIVED_REMAINDER);
+        sales.closeShortShipment(factory, id, request, userId);
+    }
+
+    /** The real work-report completion: output lands in the workshop warehouse and carries only the plan id. */
+    private String report(String planId, String quantity) {
+        batchIn("WH-WKS", "0");
+        tx().executeWithoutResult(status -> {
+            ProductionBatch batch = new ProductionBatch();
+            batch.setFactoryId(factory);
+            batch.setBatchNumber("PB-" + UUID.randomUUID());
+            batch.setProductTypeId(stockedProduct);
+            batch.setProductName(PRODUCT_NAME);
+            batch.setProductionPlanId(planId);
+            batch.setQuantity(new BigDecimal(quantity));
+            batch.setActualQuantity(new BigDecimal(quantity));
+            batch.setGoodQuantity(new BigDecimal(quantity));
+            batch.setUnit("kg");
+            batch.setStatus(ProductionBatchStatus.COMPLETED);
+            em.persist(batch);
+            events.publishEvent(new BatchCompletedEvent(this, batch));
+        });
+        return jdbc.queryForObject("SELECT id FROM finished_goods_batches WHERE production_plan_id = ?", String.class, planId);
+    }
+
+    private void sourceOrder(String batchId, String orderId) {
+        jdbc.update("UPDATE finished_goods_batches SET source_sales_order_id = ? WHERE id = ?", orderId, batchId);
+    }
+
+    private void transferred(String from, String to) {
+        tx().executeWithoutResult(status -> {
+            var transfer = new com.cretas.aims.entity.inventory.InternalTransfer();
+            transfer.setTransferNumber("TRF-" + UUID.randomUUID().toString().substring(0, 12));
+            transfer.setTransferType(com.cretas.aims.entity.enums.TransferType.WAREHOUSE_TO_WAREHOUSE);
+            transfer.setSourceFactoryId(factory);
+            transfer.setTargetFactoryId(factory);
+            transfer.setTransferDate(LocalDate.now());
+            transfer.setRequestedBy(userId);
+            em.persist(transfer);
+            var item = new com.cretas.aims.entity.inventory.InternalTransferItem();
+            item.setTransferId(transfer.getId());
+            item.setItemType(com.cretas.aims.entity.enums.TransferItemType.FINISHED_GOODS);
+            item.setProductTypeId(stockedProduct);
+            item.setQuantity(new BigDecimal("6"));
+            item.setUnit("kg");
+            item.setSourceBatchId(from);
+            item.setTargetBatchId(to);
+            em.persist(item);
+        });
     }
 
     @Autowired com.cretas.aims.service.sales.SalesDeliveryBatchAllocationService allocations;

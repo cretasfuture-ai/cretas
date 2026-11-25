@@ -2860,6 +2860,9 @@ public class SalesServiceImpl implements SalesService {
     public SalesOrder closeShortShipment(
             String factoryId, String orderId,
             com.cretas.aims.dto.inventory.CloseShortShipmentRequest request, Long userId) {
+        if (finishedGoodsReservationLock != null) {
+            finishedGoodsReservationLock.beforeMultiBatchWrite(factoryId);
+        }
         SalesOrder order = salesOrderRepository.findByIdAndFactoryIdForUpdate(orderId, factoryId)
                 .orElseThrow(() -> new ResourceNotFoundException("销售订单不存在或不属于当前组织"));
 
@@ -2934,6 +2937,8 @@ public class SalesServiceImpl implements SalesService {
         order.setShortClosedAt(LocalDateTime.now());
         order.setShortClosedQuantity(shortfall);
         SalesOrder saved = salesOrderRepository.save(order);
+        // 剩余数量不再发，预留与完成/取消一样当场放掉，否则这部分库存永远被一张已结案的订单占住。
+        releaseReservationsOfClosedOrder(saved);
         log.info("销售订单短交结案: factoryId={}, orderId={}, orderNumber={}, shortfall={}, reason={}, userId={}",
                 factoryId, orderId, order.getOrderNumber(), shortfall, request.getReasonCode(), userId);
         return saved;
@@ -5449,7 +5454,9 @@ public class SalesServiceImpl implements SalesService {
             BigDecimal physicalUnshipped = batch.physicalBalance();
             BigDecimal availableNative = prestockedCustomerStock
                     ? orderReservedNative.min(physicalUnshipped)
-                    : batch.getAvailableQuantity().add(orderReservedNative);
+                    : salesOrder != null && reservationLedgerService != null
+                    ? reservationLedgerService.shippableIn(salesOrder.getId(), batch)
+                    : batch.getAvailableQuantity();
             BigDecimal availableInTarget = convertBatchToDeliveryUnit(
                     availableNative, batch, item, gramsPerUnit);
             if (availableInTarget == null) {
@@ -5668,19 +5675,7 @@ public class SalesServiceImpl implements SalesService {
             // 预留台账清扫 (2026-07-06): 整单发完 → 释放该 SO 剩余 ACTIVE 台账行 + 相应削 batch.reserved。
             // 修"Pass1 从别批发货导致预留批永不释放"的孤儿 —— Pass2 镜像只削已从预留发出的部分,
             // 若发货走的是别批的 available (Pass1), 本 SO 的预留行会残留, 这里在完成时统一释放。
-            if (reservationLedgerService != null && order.getId() != null) {
-                try {
-                    reservationLedgerService.releaseAllForOrder(order.getFactoryId(), order.getId());
-                } catch (BusinessException e) {
-                    throw e;
-                } catch (RuntimeException e) {
-                    // 清扫与发货同一事务: 内层失败已把事务标成只能回滚, 吞掉只会在提交时变成一个读不懂的 500。
-                    log.error("整单完成预留清扫失败, 本次发货整体回滚: SO={}", order.getId(), e);
-                    throw new BusinessException(409, ErrorMessages.text("salesDelivery.reservationReleaseFailed"), e)
-                            .withCode("RESERVATION_RELEASE_FAILED")
-                            .withHint(ErrorMessages.text("salesDelivery.reservationReleaseFailedHint"));
-                }
-            }
+            releaseReservationsOfClosedOrder(order);
         } else if (anyDelivered) {
             order.setStatus(SalesOrderStatus.PARTIAL_DELIVERED);
             // P0-9: 部分发货 → transportPlanStatus = IN_TRANSIT
@@ -5697,6 +5692,24 @@ public class SalesServiceImpl implements SalesService {
             } catch (Exception e) {
                 log.error("发布 SalesOrderCompletedEvent 失败，不影响发货: SO={}", savedOrder.getId(), e);
             }
+        }
+    }
+
+    /** 订单完成 / 短交结案: 在同一事务里释放它的全部预留, 释放不了就整体回滚。 */
+    private void releaseReservationsOfClosedOrder(SalesOrder order) {
+        if (reservationLedgerService == null || order.getId() == null) {
+            return;
+        }
+        try {
+            reservationLedgerService.releaseAllForOrder(order.getFactoryId(), order.getId());
+        } catch (BusinessException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // 内层失败已把事务标成只能回滚, 吞掉只会在提交时变成一个读不懂的 500。
+            log.error("订单结束时预留清扫失败, 本次操作整体回滚: SO={}, status={}", order.getId(), order.getStatus(), e);
+            throw new BusinessException(409, ErrorMessages.text("salesDelivery.reservationReleaseFailed"), e)
+                    .withCode("RESERVATION_RELEASE_FAILED")
+                    .withHint(ErrorMessages.text("salesDelivery.reservationReleaseFailedHint"));
         }
     }
 
