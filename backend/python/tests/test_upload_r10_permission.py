@@ -50,22 +50,24 @@ def test_plain_numbers_in_a_dimension_column_are_removed(cell):
     assert pd.isna(projected.loc[0, "产品"]) and projected.attrs["restricted_cells"] == {"产品": 1}
 
 
+# No currency word or symbol anywhere: the exit check cannot catch these, only the projection can.
 ROWS = [
-    {"日期": "2026-10-01", "产品": "进价 1,200", "产量": "12,000.00 (含税)"},
-    {"日期": "2026-10-02", "产品": "欠款1200", "产量": "1200/吨"},
-    {"日期": "2026-10-03", "产品": "RMB1200", "产量": "CNY1200"},
-    {"日期": "2026-10-04", "产品": "B01", "产量": "500g"},
+    {"日期": "2026-10-01", "产品": "进价 1,200", "产量": 10},
+    {"日期": "2026-10-02", "产品": "欠款1200", "产量": 20},
+    {"日期": "2026-10-03", "产品": "1200/吨", "产量": 30},
+    {"日期": "2026-10-04", "产品": "12,000.00 (含税)", "产量": 40},
+    {"日期": "2026-10-05", "产品": "B01", "产量": 50},
 ]
-LEAKS = ("1,200", "1200", "12,000", "含税", "进价", "欠款", "RMB", "CNY")
+LEAKS = ("1,200", "1200", "12,000", "含税", "进价", "欠款")
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
 @pytest.mark.parametrize("plan", [
     {"intent": "overview"},
     {"intent": "compute", "publish": "exact", "group_by": ["产品"],
-     "metrics": [{"func": "count", "col": "产品", "name": "n"}]},
+     "metrics": [{"func": "count", "col": "产量", "name": "n"}]},
     {"intent": "compute", "publish": "exact", "metrics": [{"func": "sum", "col": "产量", "name": "s"}]},
-    {"intent": "compute", "publish": "exact", "select": ["产品", "产量"]},
+    {"intent": "compute", "publish": "exact", "filters": [{"col": "日期", "op": ">=", "value": "2026-10-01"}]},
 ], ids=["overview", "group", "total", "detail"])
 async def test_amount_text_reaches_neither_the_answer_nor_the_planner_prompt(monkeypatch, stream, plan):
     answer, seen, raw = await _route(monkeypatch, "介绍一下这些数据", ROWS, plan, granted=False, stream=stream)
