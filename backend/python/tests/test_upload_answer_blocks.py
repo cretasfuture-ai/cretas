@@ -361,3 +361,28 @@ async def test_planned_computed_answer_publishes_the_outcome_blocks(monkeypatch,
     events, refused, _, _ = await post(monkeypatch, question, source_rows,
                                        plans=[{"intent": "none"}], answer="MODEL-PROSE")
     assert "blocks" not in refused or refused["blocks"] != marker
+
+
+@pytest.mark.parametrize("old_version", ["deterministic-v5"])
+async def test_main_format_deterministic_record_is_never_replayed(monkeypatch, source_rows, old_version):
+    """main wrote answers like '53.00 元' (10000x off) under deterministic-v5; they must not hit."""
+    cache = MemoryCache()
+    question = "「产量」合计多少？"
+    current_result_key = answer_blocks.result_key
+
+    def old_key(*args, **kwargs):
+        kwargs["model_version"] = old_version
+        return current_result_key(*args, **kwargs)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(answer_blocks, "result_key", old_key)
+        _, seeded, _, _ = await post(monkeypatch, question, source_rows, cache=cache)
+    assert not seeded["cacheHit"] and cache.values
+    for _revision, value in cache.values.values():
+        value["outcome"]["text"] = value["outcome"]["answer"] = "STALE 合计：53.00 元"
+    events, fresh, _, _ = await post(monkeypatch, question, source_rows, cache=cache)
+    assert_complete(events, fresh)
+    assert not fresh["cacheHit"] and "STALE" not in fresh["answer"]
+    from smartbi.services import upload_daily_ask
+    assert answer_blocks.DETERMINISTIC_CACHE_VERSION != old_version
+    assert upload_daily_ask._ROLLUP_CACHE_VERSION != "upload-rollup-r11-review-v1"

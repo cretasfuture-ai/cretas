@@ -582,7 +582,7 @@ async def cached_upload_aggregate(question, frame, field_meta, locale, scope, up
     record, cache_fields = await cached_upload_answer(
         scope, question, upload_id, data_version, field_meta,
         rollup if rollup else lambda: answer_upload_aggregate(question, frame, field_meta, locale),
-        version=_ROLLUP_CACHE_VERSION if rollup else "deterministic-v5-unit-check" if unit_check else None,
+        version=_ROLLUP_CACHE_VERSION if rollup else "deterministic-v6-unit-check" if unit_check else None,
     )
     return RowLevelOutcome(**record) if record is not None else None, cache_fields
 
@@ -1212,7 +1212,7 @@ _ROLLUP_FILTER_PREFIX = re.compile(r"^(?:per la|per il|for|only for)\s+(?P<condi
 _PRODUCT_WORDS = ("产品", "product", "products", "prodotto", "prodotti")
 _PRODUCT_ID_WORDS = ("产品id", "产品编码", "产品代码", "product id", "product ids", "codice prodotto", "id prodotto", "sku")
 _PRODUCTION_WORDS = ("产量", "生产量", "production", "production quantity", "output", "produzione", "quantità prodotta")
-_ROLLUP_CACHE_VERSION = "upload-rollup-r11-review-v1"
+_ROLLUP_CACHE_VERSION = "upload-rollup-r11-review-v2"
 
 
 def upload_rollup_refusal(question, locale):
