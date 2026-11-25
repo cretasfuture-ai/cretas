@@ -41,7 +41,7 @@ def test_overview_lists_sums_only_for_additive_quantities():
 def test_overview_leaves_total_rows_out_and_says_so():
     rows = [{"产品": "甲", "产量kg": 5}, {"产品": "乙", "产量kg": 7}, {"产品": "合计", "产量kg": 12}]
     text = overview_upload_text(pd.DataFrame(rows), None, "zh-CN")
-    assert "产量kg：合计 12 kg" in text and "合计 24" not in text and "1 行是合计/小计行" in text
+    assert "产量kg：合计 12 kg" in text and "合计 24" not in text and "1 行合计/小计行，已不计入统计" in text
     assert "数据表共 3 行" in text
 
 

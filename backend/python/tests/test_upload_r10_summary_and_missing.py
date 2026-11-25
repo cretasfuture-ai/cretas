@@ -27,7 +27,7 @@ def _table(label):
 @pytest.mark.parametrize("label", ["合计", "合计：", "总 计", "本页小计"])
 def test_overview_leaves_the_total_row_out_for_every_spelling(label):
     text = overview_upload_text(pd.DataFrame(_table(label)), None, "zh-CN")
-    assert "产量：合计 12" in text and "合计 24" not in text and "1 行是合计/小计行" in text
+    assert "产量：合计 12" in text and "合计 24" not in text and "1 行合计/小计行，已不计入统计" in text
 
 
 @pytest.mark.parametrize("granted", [True, False], ids=["granted", "restricted"])

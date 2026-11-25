@@ -1400,14 +1400,9 @@ def _restricted_upload_frame(frame, field_meta=None):
     projected.attrs["restricted_cells"] = dropped
     # Total/subtotal rows are recognised on the original table: the label column may be one of the
     # columns removed above.
-    from smartbi.services.upload_overview import summary_rows
-    from smartbi.services.upload_ask.schema_card import build_card
+    from smartbi.services.upload_summary_rows import summary_mask
 
-    try:
-        card = build_card(frame, field_meta or (), version="overview")
-    except ValueError:
-        card = None
-    summary = summary_rows(frame, card)
+    summary, _ = summary_mask(frame, field_meta)
     projected.attrs["summary_positions"] = tuple(int(i) for i, flag in enumerate(summary.tolist()) if flag)
     return projected
 
@@ -1483,7 +1478,7 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                 if restricted:
                     frame = _restricted_upload_frame(frame, field_meta)
                 if not frame.empty:
-                    share = None if restricted else bind_upload_product_share(query, frame, locale, upload_id)
+                    share = None if restricted else bind_upload_product_share(query, frame, locale, upload_id, field_meta)
                     if share is not None:
                         bound = share
                 if not frame.empty and share is None:
@@ -3607,7 +3602,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 return
 
                     if upload_grounding and full_source and product_share:
-                        bound_share = bind_upload_product_share(user_question, _rl_df, locale, row_upload_id)
+                        bound_share = bind_upload_product_share(user_question, _rl_df, locale, row_upload_id, _rl_fm)
 
                     async def _rl_llm(_p: str, _s: str) -> str:
                         async def generate():

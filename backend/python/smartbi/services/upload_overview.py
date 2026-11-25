@@ -13,11 +13,13 @@ import math
 import re
 from decimal import Decimal
 
-import numpy as np
 import pandas as pd
 
 from smartbi.services.answer_blocks import _display_label
-from smartbi.services.insights.chart_facts import is_summary_label
+from smartbi.services.upload_summary_rows import (  # noqa: F401  (re-exported: the one recognition and wording)
+    detail_view, names_summary_label, no_detail_text, summary_in_listing_text, summary_mask, summary_note_text,
+    summary_removed_text,
+)
 from smartbi.services.row_level_qa import _format_fact_number, _is_blank_mark, _measure_values
 from smartbi.services.upload_ask.schema_card import build_card, present
 
@@ -41,92 +43,9 @@ def _precision(values: pd.Series) -> int:
     return 0 if not places else max(2, places)
 
 
-def summary_rows(frame: pd.DataFrame, card) -> pd.Series:
-    """Rows registered as subtotals, or labelled as a total/subtotal in any text cell: never part of a total.
-
-    Run on the original table. The restricted projection removes label columns, so it keeps the
-    positions found here in ``frame.attrs["summary_positions"]``.
-    """
-    marked = pd.Series(False, index=frame.index)
-    if card:
-        marked.iloc[list(card.subtotal_positions)] = True
-    for col in frame.columns:
-        marked |= frame[col].map(is_summary_label).astype(bool)
-    return marked
-
-
-def _summary_rows(frame: pd.DataFrame, card) -> pd.Series:
-    marked = summary_rows(frame, card)
-    kept = list(frame.attrs.get("summary_positions") or ())
-    if kept:
-        marked.iloc[kept] = True
-    return marked
-
-
-def summary_mask(frame: pd.DataFrame, field_meta) -> np.ndarray:
-    """Positional mask of total/subtotal rows, the one口径 shared by the overview and every calculation."""
-    if frame is None or frame.empty or not len(frame.columns) or frame.attrs.get("summary_removed") is not None:
-        return np.zeros(0 if frame is None else len(frame), dtype=bool)
-    try:
-        card = build_card(frame, [f for f in field_meta or () if f.get("original_name")], version="overview")
-    except ValueError:
-        return np.zeros(len(frame), dtype=bool)
-    return _summary_rows(frame, card).to_numpy(dtype=bool)
-
-
 def detail_frame(frame: pd.DataFrame, field_meta) -> tuple[pd.DataFrame, int]:
-    """The frame without total/subtotal rows, and how many were removed (0: the same object back)."""
-    mask = summary_mask(frame, field_meta)
-    removed = int(mask.sum())
-    if not removed:
-        return frame, 0
-    detail = frame.iloc[np.flatnonzero(~mask)]
-    # Positions in the original table no longer apply to the rows that are left.
-    detail.attrs = {**frame.attrs, "summary_positions": (), "summary_removed": removed}
-    return detail, removed
-
-
-def names_summary_label(filters) -> bool:
-    """True when a filter asks for the total row itself: its value is a total/subtotal label."""
-    def walk(value):
-        if isinstance(value, (list, tuple, set, frozenset)):
-            return any(walk(item) for item in value)
-        if isinstance(value, dict):
-            return any(walk(item) for item in value.values())
-        return is_summary_label(value)
-
-    return any(walk(item[2] if isinstance(item, tuple) else item.get("value")) for item in filters or ())
-
-
-_LANGS = {"zh-CN": 0, "en-US": 1, "it-IT": 2}
-
-
-def summary_removed_text(n: int, locale: str) -> str:
-    """The single sentence that says how many total/subtotal rows were left out (overview and calculations)."""
-    number = _format_fact_number(n, "", 0, locale)
-    return (
-        f"其中 {number} 行是合计/小计行，未计入统计。",
-        f"{number} rows are total/subtotal rows and are left out of the figures.",
-        f"{number} righe sono righe di totale/subtotale e non rientrano nei valori.",
-    )[_LANGS.get(locale, 0)]
-
-
-def summary_in_listing_text(n: int, locale: str) -> str:
-    number = _format_fact_number(n, "", 0, locale)
-    return (
-        f"命中的行里含 {number} 行合计/小计行，列表未剔除。",
-        f"The matched rows include {number} total/subtotal rows; the listing does not remove them.",
-        f"Le righe selezionate includono {number} righe di totale/subtotale; l'elenco non le rimuove.",
-    )[_LANGS.get(locale, 0)]
-
-
-def no_detail_text(n: int, locale: str) -> str:
-    number = _format_fact_number(n, "", 0, locale)
-    return (
-        f"表中只有 {number} 行合计/小计行，没有明细行，无法统计。",
-        f"The table has only {number} total/subtotal rows and no detail rows, so nothing can be calculated.",
-        f"La tabella contiene solo {number} righe di totale/subtotale e nessuna riga di dettaglio: nulla da calcolare.",
-    )[_LANGS.get(locale, 0)]
+    view = detail_view(frame, field_meta)
+    return view.frame, view.removed
 
 
 def overview_upload_text(frame: pd.DataFrame, field_meta, locale: str) -> str | None:
@@ -161,10 +80,10 @@ def overview_upload_text(frame: pd.DataFrame, field_meta, locale: str) -> str | 
                 f"Intervallo di date ({label}): da {start} a {end}.",
             )[lang])
 
-    summary = _summary_rows(frame, card) if card else pd.Series(False, index=frame.index)
-    body = frame.loc[~summary]
-    if summary.any():
-        lines.append(summary_removed_text(int(summary.sum()), locale))
+    view = detail_view(frame, field_meta)
+    body = view.frame
+    if view.removed or view.suspected:
+        lines.append(summary_note_text(view.removed, view.suspected, locale))
 
     entries = []
     for col, kind in kinds.items():

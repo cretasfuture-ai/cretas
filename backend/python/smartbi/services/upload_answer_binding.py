@@ -87,17 +87,23 @@ def publish_upload_charts(bound: BoundUploadAnswer, source_id: int | None, *, re
     return [with_ask_chart_title_fit(chart) for chart in bound.charts]
 
 
-def bind_upload_product_share(question, frame, locale, source_id):
+def bind_upload_product_share(question, frame, locale, source_id, field_meta=None):
     from smartbi.services.question_chart import build_question_chart, is_product_revenue_share
 
     # The already-supported standalone share has its own deterministic plan.
     # Execute it on the verified full source before consulting another planner.
     if not is_product_revenue_share(question):
         return None
-    chart = build_question_chart(question, frame, locale=locale)
+    from smartbi.services.upload_summary_rows import detail_view, summary_note_text
+
+    # The shares and the pie are made from the detail rows; the total row is never one of the products.
+    view = detail_view(frame, field_meta)
+    chart = build_question_chart(question, view.frame, locale=locale)
     if not chart:
         return None
     answer = chart["question_chart"]["display_answer"]
+    if view.removed or view.suspected:
+        answer = f"{answer}\n{summary_note_text(view.removed, view.suspected, locale)}"
     return BoundUploadAnswer(answer, computed=True, charts=[chart], chart_source_id=source_id)
 
 
@@ -241,11 +247,11 @@ def _skipped_note(result, locale):
 
 
 def _summary_note(result, locale):
-    """One sentence about total/subtotal rows: left out of a calculation, or still inside a listing."""
-    from smartbi.services.upload_overview import summary_in_listing_text, summary_removed_text
+    """One note about total/subtotal rows: left out of a calculation, maybe still inside, or inside a listing."""
+    from smartbi.services.upload_summary_rows import summary_in_listing_text, summary_note_text
 
-    if getattr(result, "summary_removed", 0):
-        return summary_removed_text(result.summary_removed, locale)
+    if getattr(result, "summary_removed", 0) or getattr(result, "summary_suspected", False):
+        return summary_note_text(result.summary_removed, result.summary_suspected, locale)
     if getattr(result, "summary_in_rows", 0):
         return summary_in_listing_text(result.summary_in_rows, locale)
     return ""
@@ -389,7 +395,7 @@ async def _bind_upload_answer(outcome, question, locale, select, *, timeout, pre
         return unavailable_upload_answer(locale, "restricted" if restricted else "no_source")
     if outcome.result is not None and outcome.result.mode == "no_detail":
         # The table holds only total rows: say so instead of answering 0.
-        from smartbi.services.upload_overview import no_detail_text
+        from smartbi.services.upload_summary_rows import no_detail_text
 
         return BoundUploadAnswer(no_detail_text(outcome.result.summary_removed, locale), computed=True,
                                  operation="no_detail")

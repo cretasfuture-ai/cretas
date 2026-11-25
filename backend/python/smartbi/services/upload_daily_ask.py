@@ -17,7 +17,7 @@ from smartbi.services.answer_blocks import (
 )
 from smartbi.services.general_analysis_grounding import _THRESHOLD_FIELD
 from smartbi.services.insights.answer_language import ANSWER_TERMS
-from smartbi.services.materialized_analytics.compute.polars_backend import _META_LABELS
+from smartbi.services.insights.chart_facts import is_summary_label
 from smartbi.services.question_chart import _QUERY_DIM_WORDS, dimension_column, is_rate_column, is_product_revenue_share
 from smartbi.services.row_level_qa import (
     MAX_TIE_ROWS, PlanError, RowLevelOutcome, _apply_filter, _date_column, _has_date_role, _metric_base,
@@ -74,7 +74,6 @@ _USES_ROW_UNIT = re.compile(
     r"produzione|quantità|peso|consumo)\b", re.I,
 )
 _REASON = re.compile(r"原因|归因|\b(?:cause|reason|causa|motivo)\b", re.I)
-_SUMMARY_LABELS = {label.casefold() for label in _META_LABELS} | {"subtotal", "grand total", "totale", "subtotale"}
 
 _MONTHS = dict(zip(
     "january february march april may june july august september october november december "
@@ -460,7 +459,7 @@ def _numeric_values(source: pd.Series) -> pd.Series:
 
 def _detail_rows(frame: pd.DataFrame, metric: str) -> pd.Series:
     columns = [name for name in frame.select_dtypes(exclude="number") if name != metric]
-    return ~frame[columns].apply(lambda s: s.astype(str).str.strip().str.casefold().isin(_SUMMARY_LABELS)).any(axis=1)
+    return ~frame[columns].apply(lambda s: s.map(is_summary_label).astype(bool)).any(axis=1)
 
 
 def _mean_of_days(totals):
@@ -574,20 +573,21 @@ def _chart(kind, title, metric, unit, values):
 
 
 async def cached_upload_aggregate(question, frame, field_meta, locale, scope, upload_id, data_version):
-    from smartbi.services.upload_overview import detail_frame
+    from smartbi.services.upload_summary_rows import detail_view
 
     # The cached answer is computed on the detail rows (data_version still fingerprints the whole table).
     source = frame
-    frame, removed = detail_frame(frame, field_meta)
+    view = detail_view(frame, field_meta)
+    frame = view.frame
     rollup = _prepare_upload_rollup(question, frame, field_meta, locale)
     if scope is None:
-        outcome = _with_summary_note(rollup(), removed, locale) if rollup else answer_upload_aggregate(
+        outcome = _with_summary_note(rollup(), view, locale) if rollup else answer_upload_aggregate(
             question, source, field_meta, locale)
         return outcome, {"cacheHit": False}
     unit_check = any(_UNIT_HEADER.fullmatch(name) for name in frame) and any(_declared_row_unit(name) for name in frame)
     record, cache_fields = await cached_upload_answer(
         scope, question, upload_id, data_version, field_meta,
-        (lambda: _with_summary_note(rollup(), removed, locale)) if rollup else
+        (lambda: _with_summary_note(rollup(), view, locale)) if rollup else
         lambda: answer_upload_aggregate(question, source, field_meta, locale),
         version=_ROLLUP_CACHE_VERSION if rollup else "deterministic-v7-unit-check" if unit_check else None,
     )
@@ -1122,11 +1122,15 @@ def answer_daily_plan(plan, question, frame, field_meta, locale, *, infer_scope=
                                    result=result)
         return RowLevelOutcome("computed", plan=validated, result=result, facts=result.facts,
                                exact_plan=plan.get("publish") == "exact", answer=render_upload_facts(result.facts, locale))
-    parsed = validate_daily_plan(plan, question, frame, field_meta, infer_scope=infer_scope)
+    from smartbi.services.upload_summary_rows import detail_view
+
+    view = detail_view(frame, field_meta)
+    parsed = validate_daily_plan(plan, question, view.frame, field_meta, infer_scope=infer_scope)
     if parsed["signals"] == {"total"} and parsed["bucket"] is None:
         parsed["group"] = parsed["date_col"]
-    return _answer_parsed_aggregate(locale=locale, kind="daily", daily_mean="mean" in parsed["signals"],
-                                    bare=question, quoted=set(), planned=True, **parsed)
+    return _with_summary_note(_answer_parsed_aggregate(
+        locale=locale, kind="daily", daily_mean="mean" in parsed["signals"],
+        bare=question, quoted=set(), planned=True, **parsed), view, locale)
 
 
 def _answer_scoped_daily(question, frame, field_meta, locale):
@@ -1402,15 +1406,15 @@ def _prepare_upload_rollup(question, frame, field_meta, locale) -> Callable[[], 
     return calculate
 
 
-def _with_summary_note(outcome, removed, locale):
-    """Say, in the published text of a computed answer, how many total/subtotal rows were left out."""
-    if not removed or outcome is None or outcome.native_refusal or not (outcome.answer or outcome.blocks):
+def _with_summary_note(outcome, view, locale):
+    """Say, in the published text of a computed answer, what was left out of the total rows (view: DetailView)."""
+    if not (view.removed or view.suspected) or outcome is None or outcome.native_refusal             or not (outcome.answer or outcome.blocks):
         return outcome
     import dataclasses
 
-    from smartbi.services.upload_overview import summary_removed_text
+    from smartbi.services.upload_summary_rows import summary_note_text
 
-    note = summary_removed_text(removed, locale)
+    note = summary_note_text(view.removed, view.suspected, locale)
     changes = {}
     if outcome.answer:
         changes["answer"] = f"{outcome.answer}\n{note}"
@@ -1424,11 +1428,11 @@ def _with_summary_note(outcome, removed, locale):
 
 
 def answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutcome | None:
-    from smartbi.services.upload_overview import detail_frame
+    from smartbi.services.upload_summary_rows import detail_view
 
     # Totals, means and groups are computed on the detail rows only.
-    detail, removed = detail_frame(frame, field_meta)
-    return _with_summary_note(_answer_upload_aggregate(question, detail, field_meta, locale), removed, locale)
+    view = detail_view(frame, field_meta)
+    return _with_summary_note(_answer_upload_aggregate(question, view.frame, field_meta, locale), view, locale)
 
 
 def _answer_upload_aggregate(question, frame, field_meta, locale) -> RowLevelOutcome | None:

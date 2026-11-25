@@ -980,6 +980,7 @@ class ExecResult:
     # Total/subtotal rows left out of the calculation / still inside a row listing / (mode "no_detail") all there is.
     summary_removed: int = 0
     summary_in_rows: int = 0
+    summary_suspected: bool = False   # a total row may still be inside the figures
 
 
 def strip_code_hash(s: str) -> str:
@@ -1765,17 +1766,18 @@ def render_upload_facts(facts, locale="zh-CN", *, for_prompt=False):
 
 def _note_summary_rows(res: ExecResult) -> None:
     """Narrative (non-bound) answers read the notes: tell the model to say what was left out or kept."""
-    from smartbi.services.upload_overview import summary_in_listing_text, summary_removed_text
+    from smartbi.services.upload_summary_rows import summary_in_listing_text, summary_note_text
 
-    sentence = (summary_removed_text(res.summary_removed, "zh-CN") if res.summary_removed
+    sentence = (summary_note_text(res.summary_removed, res.summary_suspected, "zh-CN")
+                if res.summary_removed or res.summary_suspected
                 else summary_in_listing_text(res.summary_in_rows, "zh-CN") if res.summary_in_rows else "")
     if sentence:
-        res.notes.append(f"{sentence}回答须原样说明这一点")
+        res.notes.append(f"{sentence.replace(chr(10), '')}回答须原样说明这一点")
 
 
 def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
                  field_meta: Optional[Sequence[dict]] = None, strict_values: bool = True) -> ExecResult:
-    from smartbi.services.upload_overview import detail_frame, names_summary_label, summary_mask
+    from smartbi.services.upload_summary_rows import detail_view, names_summary_label, summary_mask
 
     roles = {f.get("original_name"): f for f in (field_meta or [])}
     operation = plan.get("operation")
@@ -1783,20 +1785,21 @@ def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
                if operation is not None else plan.get("filters"))
     if operation is not None:
         filters = [item for group in filters for item in group]
-    listing = operation is None and not plan.get("metrics")
-    removed, listed = 0, None
+    # Only a plain listing (no ranking, no limit-by-sort) shows the table as it is.
+    listing = operation is None and not plan.get("metrics") and not plan.get("sort_by")
+    removed, suspected, listed = 0, False, None
     if listing:
-        # A row listing shows the table as it is; the answer says how many total rows it contains.
-        listed = summary_mask(df, field_meta)
+        listed = summary_mask(df, field_meta)[0]
     elif not names_summary_label(filters):
-        # Every calculation runs on the detail rows; asking for the total row itself is the only exception.
-        df, removed = detail_frame(df, field_meta)
+        # Every calculation runs on the detail rows; a positive equality filter on a total row is the only exception.
+        view = detail_view(df, field_meta)
+        df, removed, suspected = view.frame, view.removed, view.suspected
         if removed and df.empty:
             return ExecResult([], [], 0, 0, mode="no_detail", summary_removed=removed)
     hash_cols = {c for c in df.columns if hash_escaped_column(df[c], roles.get(c))}
     if operation is not None:
         res = _execute_operation(df, operation, roles, hash_cols)
-        res.summary_removed = removed
+        res.summary_removed, res.summary_suspected = removed, suspected
         _note_summary_rows(res)
         return res
     bag: dict = {}
@@ -1805,7 +1808,7 @@ def execute_plan(df: pd.DataFrame, plan: dict, question: str = "",
         res = _execute_plan(df, plan, question, strict_values, roles, hash_cols, listed)
     finally:
         _SKIPPED_CELLS.reset(token)
-    res.summary_removed = removed
+    res.summary_removed, res.summary_suspected = removed, suspected
     _note_summary_rows(res)
     res.skipped_cells = dict(bag)
     res.asks_total = asks_total(question)
@@ -2604,15 +2607,13 @@ async def answer_row_level(
         return RowLevelOutcome("none")
     if daily_locale is not None and not df.columns.is_unique:
         return RowLevelOutcome("uncomputed")
-    from smartbi.services.upload_overview import detail_frame
+    from smartbi.services.upload_summary_rows import detail_view, summary_note_text
 
-    detail, removed = detail_frame(df, field_meta)
-    daily_answer = _daily_source_answer(question, detail, field_meta)
+    view = detail_view(df, field_meta)
+    daily_answer = _daily_source_answer(question, view.frame, field_meta)
     if daily_answer is not None:
-        if removed:
-            from smartbi.services.upload_overview import summary_removed_text
-
-            note = f"\n{summary_removed_text(removed, 'zh-CN')}"
+        if view.removed or view.suspected:
+            note = chr(10) + summary_note_text(view.removed, view.suspected, "zh-CN")
             if daily_answer.answer:
                 daily_answer.answer += note
             elif daily_answer.text:

@@ -13,7 +13,18 @@ if TYPE_CHECKING:
 
 
 CONNECTORS = {"zh-CN": "另外，", "en-US": "Also, ", "it-IT": "Inoltre, "}
-_SUMMARY_LABELS = {"合计", "小计", "总计", "总合计", "汇总", "total", "subtotal", "grand total", "totale", "subtotale"}
+# The one list of total/subtotal/summary row labels (zh/en/it). Every upload calculation, the overview and
+# the chart filters ask is_summary_label; polars_backend._META_LABELS is pinned to be a subset by a test.
+_SUMMARY_LABELS = {
+    "合计", "小计", "总计", "总合计", "汇总", "共计", "总额", "总数", "小结", "合計", "小計", "平均",
+    "total", "subtotal", "sub-total", "grand total", "totale", "subtotale", "totale generale", "sum",
+}
+_SUMMARY_PREFIXES = ("本页", "本月")
+_SUMMARY_NOISE = re.compile(r"[\s:：_\-]+")
+_UNIT_NOTE = re.compile(r"[(（\[【][^)）\]】]*[)）\]】]")
+_NAMED_SUFFIXES = ("小计", "合计", "小計", "合計", "subtotal", "subtotale", "total")
+
+
 _GROUPED_NUMBER = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?\Z")
 _WEEKDAYS = tuple(days.casefold().split() for days in (
     "周一 周二 周三 周四 周五 周六 周日", "Mon Tue Wed Thu Fri Sat Sun", "Lun Mar Mer Gio Ven Sab Dom",
@@ -24,25 +35,35 @@ def can_build_facts(ctx: ChartInsightContext) -> bool:
     return ctx.permission_tier == "finance_visible" or ctx.source_class == "operating"
 
 
-_SUMMARY_PREFIXES = ("本页", "本月")
-_SUMMARY_NOISE = re.compile(r"[\s:：]+")
+def summary_key(label) -> str:
+    """A label as compared: width/space/colon/hyphen-free, a unit note such as （元） removed, lower case."""
+    if not isinstance(label, str):
+        return ""
+    text = _UNIT_NOTE.sub("", unicodedata.normalize("NFKC", label))
+    key = _SUMMARY_NOISE.sub("", text).casefold()
+    for prefix in _SUMMARY_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix):]
+    return key
+
+
+_SUMMARY_KEYS = {summary_key(item) for item in _SUMMARY_LABELS}
 
 
 def is_summary_label(label) -> bool:
-    """A total/subtotal row label as people write it: "合计：", "总 计", "本页小计", "Grand Total"."""
-    if not isinstance(label, str):
-        return False
-    key = _SUMMARY_NOISE.sub("", unicodedata.normalize("NFKC", label)).casefold()
-    for prefix in _SUMMARY_PREFIXES:
-        if key.startswith(prefix):
-            key = key[len(prefix):]
-            break
-    # "grand total" is written with a space in the shared list; the normalised key has none.
-    return key in {item.replace(" ", "") for item in _SUMMARY_LABELS}
+    """A total/subtotal row label as people write it: "合计：", "总 计", "合计（元）", "本页小计", "Grand Total"."""
+    return summary_key(label) in _SUMMARY_KEYS
+
+
+def named_total_label(label) -> bool:
+    """"甲小计", "A车间合计": a name plus a total word. Only a total row if its numbers say so (checked by the caller)."""
+    key = summary_key(label)
+    return (isinstance(label, str) and key not in _SUMMARY_KEYS
+            and any(key.endswith(suffix) and len(key) > len(suffix) for suffix in _NAMED_SUFFIXES))
 
 
 def detail_label(label: str) -> bool:
-    return label.strip().casefold() not in _SUMMARY_LABELS
+    return not is_summary_label(label)
 
 
 def chart_number(raw) -> Decimal | None:
