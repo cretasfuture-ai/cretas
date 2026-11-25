@@ -16,6 +16,7 @@ from decimal import Decimal
 import pandas as pd
 
 from smartbi.services.answer_blocks import _display_label
+from smartbi.services.insights.chart_facts import is_summary_label
 from smartbi.services.row_level_qa import _format_fact_number, _measure_values
 from smartbi.services.upload_ask.schema_card import build_card, present
 
@@ -24,7 +25,6 @@ _MAX_MISSING = 5
 _LANG = {"zh-CN": 0, "en-US": 1, "it-IT": 2}
 # A column holding a calendar year/month or a running number is neither a quantity nor a date.
 _CALENDAR_PART = re.compile(r"^\s*(?:年|年份|年度|月|月份|序号|行号|year|month|no\.?|index|anno|mese)\s*$", re.I)
-_TOTAL_ROW = re.compile(r"^\s*(?:合计|小计|总计|汇总|总合计|grand total|subtotal|total|totale|subtotale)\s*$", re.I)
 
 
 def _decimal(value) -> Decimal:
@@ -40,13 +40,25 @@ def _precision(values: pd.Series) -> int:
     return 0 if not places else max(2, places)
 
 
-def _summary_rows(frame: pd.DataFrame, card) -> pd.Series:
-    """Rows registered as subtotals, or labelled 合计/小计 in a text cell: never part of a total."""
+def summary_rows(frame: pd.DataFrame, card) -> pd.Series:
+    """Rows registered as subtotals, or labelled as a total/subtotal in any text cell: never part of a total.
+
+    Run on the original table. The restricted projection removes label columns, so it keeps the
+    positions found here in ``frame.attrs["summary_positions"]``.
+    """
     marked = pd.Series(False, index=frame.index)
-    marked.iloc[list(card.subtotal_positions)] = True
+    if card:
+        marked.iloc[list(card.subtotal_positions)] = True
     for col in frame.columns:
-        if frame[col].dtype == object:
-            marked |= frame[col].map(lambda v: isinstance(v, str) and bool(_TOTAL_ROW.fullmatch(v)))
+        marked |= frame[col].map(is_summary_label).astype(bool)
+    return marked
+
+
+def _summary_rows(frame: pd.DataFrame, card) -> pd.Series:
+    marked = summary_rows(frame, card)
+    kept = list(frame.attrs.get("summary_positions") or ())
+    if kept:
+        marked.iloc[kept] = True
     return marked
 
 

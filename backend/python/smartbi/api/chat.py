@@ -1367,7 +1367,7 @@ def _restricted_cell(field, value):
     return "drop"
 
 
-def _restricted_upload_frame(frame):
+def _restricted_upload_frame(frame, field_meta=None):
     """Project the full upload for a caller without price access.
 
     Row count and missing cells stay those of the original table. Only columns that are
@@ -1398,6 +1398,17 @@ def _restricted_upload_frame(frame):
     projected.attrs["source_sheet"] = frame.attrs.get("source_sheet")
     projected.attrs["source_columns"] = tuple(allowed)
     projected.attrs["restricted_cells"] = dropped
+    # Total/subtotal rows are recognised on the original table: the label column may be one of the
+    # columns removed above.
+    from smartbi.services.upload_overview import summary_rows
+    from smartbi.services.upload_ask.schema_card import build_card
+
+    try:
+        card = build_card(frame, field_meta or (), version="overview")
+    except ValueError:
+        card = None
+    summary = summary_rows(frame, card)
+    projected.attrs["summary_positions"] = tuple(int(i) for i, flag in enumerate(summary.tolist()) if flag)
     return projected
 
 
@@ -1470,7 +1481,7 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                     frame = await load_upload_frame(conn, upload_id, factory_id)
                     field_meta = await _load_upload_field_meta(conn, upload_id, factory_id)
                 if restricted:
-                    frame = _restricted_upload_frame(frame)
+                    frame = _restricted_upload_frame(frame, field_meta)
                 if not frame.empty:
                     share = None if restricted else bind_upload_product_share(query, frame, locale, upload_id)
                     if share is not None:

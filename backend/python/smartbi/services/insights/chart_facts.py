@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import re
+import unicodedata
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 if TYPE_CHECKING:
@@ -21,6 +22,23 @@ _WEEKDAYS = tuple(days.casefold().split() for days in (
 
 def can_build_facts(ctx: ChartInsightContext) -> bool:
     return ctx.permission_tier == "finance_visible" or ctx.source_class == "operating"
+
+
+_SUMMARY_PREFIXES = ("本页", "本月")
+_SUMMARY_NOISE = re.compile(r"[\s:：]+")
+
+
+def is_summary_label(label) -> bool:
+    """A total/subtotal row label as people write it: "合计：", "总 计", "本页小计", "Grand Total"."""
+    if not isinstance(label, str):
+        return False
+    key = _SUMMARY_NOISE.sub("", unicodedata.normalize("NFKC", label)).casefold()
+    for prefix in _SUMMARY_PREFIXES:
+        if key.startswith(prefix):
+            key = key[len(prefix):]
+            break
+    # "grand total" is written with a space in the shared list; the normalised key has none.
+    return key in {item.replace(" ", "") for item in _SUMMARY_LABELS}
 
 
 def detail_label(label: str) -> bool:
