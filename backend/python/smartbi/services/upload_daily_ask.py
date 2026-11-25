@@ -68,7 +68,7 @@ _INTENSIVE = re.compile(
     r"pressione|giacenza|cumulativ\w*|saldo|costo unitario)\b", re.I,
 )
 _UNIT_HEADER = re.compile(r"^(?:单位|计量单位|unit|uom|unità|unità di misura)$", re.I)
-_UNIT_IN_FIELD = re.compile(r"(?<![A-Za-z])(?:kg|g|mg|lb|t|l|ml|kwh|usd|eur|cny)\b|公斤|千克|吨|分钟|元|卷|箱|件|批|升|托盘", re.I)
+_UNIT_IN_FIELD = re.compile(r"(?<![A-Za-z])(?:kg|g|mg|lb|t|l|ml|kwh|usd|eur|cny)\b|公斤|千克|吨|分钟|万元|元|卷|箱|件|批|升|托盘", re.I)
 _USES_ROW_UNIT = re.compile(
     r"产量|数量|销量|出货量|入库量|出库量|用量|重量|\b(?:production|output|quantity|weight|volume|consumption|"
     r"produzione|quantità|peso|consumo)\b", re.I,
