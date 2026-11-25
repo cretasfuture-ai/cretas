@@ -8,8 +8,10 @@ import { post } from '@/api/request'
 import { useAuthStore } from '@/store/modules/auth'
 import { usePermissionStore } from '@/store/modules/permission'
 import { toDateString } from '@/utils/dateFormat'
+import { useT } from '@/i18n-pilot/useT'
 import { PROCESS_SECRET_LABEL, isProcessSecretHidden } from '@/utils/processSecretField'
 
+const { t } = useT()
 const authStore = useAuthStore()
 const permissionStore = usePermissionStore()
 const router = useRouter()
@@ -165,10 +167,10 @@ onMounted(load)
       class="wh-log-banner"
     >
       <template #title>
-        部分产品计划覆盖充足，但可发现货不足，尚不可立即发货 —— 需等生产完工
+        {{ t('production.restock_board.not_shippable_title') }}
       </template>
       <template #default>
-        查看各行「可发现货」列；已过期、研发库和已被订单预留的成品不计入。
+        {{ t('production.restock_board.not_shippable_hint') }}
       </template>
     </el-alert>
 
@@ -293,9 +295,9 @@ onMounted(load)
       </el-table-column>
       <el-table-column width="120">
         <template #header>
-          <span>可发现货</span>
+          <span>{{ t('production.restock_board.shippable_stock') }}</span>
           <el-tooltip placement="top">
-            <template #content>全部可售仓的现货（盒），与销售发货同一口径：不含研发库、已过期和已被订单预留的成品。<br />此值 &lt; 总需求时即使区间覆盖充足也无法立即发货。</template>
+            <template #content>{{ t('production.restock_board.shippable_stock_scope') }}<br />{{ t('production.restock_board.shippable_stock_compare') }}</template>
             <el-icon class="head-help"><QuestionFilled /></el-icon>
           </el-tooltip>
         </template>

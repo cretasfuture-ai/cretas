@@ -549,9 +549,8 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         assertThat(runtime.failures).as("neither linkage may roll back on a stale batch").isEmpty();
         assertThat(waitedForBatch).as("second linkage waits before reading the batch").isTrue();
         assertThat(reservedFor(first)).isEqualByComparingTo("6");
-        // Existing partial-stock policy plans the difference and only reserves fully satisfied lines.
-        assertThat(reservedFor(second)).isZero();
-        assertThat(batchReserved(batch)).isEqualByComparingTo("6");
+        assertThat(reservedFor(second)).isEqualByComparingTo("4");
+        assertThat(batchReserved(batch)).isEqualByComparingTo("10");
         assertThat(plans(first)).isEmpty();
         assertThat(plans(second)).singleElement().satisfies(plan ->
                 assertThat((BigDecimal) plan.get("planned_quantity")).isEqualByComparingTo("2"));
@@ -603,15 +602,15 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         assertThat(runtime.failures).isEmpty();
         assertThat(asyncFailureCount()).isZero();
         assertThat(waited).isTrue();
-        assertThat(batchReserved(left)).isEqualByComparingTo("6");
-        assertThat(batchReserved(right)).isEqualByComparingTo("6");
+        // All stock is reserved, and whoever gets the remaining 4 + 4, reserved plus planned equals each demand.
+        assertThat(batchReserved(left)).isEqualByComparingTo("10");
+        assertThat(batchReserved(right)).isEqualByComparingTo("10");
         assertThat(reservedFor(first)).isEqualByComparingTo("12");
         assertThat(plans(first)).isEmpty();
+        assertThat(reservedFor(second).add(reservedFor(third))).isEqualByComparingTo("8");
         for (String id : List.of(second, third)) {
             assertThat(orderStatus(id)).isEqualTo("FINANCE_APPROVED");
-            assertThat(reservedFor(id)).isZero();
-            assertThat(plans(id)).hasSize(2).allSatisfy(plan ->
-                    assertThat((BigDecimal) plan.get("planned_quantity")).isEqualByComparingTo("2"));
+            assertThat(reservedFor(id).add(planned(id))).isEqualByComparingTo("12");
         }
     }
 
@@ -702,7 +701,7 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         assertThat(jdbc.queryForObject("SELECT status FROM factory_stocktakes WHERE id = ?", String.class, count))
                 .isEqualTo("APPLIED");
         assertThat(batchQuantity(batch, "produced_quantity")).isEqualByComparingTo(linkageFirst ? "8" : "5");
-        assertThat(batchReserved(batch)).isEqualByComparingTo(linkageFirst ? "6" : "0");
+        assertThat(batchReserved(batch)).isEqualByComparingTo(linkageFirst ? "6" : "5");
         if (linkageFirst) {
             assertThat(plans(id)).isEmpty();
         } else {
@@ -1293,17 +1292,172 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         assertThat(plans(id)).isEmpty();
     }
 
-    /** Only the shortfall is planned; a line that is not fully covered reserves nothing (existing rule). */
-    @Test
-    void partlyCoveredLinePlansOnlyTheShortfall() throws Exception {
-        String stock = batchIn("WH-FG", "4");
-        String id = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct);
+    /** Reserved plus planned always equals the demand, whatever part of it is in stock. */
+    @ParameterizedTest
+    @CsvSource({"0,0,10", "6,6,4", "9.5,9.5,0.5", "10,10,0", "14,10,0"})
+    void everyLineReservesWhatIsInStockAndPlansTheRest(String inStock, String reserved, String planned) throws Exception {
+        String stock = batchIn("WH-FG", inStock);
+        String id = orderOf("10", stockedProduct);
 
         approveAndLink(id);
 
-        assertThat(plans(id)).singleElement().satisfies(plan ->
-                assertThat((BigDecimal) plan.get("planned_quantity")).isEqualByComparingTo("2"));
+        assertThat(batchReserved(stock)).isEqualByComparingTo(reserved);
+        assertThat(reservedFor(id)).isEqualByComparingTo(reserved);
+        assertThat(planned(id)).isEqualByComparingTo(planned);
+        assertThat(plans(id)).hasSize(new BigDecimal(planned).signum());
+    }
+
+    @Test
+    void theNextOrderCannotTakeThePartAPartlyCoveredOrderReserved() throws Exception {
+        String stock = batchIn("WH-FG", "6");
+        String first = orderOf("10", stockedProduct);
+        approveAndLink(first);
+        String second = orderOf("6", stockedProduct);
+        approveAndLink(second);
+
+        assertThat(reservedFor(first)).isEqualByComparingTo("6");
+        assertThat(planned(first)).isEqualByComparingTo("4");
+        assertThat(reservedFor(second)).isZero();
+        assertThat(planned(second)).isEqualByComparingTo("6");
+        assertThat(batchReserved(stock)).isEqualByComparingTo("6");
+    }
+
+    /** Each line alone looks covered; the second one only learns what is left when it reserves. */
+    @Test
+    void twoLinesOfOneProductReserveAllStockAndPlanTheRest() throws Exception {
+        String stock = batchIn("WH-FG", "10");
+        String id = orderOf("6", stockedProduct, stockedProduct);
+
+        approveAndLink(id);
+
+        assertThat(batchReserved(stock)).isEqualByComparingTo("10");
+        assertThat(reservedFor(id)).isEqualByComparingTo("10");
+        assertThat(plans(id)).hasSize(1);
+        assertThat(planned(id)).isEqualByComparingTo("2");
+        assertThat(analysis.analyzeForSalesOrder(factory, id).getFinishedGoodsLineItems())
+                .extracting(line -> line.getShortfallQuantity().intValueExact()).containsExactlyInAnyOrder(0, 2);
+    }
+
+    @Test
+    void concurrentPartialReservationsNeverExceedStockAndPlanExactlyTheDifference() throws Exception {
+        String stock = batchIn("WH-FG", "10");
+        String first = orderOf("8", stockedProduct);
+        String second = orderOf("8", stockedProduct);
+        CountDownLatch reserving = new CountDownLatch(1);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicInteger holder = new AtomicInteger();
+        doAnswer(call -> {
+            if (first.equals(call.getArgument(1))) {
+                holder.set(backendPid());
+                reserving.countDown();
+                await(go);
+            }
+            return call.callRealMethod();
+        }).when(ledger).reserve(eq(factory), anyString(), anyString(), any(), any());
+        approve(first);
+        List<Future<?>> one = launchPending();
+        List<Future<?>> two;
+        boolean waited;
+        try {
+            await(reserving);
+            approve(second);
+            two = launchPending();
+            waited = waitForBlockedTransaction(holder.get());
+        } finally {
+            go.countDown();
+        }
+        finish(one);
+        finish(two);
+        drain();
+
+        assertThat(waited).isTrue();
+        assertThat(reservedFor(first).add(reservedFor(second))).isEqualByComparingTo("10");
+        assertThat(batchReserved(stock)).isEqualByComparingTo("10");
+        assertThat(planned(first).add(planned(second))).isEqualByComparingTo("6");
+        assertThat(runtime.failures).isEmpty();
+    }
+
+    @Test
+    void shortageOfAPartlyReservedOrderIsTheRealDifference() throws Exception {
+        batchIn("WH-FG", "6");
+        String id = orderOf("10", stockedProduct);
+        materialShortageForStockedProduct();
+        approveAndLink(id);
+
+        assertThat(analysis.analyzeForSalesOrder(factory, id).getFinishedGoodsLineItems())
+                .singleElement().satisfies(line -> {
+                    assertThat(line.getAvailableQuantity()).isEqualByComparingTo("6");
+                    assertThat(line.getShortfallQuantity()).isEqualByComparingTo("4");
+                });
+        assertThat(jdbc.queryForObject("SELECT reserved_qty FROM sales_order_items WHERE sales_order_id = ?",
+                BigDecimal.class, id)).isEqualByComparingTo("6");
+    }
+
+    @Test
+    void releasingAPartlyReservedOrderGivesAllOfItBack() throws Exception {
+        String stock = batchIn("WH-FG", "6");
+        String id = orderOf("10", stockedProduct);
+        approveAndLink(id);
+        String plan = (String) plans(id).getFirst().get("id");
+
+        cancel(id);
+        drain();
+
+        verify(planService).cancelProductionPlan(eq(factory), eq(plan), anyString(), eq(userId), eq(id));
+
         assertThat(batchReserved(stock)).isZero();
+        assertThat(reservedFor(id)).isZero();
+        assertThat(planned(id)).isEqualByComparingTo("4");
+    }
+
+    @Test
+    void shippingTheReservedPartLeavesOnlyThePlannedDifferenceOwed() throws Exception {
+        String stock = batchIn("WH-FG", "6");
+        String id = orderOf("10", stockedProduct);
+        approveAndLink(id);
+
+        shipBy("AUTO", unallocated(id, "6"), id, stock, "6");
+
+        assertThat(batchQuantity(stock, "shipped_quantity")).isEqualByComparingTo("6");
+        assertThat(batchReserved(stock)).isZero();
+        assertThat(reservedFor(id)).isZero();
+        assertThat(jdbc.queryForObject("SELECT quantity - delivered_quantity FROM sales_order_items "
+                + "WHERE sales_order_id = ?", BigDecimal.class, id)).isEqualByComparingTo("4");
+        assertThat(planned(id)).isEqualByComparingTo("4");
+        assertThat(analysis.analyzeForSalesOrder(factory, id).getFinishedGoodsLineItems()).singleElement()
+                .satisfies(line -> assertThat(line.getShortfallQuantity()).isEqualByComparingTo("4"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"6,6", "10,10", "20,10"})
+    void replayingTheEventDoesNotReserveTwice(String inStock, String reserved) throws Exception {
+        String stock = batchIn("WH-FG", inStock);
+        String id = orderOf("10", stockedProduct);
+        approveAndLink(id);
+        int plansBefore = plans(id).size();
+
+        tx().executeWithoutResult(status ->
+                events.publishEvent(new SalesOrderFinanceApprovedEvent(this, factory, id, userId)));
+        drain();
+
+        assertThat(batchReserved(stock)).isEqualByComparingTo(reserved);
+        assertThat(reservedFor(id)).isEqualByComparingTo(reserved);
+        // Replaying a short line still adds a plan (existing rule); a covered line never does.
+        assertThat(plans(id)).hasSize(plansBefore * 2);
+    }
+
+    @Test
+    void stockWhoseUnitCannotBeConvertedIsNotCountedAsReserved() throws Exception {
+        String odd = batchIn("WH-FG", "50");
+        jdbc.update("UPDATE finished_goods_batches SET unit = '箱' WHERE id = ?", odd);
+        String usable = batchIn("WH-FG", "4");
+        String id = orderOf("10", stockedProduct);
+
+        approveAndLink(id);
+
+        assertThat(batchReserved(odd)).isZero();
+        assertThat(batchReserved(usable)).isEqualByComparingTo("4");
+        assertThat(planned(id)).isEqualByComparingTo("6");
     }
 
     @Test
@@ -1496,6 +1650,18 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         }
         assertThat(plans(id)).singleElement().satisfies(plan ->
                 assertThat((BigDecimal) plan.get("planned_quantity")).isEqualByComparingTo("6"));
+    }
+
+    private String orderOf(String quantityEach, String... products) {
+        String id = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, products);
+        jdbc.update("UPDATE sales_order_items SET quantity = ? WHERE sales_order_id = ?",
+                new BigDecimal(quantityEach), id);
+        return id;
+    }
+
+    private BigDecimal planned(String orderId) {
+        return plans(orderId).stream().map(plan -> (BigDecimal) plan.get("planned_quantity"))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
     }
 
     private void approveAndLink(String id) throws Exception {

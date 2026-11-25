@@ -286,12 +286,15 @@ public class InventoryMatchingService {
     /**
      * 在 {@link #lockReservationCandidates} 已锁定的候选批次上按传入顺序（先到期先出）预留。
      *
-     * <p>可用总量不足时记 WARN 但不抛（调用方按 {@link #checkAvailability} 结果决策）。
+     * <p>有多少预留多少；可用总量不足时记 WARN 但不抛，调用方按返回值处理差额。本行此前已有的
+     * ACTIVE 预留算在 {@code quantity} 里，重放只补差，不重复预留。
      * {@code salesOrderId != null} 时每笔预留写一条 ACTIVE 台账行 (via
      * {@link FgReservationLedgerService#reserve})，让取消 / 发货 / 完成能精确释放。
+     *
+     * @return 本行现在实际预留的总量（{@code quantity} 的单位，含此前已有的预留，不超过 {@code quantity}）
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public void reserveStock(String factoryId, String salesOrderId, String salesOrderItemId,
+    public BigDecimal reserveStock(String factoryId, String salesOrderId, String salesOrderItemId,
                              String productTypeId, BigDecimal quantity, List<FinishedGoodsBatch> batches) {
         SalesOrderItem sourceOrderItem = null;
         if (salesOrderItemRepository != null && salesOrderItemId != null) {
@@ -308,7 +311,8 @@ public class InventoryMatchingService {
                         : sourceOrderItem.getUnit());
         BigDecimal gramsPerUnit = gramsPerUnit(productTypeId);
 
-        BigDecimal remaining = quantity;
+        BigDecimal remaining = quantity.subtract(alreadyReservedForLine(
+                factoryId, salesOrderId, salesOrderItemId, reservationUnit, gramsPerUnit)).max(BigDecimal.ZERO);
         for (FinishedGoodsBatch batch : batches) {
             if (remaining.compareTo(BigDecimal.ZERO) <= 0) {
                 break;
@@ -350,6 +354,28 @@ public class InventoryMatchingService {
         if (remaining.compareTo(BigDecimal.ZERO) > 0) {
             log.warn("库存预留不完全: SO={}, productType={}, 仍需={}", salesOrderId, productTypeId, remaining);
         }
+        return quantity.subtract(remaining);
+    }
+
+    private BigDecimal alreadyReservedForLine(String factoryId, String salesOrderId, String salesOrderItemId,
+                                              String reservationUnit, BigDecimal gramsPerUnit) {
+        if (salesOrderId == null || salesOrderItemId == null) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal total = BigDecimal.ZERO;
+        for (FgReservationLedger row : reservationLedgerService.findActiveRows(factoryId, salesOrderId)) {
+            if (!salesOrderItemId.equals(row.getSalesOrderItemId())) {
+                continue;
+            }
+            BigDecimal held = reservationUnit == null ? row.getReservedQty()
+                    : finishedGoodsBatchRepository.findById(row.getFinishedGoodsBatchId())
+                            .map(batch -> convertBatchToUnit(row.getReservedQty(), batch, reservationUnit, gramsPerUnit))
+                            .orElse(null);
+            if (held != null) {
+                total = total.add(held);
+            }
+        }
+        return total;
     }
 
     private BigDecimal ownReservedForLine(SalesOrder order, SalesOrderItem item, String matchingUnit,
