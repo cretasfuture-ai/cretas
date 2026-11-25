@@ -20,7 +20,7 @@ import static org.mockito.Mockito.when;
 
 /** B355-S1A 接线: 契约字段从控制器的 JSON 进来。 */
 @DisplayName("上传表入口接线: 控制器收契约字段")
-class UploadAnalysisEntryWiringTest {
+class UploadAnalysisEntryWiringContractTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 

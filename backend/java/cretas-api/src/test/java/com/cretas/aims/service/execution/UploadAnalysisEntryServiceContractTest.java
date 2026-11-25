@@ -48,7 +48,7 @@ import static org.mockito.Mockito.when;
  * 只替换最外层的库与 Python HTTP。
  */
 @DisplayName("上传表分析入口: 开关 / 归属 / 识别结果 / 逐块转发 / 恰好一个终态")
-class UploadAnalysisEntryServiceTest {
+class UploadAnalysisEntryServiceContractTest {
 
     private static final String FACTORY = "F006";
     private static final long UPLOAD_ID = 77L;
@@ -233,11 +233,33 @@ class UploadAnalysisEntryServiceTest {
         upstream(List.of(ev("done", JSON.readTree("{\"success\":true,\"answer\":\"ok\"}"))));
         memoryMessages.add(tagged("旧表的问题", 99L));
         memoryMessages.add(tagged("没有记录的旧回合", null));
+        memoryMessages.add(tagged("本表的问题", UPLOAD_ID));   // 阳性对照: 同一张表的回合要带上, 否则下面两条阴性断言可能是恒真
 
         entry.stream(FACTORY, newContract().sessionId("s1").userInput("这张表怎么样").build(),
                 USER, ROLE, UPLOAD_ID, (e, d) -> { });
 
-        assertThat(historyOfLastCall()).doesNotContain("旧表的问题").doesNotContain("没有记录的旧回合");
+        assertThat(historyOfLastCall()).contains("本表的问题").doesNotContain("旧表的问题").doesNotContain("没有记录的旧回合");
+    }
+
+    @Test
+    @DisplayName("历史条目的序列化形状带整数 upload_id (Python _selected_upload_context 只认这个标记), 否则历史到不了模型")
+    void historyEntriesCarryAnIntegerUploadIdMarker() throws Exception {
+        upstream(List.of(ev("done", JSON.readTree("{\"success\":true,\"answer\":\"ok\"}"))));
+        memoryMessages.add(tagged("本表的问题", UPLOAD_ID));
+
+        entry.stream(FACTORY, newContract().sessionId("s1").userInput("那第二名呢").build(),
+                USER, ROLE, UPLOAD_ID, (e, d) -> { });
+
+        ArgumentCaptor<PythonSmartBIClient.GeneralAnalysisCall> call =
+                ArgumentCaptor.forClass(PythonSmartBIClient.GeneralAnalysisCall.class);
+        verify(smartBi).streamGeneralAnalysis(anyString(), anyString(), anyString(), call.capture(), any());
+        com.fasterxml.jackson.databind.JsonNode history =
+                JSON.readTree(JSON.writeValueAsString(call.getValue().context())).path("history");
+        assertThat(history.size()).isEqualTo(1);
+        assertThat(history.get(0).path("role").asText()).isEqualTo("user");
+        assertThat(history.get(0).path("content").asText()).isEqualTo("本表的问题");
+        assertThat(history.get(0).path("upload_id").isIntegralNumber()).isTrue();
+        assertThat(history.get(0).path("upload_id").asLong()).isEqualTo(UPLOAD_ID);
     }
 
     @Test

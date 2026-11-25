@@ -554,6 +554,10 @@ public class AIIntentServiceImpl implements AIIntentService {
                                 factoryId, mode, userPermissions);
                     }
                 }
+                if (pyResult != null && verifiedUploadId != null) {
+                    // 只有这一轮 (UploadRecognitionScope 已开) 才盖章; 缓存里没有 (带上传源不读不写缓存)
+                    pyResult.setVerifiedUploadSourceId(verifiedUploadId);
+                }
                 if (pyResult != null) {
                     // 原话用回真值; 澄清问题 / 对话回复 / 目标实体里的代号换回
                     pyResult.setUserInput(userInput);

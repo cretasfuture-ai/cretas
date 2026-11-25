@@ -183,7 +183,7 @@ public class UploadAnalysisEntryService {
                                                Long uploadId) {
         String sessionId = request.getSessionId();
         if (memory == null || sessionId == null || sessionId.isBlank() || userId == null) return null;
-        List<Map<String, String>> history = new ArrayList<>();
+        List<Map<String, Object>> history = new ArrayList<>();
         try {
             ConversationContext owner = memory.getContext(sessionId);
             if (owner != null && Objects.equals(factoryId, owner.getFactoryId())
@@ -198,8 +198,10 @@ public class UploadAnalysisEntryService {
                         continue;
                     }
                     String text = m.getContent().strip();
+                    // upload_id (整数) 是 Python _selected_upload_context 认的标记: 没有它历史到不了模型
                     history.add(Map.of("role", "user", "content", text.length() > RecognitionHistoryResolver.MAX_TURN_CHARS
-                            ? text.substring(0, RecognitionHistoryResolver.MAX_TURN_CHARS) : text));
+                            ? text.substring(0, RecognitionHistoryResolver.MAX_TURN_CHARS) : text,
+                            "upload_id", uploadId));
                 }
             }
             ConversationMessage turn = ConversationMessage.user(request.getUserInput());
@@ -259,52 +261,20 @@ public class UploadAnalysisEntryService {
         return enabledFor(factoryId) ? verify(factoryId, uploadId) : new Verification(null, denied());
     }
 
-    /**
-     * 上传源已验证的那一轮, Python 把 UPLOAD_ANALYSIS 列进了候选, 但它在本厂没有意图配置行、会被澄清收集丢掉:
-     * 用服务端合成的「分析已选的表」按钮补回 (读能力, 无权限码; 候选是否出现仍由决策层说了算, 这里不加不减)。
-     * 选项会话里存的码带 uploadId, 点选时按它重验。最多保留 3 个业务选项。
-     */
-    public IntentExecuteResponse withUploadChoice(IntentExecuteResponse clarification, IntentMatchResult match,
-                                                  String factoryId, Long uploadId) {
-        if (clarification == null || uploadId == null || match == null || match.getTopCandidates() == null
-                || clarification.getSuggestedActions() == null
-                || !"NEED_CLARIFICATION".equals(clarification.getStatus())) {
-            return clarification;
-        }
-        List<String> order = new ArrayList<>();
-        for (IntentMatchResult.CandidateIntent c : match.getTopCandidates()) {
-            if (c != null && c.getIntentCode() != null) order.add(c.getIntentCode());
-        }
-        int uploadRank = order.indexOf(CODE);
-        if (uploadRank < 0) return clarification;
-        List<IntentExecuteResponse.SuggestedAction> before = clarification.getSuggestedActions();
-        List<IntentExecuteResponse.SuggestedAction> actions = new ArrayList<>(before);
-        int at = 0;
-        for (int i = 0; i < actions.size(); i++) {
-            IntentExecuteResponse.SuggestedAction a = actions.get(i);
-            if (a != null && "SELECT_INTENT".equals(a.getActionCode()) && a.getParameters() != null) {
-                int rank = order.indexOf(String.valueOf(a.getParameters().get("intentCode")));
-                if (rank >= 0 && rank < uploadRank) at = i + 1;
-            }
-        }
-        actions.add(at, ClarificationCandidateService.toSelectAction(
-                factoryId, CHOICE_PREFIX + uploadId, CHOICE_NAME, null, null));
-        long business = actions.stream().filter(a -> a != null && "SELECT_INTENT".equals(a.getActionCode())).count();
-        if (business > 3) {
-            for (int i = actions.size() - 1; i >= 0; i--) {
-                if (i != at && actions.get(i) != null && "SELECT_INTENT".equals(actions.get(i).getActionCode())) {
-                    actions.remove(i);
-                    break;
-                }
-            }
-        }
-        if (Objects.equals(clarification.getMessage(), ClarificationCandidateService.clarificationMessage(before))) {
-            String message = ClarificationCandidateService.clarificationMessage(actions);
-            clarification.setMessage(message);
-            clarification.setFormattedText(message);
-        }
-        clarification.setSuggestedActions(actions);
-        return clarification;
+    /** 澄清选项里「分析已选的表」: 按钮文案 / intentCode 带 uploadId, 点选时服务端按会话里存的码重验。 */
+    static IntentExecuteResponse.SuggestedAction choiceAction(String factoryId, Long uploadId, Double confidence) {
+        return ClarificationCandidateService.toSelectAction(
+                factoryId, CHOICE_PREFIX + uploadId, CHOICE_NAME, null, confidence);
+    }
+
+    /** 客户端 intentCode 是不是「分析已选的表」按钮 (其后的 id 一概不看)。 */
+    public static boolean isChoiceCode(String intentCode) {
+        return intentCode != null && intentCode.startsWith(CODE);
+    }
+
+    /** 按钮对应的选项会话已用掉 / 过期 / 作废: 一个终态, 不落识别、不续办、不开流。 */
+    public static IntentExecuteResponse expiredChoice() {
+        return failure("UPLOAD_CHOICE_EXPIRED", "选项已失效，请重新提问。");
     }
 
     private SmartBiPgExcelUpload ownedUsable(String factoryId, Long uploadId) {

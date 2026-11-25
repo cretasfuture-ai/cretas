@@ -530,9 +530,18 @@ public class SseStreamingService {
             boolean negationVetoWrite = negation == QueryPreprocessorService.NegationKind.VETO_WRITE;
             // B355-S1A: 点的是选项会话里的「分析已选的表」(按钮 / 回「1」/ 回名称): 按会话里存的 uploadId 先验后落选,
             // 验不过 = 同一句拒绝且选项会话原样保留; 不信客户端 intentCode / uploadId。
-            if (!factoryPackConstrained && trustedFactoryActor && !negationVetoWrite && uploadAnalysisEntry != null) {
-                UploadAnalysisEntryService.Pick uploadPick =
-                        uploadAnalysisEntry.peekPick(conversationService, request, factoryId, userId);
+            // 按钮 (intentCode 以 UPLOAD_ANALYSIS 开头) 而选项会话已用 / 过期 / 作废 / 验不出 = 一个失效终态,
+            // 不落识别、不续办、不开流 (否则会静默改由系统能力回答, 用户以为是表里的数)。
+            boolean uploadButton = uploadAnalysisEntry != null
+                    && UploadAnalysisEntryService.isChoiceCode(request.getIntentCode());
+            if (uploadAnalysisEntry != null
+                    && (uploadButton || (!factoryPackConstrained && trustedFactoryActor && !negationVetoWrite))) {
+                UploadAnalysisEntryService.Pick uploadPick = !factoryPackConstrained && trustedFactoryActor && !negationVetoWrite
+                        ? uploadAnalysisEntry.peekPick(conversationService, request, factoryId, userId) : null;
+                if (uploadPick == null && uploadButton) {
+                    streamTerminalResponse(emitter, UploadAnalysisEntryService.expiredChoice(), startTime);
+                    return;
+                }
                 if (uploadPick != null) {
                     UploadAnalysisEntryService.Verification pickVerification =
                             uploadAnalysisEntry.verifyPick(factoryId, uploadPick.uploadId());
@@ -552,6 +561,10 @@ public class SseStreamingService {
                                 factoryId, request, userId, userRole, pickVerification.uploadId(),
                                 (eventName, eventData) -> sendSseEvent(emitter, eventName, eventData));
                         streamTerminalResponse(emitter, picked, startTime);
+                        return;
+                    }
+                    if (uploadButton) {
+                        streamTerminalResponse(emitter, UploadAnalysisEntryService.expiredChoice(), startTime);
                         return;
                     }
                 }
@@ -686,7 +699,8 @@ public class SseStreamingService {
             // B355-S1A 单一入口: 新契约 + 已选上传表 + 本厂开关打开时, 已验证的上传源并进下面这一次正常识别
             // (不单独再识别); 归属 / 状态不过 = 同一句拒绝、零模型请求。位置在会话续问 / 点选 / 确认 / 分页之后。
             Long verifiedUpload = null;
-            if (uploadAnalysisEntry != null && trustedFactoryActor && uploadAnalysisEntry.applies(factoryId, request)) {
+            if (uploadAnalysisEntry != null && trustedFactoryActor && !factoryPackConstrained
+                    && uploadAnalysisEntry.applies(factoryId, request)) {
                 UploadAnalysisEntryService.Verification verification =
                         uploadAnalysisEntry.verify(factoryId, request.getUploadId());
                 if (!verification.ok()) {
@@ -745,9 +759,8 @@ public class SseStreamingService {
 
             if (verifiedUpload != null && matchResult.getBestMatch() != null
                     && UploadAnalysisEntryService.CODE.equals(matchResult.getBestMatch().getIntentCode())) {
-                IntentExecuteResponse upClarify = uploadAnalysisEntry.withUploadChoice(
-                        buildClarificationResponseForStream(matchResult, factoryId, userId, userRole, request.getMode()),
-                        matchResult, factoryId, verifiedUpload);
+                IntentExecuteResponse upClarify = buildClarificationResponseForStream(
+                        matchResult, factoryId, userId, userRole, request.getMode());
                 upClarify = ClarificationCandidateService.attachChoiceSession(
                         conversationService, upClarify, factoryId, userId, userInput);
                 streamTerminalResponse(emitter, upClarify, startTime);
@@ -774,10 +787,6 @@ public class SseStreamingService {
                         && Long.valueOf(1L).equals(matchResult.getTimingMs().get("purposeConfirmationOnly"))) {
                     IntentExecuteResponse clarification = buildClarificationResponseForStream(
                             matchResult, factoryId, userId, userRole, request.getMode());
-                    if (verifiedUpload != null) {
-                        clarification = uploadAnalysisEntry.withUploadChoice(
-                                clarification, matchResult, factoryId, verifiedUpload);
-                    }
                     if (trustedFactoryActor) {
                         clarification = ClarificationCandidateService.attachChoiceSession(
                                 conversationService, clarification, factoryId, userId, userInput);
@@ -856,10 +865,6 @@ public class SseStreamingService {
                     && !Boolean.TRUE.equals(request.getForceExecute()))) {
                 IntentExecuteResponse clarificationResponse = buildClarificationResponseForStream(
                         matchResult, factoryId, userId, userRole, request.getMode());
-                if (verifiedUpload != null) {
-                    clarificationResponse = uploadAnalysisEntry.withUploadChoice(
-                            clarificationResponse, matchResult, factoryId, verifiedUpload);
-                }
                 if (trustedFactoryActor) {
                     clarificationResponse = ClarificationCandidateService.attachChoiceSession(
                             conversationService, clarificationResponse, factoryId, userId,

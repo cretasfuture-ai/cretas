@@ -36,6 +36,8 @@ import com.cretas.aims.service.canvas.ThresholdKeys;
 import com.cretas.aims.service.canvas.ThresholdResolverService;
 import com.cretas.aims.service.impl.ConversationServiceImpl;
 import com.cretas.aims.service.impl.SlotFillingServiceImpl;
+import com.cretas.aims.service.intent.IntentAccessModeFilter;
+import com.cretas.aims.service.intent.IntentConfigManagementService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.TextNode;
@@ -255,8 +257,11 @@ class UploadAnalysisEntryStreamContractTest {
         assertThat(asked.getStatus()).isEqualTo("NEED_CLARIFICATION");
         IntentExecuteResponse.SuggestedAction button = asked.getSuggestedActions().stream()
                 .filter(a -> "SELECT_INTENT".equals(a.getActionCode())).findFirst().orElseThrow();
+        assertThat(asked.getSuggestedActions().stream().filter(a -> "SELECT_INTENT".equals(a.getActionCode()))
+                .map(a -> String.valueOf(a.getParameters().get("intentCode"))).toList())
+                .containsExactly("UPLOAD_ANALYSIS:" + UPLOAD_ID, "PROCESS_TASK_QUERY");   // 按名次, 系统项没有被丢
         assertThat(button.getActionName()).isEqualTo("分析已选的表");
-        assertThat(asked.getMessage()).contains("分析已选的表");
+        assertThat(asked.getMessage()).contains("分析已选的表").contains("工序任务查询");
         assertThat(asked.getSessionId()).isNotBlank();
         assertThat(h.conversations.peekClarificationChoice(F, USER, asked.getSessionId(), "1"))
                 .contains("UPLOAD_ANALYSIS:" + UPLOAD_ID);
@@ -355,6 +360,56 @@ class UploadAnalysisEntryStreamContractTest {
         verify(h.smartBi, never()).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
     }
 
+    // ---------------------------------------------------------------- M4 / M5
+
+    @Test
+    @DisplayName("能力包受限路由: 不验归属、不开识别上传源、不开上传流 (fail-close 白名单不被绕过)")
+    void constrainedPackRouteNeverEntersTheUploadFlow() throws Exception {
+        Harness h = new Harness();
+        h.upstreamOk();
+        h.recognizes(h.pickSystem());
+        FactoryCapabilityPackRoutingPolicy policy = mock(FactoryCapabilityPackRoutingPolicy.class);
+        when(policy.evaluate(anyString(), anyString(), anyString())).thenReturn(new FactoryCapabilityPackRoutingPolicy.Route(
+                FactoryCapabilityPackRoutingPolicy.RouteStatus.CONSTRAINED, null, FactoryType.FACTORY, null, "matched-pack-domain"));
+        when(policy.authorize(any(), any(), any(), org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(
+                new FactoryCapabilityPackRoutingPolicy.ExecutionDecision(
+                        FactoryCapabilityPackRoutingPolicy.ExecutionStatus.NOT_APPLICABLE, null, "test"));
+        ReflectionTestUtils.setField(h.service, "factoryCapabilityPackRoutingPolicy", policy);
+
+        h.executeQuietly(newContract(QUESTION).build());
+
+        verify(policy, org.mockito.Mockito.atLeastOnce()).evaluate(anyString(), anyString(), anyString());   // 阳性: 受限路由真的被评估过
+        assertThat(h.scopeSeenByRecognition.get()).isNull();
+        verify(h.uploads, never()).findById(anyLong());
+        verify(h.smartBi, never()).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+    }
+
+    @Test
+    @DisplayName("点第二次同一个按钮 (选项会话已用掉): 一个失效终态, 识别 0 次、上传流 0 次, 不改由系统能力回答")
+    void secondClickOnTheUploadButtonIsAnExpiredTerminal() throws Exception {
+        Harness h = new Harness();
+        h.upstreamOk();
+        h.recognizes(h.askBetween());
+        String sid = h.execute(newContract(QUESTION).build()).getSessionId();
+        h.reset();
+        IntentExecuteResponse first = h.execute(IntentExecuteRequest.builder().userInput(QUESTION).sessionId(sid)
+                .intentCode("UPLOAD_ANALYSIS:" + UPLOAD_ID).contractVersion(1).build());
+        assertThat(first.getIntentCode()).isEqualTo("UPLOAD_ANALYSIS");   // 阳性对照: 第一次点真的进了上传流
+        verify(h.smartBi, times(1)).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+        h.reset();
+        h.recognizes(h.pickSystem());   // 若静默落到识别, 会被系统能力接走
+
+        IntentExecuteResponse second = h.execute(IntentExecuteRequest.builder().userInput(QUESTION).sessionId(sid)
+                .intentCode("UPLOAD_ANALYSIS:" + UPLOAD_ID).contractVersion(1).build());
+
+        assertThat(second.getMetadata()).containsEntry("reasonCode", "UPLOAD_CHOICE_EXPIRED");
+        assertThat(second.getMessage()).contains("选项已失效");
+        h.verifyRecognitionCalls(0);
+        verify(h.smartBi, never()).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+        assertThat(h.count("result")).isEqualTo(1);
+        assertThat(h.count("complete")).isEqualTo(1);
+    }
+
     // ================================================================ 夹具
 
     private static final class Harness {
@@ -427,6 +482,22 @@ class UploadAnalysisEntryStreamContractTest {
                     new com.cretas.aims.service.intent.FrontlineAiWriteGrantService(grantRepo, new WriteGuardService(),
                             mock(com.cretas.aims.service.intent.IntentConfigManagementService.class), toolRegistry));
 
+            // 澄清选项: 真实 ClarificationCandidateService (上传项是盖章候选, 与系统项一起收集)
+            IntentConfigManagementService clarificationConfig = mock(IntentConfigManagementService.class);
+            AIIntentConfig systemOption = AIIntentConfig.builder().intentCode("PROCESS_TASK_QUERY").intentName("工序任务查询")
+                    .intentCategory("PRODUCTION").businessType("FACTORY").sensitivityLevel("LOW").isActive(true).build();
+            when(clarificationConfig.getIntentByCode(F, "PROCESS_TASK_QUERY")).thenReturn(Optional.of(systemOption));
+            when(clarificationConfig.hasPermission(F, "PROCESS_TASK_QUERY", ROLE)).thenReturn(true);
+            when(clarificationConfig.resolveBusinessDomain(F)).thenReturn("FACTORY");
+            IntentAccessModeFilter optionFilter = mock(IntentAccessModeFilter.class);
+            when(optionFilter.isWriteIntent(any(AIIntentConfig.class))).thenReturn(false);
+            com.cretas.aims.service.intent.FrontlineAiWriteGrantService optionGrants =
+                    mock(com.cretas.aims.service.intent.FrontlineAiWriteGrantService.class);
+            when(optionGrants.denyReason(any(), any(), any(), any())).thenReturn(Optional.empty());
+            ReflectionTestUtils.setField(service, "clarificationCandidateService",
+                    new ClarificationCandidateService(clarificationConfig, mock(IntentPermissionGate.class), optionFilter,
+                            new WriteGuardService(), optionGrants, mock(ToolRegistry.class)));
+
             // 上传入口: 真实服务, 只替换开关 / 上传库 / Python 上传流
             when(thresholds.getString(eq(F), eq(ThresholdKeys.AI_UPLOAD_ENTRY_ENABLED), anyString())).thenReturn("true");
             @SuppressWarnings("unchecked")
@@ -498,7 +569,8 @@ class UploadAnalysisEntryStreamContractTest {
         IntentMatchResult askBetween() {
             return IntentMatchResult.empty(QUESTION).toBuilder()
                     .matchMethod(IntentMatchResult.MatchMethod.LLM).requiresConfirmation(true)
-                    .timingMs(Map.of("purposeConfirmationOnly", 1L))
+                    .timingMs(Map.of("purposeConfirmationOnly", 1L, "decisionMultiChoiceOnly", 1L))
+                    .verifiedUploadSourceId(UPLOAD_ID)   // 真识别入口在 UploadRecognitionScope 打开的那一轮盖章 (见 RealChain 测试)
                     .topCandidates(List.of(
                             IntentMatchResult.CandidateIntent.builder().intentCode("UPLOAD_ANALYSIS").confidence(0.5).build(),
                             IntentMatchResult.CandidateIntent.builder().intentCode("PROCESS_TASK_QUERY").confidence(0.4).build()))
