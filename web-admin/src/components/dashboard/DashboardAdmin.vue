@@ -9,6 +9,7 @@ import { useRouter } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import { get } from '@/api/request';
 import { ElMessage } from 'element-plus';
+import { i18n } from '@/i18n';
 import type { DashboardOverview, ProductionStats, QualityStats, EquipmentStats } from '@/types/api';
 import type { KPICard } from '@/types/smartbi';
 import {
@@ -511,7 +512,7 @@ function navigateTo(route: string) {
             <div class="overview-item">
               <span class="label">本月合格率</span>
               <!-- 后端本月 0 批检验时 passRate 回填 0；totalInspections 是本月检验数，为 0 就是没数据，不是全不合格 -->
-              <span v-if="monthHasNoInspections" class="value no-inspection">本月暂无检验</span>
+              <span v-if="monthHasNoInspections" class="value no-inspection">{{ i18n.global.t('common.dashboard.qualityNoInspection') }}</span>
               <span v-else class="value text-success">{{ qualityStats?.passRate ?? '-' }}%</span>
             </div>
             <div class="overview-item">

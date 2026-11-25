@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, ref, watch, watchEffect } from 'vue';
 import type { ExternalCostData, ExternalCostMetrics, ExternalIssueQuantity, ExternalMaterialIssue, ExternalWorkOrderCost } from '@/api/smartbi/factoryGold';
 import echarts from '@/utils/echarts';
+import { i18n } from '@/i18n';
+import { effectiveLocale } from '@/i18n/preferences';
 import { fmtMoney, fmtPercent, fmtQty } from './costAnalysisFormat';
 import BlacklakeBarChart from './BlacklakeBarChart.vue';
 import BlacklakeChartAnalysis from './BlacklakeChartAnalysis.vue';
@@ -71,17 +73,22 @@ const unitGroups = computed(() => {
       groups.set(item.unit, group);
     }
   }
-  const byName = new Intl.Collator('zh-CN', { numeric: true });
   return [...groups.values()].sort((a, b) =>
-    b.orders - a.orders || b.products - a.products || byName.compare(a.unit, b.unit));
+    b.orders - a.orders || b.products - a.products || a.unit.localeCompare(b.unit, undefined, { numeric: true }));
 });
 const pickedUnit = ref<string | null>(null);
 // 数据换了、所选单位不存在时回到工单数最多的单位
 const costUnit = computed(() => unitGroups.value.some(group => group.unit === pickedUnit.value)
   ? pickedUnit.value : unitGroups.value[0]?.unit ?? null);
 const unitCostMissingProducts = computed(() => props.data.products.filter(row => !row.unitCosts.length).length);
-const unitCostTitle = computed(() => `产品平均单位成本（元/${costUnit.value ?? '单位'}）`);
-const laborOnlyMark = '仅人工';
+const { t } = i18n.global;
+const unitCostTitle = computed(() => t('common.blacklakeCost.unitCostTitle', {
+  unit: costUnit.value ?? t('common.blacklakeCost.unitFallback'),
+}));
+const unitBasis = computed(() => t('common.blacklakeCost.unitBasis', { unit: costUnit.value ?? '' }));
+// 标题/口径随语言变，缓存键带上语言，避免不同语言的分析互相命中
+const unitDataVersion = computed(() => `${dataVersion.value}|unit-cost|${costUnit.value}|${effectiveLocale.value}`);
+const laborOnlyMark = computed(() => t('common.blacklakeCost.laborOnlyMark'));
 const productPoints = computed(() => {
   const unit = costUnit.value;
   const points = props.data.products.flatMap(row => {
@@ -89,7 +96,7 @@ const productPoints = computed(() => {
     if (!item) return [];
     const name = row.productName || row.productCode;
     const labor = isLaborOnly(item);
-    const mark = labor ? `（${laborOnlyMark}）` : '';
+    const mark = labor ? t('common.blacklakeCost.laborOnlyTag') : '';
     return [{
       label: (row.productName ? `${row.productName} · ${row.productCode}` : row.productCode) + mark,
       name,
@@ -286,21 +293,21 @@ onBeforeUnmount(() => {
       <el-card v-if="products.length" shadow="never">
         <template #header><h3>{{ unitCostTitle }}</h3></template>
         <el-radio-group v-if="unitGroups.length > 1" v-model="pickedUnit" size="small" class="unit-switch"
-          aria-label="计量单位">
+            :aria-label="t('common.blacklakeCost.unitSwitchLabel')">
           <el-radio-button v-for="group in unitGroups" :key="group.unit" :value="group.unit">{{ group.unit }}</el-radio-button>
         </el-radio-group>
-        <p v-if="unitGroups.length > 1" class="basis">不同计量单位的单位成本不放在同一张图里比较，请切换单位查看。</p>
+        <p v-if="unitGroups.length > 1" class="basis">{{ t('common.blacklakeCost.unitSwitchHint') }}</p>
         <p v-if="unitCostMissingProducts" class="basis">
-          {{ unitCostMissingProducts }} 个产品缺少单位成本，未列入图中（不按 0 计）。
+          {{ t('common.blacklakeCost.missingUnitCost', { count: unitCostMissingProducts }) }}
         </p>
         <p v-if="productPoints.some(point => point.labor)" class="basis">
-          标「{{ laborOnlyMark }}」的产品黑湖未计材料成本，留在图上，不进图下分析。
+          {{ t('common.blacklakeCost.laborOnlyNote', { mark: laborOnlyMark }) }}
         </p>
         <BlacklakeBarChart :points="productPoints" :analysis-points="productAnalysisPoints"
           :title="unitCostTitle" :unit-cost-unit="costUnit ?? undefined"
           :factory-id="factoryId"
-          :basis="`${basis} 仅含计量单位为 ${costUnit} 的产品，按实际产出量加权。含负成本工单的产品和只含人工的产品保留在图上，未纳入分析。`"
-          :data-version="`${dataVersion}|unit-cost|${costUnit}`" cost />
+          :basis="`${basis} ${unitBasis}`"
+          :data-version="unitDataVersion" cost />
         <el-table :data="products" row-key="productCode" max-height="340" stripe
           :default-sort="{ prop: 'totalCost', order: 'descending' }" @sort-change="productSort = $event">
           <el-table-column prop="productName" label="产品" min-width="190" sortable="custom">
