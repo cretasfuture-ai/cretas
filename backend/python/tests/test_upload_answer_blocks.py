@@ -32,7 +32,9 @@ async def test_blocks_for_fixture_answers(monkeypatch, source_rows, case):
     first, *rest = wire["items"]
     if qid == "Q5":
         assert plans and not rest and first["kind"] == "fields"
-        assert done["answer"] == case["recordedBody"]
+        # The refusal text is rendered by the server (not the recorded model prose); it names
+        # the missing field, substitutes no other field's number, and draws no chart.
+        assert not prompts and not done["charts"] and missing in done["answer"]
         assert missing in wire["conclusion"]["text"]
         assert first["fields"] == list(source_rows[0])
         assert len(first["followUps"]) == 2
@@ -319,11 +321,15 @@ async def test_blocks_cache_version_and_legacy_text_fallback(monkeypatch, source
     assert changed["blocks"]["schema"] == 2 and not changed["cacheHit"]
     assert changed["cacheToken"] != first["cacheToken"]
 
+    # An overview is rendered from the rows by the server: no model text, no blocks, and a
+    # repeated request returns the same text (a prose-era cache entry cannot be read, the
+    # key carries the result schema).
     explain = "请概述源表记录。"
-    events, plain, prompts, _ = await post(monkeypatch, explain, source_rows, cache=cache, answer="表中有生产记录。")
+    events, plain, prompts, _ = await post(monkeypatch, explain, source_rows, cache=cache,
+                                           answer="不会使用这段正文。", plans=[{"intent": "overview"}])
     assert_complete(events, plain)
-    assert prompts and "blocks" not in plain
-    events, legacy_hit, prompts, _ = await post(monkeypatch, explain, source_rows, cache=cache, answer="不会使用这段正文。")
-    assert_complete(events, legacy_hit)
-    assert not prompts and legacy_hit["cacheHit"]
-    assert legacy_hit["answer"] == plain["answer"] and "blocks" not in legacy_hit
+    assert not prompts and "blocks" not in plain and "不会使用这段正文" not in plain["answer"]
+    events, again, prompts, _ = await post(monkeypatch, explain, source_rows, cache=cache,
+                                           answer="不会使用这段正文。", plans=[{"intent": "overview"}])
+    assert_complete(events, again)
+    assert not prompts and again["answer"] == plain["answer"] and "blocks" not in again

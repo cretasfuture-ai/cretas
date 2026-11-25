@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from tests.analysis_cache_fixtures import MemoryCache
@@ -253,7 +255,26 @@ async def test_machine_chart_matches_requested_metric(monkeypatch, asked, availa
         events, done, _, _ = await ask_facts(monkeypatch, query, {71: (rows, fields(rows))}, sheet_id="71",
                                              plans=[{"intent": "no_metric", "missing": column}])
         assert done["charts"] == [] and done["incompleteReason"] == "missing_metric"
-        assert all("实际开机分钟" not in str(event) for event in events if event[0] in ("chunk", "done", "charts"))
+        shown = [str(event) for event in events if event[0] in ("chunk", "done", "charts")]
+        # The field-list block may name the column; no value or series of it may appear.
+        assert not column_leaks(shown, rows, "实际开机分钟")
+
+
+def column_leaks(texts, rows, column):
+    """Texts that show a value of `column` (the bare column name is allowed)."""
+    values = {str(row[column]) for row in rows}
+    return [text for text in texts
+            if any(re.search(rf"(?<![0-9.]){re.escape(value)}(?![0-9.])", text.replace(column, ""))
+                   for value in values)]
+
+
+def test_column_leak_check_flags_a_substituted_value():
+    # Negative control for the property above: an answer that answers with the other
+    # column's number must be caught, while merely listing the column name is allowed.
+    rows = [{"机台": "甲线", "实际开机分钟": 96}, {"机台": "乙线", "实际开机分钟": 84}]
+    assert column_leaks(["可用字段：机台、实际开机分钟"], rows, "实际开机分钟") == []
+    assert column_leaks(["甲线停机时间最长，为 96 分钟"], rows, "实际开机分钟")
+    assert column_leaks(["{'series': [{'name': '实际开机分钟', 'data': [96, 84]}]}"], rows, "实际开机分钟")
 
 
 @pytest.mark.parametrize(("asked", "wanted"), [("良品", "良品kg"), ("报废", "废品kg"),
