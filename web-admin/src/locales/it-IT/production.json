@@ -198,7 +198,7 @@
   "production.workflow_ai.placeholder": "Descrivi cosa verificare o modificare",
   "production.workflow_ai.check_placeholder": "Descrivi cosa verificare",
   "production.workflow_ai.checking": "Verifica del flusso di lavoro…",
-  "production.workflow_ai.proposing": "Preparazione della bozza…",
+  "production.workflow_ai.proposing": "Preparazione della bozza delle fasi di produzione…",
   "production.workflow_ai.no_conclusion": "Nessun esito della verifica. Riprova.",
   "production.workflow_ai.welcome": "La verifica mostra un esito senza modificare il canvas.",
   "production.trace_dag.guide": "Segui il percorso dalle materie prime ai clienti. Seleziona un nodo per vedere i dettagli e le fasi collegate.",

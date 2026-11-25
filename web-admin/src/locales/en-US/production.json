@@ -196,7 +196,7 @@
   "production.workflow_ai.placeholder": "Describe what to check or change",
   "production.workflow_ai.check_placeholder": "Describe what to check",
   "production.workflow_ai.checking": "Checking the workflow…",
-  "production.workflow_ai.proposing": "Preparing a draft…",
+  "production.workflow_ai.proposing": "Drafting production steps…",
   "production.workflow_ai.no_conclusion": "No check result was returned. Please try again.",
   "production.workflow_ai.welcome": "Checking shows a conclusion and leaves the canvas unchanged.",
   "production.workflow_completeness.confirm_issues": "{count} issues found. Review them or continue. Required fields must be completed.",
