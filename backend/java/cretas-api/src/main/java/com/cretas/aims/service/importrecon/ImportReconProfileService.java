@@ -70,7 +70,8 @@ public class ImportReconProfileService {
         try {
             return profiles.saveAndFlush(p);
         } catch (DataIntegrityViolationException e) {
-            throw new BusinessException(409, "同一种表头刚被别人配置过, 刷新后再改");
+            throw new BusinessException(409, "同一种表头刚被别人配置过, 刷新后再改")
+                    .withHint("刷新配置列表，确认别人刚存的内容后再改");
         }
     }
 
