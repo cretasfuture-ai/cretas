@@ -81,6 +81,9 @@ import java.util.stream.Collectors;
 @Service
 public class SalesServiceImpl implements SalesService {
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.cretas.aims.service.inventory.FinishedGoodsReservationLock finishedGoodsReservationLock;
+
     private static final Logger log = LoggerFactory.getLogger(SalesServiceImpl.class);
 
     private final SalesOrderRepository salesOrderRepository;
@@ -244,9 +247,8 @@ public class SalesServiceImpl implements SalesService {
             problem = unverified;
             hint = "请稍后重试, 或联系有信用特批权限的人确认";
         } else if (st.isExceeds()) {
-            problem = "本单金额 " + requested + " 超过客户 " + customer.getName()
-                    + " 可用信用额度 " + st.getAvailable();
-            hint = st.getSuggestedAction();
+            problem = "本单超过客户 " + customer.getName() + " 的可用信用额度";
+            hint = "请联系有信用特批权限的人确认";
         } else {
             return null;
         }
@@ -3366,6 +3368,9 @@ public class SalesServiceImpl implements SalesService {
     @Transactional
     public SalesDeliveryRecord createDeliveryShipment(
             String factoryId, String parentDeliveryId, CreateDeliveryShipmentRequest request, Long userId) {
+        if (finishedGoodsReservationLock != null) {
+            finishedGoodsReservationLock.beforeMultiBatchWrite(factoryId);
+        }
         SalesDeliveryRecord parentSnapshot = getDeliveryRecordById(factoryId, parentDeliveryId);
         if (parentSnapshot.getSalesOrderId() == null) {
             throw new BusinessException(409, "母发货单缺少销售订单关联")
@@ -3655,6 +3660,9 @@ public class SalesServiceImpl implements SalesService {
     @Override
     @Transactional
     public SalesDeliveryRecord shipDelivery(String factoryId, String deliveryId, Long userId) {
+        if (finishedGoodsReservationLock != null) {
+            finishedGoodsReservationLock.beforeMultiBatchWrite(factoryId);
+        }
         if (entityManager != null) com.cretas.aims.service.finance.ProductionCostConsistency.lockFactory(entityManager,factoryId);
         SalesDeliveryRecord record = lockDeliveryHierarchyForMutation(factoryId, deliveryId);
         if (productionCostConsistency != null) productionCostConsistency.assertShipmentPeriodOpen(factoryId,record.getDeliveryDate());
@@ -4169,6 +4177,9 @@ public class SalesServiceImpl implements SalesService {
     public SalesDeliveryRecord warehouseConfirmDelivery(String factoryId, String deliveryId,
                                                         java.util.Map<String, java.math.BigDecimal> actualQuantities,
                                                         Long userId) {
+        if (finishedGoodsReservationLock != null) {
+            finishedGoodsReservationLock.beforeMultiBatchWrite(factoryId);
+        }
         if (entityManager != null) com.cretas.aims.service.finance.ProductionCostConsistency.lockFactory(entityManager,factoryId);
         SalesDeliveryRecord record = lockDeliveryHierarchyForMutation(factoryId, deliveryId);
         if (productionCostConsistency != null) productionCostConsistency.assertShipmentPeriodOpen(factoryId,record.getDeliveryDate());
@@ -5648,9 +5659,15 @@ public class SalesServiceImpl implements SalesService {
             // 若发货走的是别批的 available (Pass1), 本 SO 的预留行会残留, 这里在完成时统一释放。
             if (reservationLedgerService != null && order.getId() != null) {
                 try {
-                    reservationLedgerService.releaseAllForOrder(order.getId());
-                } catch (Exception e) {
-                    log.error("整单完成预留清扫失败(不影响发货): SO={}", order.getId(), e);
+                    reservationLedgerService.releaseAllForOrder(order.getFactoryId(), order.getId());
+                } catch (BusinessException e) {
+                    throw e;
+                } catch (RuntimeException e) {
+                    // 清扫与发货同一事务: 内层失败已把事务标成只能回滚, 吞掉只会在提交时变成一个读不懂的 500。
+                    log.error("整单完成预留清扫失败, 本次发货整体回滚: SO={}", order.getId(), e);
+                    throw new BusinessException(409, ErrorMessages.text("salesDelivery.reservationReleaseFailed"), e)
+                            .withCode("RESERVATION_RELEASE_FAILED")
+                            .withHint(ErrorMessages.text("salesDelivery.reservationReleaseFailedHint"));
                 }
             }
         } else if (anyDelivered) {

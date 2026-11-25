@@ -17,11 +17,12 @@ import com.cretas.aims.service.shortage.dto.ShortageReport;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -42,8 +43,7 @@ import java.util.Map;
  * Track B1 钉钉 PoC merge 后会通过 @Primary 切换到 DingTalkNotificationServiceImpl,
  * 本 listener 0 改动)。
  *
- * <p>{@code @Async} 让快照生成不阻塞财务审核响应。Spring @EventListener 默认同步 —
- * 必须显式 {@link Async} 才异步。Async 配置见 {@code com.cretas.aims.config.AsyncConfig}。
+ * <p>审批提交后才异步生成快照，确保与审批同事务创建的销售订单已经可见。
  */
 @Component
 @RequiredArgsConstructor
@@ -61,7 +61,7 @@ public class SalesOrderShortageReportListener {
     private final SalesOrderRepository salesOrderRepository;
 
     @Async
-    @EventListener
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void onSalesOrderFinanceApproved(SalesOrderFinanceApprovedEvent event) {
         String factoryId = event.getFactoryId();
@@ -139,29 +139,28 @@ public class SalesOrderShortageReportListener {
      * <p>lockedQty 暂置 0 — production_plan reservation 数据源接入留 Sprint3-G follow-up
      * (brief §risks point 1: lockedQty 由生产/调拨锁定, 当前模型无直接源).
      *
-     * <p>跨多个 SalesOrderItem 共享同 productTypeId 的情况罕见 (UI 校验同订单不能重复
-     * SKU, 见 list.vue:421); 若发生, 第一条命中即覆盖, 其余项保持初值 0.
+     * <p>按订单行 ID 写回，历史重复 SKU 的各行也能保留各自的预留及缺口。
      */
     private void writebackItemInventoryStatus(String salesOrderId, ShortageReport report) {
         if (report == null || report.getFinishedGoodsLineItems() == null
                 || report.getFinishedGoodsLineItems().isEmpty()) {
             return;
         }
-        Map<String, BigDecimal> reservedByProductType = new HashMap<>();
+        Map<String, BigDecimal> reservedByLine = new HashMap<>();
         for (LineItemMatch lim : report.getFinishedGoodsLineItems()) {
-            if (lim.getProductTypeId() == null) continue;
+            if (lim.getSalesOrderItemId() == null) continue;
             BigDecimal required = lim.getRequiredQuantity() != null ? lim.getRequiredQuantity() : BigDecimal.ZERO;
             BigDecimal shortfall = lim.getShortfallQuantity() != null ? lim.getShortfallQuantity() : BigDecimal.ZERO;
             BigDecimal shortPositive = shortfall.signum() < 0 ? BigDecimal.ZERO : shortfall;
             BigDecimal reserved = required.subtract(shortPositive);
             if (reserved.signum() < 0) reserved = BigDecimal.ZERO;
-            reservedByProductType.put(lim.getProductTypeId(), reserved);
+            reservedByLine.put(lim.getSalesOrderItemId(), reserved);
         }
-        if (reservedByProductType.isEmpty()) return;
+        if (reservedByLine.isEmpty()) return;
 
         List<SalesOrderItem> items = salesOrderItemRepository.findBySalesOrderId(salesOrderId);
         for (SalesOrderItem item : items) {
-            BigDecimal reserved = reservedByProductType.get(item.getProductTypeId());
+            BigDecimal reserved = reservedByLine.get(String.valueOf(item.getId()));
             if (reserved != null) {
                 item.setReservedQty(reserved);
             }

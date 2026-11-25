@@ -38,6 +38,8 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -85,7 +87,7 @@ class AutoPlanCarriesOrderDeliveryDateContractTest {
         order.setProcessingMode(SalesProcessingMode.STANDARD_SALE);
         order.setMaterialSupplyMode(MaterialSupplyMode.FACTORY_SUPPLIED);
         order.setRequiredDeliveryDate(requiredDeliveryDate);
-        when(salesOrderRepository.findById(SO_ID)).thenReturn(Optional.of(order));
+        when(salesOrderRepository.findByIdAndFactoryIdForUpdate(SO_ID, FACTORY)).thenReturn(Optional.of(order));
 
         LineItemMatch line = new LineItemMatch();
         line.setSalesOrderItemId("ITEM-1");
@@ -97,7 +99,7 @@ class AutoPlanCarriesOrderDeliveryDateContractTest {
         StockCheckResult result = new StockCheckResult();
         result.setSalesOrderId(SO_ID);
         result.setLineItems(List.of(line));
-        when(inventoryMatchingService.checkAvailability(FACTORY, SO_ID)).thenReturn(result);
+        when(inventoryMatchingService.checkAvailability(eq(FACTORY), eq(SO_ID), anyMap())).thenReturn(result);
 
         when(sellableLineDomainResolver.resolve(FACTORY, PRODUCT_ID)).thenReturn(SellableDomain.FINISHED_GOOD);
         ProductType pt = new ProductType();
@@ -152,13 +154,6 @@ class AutoPlanCarriesOrderDeliveryDateContractTest {
     @Test
     @DisplayName("异步联动跑起来时订单已被取消 (财务批准后取消开关) → 不预留、不建计划")
     void aCancelledOrderGetsNoReservationAndNoPlan() {
-        SalesOrder order = new SalesOrder();
-        order.setId(SO_ID);
-        order.setFactoryId(FACTORY);
-        order.setMaterialSupplyMode(MaterialSupplyMode.FACTORY_SUPPLIED);
-        order.setStatus(com.cretas.aims.entity.enums.SalesOrderStatus.FINANCE_APPROVED);
-        when(salesOrderRepository.findById(SO_ID)).thenReturn(Optional.of(order));
-        // 不加锁读到的还是已批准; 拿到行锁后读到的是取消已提交的状态 —— 判断必须看锁后的那次
         SalesOrder locked = new SalesOrder();
         locked.setId(SO_ID);
         locked.setFactoryId(FACTORY);
@@ -167,7 +162,7 @@ class AutoPlanCarriesOrderDeliveryDateContractTest {
 
         orchestrator.onSalesOrderFinanceApproved(new SalesOrderFinanceApprovedEvent(this, FACTORY, SO_ID, 1309L));
 
-        verify(inventoryMatchingService, org.mockito.Mockito.never()).checkAvailability(any(), any());
+        verify(inventoryMatchingService, org.mockito.Mockito.never()).checkAvailability(any(), any(), any());
         verify(productionPlanRepository, org.mockito.Mockito.never()).saveAndFlush(any(ProductionPlan.class));
     }
 }

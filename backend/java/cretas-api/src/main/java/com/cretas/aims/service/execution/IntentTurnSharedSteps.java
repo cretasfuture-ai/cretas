@@ -9,6 +9,7 @@ import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.security.PriceFieldResponseAdvice;
 import com.cretas.aims.service.intent.IntentAccessModeFilter;
+import com.cretas.aims.service.report.ArApReportProjection;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.LocalDateTime;
@@ -52,15 +53,20 @@ public final class IntentTurnSharedSteps {
         if (matchResult == null || matchResult.hasMatch()) {
             return false;
         }
-        if (matchResult.getMatchMethod() == IntentMatchResult.MatchMethod.REJECTED) {
+        if (matchResult.getMatchMethod() == IntentMatchResult.MatchMethod.REJECTED
+                || Boolean.TRUE.equals(matchResult.getRequiresConfirmation())) {
             return false;
         }
         QuestionType type = matchResult.getQuestionType();
         if (type != QuestionType.GENERAL_QUESTION && type != QuestionType.CONVERSATIONAL) {
             return false;
         }
+        boolean decidedConsultation = type == QuestionType.GENERAL_QUESTION
+                && matchResult.getTimingMs() != null
+                && Long.valueOf(1L).equals(matchResult.getTimingMs().get("requestPurposeConsultation"));
         return userInput != null && !userInput.isBlank()
-                && !com.cretas.aims.ai.grounding.ChatBusinessFactGuard.isBusinessQuestion(userInput);
+                && (decidedConsultation
+                    || !com.cretas.aims.ai.grounding.ChatBusinessFactGuard.isBusinessQuestion(userInput));
     }
 
     // ==================== 否定说法 ====================
@@ -216,7 +222,8 @@ public final class IntentTurnSharedSteps {
     /**
      * 执行结果下发前的文字兜底 (两入口同一份, 意图蒸馏③ PR-3; 此前流式只有 formattedText ← message 一个方向):
      * 内部推理消毒 → formattedText ← message → 反向兜底 message ← formattedText (占位符盖住真答案时) →
-     * workdesk / Skill 编排输出的摘要 ({@link WorkdeskOutputSummarizer}, 只在数据已按查看人遮过时交给模型)。
+     * workdesk / Skill 编排输出的摘要 ({@link WorkdeskOutputSummarizer}, 只在数据已按查看人遮过时交给模型) →
+     * 补充往来金额权限提示。
      *
      * @param priceMasked {@link #applyCallerPriceView} 的返回值: false 时不把结果交给摘要模型
      */
@@ -257,6 +264,19 @@ public final class IntentTurnSharedSteps {
                 log.warn("WorkdeskOutputSummarizer 应用失败 (non-blocking): {}", e.getMessage());
             }
         }
+        String arApNotice = ArApReportProjection.noticeInToolResult(response.getResultData());
+        if (arApNotice != null) {
+            response.setFormattedText(withArApNotice(response.getFormattedText(), arApNotice));
+            response.setMessage(withArApNotice(response.getMessage(), arApNotice));
+        }
+    }
+
+    private static String withArApNotice(String text, String notice) {
+        String body = text == null ? "" : text.replace(notice, "").strip();
+        if (body.isEmpty() || GENERIC_SHORT_REPLIES.contains(body)) {
+            return notice;
+        }
+        return text.contains(notice) ? text : text + "\n" + notice;
     }
 
     // ==================== aiMode ====================

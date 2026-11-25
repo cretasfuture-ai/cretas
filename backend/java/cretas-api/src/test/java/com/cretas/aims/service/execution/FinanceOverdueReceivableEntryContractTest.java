@@ -1,5 +1,6 @@
 package com.cretas.aims.service.execution;
 
+import com.cretas.aims.security.ArApAccessFixture;
 import com.cretas.aims.ai.capability.FactoryBusinessTypeResolver;
 import com.cretas.aims.ai.capability.FactoryCapabilityPackSelector;
 import com.cretas.aims.ai.client.F006BossQuestionClient;
@@ -34,9 +35,7 @@ import com.cretas.aims.service.crew.DigitalCrewService;
 import com.cretas.aims.service.finance.FinanceRowScopeQuery;
 import com.cretas.aims.service.finance.impl.ArApServiceImpl;
 import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
-import com.cretas.aims.service.intent.LegacyIntentExitMetrics;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -199,10 +198,10 @@ class FinanceOverdueReceivableEntryContractTest {
         CustomerRepository customers = mock(CustomerRepository.class);
         ArApServiceImpl arAp = new ArApServiceImpl(transactions, customers, mock(SupplierRepository.class));
         FinanceRowScopeQuery scope = mock(FinanceRowScopeQuery.class);
-        ReflectionTestUtils.setField(arAp, "financeRowScopeQuery", scope);
+        ArApAccessFixture.use(arAp, scope::creators);
         ReflectionTestUtils.setField(tool, "arApService", arAp);
         ReflectionTestUtils.setField(tool, "customerRepository", customers);
-        ReflectionTestUtils.setField(tool, "financeRowScopeQuery", scope);
+        ArApAccessFixture.use(tool, scope::creators);
         ReflectionTestUtils.setField(tool, "priceView", h.priceView);
         ReflectionTestUtils.setField(tool, "objectMapper", new ObjectMapper());
         when(h.priceView.showsKey(any(), any())).thenReturn(true);
@@ -296,12 +295,12 @@ class FinanceOverdueReceivableEntryContractTest {
         AIIntentConfig cost = h.intent("INCOME_STATEMENT_QUERY", "利润表查询", "income_statement_query",
                 ToolExecutor.AccessMode.READ);
         cost.setRequiredPermission("finance:read");
-        h.recognizerAnswers(recognized(cost, question));
+        h.recognizerAnswers(PythonDecisionResponses.read("advice", question));
 
         Shown shown = send(h, entry, question);
 
         assertThat(h.executedIntents).as("工具调用零次").isEmpty();
-        assertThat(h.recognitionCalls()).as("咨询直接回答，不进事实识别").isZero();
+        assertThat(h.recognitionCalls()).as("咨询经识别再回答").isEqualTo(1);
         assertThat(invocations(mini, "stream") + h.llmChatCalls()).as("咨询模型调用一次").isEqualTo(1);
         assertThat(shown.text).isEqualTo(reply);
     }
@@ -317,9 +316,10 @@ class FinanceOverdueReceivableEntryContractTest {
         F006BossQuestionClient mini = miniAnswers(h, FABRICATED);
         h.chatReplies(FABRICATED);
 
+        h.recognizerAnswers(PythonDecisionResponses.read("advice", input));
         Shown shown = send(h, entry, input);
 
-        assertThat(h.recognitionCalls()).as("咨询句不进识别").isZero();
+        assertThat(h.recognitionCalls()).as("咨询经识别再回答").isEqualTo(1);
         assertThat(invocations(mini, "stream") + h.llmChatCalls()).as("阳性对照: 自由回答模型真的被调用了一次")
                 .isEqualTo(1);
         assertThat(shown.text).as("护栏没被放宽: 编的金额照旧剔掉").doesNotContain("8514");
@@ -334,6 +334,7 @@ class FinanceOverdueReceivableEntryContractTest {
         StreamTurnCollectorEntryParityContractTest.Harness h = harness();
         F006BossQuestionClient mini = miniAnswers(h, "催款一般先电话对账，再发对账函。");
         h.chatReplies("不该到这里");
+        h.recognizerAnswers(PythonDecisionResponses.read("advice", "怎么判断应收先催哪几张单？"));
 
         Shown shown = send(h, Entry.WORKDESK_EXECUTE, "怎么判断应收先催哪几张单？");
 
@@ -391,8 +392,6 @@ class FinanceOverdueReceivableEntryContractTest {
                     r.getFormattedText() != null ? r.getFormattedText() : r.getMessage());
         }
         com.cretas.aims.service.impl.IntentExecutorServiceImpl facade = h.facade();
-        ReflectionTestUtils.setField(h.sse, "legacyExitMetrics",
-                new LegacyIntentExitMetrics(new SimpleMeterRegistry(), 900, 20, 0.05, 0.2));
         DigitalCrewDelegationLockRepository locks = mock(DigitalCrewDelegationLockRepository.class);
         when(locks.existsById(anyString())).thenReturn(true);
         when(locks.lockForUpdate(anyString(), anyString())).thenReturn(Optional.of(new DigitalCrewDelegationLock()));

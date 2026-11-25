@@ -143,6 +143,8 @@ class AIIntentConfigDto(_CamelBase):
     # Sensitivity & access control
     sensitivityLevel: str = "LOW"
     requiredRoles: Optional[str] = None  # JSON array string
+    # Java 意图权限门读这个码; 缺了会退回较宽的 requiredRoles 判定。
+    requiredPermission: Optional[str] = None
 
     # Quota & cache
     quotaCost: int = 1
@@ -441,6 +443,8 @@ class IntentMatchRequest(_CamelBase):
     taskState: Optional[Dict[str, Any]] = None
     # 意图蒸馏第③步 PR-4: Java 业务域表 (ai/intent-domain-table.json) 的 catalog_version。与 Python 同步副本
     # 版本相同才按业务域缩小决策层候选; None (老 Java) / 不同 ⇒ 不收窄。
+    phraseCandidateCodes: List[str] = Field(default_factory=list, max_length=8)
+    requireDecision: bool = False
     catalogVersion: Optional[str] = None
 
 
