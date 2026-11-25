@@ -42,6 +42,7 @@ function makeGet(overrides: Record<string, Handler> = {}) {
     ] }) as never;
     if (url.includes('/import-recon/diffs')) return ok([]) as never;
     if (url.includes('/import-recon/runs')) return ok([]) as never;
+    if (url.includes('/import-recon/profiles')) return ok([]) as never;
     if (url.includes('/cold-chain/alerts')) return ok([
       { id: 11, equipmentName: '冷库1', status: 'OPEN' },
       { id: 12, equipmentName: '冷库2', status: 'RESOLVED' },

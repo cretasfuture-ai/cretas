@@ -155,6 +155,33 @@ const COLD_CHAIN_DONE = new Set(['RESOLVED', 'CLOSED']);
 const RUN_GAP = new Set(['NOT_MEASURED', 'PARTIAL', 'FAILED']);
 const RUN_LABEL: Record<string, string> = { NOT_MEASURED: '没量到', PARTIAL: '只量了一部分', FAILED: '扫描失败' };
 
+/** 与后端 ImportReconService.LIST_MAX 一致：到这个数说明列表被截断，总数另读汇总。 */
+const RECON_LIST_MAX = 500;
+const RECON_REASONS_SHOWN = 3;
+
+/**
+ * 导入对账该看哪一次运行。runs 新的在前。
+ * - 只是「上传的表头不是要核的来源」的那些次不代表对账没做成，有别的终态运行就看别的。
+ * - 没被后来的成功覆盖的 FAILED 不许被掩盖：后来那次要么核了全部来源（不带日期窗口），要么包含失败那次的全部上传。
+ */
+export function reconCurrentRun(runs: Row[]): { current: Row | undefined; uncoveredFailure: boolean } {
+  const done = runs.filter((r) => str(r.status) !== 'PENDING' && str(r.status) !== 'RUNNING');
+  const codes = (r: Row) => parseJson<Row[]>(r.notMeasured, []).map((n) => str(n.code));
+  const irrelevant = (r: Row) => str(r.status) === 'NOT_MEASURED' && codes(r).length > 0
+    && codes(r).every((code) => code === 'HEADER_UNMATCHED');
+  const ids = (r: Row) => parseJson<unknown[]>(r.uploadIds, []).map(str);
+  const covers = (later: Row, failed: Row) => {
+    if (str(later.status) !== 'MEASURED' && str(later.status) !== 'PARTIAL') return false;
+    const all = ids(later);
+    if (!all.length) return !later.dateFrom && !later.dateTo;
+    return ids(failed).length > 0 && ids(failed).every((id) => all.includes(id));
+  };
+  return {
+    current: done.find((r) => !irrelevant(r)) ?? done[0],
+    uncoveredFailure: done.some((r, i) => str(r.status) === 'FAILED' && !done.slice(0, i).some((later) => covers(later, r))),
+  };
+}
+
 export function createIssuesLoader(deps: IssuesDeps) {
   const timeoutMs = deps.timeoutMs ?? READ_TIMEOUT_MS;
   const t = deps.t ?? ((key: string) => key);
@@ -275,35 +302,55 @@ export function createIssuesLoader(deps: IssuesDeps) {
     }];
   };
 
-  /** 导入对账：最近一次运行的结论（量到了几项 / 没核的原因），写进这一路的说明，不当成「没有问题」。 */
+  /** 导入对账：量到了几项 / 没核的原因，写进这一路的说明，不当成「没有问题」。 */
   let importReconNote = '';
-  /** true ⇒ 最近一次跑过但没核成：没有差异条目也不能当「没有问题」，不画 0 角标。 */
+  /** true ⇒ 没有量到：没有差异条目也不能当「没有问题」，不画 0 角标。 */
   let importReconUnmeasured = false;
-  const importRecon: Job = async (ctx) => {
-    const diffs = asRows((await read(`/${ctx.factoryId}/import-recon/diffs`)).data);
-    const runs = asRows((await read(`/${ctx.factoryId}/import-recon/runs`)).data);
-    const latest = runs.find((r) => str(r.status) !== 'PENDING' && str(r.status) !== 'RUNNING');
-    // 还没有任何运行 = 没传过东西、无可对账，不算「没核成」；只有跑过但没核成才标 na
-    importReconUnmeasured = !!latest && (str(latest.status) === 'NOT_MEASURED' || str(latest.status) === 'FAILED');
-    if (!latest) {
-      importReconNote = t('issues.importRecon.noRun');
-    } else {
-      const reasons = parseJson<Row[]>(latest.notMeasured, [])
-        .map((n) => str(n.reason)).filter(Boolean).join('；');
-      const status = str(latest.status);
-      const measured = status === 'MEASURED' || status === 'PARTIAL';
-      importReconNote = [
-        measured ? t('issues.importRecon.measured', { compared: str(latest.comparedCount), found: str(latest.foundCount) }) : '',
-        status !== 'MEASURED' ? t('issues.importRecon.notMeasured', { reason: reasons || status }) : '',
-      ].filter(Boolean).join('；');
+
+  /** 没核的原因：只列最重的 3 条（后端按轻重排好序），其余给条数。 */
+  const reconReasons = (items: Row[]): string => {
+    const text = items.slice(0, RECON_REASONS_SHOWN).map((n) => {
+      const key = `issues.importRecon.nm.${str(n.code)}`;
+      const label = t(key);
+      const reason = label === key ? str(n.reason) : label;
+      const examples = Array.isArray(n.examples) ? (n.examples as unknown[]).map(str).join(', ') : '';
+      return examples ? t('issues.importRecon.nmItem', { reason, count: str(n.count), examples }) : reason;
+    });
+    if (items.length > RECON_REASONS_SHOWN) {
+      text.push(t('issues.importRecon.nmMore', { count: String(items.length - RECON_REASONS_SHOWN) }));
     }
+    return text.join(' · ');
+  };
+
+  const importRecon: Job = async (ctx) => {
+    const base = `/${ctx.factoryId}/import-recon`;
+    const diffs = asRows((await read(`${base}/diffs`)).data);
+    const runs = asRows((await read(`${base}/runs`)).data);
+    const configured = asRows((await read(`${base}/profiles`)).data).some((p) => p.enabled === true);
+    const { current, uncoveredFailure } = reconCurrentRun(runs);
+    const status = str(current?.status);
+    const measured = status === 'MEASURED' || status === 'PARTIAL';
+    importReconUnmeasured = !configured || !measured || uncoveredFailure;
+    const notes: string[] = [];
+    if (!configured) notes.push(t('issues.importRecon.noProfile'));
+    else if (!current) notes.push(t('issues.importRecon.noRun'));
+    if (current && measured) {
+      notes.push(t('issues.importRecon.measured', { compared: str(current.comparedCount), found: str(current.foundCount) }));
+    }
+    if (current && configured && status !== 'MEASURED') {
+      notes.push(t('issues.importRecon.notMeasured', { reason: reconReasons(parseJson<Row[]>(current.notMeasured, [])) || status }));
+    }
+    if (uncoveredFailure && status !== 'FAILED') notes.push(t('issues.importRecon.uncoveredFailure'));
+    if (diffs.length >= RECON_LIST_MAX) {
+      const total = ((await read(`${base}/summary`)).data as { openCount?: number } | undefined)?.openCount;
+      notes.push(t('issues.importRecon.listCapped', { total: total === undefined ? '?' : String(total), shown: String(diffs.length) }));
+    }
+    importReconNote = notes.join(' · ');
     return diffs.map((r) => {
       const a = parseJson<Row>(r.sideA, {});
       const b = parseJson<Row>(r.sideB, {});
       const value = (s: Row) => (s.present === false || s.value === null || s.value === undefined
         ? t('issues.importRecon.missing') : `${str(s.value)} ${str(s.unit)}`.trim());
-      const causes = parseJson<Row[]>(r.causes, []).filter((c) => c.type === 'NOTE_QUOTE')
-        .map((c) => t('issues.importRecon.cause', { sheet: str(c.sheet), quote: str(c.quote) }));
       const diff = Math.abs(Number(r.diffValue));
       const body = t('issues.importRecon.body', {
         fileA: str(a.fileName), sheetA: str(a.sheetName), a: value(a),
@@ -316,7 +363,7 @@ export function createIssuesLoader(deps: IssuesDeps) {
           date: str(r.bizDate).slice(0, 10), product: str(r.productCode),
           diff: `${Number.isFinite(diff) ? diff : '?'} ${str(r.unit)}`.trim(),
         }),
-        summary: [body, ...causes].join(' · '),
+        summary: body,
         at: minute(r.updatedAt),
         link: '/smart-bi/upload-status', linkLabel: t('issues.importRecon.link'),
       } satisfies Issue;

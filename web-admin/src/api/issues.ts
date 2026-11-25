@@ -86,7 +86,7 @@ export interface ImportReconDiffRow {
   sideB: string;
   diffValue: number | null;
   unit: string | null;
-  /** JSON 文本: [{ type: 'NOTE_QUOTE', fileName, sheet, quote }] */
+  /** JSON 文本数组; S1 恒为空（不引用备注原文） */
   causes: string;
   state: 'OPEN' | 'AUTO_CLOSED' | 'SOURCE_REMOVED';
   updatedAt: string;
@@ -97,10 +97,24 @@ export interface ImportReconRunRow {
   status: 'PENDING' | 'RUNNING' | 'MEASURED' | 'PARTIAL' | 'NOT_MEASURED' | 'FAILED';
   comparedCount: number;
   foundCount: number;
-  /** JSON 文本: [{ source, reason }] */
+  /** JSON 文本: [uploadId]; 空数组 = 全部来源 */
+  uploadIds: string;
+  dateFrom: string | null;
+  dateTo: string | null;
+  /** JSON 文本: [{ code, reason, count, examples }]，按轻重排好序 */
   notMeasured: string;
   startedAt: string;
   finishedAt: string | null;
+}
+
+/** 要核对的来源（没有 enabled 的 ⇒ 这家厂不核）。配置页 S3 再做。 */
+export interface ImportReconProfileRow {
+  id: string;
+  headerSignature: string;
+  role: 'OUTPUT_BY_LOT' | 'OUTPUT_BY_DAY' | 'STAGE_RECORD' | 'PLAN';
+  columnMap: string;
+  independent: boolean;
+  enabled: boolean;
 }
 
 const reconBase = (factoryId: string) => `/${factoryId}/import-recon`;
@@ -109,6 +123,9 @@ export const listImportReconDiffs = (factoryId: string, params?: { from?: string
   get<ImportReconDiffRow[]>(`${reconBase(factoryId)}/diffs`, { params });
 
 export const listImportReconRuns = (factoryId: string) => get<ImportReconRunRow[]>(`${reconBase(factoryId)}/runs`);
+
+export const listImportReconProfiles = (factoryId: string) =>
+  get<ImportReconProfileRow[]>(`${reconBase(factoryId)}/profiles`);
 
 export const getImportReconSummary = (factoryId: string, params?: { from?: string; to?: string; productCode?: string }) =>
   get<{ openCount: number; netDiffByUnit: Record<string, number> }>(`${reconBase(factoryId)}/summary`, { params });
