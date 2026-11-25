@@ -297,6 +297,15 @@ async def test_cashflow_gap_uses_requested_locale(finance_http, locale, title, p
 
 
 @pytest.mark.asyncio
+async def test_cashflow_gap_falls_back_for_locale_without_copy(finance_http):
+    _, _, gaps = await finance_sources.load(
+        'F001', SimpleNamespace(period_type='all'),
+        finance_auth.NO_FINANCE_ACCESS, locale='xx-XX')
+    gap = next(item for item in gaps if item['id'] == 'cashflow.permissions')
+    assert gap['title'] == '现金流'
+
+
+@pytest.mark.asyncio
 async def test_stored_finance_upload_uses_full_scope_without_statement_amounts(finance_http):
     responses, java_calls, _ = finance_http
     responses['Bearer owner'] = 200, {**CASH_FLOW_DTO, **dict.fromkeys(NET_AMOUNTS)}, {}

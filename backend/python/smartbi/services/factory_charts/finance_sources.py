@@ -104,7 +104,7 @@ async def load(factory_id, request, access: FinanceAccess, *, locale='zh-CN'):
     if access.statement_amounts:
         specs.append(('cashflow','已过账现金凭证 · 单一可核对活动分类',CASH_SQL,[factory_id,start,end]))
     else:
-        title, permission = _CASH_FLOW_PERMISSION_GAP[locale]
+        title, permission = _CASH_FLOW_PERMISSION_GAP.get(locale, _CASH_FLOW_PERMISSION_GAP['zh-CN'])
         gaps.append({'id': 'cashflow.permissions', 'title': title, 'missing': [permission]})
     if access.full_scope:
         if (end is None or end>=date.today()) and (start is None or start<=date.today()):
