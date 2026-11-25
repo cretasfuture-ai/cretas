@@ -3408,7 +3408,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     if upload_grounding and full_source:
                         if chat_session_parent and (selected_upload or
                                 str(chat_session_parent.get("parent_upload_id")) == str(row_upload_id)):
-                            questions = [turn["q"] for turn in chat_session_parent.get("turns_history", ())
+                            history = coerce_turns_history(chat_session_parent.get("turns_history"))
+                            questions = [turn["q"] for turn in history
                                          if isinstance(turn.get("q"), str) and turn["q"].strip()]
                             bound_parent_question = "\n".join(questions[-6:]) or chat_session_parent.get("parent_query")
                         elif selected_upload:
