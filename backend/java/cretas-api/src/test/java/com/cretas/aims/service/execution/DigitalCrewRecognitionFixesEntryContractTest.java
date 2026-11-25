@@ -252,8 +252,7 @@ class DigitalCrewRecognitionFixesEntryContractTest {
         String input = "酱卤牛肉成本怎么降低";
         org.mockito.Mockito.doReturn(QuestionType.GENERAL_QUESTION).when(h.knowledgeBase).detectQuestionType(input);
         h.chatReplies("可以从原料采购和出成率入手。");
-        h.recognizerAnswers(IntentMatchResult.empty(input).toBuilder()
-                .questionType(QuestionType.GENERAL_QUESTION).build());
+        h.recognizerAnswers(PythonDecisionResponses.read("advice", input));
 
         ask(h, "accountant", input);
 

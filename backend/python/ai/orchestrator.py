@@ -1030,18 +1030,6 @@ class Orchestrator:
         # caller (Java side) should ask user to confirm/disambiguate.
         requires_confirmation = top1_conf < min_confidence
 
-        # questionType: best-effort guess from intent_category. Java side
-        # generates more sophisticated classification via IntentKnowledgeBase;
-        # here we map a few obvious categories to the corresponding enum.
-        # Default OPERATIONAL_COMMAND for action-style intents.
-        q_type: QuestionType = QuestionType.OPERATIONAL_COMMAND
-        if best_match and best_match.intentCategory:
-            cat = best_match.intentCategory
-            if cat == "CONVERSATIONAL":
-                q_type = QuestionType.CONVERSATIONAL
-            elif cat == "GENERAL_QUESTION":
-                q_type = QuestionType.GENERAL_QUESTION
-
         return IntentMatchResultDto(
             bestMatch=best_match,
             topCandidates=top_candidates[:5],  # cap to top-5 for response
@@ -1053,7 +1041,6 @@ class Orchestrator:
             clarificationQuestion=None,  # Java side generates dynamically
             userInput=query,
             actionType=ActionType.QUERY,  # default; Java may infer better
-            questionType=q_type,
             targetEntity=None,
             sessionId=None,
             conversationMessage=None,

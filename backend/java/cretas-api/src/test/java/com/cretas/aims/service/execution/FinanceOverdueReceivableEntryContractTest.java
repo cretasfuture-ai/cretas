@@ -294,8 +294,7 @@ class FinanceOverdueReceivableEntryContractTest {
         AIIntentConfig cost = h.intent("INCOME_STATEMENT_QUERY", "利润表查询", "income_statement_query",
                 ToolExecutor.AccessMode.READ);
         cost.setRequiredPermission("finance:read");
-        h.recognizerAnswers(IntentMatchResult.empty(question).toBuilder()
-                .questionType(QuestionType.GENERAL_QUESTION).build());
+        h.recognizerAnswers(PythonDecisionResponses.read("advice", question));
 
         Shown shown = send(h, entry, question);
 
@@ -316,8 +315,7 @@ class FinanceOverdueReceivableEntryContractTest {
         F006BossQuestionClient mini = miniAnswers(h, FABRICATED);
         h.chatReplies(FABRICATED);
 
-        h.recognizerAnswers(IntentMatchResult.empty(input).toBuilder()
-                .questionType(QuestionType.GENERAL_QUESTION).build());
+        h.recognizerAnswers(PythonDecisionResponses.read("advice", input));
         Shown shown = send(h, entry, input);
 
         assertThat(h.recognitionCalls()).as("咨询经识别再回答").isEqualTo(1);
@@ -335,8 +333,7 @@ class FinanceOverdueReceivableEntryContractTest {
         StreamTurnCollectorEntryParityContractTest.Harness h = harness();
         F006BossQuestionClient mini = miniAnswers(h, "催款一般先电话对账，再发对账函。");
         h.chatReplies("不该到这里");
-        h.recognizerAnswers(IntentMatchResult.empty("怎么判断应收先催哪几张单？").toBuilder()
-                .questionType(QuestionType.GENERAL_QUESTION).build());
+        h.recognizerAnswers(PythonDecisionResponses.read("advice", "怎么判断应收先催哪几张单？"));
 
         Shown shown = send(h, Entry.WORKDESK_EXECUTE, "怎么判断应收先催哪几张单？");
 

@@ -270,6 +270,94 @@ class StreamTurnCollectorEntryParityContractTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"work", "legacy-work"})
+    void recordedWorkDecisionAsksForParametersAndDoesNotWrite(String fixture) throws Exception {
+        String input = "帮我报工";
+        Map<Entry, Harness> runs = runAll(h ->
+                h.recognizerAnswers(PythonDecisionResponses.read(fixture, input)),
+                IntentExecuteRequest.builder().userInput(input).mode("OPERATE").build());
+        assertSameStatusAndIntent(runs, "NEED_MORE_INFO");
+        for (Harness h : runs.values()) {
+            assertThat(h.shown.getIntentCode()).isEqualTo(REPORT_WORK_INTENT);
+            assertThat(h.recognitionCalls()).isEqualTo(1);
+            assertThat(h.toolBodyCalls()).isZero();
+            assertThat(h.llmChatCalls()).isZero();
+        }
+    }
+
+    @Test
+    void recordedFoodDecisionUsesActiveFoodKnowledgeTool() throws Exception {
+        String input = "HACCP 是什么";
+        Map<Entry, Harness> runs = runAll(h -> {
+            h.intent("FOOD_KNOWLEDGE_QUERY", "食品知识", "food_knowledge_query", ToolExecutor.AccessMode.READ);
+            org.mockito.Mockito.doReturn(Optional.of("FOOD_KNOWLEDGE_QUERY"))
+                    .when(h.knowledgeBase).matchPhrase(input);
+            h.recognizerAnswers(PythonDecisionResponses.read("food", input));
+        }, req(input));
+        assertSameStatusAndIntent(runs, "SUCCESS");
+        for (Harness h : runs.values()) {
+            assertThat(h.executedIntents).containsExactly("FOOD_KNOWLEDGE_QUERY");
+            assertThat(h.recognitionCalls()).isEqualTo(1);
+            assertThat(h.llmChatCalls()).isZero();
+        }
+    }
+
+    @Test
+    void recordedSocialDecisionUsesChatWithoutAnalysisOrTools() throws Exception {
+        String input = "谢谢";
+        Map<Entry, Harness> runs = runAll(h -> {
+            h.recognizerAnswers(PythonDecisionResponses.read("thanks", input));
+            h.chatReplies("不客气，有问题随时问我。");
+        }, IntentExecuteRequest.builder().userInput(input).build());
+        assertSameStatusAndIntent(runs, "COMPLETED");
+        for (Harness h : runs.values()) {
+            assertThat(h.shown.getFormattedText()).contains("不客气");
+            assertThat(h.recognitionCalls()).isEqualTo(1);
+            assertThat(h.llmChatCalls()).isEqualTo(1);
+            assertThat(h.toolBodyCalls()).isZero();
+            verify(h.analysisRouter, org.mockito.Mockito.never()).isAnalysisRequest(any(), any());
+        }
+    }
+
+    @Test
+    void recordedConsultationCanReachRagWebSearch() throws Exception {
+        String input = "哪里可以查阅食品安全公告";
+        RAGRouteResult web = RAGRouteResult.builder()
+                .consultationType(com.cretas.aims.dto.ai.ConsultationType.WEB_SEARCH)
+                .confidence(0.9).matchedKeywords(List.of()).build();
+        Map<Entry, Harness> runs = runAll(h -> {
+            h.recognizerAnswers(PythonDecisionResponses.read("advice", input));
+            when(h.rag.route(input)).thenReturn(web);
+            when(h.rag.executeWebSearch(input, web)).thenReturn("请查阅监管部门公告。");
+        }, req(input));
+        for (Harness h : runs.values()) {
+            assertThat(h.shown.getStatus()).isEqualTo("RAG_COMPLETED");
+            assertThat(h.shown.getMessage()).contains("监管部门公告");
+            assertThat(h.recognitionCalls()).isEqualTo(1);
+            assertThat(h.llmChatCalls()).isZero();
+            verify(h.rag).executeWebSearch(input, web);
+        }
+    }
+
+    @Test
+    void consultationTraceabilityCannotDispatchAWriteSuggestedByRag() throws Exception {
+        String input = "请解释批次追溯的流程";
+        RAGRouteResult route = RAGRouteResult.builder()
+                .consultationType(com.cretas.aims.dto.ai.ConsultationType.TRACEABILITY)
+                .suggestedIntent(REPORT_WORK_INTENT).confidence(0.9).extractedParams(Map.of()).build();
+        Map<Entry, Harness> runs = runAll(h -> {
+            h.recognizerAnswers(PythonDecisionResponses.read("advice", input));
+            when(h.rag.route(input)).thenReturn(route);
+        }, IntentExecuteRequest.builder().userInput(input).mode("OPERATE").build());
+        assertSameStatusAndIntent(runs, "READ_MODE_WRITE_BLOCKED");
+        for (Harness h : runs.values()) {
+            assertThat(h.recognitionCalls()).isEqualTo(1);
+            assertThat(h.toolLayerCalls()).isZero();
+            assertThat(h.toolBodyCalls()).isZero();
+        }
+    }
+
     @Test
     @DisplayName("审批: 声明需要审批 + forceExecute → 两入口都停在 PENDING_APPROVAL, 不执行")
     void approvalHasSameStatusOnBothEntries() throws Exception {
@@ -397,21 +485,21 @@ class StreamTurnCollectorEntryParityContractTest {
     @Test
     void retiredSprint12FallbackDoesNotTurnAConsultationIntoAnExplicitIntent() throws Exception {
         String input = "库存查询";
-        Harness h = new Harness(Entry.EXECUTE);
-        assertThat(h.knowledgeBase.matchPhrase(input, "FACTORY")).contains(INVENTORY_INTENT);
-        assertThat(h.recognizer.getIntentByCode(FACTORY, INVENTORY_INTENT)).isPresent();
-        h.build();
-        try (AuthenticatedActor.ActorScope ignored = AuthenticatedActor.trustedAsyncScope(h.actor())) {
-            assertThat(h.orchestrator.routeEarlyGeneralQuestion(
-                    FACTORY, input, QuestionType.GENERAL_QUESTION,
-                    IntentExecuteRequest.builder().userInput(input).build(), USER, ROLE)).isNull();
+        Map<Entry, Harness> runs = runAll(h -> {
+            assertThat(h.knowledgeBase.matchPhrase(input, "FACTORY")).contains(INVENTORY_INTENT);
+            assertThat(h.recognizer.getIntentByCode(FACTORY, INVENTORY_INTENT)).isPresent();
+            h.recognizerAnswers(PythonDecisionResponses.read("advice", input));
+            h.chatReplies(CHAT_REPLY);
+        }, req(input));
+        for (Harness h : runs.values()) {
+            assertThat(h.executedIntents).isEmpty();
+            assertThat(h.recognitionCalls()).isEqualTo(1);
         }
-        assertThat(h.executedIntents).isEmpty();
     }
 
     // ------------------------------------------------------------------ PR-3 复审 M2: 分析流准入 (两入口共用一处)
 
-    private static final String ANALYSIS_INPUT = "分析一下最近的成本走势";
+    private static final String ANALYSIS_INPUT = "为什么这个月成本高";
     private static final String ANALYSIS_TEXT = "分析结论：成本上升主要来自包材与能耗。";
     /** 存档经营报告里的一句 (兜底时会被拼进模型提示词); 模型桩把系统提示词原样回出来, 报告进没进回复一看便知。 */
     private static final String REPORT_MARKER = "日报存档采购单价九九八八元每公斤";
@@ -421,7 +509,7 @@ class StreamTurnCollectorEntryParityContractTest {
      * {@link IntentPermissionGate}, 只桩用户仓库): 分析流准入那一次检查交给真实的门, 其它意图检查照旧放行。
      */
     private static void analysisTurn(Harness h, String role, boolean analysisSucceeds, boolean seesFinanceFigures) {
-        org.mockito.Mockito.doReturn(QuestionType.GENERAL_QUESTION).when(h.knowledgeBase).detectQuestionType(ANALYSIS_INPUT);
+        h.recognizerAnswers(PythonDecisionResponses.read("analysis", ANALYSIS_INPUT));
         when(h.analysisRouter.isAnalysisRequest(ANALYSIS_INPUT, QuestionType.GENERAL_QUESTION)).thenReturn(true);
         when(h.analysisRouter.detectAnalysisTopic(ANALYSIS_INPUT)).thenReturn(AnalysisTopic.values()[0]);
         when(h.complexityRouter.route(eq(ANALYSIS_INPUT), any())).thenReturn(ProcessingMode.MULTI_AGENT);
@@ -460,23 +548,11 @@ class StreamTurnCollectorEntryParityContractTest {
         return gate;
     }
 
-    /** 直接运行保留的分析流程，继续覆盖权限与存档可见范围。 */
+    /** 在两个用户入口覆盖分析流的权限与存档可见范围。 */
     private static Map<Entry, Harness> runAnalysis(Consumer<Harness> setup) throws Exception {
         try (com.cretas.aims.utils.SecurityUtils.Scope ignored =
                      com.cretas.aims.utils.SecurityUtils.trustedUserIdScope(USER)) {
-            Map<Entry, Harness> runs = new java.util.EnumMap<>(Entry.class);
-            for (Entry entry : Entry.values()) {
-                Harness h = new Harness(entry);
-                setup.accept(h);
-                h.build();
-                try (AuthenticatedActor.ActorScope actorScope = AuthenticatedActor.trustedAsyncScope(h.actor())) {
-                    h.shown = h.orchestrator.routeEarlyGeneralQuestion(FACTORY, ANALYSIS_INPUT,
-                            QuestionType.GENERAL_QUESTION, IntentExecuteRequest.builder().userInput(ANALYSIS_INPUT).build(),
-                            USER, h.actor().role());
-                }
-                runs.put(entry, h);
-            }
-            return runs;
+            return runAll(setup, req(ANALYSIS_INPUT));
         }
     }
 
@@ -516,7 +592,7 @@ class StreamTurnCollectorEntryParityContractTest {
             assertThat(invocationsOf(h.reports, "findFirstByFactoryIdAndReportTypeAndExpiresAtAfterOrderByCreatedAtDesc"))
                     .as(entry + ": 没读存档经营报告").isZero();
             assertThat(h.llmChatCalls()).as(entry + ": 没调模型").isZero();
-            assertThat(h.recognitionCalls()).as(entry + ": 也没转去识别").isZero();
+            assertThat(h.recognitionCalls()).as(entry + ": 完成一次入口识别后拒绝").isEqualTo(1);
         }
         assertThat(envelope(runs.get(Entry.EXECUTE).shown).getSuccess()).as("/execute envelope 不报成功").isFalse();
     }

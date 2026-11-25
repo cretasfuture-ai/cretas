@@ -4,11 +4,15 @@ import com.cretas.aims.ai.tool.ToolRegistry;
 import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.cache.IntentResultCache;
 import com.cretas.aims.client.PythonAiMatcherClient;
+import com.cretas.aims.config.IntentKnowledgeBase.QuestionType;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.dto.intent.PythonIntentMatchRequest;
+import com.cretas.aims.dto.intent.PythonIntentMatchResponse;
 import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.service.consent.LlmEgressGuard;
 import com.cretas.aims.service.impl.AIIntentServiceImpl;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -109,6 +113,46 @@ class PhraseDecisionRoutingContractTest {
 
         assertThat(recognize("F006").hasMatch()).isFalse();
         verify(python, times(2)).match(any());
+    }
+
+    @Test
+    void olderPythonWriteWithoutPhraseDecisionAttestationOnlyOffersConfirmation() throws Exception {
+        String input = "帮我报工";
+        IntentMatchResult legacy = recorded("legacy-work");
+        String code = legacy.getBestMatch().getIntentCode();
+        when(pipeline.phraseCandidateCodes(input, "F006")).thenReturn(List.of(code));
+        when(configs.getIntentByCode("F006", code)).thenReturn(Optional.of(legacy.getBestMatch()));
+        when(python.match(any())).thenReturn(legacy);
+
+        IntentMatchResult result = service.recognizeIntentWithConfidence(
+                input, "F006", 3, 41L, "factory_super_admin", null);
+        assertThat(legacy.getTimingMs()).doesNotContainKey("phraseDecisionRouting");
+        assertThat(result.hasMatch()).isFalse();
+        assertThat(result.getRequiresConfirmation()).isTrue();
+        assertThat(result.getTimingMs()).containsEntry("purposeConfirmationOnly", 1L);
+        verifyNoInteractions(cache);
+    }
+
+    @Test
+    void legacyNoneIsStillTerminalAndDoesNotAcquireTheSocialVoice() throws Exception {
+        IntentMatchResult legacy = recorded("legacy-none");
+        when(python.match(any())).thenReturn(legacy);
+
+        assertThat(legacy.getQuestionType()).isEqualTo(QuestionType.CONVERSATIONAL);
+        IntentMatchResult result = recognize("F006");
+        assertThat(result.hasMatch()).isFalse();
+        assertThat(result.getQuestionType()).isNull();
+        assertThat(result.getTimingMs()).containsEntry("decisionNone", 1L);
+        verify(pipeline, org.mockito.Mockito.never()).recognizeIntentWithConfidence(
+                any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any(), any());
+    }
+
+    private static IntentMatchResult recorded(String fixture) throws java.io.IOException {
+        try (var source = PhraseDecisionRoutingContractTest.class
+                .getResourceAsStream("/decision-replies/" + fixture + ".json")) {
+            return new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+                    .readValue(source, PythonIntentMatchResponse.class).getData();
+        }
     }
 
     private IntentMatchResult recognize(String factory) {
