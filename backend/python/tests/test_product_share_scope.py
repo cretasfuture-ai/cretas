@@ -148,11 +148,44 @@ async def test_existing_nonempty_blocks_and_chart_are_replayed_from_the_main_key
 
 @pytest.mark.parametrize("locale, query", QUERIES)
 async def test_exact_share_adds_only_the_sse_key_suffix(monkeypatch, locale, query):
-    _, _, sse = await _ask_with_sse_key(monkeypatch, locale, query)
-    (actual, scope, data, kwargs), = sse
-    assert data[-1] == "share-v2"
-    assert kwargs["prompt_version"] == "chat-general-sse-v4"
-    assert actual != chat.result_key(scope, "chat-general-sse", data[:-1], **kwargs).field
+    memory = MemoryCache()
+    monkeypatch.setattr(storage, "get_cache", lambda: memory)
+    original_key = chat.result_key
+    seen = []
+
+    def capture(scope, surface, data, **kwargs):
+        key = original_key(scope, surface, data, **kwargs)
+        if surface in ("chat-general-sse", "chat-upload-bound-result"):
+            seen.append((surface, key.field, kwargs))
+        return key
+
+    class AggregatedUpload(fixture.FakeConn):
+        async def fetch(self, sql, *args):
+            if "AS label" in sql and "AS total" in sql:
+                assert args[:4] == (71, fixture.FACTORY, "产品名称", "销售收入(万元)")
+                return [{"label": row["产品名称"], "total": row["销售收入(万元)"], "n": 1} for row in ROWS]
+            return await super().fetch(sql, *args)
+
+    monkeypatch.setattr(fixture, "FakeConn", AggregatedUpload)
+    monkeypatch.setattr(chat, "result_key", capture)
+    events, done, prompts, _ = await fixture.ask(
+        monkeypatch, query, {71: (ROWS, FIELDS)}, sheet_id="71", post=True, locale=locale, answer=ANSWERS[locale],
+    )
+    assert not prompts and not done.get("incompleteReason")
+    [(surface, key, kwargs)] = seen
+    assert surface == "chat-upload-bound-result" and kwargs["question"] == query
+    assert kwargs["prompt_version"] != "chat-general-sse-v4" and key in memory.values
+    [chart] = done["charts"]
+    result = chart["question_chart"]
+    assert result["measure"] == "销售收入(万元)" and result["total"] == 200 and result["month"] is None
+    assert [value["pct"] for value in result["shares"]] == [60, 27.5, 12.5]
+    assert [value["label"] for value in result["shares"]] == ["酱牛肉", "A", "C"]
+    found_percent = ("60,0%", "27,5%", "12,5%") if locale == "it-IT" else ("60.0%", "27.5%", "12.5%")
+    assert all(value in done["answer"] for value in found_percent)
+    assert ("万元" if locale == "zh-CN" else "CNY") in done["answer"]
+    assert result["display_answer"] == done["answer"] == "".join(text for kind, text in events if kind == "chunk")
+    assert [payload for event, payload in events if event == "charts"] == [[chart]]
+    assert all(ANSWERS[locale] not in text for text in [done["answer"], *(chunk for kind, chunk in events if kind == "chunk")])
 
 
 @pytest.mark.parametrize("locale, query", [

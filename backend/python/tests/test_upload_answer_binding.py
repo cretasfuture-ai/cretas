@@ -5,6 +5,7 @@ import pytest
 from smartbi.api import chat
 from smartbi.services.llm_answer_cache import LlmAnswerCache
 from tests import test_weimei_retest_r4 as wire
+from tests.analysis_cache_fixtures import analysis_cache
 
 
 UPLOAD = 5336
@@ -183,6 +184,77 @@ def test_calendar_day_total_averages_days_and_returns_all_extreme_ties():
 
 
 @pytest.mark.asyncio
+async def test_plain_plan_uses_the_typed_null_predicate_on_the_full_source(monkeypatch):
+    query = "数出已经登记产出、但检查值留空的记录"
+    rows = [
+        {"产出": 0, "检查值": "", "标签": "included-zero"},
+        {"产出": 8, "检查值": "  ", "标签": "included-whitespace"},
+        {"产出": 7, "检查值": 0, "标签": "excluded-present-zero"},
+        {"产出": None, "检查值": None, "标签": "excluded-no-output"},
+    ]
+    fields = [(name, name != "标签", name == "标签", False) for name in rows[0]]
+    plan = {"intent": "compute", "publish": "exact", "filters": [
+        {"col": "产出", "op": "present"}, {"col": "检查值", "op": "is_null"},
+    ], "metrics": [{"func": "count", "col": None}]}
+    outcomes = []
+    events, done, narrative, _ = await wire.ask(
+        monkeypatch, query, {UPLOAD: (rows, fields)}, sheet_id=str(UPLOAD), plans=[plan],
+        computed_blocks=outcomes,
+    )
+    assert "命中 2 / 4 行" in outcomes[0]
+    assert "产出 present" in done["answer"] and "检查值 is" in done["answer"]
+    assert "2 行" in done["answer"] and not done.get("incompleteReason") and not narrative
+    assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
+
+
+@pytest.mark.asyncio
+async def test_text_fact_keeps_deliberately_selected_long_cell_and_row_limit(monkeypatch):
+    note = "工位 A01 复核记录：" + "已核对交接标签和工装。" * 9
+    hidden = "工位 B02 不在这次筛选内"
+    rows = [{"工位": "A01", "备注": note}, {"工位": "A01", "备注": "限行后不展示"}, {"工位": "B02", "备注": hidden}]
+    fields = [("工位", False, True, False), ("备注", False, False, False)]
+    plan = {"intent": "compute", "publish": "exact", "filters": [{"col": "工位", "op": "==", "value": "A01"}],
+            "columns": ["工位", "备注"], "limit": 1}
+    events, done, _, _ = await wire.ask(
+        monkeypatch, "列出 A01 的一条交接情况", {UPLOAD: (rows, fields)}, sheet_id=str(UPLOAD), plans=[plan],
+    )
+    assert "命中 2 / 3 行" in done["answer"] and note in done["answer"]
+    assert hidden not in done["answer"] and "限行后不展示" not in done["answer"]
+    assert "".join(text for kind, text in events if kind == "chunk") == done["answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_source", [False, True], ids=["asked-range", "threshold-column"])
+async def test_explicit_threshold_publishes_only_measured_violations(monkeypatch, from_source):
+    rows = [
+        {"点位": "A", "温度(℃)": 37, "温度上限(℃)": 40},
+        {"点位": "B", "温度(℃)": 43, "温度上限(℃)": 41},
+        {"点位": "C", "温度(℃)": None, "温度上限(℃)": 40},
+        {"点位": "D", "温度(℃)": 44, "温度上限(℃)": None},
+    ]
+    fields = [("点位", False, True, False), ("温度(℃)", True, False, False), ("温度上限(℃)", True, False, False)]
+    op, bound = (">", {"column": "温度上限(℃)"}) if from_source else ("outside", {"lower": 30, "upper": 42})
+    query = "数一数并列出超过源表温度上限的点位" if from_source else "数一数并列出超出 30 到 42℃ 的点位"
+    plan = {"intent": "compute", "publish": "exact", "columns": list(rows[0]), "limit": 10,
+            "filters": [{"col": "温度(℃)", "op": op, "value": bound}]}
+    executed = []
+    events, done, narrative, _ = await wire.ask(
+        monkeypatch, query, {UPLOAD: (rows, fields)}, sheet_id=str(UPLOAD), plans=[plan],
+        executed_outcomes=executed, answer="所有点位均正常。根因是设备老化。",
+    )
+    body = done["answer"]
+    expected = [["B", 43, 41]] if from_source else [["B", 43, 41], ["D", 44, None]]
+    assert [row[:2] for row in executed[0].result.rows] == [row[:2] for row in expected]
+    assert not done.get("incompleteReason") and not narrative
+    assert f"命中 {len(expected)} / 4 行" in body and "点位: B · 温度(℃): 43" in body
+    assert ("点位: D" in body) is not from_source
+    assert ("温度(℃) \\> 温度上限(℃)" if from_source else "outside \\[30, 42\\]") in body
+    forbidden = ("点位: A", "点位: C", "均正常", "设备老化")
+    assert all(word not in body for word in forbidden)
+    assert all(word not in chunk for kind, chunk in events if kind == "chunk" for word in forbidden)
+
+
+@pytest.mark.asyncio
 async def test_writeback_records_only_the_published_bound_answer(monkeypatch):
     class WithUser(wire._Request):
         def __init__(self):
@@ -287,3 +359,62 @@ async def test_json_upload_and_restricted_stream_bypass_narrative(monkeypatch, p
         assert all(value not in prompt for prompt in captured for value in ("998877", "887766", "665544", "773311"))
     if poison_plan:
         assert len(captured) == 2 and all("candidates" not in prompt for prompt in captured)
+
+
+@pytest.mark.asyncio
+async def test_hot_bound_cache_cannot_publish_after_price_revocation(monkeypatch, analysis_cache):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from auth_middleware import JWTAuthMiddleware
+    from tests.analysis_cache_fixtures import text_with_stop
+    from tests.test_chart_insight_answer_cache import SECRET, headers
+
+    rows = [{"产品": "A01", "销量": 7, "销售金额(元)": 987654321}]
+    fields = [("产品", False, True, False), ("销量", True, False, False), ("销售金额(元)", True, False, False)]
+    can_view_prices = True
+
+    async def pool():
+        return wire._Pool(wire.FakeConn({UPLOAD: (rows, fields)}, []))
+
+    async def permission(_):
+        return can_view_prices
+
+    async def plan(_generator, prompt, _system):
+        if not can_view_prices:
+            assert "987654321" not in prompt and "销售金额" not in prompt
+            return '{"intent":"no_metric","missing":"requested amount"}'
+        return '{"intent":"compute","publish":"exact","metrics":[{"func":"sum","col":"销售金额(元)"}]}'
+
+    async def call(generator, prompt, system, **_options):
+        return await plan(generator, prompt, system)
+
+    monkeypatch.setattr("smartbi.config.get_pg_pool", pool)
+    monkeypatch.setattr(chat, "can_view_insight_prices", permission)
+    monkeypatch.setattr(chat, "_select_upload_facts", plan)
+    monkeypatch.setattr(chat.InsightGenerator, "_call_llm", call)
+    monkeypatch.setattr(chat, "text_with_finish_reason", text_with_stop)
+    app = FastAPI()
+    app.add_middleware(JWTAuthMiddleware, jwt_secret=SECRET)
+    app.include_router(chat.router, prefix="/api/chat")
+    request = {"query": "请计算销售金额合计", "sheet_id": str(UPLOAD), "upload_explicitly_selected": True}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async def fetch():
+            response = await client.post("/api/chat/general-analysis-stream", json=request,
+                                         headers=headers(wire.FACTORY, stream=True))
+            assert response.status_code == 200
+            events = wire._parse_sse(response.text)
+            done = next(payload for event, payload in events if event == "done")
+            assert "".join(payload for event, payload in events if event == "chunk") == done["answer"]
+            return events, done
+
+        _, cold = await fetch()
+        assert not cold["cacheHit"] and cold["cacheToken"]
+        assert "987,654,321" in cold["answer"] and "元" in cold["answer"]
+        _, warm = await fetch()
+        assert warm["cacheHit"] and warm["cacheToken"] == cold["cacheToken"]
+        assert warm["answer"] == cold["answer"]
+        can_view_prices = False
+        events, restricted = await fetch()
+        assert not restricted["cacheHit"] and restricted.get("cacheToken") != warm["cacheToken"]
+        assert all(value not in str(events) for value in ("987654321", "987,654,321"))

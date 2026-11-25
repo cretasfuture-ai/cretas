@@ -1778,9 +1778,15 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         # astype(object): 混合 int/float 列 .values 会整体升成 float (编码 22002 -> 22002.0 -> 22,002)
         res = ExecResult(cols, shown.astype(object).values.tolist(), total, matched, fdesc, notes,
                          group_by=gb, mode="grouped", metric_functions={m["name"]: m["func"] for m in metrics})
+        code_groups = set(identifier_columns(gb, list(roles.values()), df))
+        groups = []
+        for row in res.rows:
+            key = tuple(row[:len(gb)])
+            labels = tuple((column, _fmt(value, code=True) if column in code_groups else str(value))
+                           for column, value in zip(gb, key))
+            groups.append((labels, grouped_frames[key], row[len(gb):]))
         res.facts = _legacy_aggregate_facts(
-            df, ((tuple(zip(gb, map(str, row[:len(gb)]))), grouped_frames[tuple(row[:len(gb)])], row[len(gb):])
-                 for row in res.rows), metrics, plan["filters"], roles)
+            df, groups, metrics, plan["filters"], roles)
         if plan.get("include_total"):
             additive = [metric for metric in metrics if metric["func"] in ("sum", "count")]
             values = [_metric_value(work, metric, roles) for metric in additive]

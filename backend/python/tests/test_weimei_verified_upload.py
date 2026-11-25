@@ -1,6 +1,7 @@
 """Ensure uploaded-table findings use the full source and reach the customer SSE route."""
 
 from datetime import date, timedelta
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,7 +10,7 @@ import pytest
 from tests.analysis_cache_fixtures import analysis_cache  # noqa: F401
 from tests.test_general_analysis_answer_grounding import fields
 from tests.test_weimei_retest_r3b import FILM_FIELDS, FILM_PLAN, FILM_Q, film_rows
-from tests.test_weimei_retest_r4 import _clean_agg_cache, ask  # noqa: F401
+from tests.test_weimei_retest_r4 import _clean_agg_cache, ask, ask_facts  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -195,46 +196,61 @@ async def test_r3_share_preserves_a_different_or_wrong_denominator(monkeypatch, 
 async def test_standalone_threshold_text_and_actions_use_main_notice(monkeypatch, locale, observed, claim, note):
     rows = [{"日期": "2026-10-01", "温度℃": 43.2}, {"日期": "2026-10-02", "温度℃": 31}]
     answer = f"{observed}\n{claim}"
-    _, done, prompts, _ = await ask(
+    plan = {"intent": "compute", "metrics": [{"func": "max", "col": "温度℃"}]}
+    events, done, outcomes, _ = await ask_facts(
         monkeypatch, "温度情况如何？", {91: (rows, fields(rows))}, sheet_id="91",
-        answer=answer, post=True, locale=locale,
+        answer=answer, post=True, locale=locale, plans=[plan],
     )
-    assert prompts and not done.get("incomplete")
-    assert done["answer"] == (f"{answer}\n\n{note}" if note else answer)
+    [fact] = outcomes[0].facts
+    assert fact.operation == "max" and fact.value == 43.2 and fact.numerator.scope.col == "温度℃"
+    amount = "43,20" if locale == "it-IT" else "43.20"
+    assert f"温度℃ = {amount}" in done["answer"] and not done.get("incompleteReason")
+    assert claim not in done["answer"] and (not note or note not in done["answer"])
+    assert all(claim not in chunk for kind, chunk in events if kind == "chunk")
 
 
 async def test_r3_observed_range_survives_without_a_user_or_source_limit(monkeypatch):
     rows = [{"日期": "2026-10-01", "温度℃": 43.2}, {"日期": "2026-10-02", "温度℃": 31}]
     answer = "本月温度保持在 31℃～43.2℃。"
-    _, done, prompts, _ = await ask(
-        monkeypatch, "温度情况如何？", {91: (rows, fields(rows))}, sheet_id="91", answer=answer, post=True,
+    plan = {"intent": "compute", "metrics": [{"func": func, "col": "温度℃"} for func in ("min", "max")]}
+    events, done, outcomes, _ = await ask_facts(
+        monkeypatch, "温度情况如何？", {91: (rows, fields(rows))}, sheet_id="91", answer=answer, post=True, plans=[plan],
     )
-    assert prompts and not done.get("incomplete") and done["answer"] == answer
+    assert [(fact.operation, fact.value) for fact in outcomes[0].facts] == [("min", 31), ("max", 43.2)]
+    assert "温度℃ = 31.00" in done["answer"] and "温度℃ = 43.20" in done["answer"]
+    assert not done.get("incompleteReason") and "保持在" not in done["answer"]
+    assert all("保持在" not in chunk for kind, chunk in events if kind == "chunk")
 
 
 async def test_post_streams_verified_sentences_before_model_finishes(monkeypatch):
+    from smartbi.api import chat
+
     rows = [{"日期": "2026-10-01", "温度℃": 43.2, "湿度%": 99}]
     streamed = []
-    observed_while_model_running = []
+    checks = []
 
-    async def fragments():
-        yield "温度最高 43."
-        yield "2℃，属于异常。湿度"
-        observed_while_model_running.extend(streamed)
-        yield "最高 99%。建议复核记录。"
+    async def select(_generator, prompt, _system):
+        assert not streamed
+        ids = [candidate["id"] for candidate in json.loads(prompt)["candidates"]]
+        checks.append(ids)
+        assert len(ids) == 2
+        return json.dumps({"decision": "match", "selections": [{"id": fact_id} for fact_id in ids]})
 
     def collect(event):
         if event[0] == "chunk":
             streamed.append(event[1])
 
+    monkeypatch.setattr(chat, "_select_upload_facts", select)
+    plan = {"intent": "compute", "metrics": [{"func": "max", "col": col} for col in ("温度℃", "湿度%")]}
     _, done, prompts, _ = await ask(
         monkeypatch, "温度湿度是否正常？", {91: (rows, fields(rows))}, sheet_id="91",
-        answer=fragments(), post=True, observe_event=collect,
+        answer="温度最高 43.2℃，属于异常。湿度最高 99%。建议复核记录。",
+        plans=[plan], post=True, observe_event=collect,
     )
-    assert len(prompts) == 1
-    assert observed_while_model_running == ["温度最高 43.2℃。"]
-    assert len(streamed) >= 2 and "".join(streamed) == done["answer"]
-    assert "异常" not in done["answer"] and "湿度最高 99%" in done["answer"]
+    assert len(checks) == 1 and not prompts
+    assert streamed and "".join(streamed) == done["answer"]
+    assert "温度℃ = 43.20" in done["answer"] and "湿度% = 99.00" in done["answer"]
+    assert all("异常" not in text and "建议" not in text for text in [done["answer"], *streamed])
 
 
 async def test_upload_soft_timeout_ends_with_notice_and_without_cache_fallback(monkeypatch, caplog):

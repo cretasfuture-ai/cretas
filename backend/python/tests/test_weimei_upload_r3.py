@@ -10,7 +10,7 @@ import pytest
 from tests.analysis_cache_fixtures import analysis_cache  # noqa: F401
 from tests.test_general_analysis_answer_grounding import fields
 from tests.test_weimei_retest_r3b import FILM_FIELDS, FILM_PLAN, FILM_Q, film_rows
-from tests.test_weimei_retest_r4 import _clean_agg_cache, ask  # noqa: F401
+from tests.test_weimei_retest_r4 import _clean_agg_cache, ask, ask_facts  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -176,15 +176,23 @@ async def test_r3_soft_timeout_applies_before_the_first_chunk(monkeypatch, stall
 async def test_r3_foreign_total_claims_in_post(monkeypatch, locale, answer, total, correction):
     rows = film_rows()
     rows[0]["用量(卷)"] += total - 133
-    events, done, prompts, _ = await ask(
+    plan = dict(FILM_PLAN, include_total=True,
+                filters=[{"col": "日期", "op": "==", "value": "2026-10"}])
+    events, done, executed, _ = await ask_facts(
         monkeypatch, FILM_Q, {5321: (rows, FILM_FIELDS)}, sheet_id="5321",
-        plans=[FILM_PLAN], answer=answer, locale=locale, post=True,
+        plans=[plan], answer=answer, locale=locale, post=True,
     )
-    assert prompts and not done.get("incomplete")
-    if correction:
-        assert "133 rolls in total." in done["answer"] and correction in done["answer"]
-    else:
-        assert done["answer"] == answer
+    assert not done.get("incomplete")
+    winner, overall = executed[0].facts
+    assert winner.group == (("卷膜编码", "FIL20-C"),) and winner.value == total - 81 and winner.unit == "卷"
+    assert not overall.group and overall.value == total and overall.unit == "卷"
+    formatted = f"{total:,.2f}"
+    if locale == "it-IT":
+        formatted = formatted.translate(str.maketrans(",.", ".,"))
+    assert f"= {formatted} 卷" in done["answer"] and "日期 == 2026-10" in done["answer"]
+    forbidden = ("119 rolls", "8 film codes", "8 codici", "1 234,25", correction)
+    assert all(claim not in text for text in [done["answer"], *(chunk for kind, chunk in events if kind == "chunk")]
+               for claim in forbidden if claim)
     assert_stream_body(events, done)
 
 

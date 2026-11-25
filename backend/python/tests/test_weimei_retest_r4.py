@@ -107,7 +107,8 @@ def _parse_sse(body: str):
 
 async def ask(monkeypatch, question, tables, *, answer="（桩）", plans=None, candidates=None,
               sheet_id=None, computed_blocks=None, request_options=None, complete=True, post=False,
-              locale="zh-CN", observe_event=None, request_id=None, observe_feedback_capture=None):
+              locale="zh-CN", observe_event=None, request_id=None, observe_feedback_capture=None,
+              executed_outcomes=None):
     """plans: 规划器依次返回的计划 (最后一个重复); 返回 (events, done, 注入 LLM 的提示词列表, 规划器调用次数)。"""
     from tests.analysis_cache_fixtures import configured_price_grant
 
@@ -143,14 +144,17 @@ async def ask(monkeypatch, question, tables, *, answer="（桩）", plans=None, 
     monkeypatch.setattr("smartbi.services.llm_fallback_logger.log_fallback", _log_fallback)
     monkeypatch.setattr(chat_mod, "_chat_cache_get", lambda _k: None)
     monkeypatch.setattr(chat_mod, "_chat_cache_set", lambda *a: None)
-    if computed_blocks is not None:
+    if computed_blocks is not None or executed_outcomes is not None:
         from smartbi.services import row_level_qa
 
         original = row_level_qa.answer_row_level
 
         async def record_computation(*args, **kwargs):
             outcome = await original(*args, **kwargs)
-            computed_blocks.append(outcome.text)
+            if computed_blocks is not None:
+                computed_blocks.append(outcome.text)
+            if executed_outcomes is not None:
+                executed_outcomes.append(outcome)
             return outcome
 
         monkeypatch.setattr(row_level_qa, "answer_row_level", record_computation)
@@ -200,6 +204,20 @@ async def ask(monkeypatch, question, tables, *, answer="（桩）", plans=None, 
     events = _parse_sse(body)
     done = next(d for e, d in events if e == "done")
     return events, done, prompts, calls
+
+
+async def ask_facts(monkeypatch, question, tables, *, plans=(), **options):
+    """Stub the planner's structured answer, then observe the real execution and publication."""
+    executed = []
+    confirmed = [{**plan, "publish": "exact"} if plan.get("intent") == "compute" else plan for plan in plans]
+    events, done, narrative, calls = await ask(
+        monkeypatch, question, tables, plans=confirmed or None, executed_outcomes=executed, **options,
+    )
+    chunks = [text for kind, text in events if kind == "chunk"]
+    assert not narrative
+    assert chunks and "".join(chunks) == done["answer"]
+    assert [kind for kind, _ in events].count("done") == 1
+    return events, done, executed, calls
 
 
 def _chart_titles(events):
@@ -354,26 +372,37 @@ OUTSIDE_Q = "10月哪些产品是计划外生产的"
 async def test_4_month_written_as_date_equality_still_lists_the_nine_rows(monkeypatch):
     plan = {"intent": "compute", "filters": [{"col": "结论", "op": "==", "value": "计划外生产"},
                                               {"col": "日期", "op": "==", "value": "2026-10"}]}
-    _, done, prompts, _ = await ask(monkeypatch, OUTSIDE_Q, {5323: (plan_rows(), PLAN_FIELDS)}, plans=[plan])
-    block = prompts[0]
-    assert "命中 9 / 12 行" in block                                # 改前: 命中 0 / 12 行 -> 「10月没有计划外生产」
-    assert block.count("计划外生产 |") == 9 and "编码缺失" in block
-    assert "无满足条件的行" not in block
+    events, done, outcomes, _ = await ask_facts(monkeypatch, OUTSIDE_Q, {5323: (plan_rows(), PLAN_FIELDS)}, plans=[plan])
+    result = outcomes[0].result
+    assert (result.matched_rows, result.total_rows) == (9, 12)
+    assert len(result.rows) == 9 and done["answer"].count("结论: 计划外生产") == 9
+    assert "命中 9 / 12 行" in done["answer"] and "日期 == 2026-10" in done["answer"]
+    assert "产品编码: (空)" in done["answer"]
+    assert all("没有符合条件" not in text for text in [done["answer"], *(chunk for kind, chunk in events if kind == "chunk")])
 
 
 async def test_4_planner_value_that_does_not_exist_is_sent_back_once_with_the_real_values(monkeypatch):
     bad = {"intent": "compute", "filters": [{"col": "结论", "op": "==", "value": "计划外"}]}
     good = {"intent": "compute", "filters": [{"col": "结论", "op": "==", "value": "计划外生产"}]}
-    _, _, prompts, calls = await ask(monkeypatch, OUTSIDE_Q, {5323: (plan_rows(), PLAN_FIELDS)}, plans=[bad, good])
+    events, done, outcomes, calls = await ask_facts(
+        monkeypatch, OUTSIDE_Q, {5323: (plan_rows(), PLAN_FIELDS)}, plans=[bad, good],
+    )
     assert len(calls) == 2 and "没有取值「计划外」" in calls[1] and "计划外生产" in calls[1]
-    assert "命中 9 / 12 行" in prompts[0]
+    assert outcomes[0].result.matched_rows == 9 and outcomes[0].result.total_rows == 12
+    assert "命中 9 / 12 行" in done["answer"] and "结论 == 计划外生产" in done["answer"]
+    assert all("没有取值" not in text for text in [done["answer"], *(chunk for kind, chunk in events if kind == "chunk")])
 
 
 async def test_4_value_that_really_is_absent_is_answered_as_zero_rows_not_as_uncomputed(monkeypatch):
     plan = {"intent": "compute", "filters": [{"col": "结论", "op": "==", "value": "停线"}]}
-    _, _, prompts, _ = await ask(monkeypatch, "10月计划vs实产里有没有停线的品项？", {5323: (plan_rows(), PLAN_FIELDS)}, plans=[plan],
-                             candidates=PLAN_DETAIL)
-    assert "命中 0 / 12 行" in prompts[0] and "行级计算未完成" not in prompts[0]
+    events, done, outcomes, _ = await ask_facts(
+        monkeypatch, "10月计划vs实产里有没有停线的品项？", {5323: (plan_rows(), PLAN_FIELDS)}, plans=[plan],
+        candidates=PLAN_DETAIL,
+    )
+    assert outcomes[0].result.matched_rows == 0 and outcomes[0].result.total_rows == 12
+    assert "命中 0 / 12 行" in done["answer"] and "结论 == 停线" in done["answer"]
+    assert not done.get("incompleteReason") and "没有符合条件" in done["answer"]
+    assert all("行级计算未完成" not in text for text in [done["answer"], *(chunk for kind, chunk in events if kind == "chunk")])
 
 
 # ============ 12. 计划与实际: 浏览器那次答成按日平均 0.80 ============
@@ -460,11 +489,17 @@ async def test_3_code_column_is_not_summarised_as_a_number_in_the_prompt(monkeyp
 
 async def test_3_answer_that_writes_the_code_with_a_thousands_separator_is_corrected(monkeypatch):
     wrong = "产品编码 22,002 最多，其次是 260,403，共 3 次。"
-    _, done, _, _ = await ask(monkeypatch, CODE_Q, {5323: (code_rows(), PLAN_FIELDS)},
-                              answer=wrong, plans=[CODE_PLAN], candidates=PLAN_DETAIL)
-    assert "22002" in done["answer"] and "260403" in done["answer"]
-    assert "22,002" not in done["answer"] and "260,403" not in done["answer"]
-    assert done["answer_corrected"] is True
+    events, done, outcomes, _ = await ask_facts(
+        monkeypatch, CODE_Q, {5323: (code_rows(), PLAN_FIELDS)}, answer=wrong, plans=[CODE_PLAN],
+        candidates=PLAN_DETAIL,
+    )
+    assert {int(fact.group[0][1]): (fact.value, fact.unit) for fact in outcomes[0].facts} == {
+        22002: (3, "rows"), 260403: (3, "rows"), 210016: (3, "rows"),
+    }
+    assert all(f"产品编码={code} = 3 行" in done["answer"] for code in (22002, 260403, 210016))
+    assert "结论 == 计划了未生产" in done["answer"]
+    assert all("22,002" not in text and "260,403" not in text
+               for text in [done["answer"], *(chunk for kind, chunk in events if kind == "chunk")])
 
 
 async def test_3_a_quantity_that_merely_looks_like_a_code_keeps_its_separator(monkeypatch):
@@ -476,11 +511,15 @@ async def test_3_a_quantity_that_merely_looks_like_a_code_keeps_its_separator(mo
 
 async def test_3_hash_prefix_added_by_the_importer_is_not_shown_and_filters_still_match(monkeypatch):
     plan = {"intent": "compute", "filters": [{"col": "产品编码", "op": "==", "value": "22002"}]}
-    _, _, prompts, _ = await ask(monkeypatch, "10月计划vs实产里产品编码22002有几天", {5323: (code_rows("#"), PLAN_FIELDS)},
-                             plans=[plan], candidates=PLAN_DETAIL)
-    block = prompts[0].split("## 全表精确计算结果")[1]
-    assert "命中 7 / 20 行" in block                                 # 库里是 #22002, 规划里写 22002: 去前缀后仍命中
-    assert "| 22002 |" in block and "#22002" not in block
+    events, done, outcomes, _ = await ask_facts(
+        monkeypatch, "10月计划vs实产里产品编码22002有几天", {5323: (code_rows("#"), PLAN_FIELDS)},
+        plans=[plan], candidates=PLAN_DETAIL,
+    )
+    result = outcomes[0].result
+    assert (result.matched_rows, result.total_rows) == (7, 20)
+    assert "命中 7 / 20 行" in done["answer"] and "产品编码 == 22002" in done["answer"]
+    assert done["answer"].count("产品编码: 22002") == 7
+    assert all("#22002" not in text for text in [done["answer"], *(chunk for kind, chunk in events if kind == "chunk")])
 
 
 # ============ 上传真实入口: Java 调的 /api/excel/auto-parse ============
