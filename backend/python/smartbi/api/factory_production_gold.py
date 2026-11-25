@@ -381,10 +381,13 @@ async def external_production_overview(request: Request, factory_id: str | None 
     return {"success": True, "data": data, "message": ""}
 
 
+COST_ROLE_DENIED = "当前身份没有成本查看权限"
+
+
 async def external_cost_permission_message(request: Request, tenant: str, role: Optional[str], data) -> Optional[str]:
     """Why this caller may not see Blacklake cost data (None = allowed). The cost page and ask share it."""
     if not _can_view_cost(role):
-        return "当前身份没有成本查看权限"
+        return COST_ROLE_DENIED
     if data.work_orders or data.issues:
         # Blacklake's product codes are not Cretas product IDs. Until a
         # verified mapping exists, only full factory cost access is sufficient.

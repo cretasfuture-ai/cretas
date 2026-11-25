@@ -4,6 +4,7 @@ The number comes straight from ``load_external_cost`` + ``external_cost_payload`
 ``/external-cost`` endpoint's pair) and the same permission check. No second formula here.
 """
 import calendar
+from dataclasses import dataclass
 from collections import Counter
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -39,17 +40,35 @@ def period_dates(period: dict) -> tuple[date | None, date | None]:
     return date(year, start, 1), date(year, end, calendar.monthrange(year, end)[1])
 
 
+@dataclass(frozen=True)
+class Denied:
+    """The caller may not see Blacklake cost data. kind: 'role' or 'scope'."""
+    kind: str
+
+
+def denied_text(denied, locale=DEFAULT_AI_LOCALE):
+    """Say why, with no numbers. Wording follows the permission check, not the old 'no input data' line."""
+    if denied.kind == "role":
+        return localized_text(locale, "当前身份没有查看成本数据的权限，不能显示出成率。",
+                              "Your role does not have permission to view cost data, so the production yield cannot be shown.",
+                              "Il tuo ruolo non ha il permesso di vedere i dati dei costi, quindi la resa di produzione non può essere mostrata.")
+    return localized_text(locale, "当前成本授权范围没有覆盖全部黑湖工单，不能显示出成率。",
+                          "Your cost access does not cover all Blacklake work orders, so the production yield cannot be shown.",
+                          "Il tuo accesso ai costi non copre tutti gli ordini di produzione di Blacklake, quindi la resa non può essere mostrata.")
+
+
 async def read(http_request, factory_id, start, end, *, configured_source=False):
-    """The cost page's payload, or None when the caller may not see it or no Blacklake cost source exists."""
-    from smartbi.api.factory_production_gold import external_cost_permission_message
+    """The cost page's payload; Denied when the caller may not see it; None when there is no Blacklake cost source."""
+    from smartbi.api.factory_production_gold import COST_ROLE_DENIED, external_cost_permission_message
 
     data = await (external_production.load_external_cost(factory_id, start, end, configured_source=True)
                   if configured_source else external_production.load_external_cost(factory_id, start, end))
     if data is None:
         return None
     role = getattr(http_request.state, "role", None)
-    if await external_cost_permission_message(http_request, factory_id, role, data):
-        return None  # Same decision as the cost page: no access keeps the old answer.
+    message = await external_cost_permission_message(http_request, factory_id, role, data)
+    if message:  # Same decision as the cost page.
+        return Denied("role" if message == COST_ROLE_DENIED else "scope")
     return external_production.external_cost_payload(data)
 
 

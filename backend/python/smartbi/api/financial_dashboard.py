@@ -949,18 +949,20 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
             locale = request_ai_locale(http_request)
             period = blacklake_ask.period_name(recommendation_data['period'], locale)
             stages = set() if absent_code else set(report['stages'])
-            answer = None
+            answer, read_failed = None, False
             if intent.kind == 'yield':
                 # Same reading and permission as the cost page; no access or no source keeps the old reply.
                 from smartbi.services.factory_charts import blacklake_yield
                 try:
                     start, end = blacklake_yield.period_dates(recommendation_data['period'])
                     reading = await blacklake_yield.read(http_request, factory_id, start, end)
-                    if reading is not None:
+                    if isinstance(reading, blacklake_yield.Denied):
+                        answer = blacklake_yield.denied_text(reading, locale)
+                    elif reading is not None:
                         answer = blacklake_yield.answer(reading, period, product, locale)
                 except Exception:
                     logging.getLogger(__name__).warning('Blacklake yield read failed', exc_info=True)
-                    answer = blacklake_yield.failure_text(locale)
+                    answer, read_failed = blacklake_yield.failure_text(locale), True
             answer = answer or blacklake_ask.limited_answer(
                 intent, period, stages, product or (explicit_code if absent_code else None), locale,
             )
@@ -969,7 +971,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
             selected = [by_id[item_id] for item_id in selected_ids]
             if not answer:
                 answer = blacklake_ask.render(request.question, intent, selected, list(by_id.values()), period, locale)
-            status = 'answered' if answer else 'unavailable'
+            status = 'answered' if answer and not read_failed else 'unavailable'  # configured route also reports read failures as unavailable
             answer = answer or blacklake_ask.no_data_answer(period, locale)
             if intent.kind == 'compare':
                 selected, selected_ids = [], []

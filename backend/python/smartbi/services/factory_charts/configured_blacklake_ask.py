@@ -614,7 +614,9 @@ async def answer(
             if intent and intent.kind == "yield":
                 # Same reading and permission as the cost page; no access keeps the old reply.
                 reading = await blacklake_yield.read(http_request, factory_id, start, end, configured_source=True)
-            if reading is not None:
+            if isinstance(reading, blacklake_yield.Denied):
+                result = blacklake_yield.denied_text(reading, locale)
+            elif reading is not None:
                 result = blacklake_yield.answer(
                     reading, blacklake_ask.period_name(period, locale, exact_dates=True), product_code, locale,
                     with_source=False)

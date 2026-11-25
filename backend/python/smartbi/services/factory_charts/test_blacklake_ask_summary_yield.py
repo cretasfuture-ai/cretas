@@ -160,6 +160,34 @@ async def test_yield_without_cost_access_keeps_the_old_reply(cost_env, denied):
         state.can_view = False
     else:
         state.access.return_value = SimpleNamespace(is_full=False, reason="partial")
+    expected = {"role": "当前身份没有查看成本数据的权限，不能显示出成率。",
+                "scope": "当前成本授权范围没有覆盖全部黑湖工单，不能显示出成率。"}[denied]
+    data = await _ask_locale(app, "zh-CN")
+    assert data["answer"] == expected  # Reason from the permission check, no numbers, no stale "no input data" line.
+    assert not re.search(r"\d", data["answer"]) and "不含投入量" not in data["answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("locale", "word"), [("en-US", "does not have permission"), ("it-IT", "non ha il permesso")])
+async def test_yield_denial_is_localized(cost_env, locale, word):
+    app, state = cost_env
+    state.can_view = False
+    data = await _ask_locale(app, locale)
+    assert word in data["answer"] and not _HAN.search(data["answer"]) and not re.search(r"\d", data["answer"])
+
+
+@pytest.mark.asyncio
+async def test_yield_read_failure_is_unavailable_not_answered(cost_env):
+    app, state = cost_env
+    state.read.side_effect = RuntimeError("fixture cost read failure")
+    data = await _ask_locale(app, "zh-CN")
+    assert data["status"] == "unavailable" and data["answer"] == "黑湖出成率数据读取失败，请重试。"
+
+
+@pytest.mark.asyncio
+async def test_yield_without_a_cost_source_keeps_the_old_reply(cost_env):
+    app, state = cost_env
+    state.read.return_value = None
     data = await _ask_locale(app, "zh-CN")
     assert data["answer"] == OLD_REFUSAL
 
@@ -230,4 +258,5 @@ async def test_configured_route_answers_yield_and_respects_access(blacklake_app,
             "question": "11 月出成率是多少", "periodType": "all", "year": 2026})).json()["data"]
     assert "出成率为 80.0%" in ok["answer"] and "采集于 2026-11-23 08:01 北京时间" in ok["answer"]
     assert state.read.await_args_list[0].kwargs == {"configured_source": True}
-    assert denied["answer"].startswith(OLD_REFUSAL)
+    assert denied["answer"].startswith("当前身份没有查看成本数据的权限，不能显示出成率。")
+    assert "80.0" not in denied["answer"] and "不含投入量" not in denied["answer"]
