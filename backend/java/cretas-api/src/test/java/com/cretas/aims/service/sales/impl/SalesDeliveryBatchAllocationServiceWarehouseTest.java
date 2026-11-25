@@ -67,6 +67,7 @@ class SalesDeliveryBatchAllocationServiceWarehouseTest {
     @Mock WarehouseResolver warehouseResolver;
     @Mock ProductTypeRepository productTypeRepository;
     @Mock SalesOrderRepository salesOrderRepository;
+    @Mock com.cretas.aims.service.inventory.FgReservationLedgerService reservationLedgerService;
 
     @InjectMocks SalesDeliveryBatchAllocationServiceImpl service;
 
