@@ -1,5 +1,6 @@
 import pytest
 
+from tests.analysis_cache_fixtures import MemoryCache
 from tests.test_weimei_retest_r4 import _clean_agg_cache, ask, ask_facts  # noqa: F401
 
 
@@ -27,6 +28,8 @@ async def run(monkeypatch, query, rows, answer, plan=None):
 
 
 async def run_bound(monkeypatch, query, rows, old_answer, plan, *, locale="zh-CN"):
+    cache = MemoryCache()
+    monkeypatch.setattr("common.smartbi_analysis_cache.get_cache", lambda: cache)
     events, done, executed, _ = await ask_facts(
         monkeypatch, query, {71: (rows, fields(rows))}, sheet_id="71", post=True, locale=locale,
         answer=old_answer, plans=[{"intent": "compute", **plan}],
