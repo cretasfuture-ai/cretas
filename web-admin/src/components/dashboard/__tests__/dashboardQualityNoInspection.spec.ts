@@ -66,3 +66,14 @@ describe('首页本月合格率', () => {
     expect(shown).toBe('-%');
   });
 });
+
+describe('首页本月无检验词条', () => {
+  it('三种语言都有词条', async () => {
+    const { setExplicitLocale } = await import('@/i18n/preferences');
+    for (const [code, text] of [['zh-CN', '本月暂无检验'], ['en-US', 'No inspections this month'], ['it-IT', 'Nessuna ispezione questo mese']] as const) {
+      setExplicitLocale(code);
+      expect(await monthRate({ totalInspections: 0, passRate: 0 })).toBe(text);
+    }
+    setExplicitLocale();
+  });
+});

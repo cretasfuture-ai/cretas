@@ -6,6 +6,7 @@
 import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils';
 import ElementPlus from 'element-plus';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setExplicitLocale } from '@/i18n/preferences';
 import type { ExternalCostData, ExternalCostMetrics } from '@/api/smartbi/factoryGold';
 import ChartInsightProvider from '@/views/smart-bi/components/ChartInsightProvider.vue';
 import BlacklakeCostAnalysis from '../BlacklakeCostAnalysis.vue';
@@ -56,7 +57,7 @@ const MULTI = [
   product('C', [uc('盒', 70, 1)]),
 ];
 
-afterEach(() => vi.clearAllMocks());
+afterEach(() => { vi.clearAllMocks(); setExplicitLocale(); });
 
 describe('产品平均单位成本图', () => {
   it('多个单位：默认工单数最多的单位，只画该单位，组内按单位成本降序，标题写清元/单位', async () => {
@@ -145,5 +146,27 @@ describe('产品平均单位成本图', () => {
     const bar = page.getComponent(BlacklakeBarChart);
     expect((bar.props('analysisPoints') as Array<{ code: string }>).map(point => point.code)).toEqual(['A']);
     page.unmount();
+  });
+
+  it('换语言：标题/缺失说明/图下口径跟随语言（三语词条齐），缓存键带语言不碰撞', async () => {
+    const data = [product('A', [uc('kg', 5, 2), uc('盒', 7)]), product('M', [])];
+    const seen: Record<string, { text: string; version: string }> = {};
+    for (const [code, title, missing, basisPart] of [
+      ['zh-CN', '产品平均单位成本（元/kg）', '1 个产品缺少单位成本', '仅含计量单位为 kg'],
+      ['en-US', 'Average unit cost by product (CNY/kg)', '1 products have no unit cost', 'Only products measured in kg'],
+      ['it-IT', 'Costo unitario medio per prodotto (CNY/kg)', '1 prodotti non hanno il costo unitario', 'Solo prodotti misurati in kg'],
+    ] as const) {
+      setExplicitLocale(code);
+      const page = mountPage(data);
+      await flushPromises();
+      expect(page.findAll('h3').map(h => h.text())).toContain(title);
+      expect(page.text()).toContain(missing);
+      expect(page.text()).toContain(`${title}`);
+      expect(page.text()).toContain(basisPart);
+      expect(page.text()).not.toMatch(/\{(unit|count|mark)\}/);
+      seen[code] = { text: page.text(), version: String(page.findAllComponents(ChartInsightProvider).at(-1)!.props('dataVersion')) };
+      page.unmount();
+    }
+    expect(new Set(Object.values(seen).map(item => item.version)).size).toBe(3);
   });
 });
