@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+import json
 
 import pytest
 
@@ -18,6 +19,7 @@ from tests.test_weimei_retest_r4 import (  # noqa: F401  (autouse fixture 要一
     PLAN_DAY, PLAN_DAY_FIELDS, PLAN_DETAIL, _bundle, _chart_titles, _clean_agg_cache, _series_names, ask, ask_facts, code_rows,
     plan_day_rows,
 )
+from tests.test_weimei_upload_r3 import assert_reason, term
 
 
 # ============ P1-1 合计校验: 局部小计保留, 千分位不当分句 ============
@@ -151,11 +153,18 @@ async def test_p1_2_plan_vs_actual_rule_does_not_steal_a_question_about_another_
             "metrics": [{"name": "计划产量", "func": "sum", "col": "计划产量kg"},
                         {"name": "实际产量", "func": "sum", "col": "实际产量kg"}]}
     candidates = [replace(PLAN_OUTPUT[0], field_names=[f[0] for f in fields])]
-    _, _, prompts, calls = await ask(monkeypatch, question, {5399: (rows, fields)}, plans=[plan], candidates=candidates)
-    assert len(calls) == 1
-    block = prompts[0].split("## 全表精确计算结果")[1]
-    assert "命中 2 / 4 行" in block
-    assert "| 计划产量 | 实际产量 |" in block and "| 1,200 | 900 |" in block
+    events, done, outcomes, calls = await ask_facts(
+        monkeypatch, question, {5399: (rows, fields)}, plans=[plan], candidates=candidates,
+    )
+    october = [row for row in rows if row["日期"].startswith("2026-10")]
+    totals = {key: sum(row[key] for row in october) for key in ("计划产量kg", "实际产量kg")}
+    assert (totals["计划产量kg"], totals["实际产量kg"]) == (1200, 900)
+    assert len(calls) == 1 and not done.get("incompleteReason")
+    [outcome] = outcomes
+    assert (outcome.result.matched_rows, outcome.result.total_rows) == (len(october), len(rows)) == (2, 4)
+    assert any(kind == "data_source" and data["uploadId"] == 5399 for kind, data in events)
+    assert all(f"{key} (日期 == 2026-10) = {value:,.2f} kg" in done["answer"] for key, value in totals.items())
+    assert all("工单数" not in text for kind, text in events if kind == "chunk")
 
 
 async def test_p1_2_plan_vs_actual_rule_keeps_the_month_scope(monkeypatch):
@@ -209,6 +218,8 @@ def day_rate_rows():
 ])
 async def test_p1_2_3_unsupported_time_scopes_are_left_to_the_planner(
         monkeypatch, question, date_mode, filters, matched, value):
+    from smartbi.api import chat
+
     rows, fields = day_rate_rows(), PLAN_DAY_FIELDS
     if date_mode == "cross_year":
         rows.append(dict(rows[0], 日期="2025-10-01", 原表计划品项数=4))
@@ -220,11 +231,44 @@ async def test_p1_2_3_unsupported_time_scopes_are_left_to_the_planner(
     candidates = [replace(PLAN_DAY[0], field_names=[f[0] for f in fields])]
     plan = {"intent": "compute", "filters": filters,
             "metrics": [{"name": "规划器计划数", "func": "sum", "col": "原表计划品项数"}]}
-    _, _, prompts, calls = await ask(monkeypatch, question, {5334: (rows, fields)}, plans=[plan], candidates=candidates)
+    outcomes = []
+    async def validate_time_scope(_engine, prompt, _system):
+        [candidate] = json.loads(prompt)["candidates"]
+        assert candidate["operation"] == "sum" and candidate["numerator"][0]["col"] == "原表计划品项数"
+        assert candidate["numerator"][0]["filters"] == [[x["col"], x["op"], x["value"]] for x in filters]
+        return '{"decision":"unavailable"}'
+
+    monkeypatch.setattr(chat, "_select_upload_facts", validate_time_scope)
+    events, done, narrative, calls = await ask(
+        monkeypatch, question, {5334: (rows, fields)}, plans=[plan], candidates=candidates, executed_outcomes=outcomes,
+    )
+    assert not narrative
     assert len(calls) == (2 if matched == 0 else 1)
-    block = prompts[0].split("## 全表精确计算结果")[1]
-    assert f"命中 {matched} / {len(rows)} 行" in block
-    assert "| 规划器计划数 |" in block and f"| {value} |" in block
+    [outcome] = outcomes
+    expected = rows
+    if filters:
+        [date_filter] = filters
+        threshold = date_filter["value"]
+        expected = [row for row in rows if (row["日期"].startswith(threshold) if date_filter["op"] == "=="
+                                            else row["日期"] > threshold)]
+    assert len(expected) == matched and outcome.result.matched_rows == matched
+    assert outcome.result.total_rows == len(rows)
+    if expected:
+        assert sum(row["原表计划品项数"] for row in expected) == value
+        assert outcome.facts[0].value == value
+    # A scheduled-item sum cannot answer a difference or a weekly ranking.
+    assert_reason(events, done)
+    if (question.startswith("2025年10月") and matched) or question.startswith("9月和10月"):
+        label = "2025-10" if filters else "2026-09-01 至 2026-10-31"
+        bounds = filters or [term("日期", ">=", "2026-09-01"), term("日期", "<=", "2026-10-31")]
+        _, supported, _, _ = await ask_facts(
+            monkeypatch, f"只合计 {label} 的原表计划品项数。", {5334: (rows, fields)},
+            plans=[{**plan, "filters": bounds}], candidates=candidates,
+        )
+        assert f"= {value:.2f}" in supported["answer"]
+        assert all(item["value"] in supported["answer"] for item in bounds)
+        assert not supported.get("incompleteReason") and "规划器计划数" not in supported["answer"]
+        assert supported["charts"] == []
 
 
 async def test_p1_3_week_rollup_keeps_the_month_scope(monkeypatch):
@@ -419,6 +463,8 @@ async def test_cross_year_weekly_ranking_uses_iso_week_groups_from_planner(monke
 
 
 async def test_unavailable_derived_week_does_not_resolve_to_date(monkeypatch):
+    from smartbi.api import chat
+
     column = "良品产量kg"
     fields = [("日期", False, False, True), (column, True, False, False)]
     rows = [{"日期": "2026-02-30", column: 10}]
@@ -426,12 +472,21 @@ async def test_unavailable_derived_week_does_not_resolve_to_date(monkeypatch):
     week_plan = {"intent": "compute", "group_by": ["周(按日期折算)"],
                  "metrics": [{"name": "周产量", "func": "sum", "col": column}]}
     day_plan = {"intent": "compute", "sort_by": column, "descending": True, "limit": 1}
-    _, _, prompts, calls = await ask(
+
+    async def require_week(_engine, prompt, _system):
+        [candidate] = json.loads(prompt)["candidates"]
+        assert candidate["operation"] == "rows" and candidate["columns"] == ["日期", column]
+        return '{"decision":"unavailable"}'
+
+    monkeypatch.setattr(chat, "_select_upload_facts", require_week)
+    events, done, prompts, calls = await ask(
         monkeypatch, "哪一周良品产量最高", {5398: (rows, fields)},
         plans=[week_plan, day_plan], candidates=candidates,
     )
     assert len(calls) == 2 and "字段不存在: 周(按日期折算)" in calls[1]
-    assert "未按周汇总" in prompts[0] and "| 日期 | 周产量 |" not in prompts[0]
+    assert not prompts
+    assert_reason(events, done)
+    assert "2026-02-30" not in done["answer"] and "周产量" not in done["answer"]
 
 
 @pytest.mark.parametrize("with_time", [False, True])
@@ -721,11 +776,21 @@ async def test_p2_single_measure_table_keeps_top5_when_the_column_is_not_recogni
     rows = [{"日期": f"2026-10-0{i + 1}", "产线": f"线{i % 3 + 1}", "报废重量": 10.0 + i} for i in range(6)]
     get_cache().set(5397, _bundle(SCRAP_FIELDS, ["报废重量"], "报废重量",
                                   {"产线": [{"label": "线1", "total": 25.0}, {"label": "线2", "total": 20.0}]}))
-    events, _, _, _ = await ask(monkeypatch, question, {5397: (rows, SCRAP_FIELDS)}, candidates=SCRAP_CAND)
-    top = next(c for e, charts in events if e == "charts" for c in charts
-               if c["title"] == "Top 5 产线 (按 报废重量)")
-    assert top["option"]["xAxis"]["data"] == ["线1", "线2"]
-    assert top["option"]["series"][0]["data"] == [25.0, 20.0]
+    rank = "最高" in question
+    plan = {"intent": "compute", "group_by": ["产线"], "metrics": [{"func": "sum", "col": "报废重量", "name": "损耗"}],
+            "sort_by": "损耗", "descending": True, "limit": 1 if rank else 5}
+    events, done, _, _ = await ask_facts(
+        monkeypatch, question, {5397: (rows, SCRAP_FIELDS)}, candidates=SCRAP_CAND, plans=[plan],
+    )
+    totals = {line: sum(row["报废重量"] for row in rows if row["产线"] == line)
+              for line in ("线1", "线2", "线3")}
+    assert totals == {"线1": 23, "线2": 25, "线3": 27}
+    labels = sorted(totals, key=totals.get, reverse=True)[:plan["limit"]]
+    [top] = done["charts"]
+    assert [charts for event, charts in events if event == "charts"] == [[top]]
+    assert top["option"]["xAxis"]["data"] == labels
+    assert top["option"]["series"][0]["data"] == [totals[label] for label in labels]
+    assert all(f"产线={label} = {totals[label]:.2f}" in done["answer"] for label in labels)
 
 
 BUY_FIELDS = [("日期", False, False, True), ("产线", False, True, False), ("采购金额", True, False, False),
@@ -738,9 +803,19 @@ async def test_p2_explicit_other_metric_beats_the_money_default(monkeypatch):
             for i in range(6)]
     get_cache().set(5396, _bundle(BUY_FIELDS, ["采购金额", "废品kg"], "采购金额",
                                   {"产线": [{"label": "线1", "total": 250.0}, {"label": "线2", "total": 200.0}]}))
-    events, _, _, _ = await ask(monkeypatch, "10月哪天废品最多？", {5396: (rows, BUY_FIELDS)}, candidates=BUY_CAND)
+    plan = {"intent": "compute", "filters": [term("日期", "==", "2026-10")], "group_by": ["日期"],
+            "metrics": [{"func": "sum", "col": "废品kg", "name": "废品合计"}],
+            "sort_by": "废品合计", "descending": True, "limit": 1}
+    events, done, _, _ = await ask_facts(
+        monkeypatch, "10月哪天废品最多？", {5396: (rows, BUY_FIELDS)}, candidates=BUY_CAND, plans=[plan],
+    )
     assert not any("采购金额" in t for t in _chart_titles(events)), _chart_titles(events)   # 改前: Top 5 产线 (按 采购金额)
-    assert "废品kg" in _series_names(events)
+    assert _series_names(events) == ["废品kg"]
+    winner = max(rows, key=lambda row: row["废品kg"])
+    [chart] = done["charts"]
+    assert chart["option"]["xAxis"]["data"] == [winner["日期"]]
+    assert chart["option"]["series"][0]["data"] == [winner["废品kg"]]
+    assert f"废品kg (日期 == 2026-10) · 日期={winner['日期']} = {winner['废品kg']:.2f} kg" in done["answer"]
 
 
 def test_p2_relevance_cases():
