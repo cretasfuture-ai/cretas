@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 MAX_ROWS = 200_000
 # 结果表最多展示行数 (其余只给计数)。
 MAX_RESULT_ROWS = 30
+# A trend over a date column shows at most this many points (a month of days).
+TIME_POINT_LIMIT = 31
 # 并列最大值/最小值最多额外带出的行数。
 MAX_TIE_ROWS = 20
 
@@ -898,6 +900,7 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
         out["limit"] = max(1, min(int(plan.get("limit") or 10), MAX_RESULT_ROWS))
     except (TypeError, ValueError):
         out["limit"] = 10
+    out["limit_explicit"] = bool(plan.get("limit"))
     bb = plan.get("breakdown_by")
     out["breakdown_by"] = _resolve_col(bb, cols) if bb else None
     breakdown_groups = _plan_list(plan, "breakdown_groups")
@@ -964,6 +967,11 @@ class ExecResult:
     facts: list[UploadFact] = field(default_factory=list)
     # Cells holding a blank marker (无 - — / 空) that no total counted, per measure column.
     skipped_cells: Dict[str, int] = field(default_factory=dict)
+    # Display cut of a grouped result: groups in the table / groups shown / how they were ordered.
+    group_count: int = 0
+    group_shown: int = 0
+    group_order: str = ""          # "time" | name of the sort column
+    group_descending: bool = True
 
 
 def strip_code_hash(s: str) -> str:
@@ -1888,14 +1896,24 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         out = pd.DataFrame(recs, columns=cols)
         pct_cols = {m["name"] for m in metrics if m["func"] == "ratio"}
         sb = plan["sort_by"] if plan["sort_by"] in cols else (metrics[0]["name"])
-        out = out.sort_values(sb, ascending=not plan["descending"], na_position="last")
-        shown = out if plan.get("all_week_groups") else out.head(plan["limit"])
+        # A listing or trend over a date column (no explicit top-N) is read in time order.
+        time_order = (len(gb) == 1 and not plan.get("limit_explicit") and not plan.get("all_week_groups")
+                      and _has_date_role(work[gb[0]], roles.get(gb[0])))
+        if time_order:
+            when = pd.to_datetime(out[gb[0]], errors="coerce")
+            out = out.assign(_when=when).sort_values("_when", kind="stable", na_position="last").drop(columns="_when")
+            shown = out.head(TIME_POINT_LIMIT)
+        else:
+            out = out.sort_values(sb, ascending=not plan["descending"], na_position="last")
+            shown = out if plan.get("all_week_groups") else out.head(plan["limit"])
         if plan.get("include_ties") and 0 < len(shown) < len(out):
             boundary = shown[sb].iloc[-1]
             shown = out.loc[out.index.isin(shown.index) | out[sb].eq(boundary)]
         # astype(object): 混合 int/float 列 .values 会整体升成 float (编码 22002 -> 22002.0 -> 22,002)
         res = ExecResult(cols, shown.astype(object).values.tolist(), total, matched, fdesc, notes,
-                         group_by=gb, mode="grouped", metric_functions={m["name"]: m["func"] for m in metrics})
+                         group_by=gb, mode="grouped", metric_functions={m["name"]: m["func"] for m in metrics},
+                         group_count=len(out), group_shown=len(shown),
+                         group_order="time" if time_order else sb, group_descending=bool(plan["descending"]))
         code_groups = set(identifier_columns(gb, list(roles.values()), df))
         groups = []
         for row in res.rows:

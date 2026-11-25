@@ -233,6 +233,47 @@ def _skipped_note(result, locale):
     )[lang] for col, cells in (getattr(result, "skipped_cells", None) or {}).items())
 
 
+def _cut_note(picked, result, locale):
+    """Say how a grouped result or a row listing was cut for display, and total every group."""
+    lang = _LOCALES[locale]
+    lines = []
+    total, shown = result.group_count, result.group_shown
+    if result.mode == "grouped" and total > shown > 0:
+        number = lambda value: format_fact_number(Decimal(value), 0, locale)  # noqa: E731
+        if result.group_order == "time":
+            order = ("按时间顺序", "in time order", "in ordine di tempo")[lang]
+        else:
+            direction = (("降序", "descending", "decrescente") if result.group_descending
+                         else ("升序", "ascending", "crescente"))[lang]
+            order = (f"按「{result.group_order}」{direction}", f"by “{result.group_order}” {direction}",
+                     f"per «{result.group_order}» {direction}")[lang]
+        lines.append((
+            f"共 {number(total)} 组，{order}展示前 {number(shown)} 组。",
+            f"{number(total)} groups in total; showing the first {number(shown)} {order}.",
+            f"{number(total)} gruppi in totale; mostrati i primi {number(shown)} {order}.",
+        )[lang])
+        facts = [fact for selection in picked for fact in selection.facts]
+        for name, value in result.totals.items():
+            column = result.total_columns.get(name, "")
+            fact = next((f for f in facts if (f.numerator.scope.col or "") == column), None)
+            unit, precision = (fact.unit, fact.precision) if fact else ("", 0)
+            figure = _format_fact_number(value, unit, precision, locale)
+            lines.append((
+                f"全部 {number(total)} 组合计 = {figure}",
+                f"total of all {number(total)} groups = {figure}",
+                f"totale di tutti i {number(total)} gruppi = {figure}",
+            )[lang])
+    elif result.mode == "rows" and result.matched_rows > len(result.rows) > 0 and not result.group_by:
+        matched = format_fact_number(Decimal(result.matched_rows), 0, locale)
+        count = format_fact_number(Decimal(len(result.rows)), 0, locale)
+        lines.append((
+            f"命中 {matched} 行，展示前 {count} 行。",
+            f"{matched} rows matched; showing the first {count}.",
+            f"{matched} righe corrispondenti; mostrate le prime {count}.",
+        )[lang])
+    return "\n".join(lines)
+
+
 def _render_selected(selection, result, locale):
     lang = _LOCALES[locale]
     if selection.facts:
@@ -367,8 +408,9 @@ def _render_picked(picked, result, locale, source_id, restricted):
             if (fact.value is None or fact.unavailable) and not _empty_group(fact):
                 return unavailable_upload_answer(locale, "no_usable_plan", issue=fact.unavailable)
     body = "\n".join(_render_selected(item, result, locale) for item in picked)
-    if note := _skipped_note(result, locale):
-        body = f"{body}\n{note}"
+    for note in (_cut_note(picked, result, locale), _skipped_note(result, locale)):
+        if note:
+            body = f"{body}\n{note}"
     if restricted or source_id is None:
         return BoundUploadAnswer(body, computed=True)
     try:
