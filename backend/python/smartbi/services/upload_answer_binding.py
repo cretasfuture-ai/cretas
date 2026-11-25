@@ -131,10 +131,18 @@ def _executed_selections(outcome: RowLevelOutcome):
     return []
 
 
+def _filter_label(col, op, value):
+    if op == "outside":
+        value = f"[{value['lower']}, {value['upper']}]"
+    elif isinstance(value, dict):
+        value = value["column"]
+    return f"{col} {op}" + (f" {value}" if value is not None else "")
+
+
 def _scope_label(operand, locale):
     scope = operand.scope
     label = scope.col or ("行" if locale == "zh-CN" else "rows" if locale == "en-US" else "righe")
-    conditions = [f"{col} {op}" + (f" {value}" if value is not None else "") for col, op, value in scope.filters]
+    conditions = [_filter_label(col, op, value) for col, op, value in scope.filters]
     if scope.window:
         conditions.append(_fact_window(scope.window))
     return _display_label(label + (f" ({', '.join(conditions)})" if conditions else ""))
@@ -151,15 +159,23 @@ def _render_selected(selection, result, locale):
                 label += " / " + _scope_label(fact.denominator, locale)
             group = " · ".join(_display_label(f"{key}={_fmt(value, code=True, strip_hash=key in result.hash_cols)}")
                                for key, value in fact.group)
+            if not group and result.group_by:
+                group = ("整个筛选范围", "Entire filtered scope", "Intero ambito filtrato")[lang]
             value = _format_fact_number(fact.value, fact.unit, fact.precision, locale,
                                         as_fraction=fact.operation in {"share", "ratio"})
             lines.append(f"{operation} · {label}{' · ' + group if group else ''} = {value}")
         return "\n".join(lines)
 
+    matched = format_fact_number(Decimal(result.matched_rows), 0, locale)
+    total = format_fact_number(Decimal(result.total_rows), 0, locale)
+    heading = (f"命中 {matched} / {total} 行", f"Matched {matched} / {total} rows",
+               f"Righe selezionate {matched} / {total}")[lang]
+    filters = selection.scope.get("filters") or ()
+    conditions = [_filter_label(item["col"], item["op"], item["value"]) for item in filters]
+    lines = [heading + (" · " + _display_label(", ".join(conditions)) if conditions else "")]
     if not result.rows:
-        return ("没有符合条件的记录。", "No records matched the filters.", "Nessun record soddisfa i filtri.")[lang]
-    heading = ("符合条件的记录", "Matching records", "Record corrispondenti")[lang]
-    lines = [f"{heading} ({format_fact_number(Decimal(result.matched_rows), 0, locale)})"]
+        lines.append(("没有符合条件的记录。", "No records matched the filters.",
+                      "Nessun record soddisfa i filtri.")[lang])
     for row in result.rows:
         cells = []
         for column, value in zip(result.columns, row):
@@ -168,6 +184,8 @@ def _render_selected(selection, result, locale):
                 percent = column in result.pct_cols
                 display = _format_fact_number(number, "%" if percent else "", 0 if not percent and
                                               number == number.to_integral_value() else 2, locale, as_fraction=percent)
+            elif isinstance(value, str) and column not in result.code_cols:
+                display = value
             else:
                 display = _fmt(value, code=column in result.code_cols, strip_hash=column in result.hash_cols)
             cells.append(_display_label(f"{column}: {display}"))

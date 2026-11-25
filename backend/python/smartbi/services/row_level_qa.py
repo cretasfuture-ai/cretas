@@ -193,10 +193,12 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 {{
  "intent": "compute" | "no_metric" | "none",
  "missing": "intent=no_metric 时写缺的指标名",
- "filters": [{{"col": "字段名", "op": "==|!=|>|>=|<|<=|contains|notnull", "value": 值}}],
+ "filters": [{{"col": "字段名", "op": "==|!=|>|>=|<|<=|outside|contains|present|is_null", "value": 值}}],
  "group_by": ["字段名"],
  "metrics": [{{"name": "结果列名", "func": "sum|mean|count|min|max|nunique|ratio", "col": "字段名", "num": ["分子字段"], "den": ["分母字段(可多个, 求和)"]}}],
  "sort_by": "结果列名或字段名", "descending": true, "limit": 10, "include_ties": false,
+ "columns": ["需要展示的原始列名，仅用于明细查询"],
+ "include_total": false,
  "breakdown_by": "对排名第一的分组再按该字段拆解 (如问原因)",
  "note": "口径说明 (如原表没有该数量, 改按品项数回答)"
 }}
@@ -208,6 +210,9 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 5. 字段名必须原样取自上面的列表。数据里没有被问的指标 (如问产量但无产量列、问成本但无成本列): intent=no_metric。问题不需要查具体数据 (闲聊/泛泛总结): intent=none。
 6. 全部筛选/聚合都针对整张表, 不要自己估算数值。
 7. 问「一共/总共/合计/总计」: 要的是求和 (sum), 不是最大值; 不要只取排名第一的一项。
+8. is_null 匹配空白、空串和 null；present 匹配有值（零也有值）。两者都不带 value。明细可以选择源表的文字列。
+9. 同时询问排名和覆盖范围的整体合计时，设置 include_total=true。只问每组的合计时不要设置。
+10. 超限筛选只能用问题中给的界限或绑定源表阈值列：范围外用 outside 且 value={{"lower": 下限, "upper": 上限}}；逐行阈值比较用 >、< 等且 value={{"column":"源表阈值列名"}}。要列超限行和计数时用明细计划，服务端给出命中数。无依据的判定只给所测量的主数据。
 {_OPERATION_PROMPT}
 {answer_contract}"""
 
@@ -815,11 +820,24 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
         if not isinstance(f, dict):
             raise PlanError("筛选条件必须是对象")
         op = f.get("op", "==")
-        if op not in ("==", "!=", ">", ">=", "<", "<=", "contains", "notnull"):
+        if op not in ("==", "!=", ">", ">=", "<", "<=", "outside", "contains", "notnull", "is_null", "present"):
             raise PlanError(f"不支持的筛选运算: {op}")
         col = _resolve_col(f.get("col"), cols)
-        out["filters"].append({"col": col, "op": op,
-                               "value": _filter_value(df[col], op, f.get("value"), legacy=True)})
+        value = f.get("value")
+        if op == "outside":
+            if not isinstance(value, dict) or set(value) != {"lower", "upper"}:
+                raise PlanError("outside 需要明确的上下限")
+            lower, upper = (_numeric_literal(value[edge]) for edge in ("lower", "upper"))
+            if lower is None or upper is None or lower > upper:
+                raise PlanError("上下限必须是依序排列的有限数值")
+            value = {"lower": lower, "upper": upper}
+        elif isinstance(value, dict) and set(value) == {"column"} and op in (">", ">=", "<", "<="):
+            value = {"column": _resolve_col(value["column"], cols)}
+            if value["column"] == col:
+                raise PlanError("阈值列必须与测量列不同")
+        else:
+            value = _filter_value(df[col], op, value, legacy=True)
+        out["filters"].append({"col": col, "op": op, "value": value})
     out["group_by"] = [_resolve_col(g, cols) for g in _plan_list(plan, "group_by")]
     metrics = []
     for m in _plan_list(plan, "metrics"):
@@ -852,6 +870,12 @@ def validate_plan(plan: dict, df: pd.DataFrame) -> dict:
             raise PlanError("分子分母列与作用域相同，不能用同一口径除以自身")
         metrics.append(spec)
     out["metrics"] = metrics
+    if plan.get("columns") is not None:
+        if metrics:
+            raise PlanError("汇总运算不能选择明细列")
+        out["columns"] = list(dict.fromkeys(_resolve_col(c, cols) for c in _plan_list(plan, "columns")))
+    if plan.get("include_total") is True:
+        out["include_total"] = True
     sb = plan.get("sort_by")
     if sb is not None and not isinstance(sb, str):
         raise PlanError("排序列必须是字符串")
@@ -980,6 +1004,15 @@ def _apply_filter(
         from smartbi.services.upload_ask.schema_card import present
 
         return ~present(s) if op == "is_null" else present(s)
+    if op == "outside":
+        values = s.map(_numeric_literal)
+        return values.lt(val["lower"]) | values.gt(val["upper"])
+    if isinstance(val, dict):
+        values, limits = s.map(_numeric_literal), df[val["column"]].map(_numeric_literal)
+        comparable = values.notna() & limits.notna()
+        measured, threshold = values[comparable], limits[comparable]
+        compare = {">": measured.gt, ">=": measured.ge, "<": measured.lt, "<=": measured.le}[op]
+        return compare(threshold).reindex(s.index, fill_value=False)
     if op in ("==", "!=") and isinstance(val, str) and (
         pd.api.types.is_string_dtype(s.dtype) or pd.api.types.is_datetime64_any_dtype(s.dtype)
     ):
@@ -1748,6 +1781,10 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         res.facts = _legacy_aggregate_facts(
             df, ((tuple(zip(gb, map(str, row[:len(gb)]))), grouped_frames[tuple(row[:len(gb)])], row[len(gb):])
                  for row in res.rows), metrics, plan["filters"], roles)
+        if plan.get("include_total"):
+            additive = [metric for metric in metrics if metric["func"] in ("sum", "count")]
+            values = [_metric_value(work, metric, roles) for metric in additive]
+            res.facts.extend(_legacy_aggregate_facts(df, [((), work, values)], additive, plan["filters"], roles))
         if len(gb) == len(metrics) == 1 and metrics[0]["func"] == "count" and metrics[0]["col"] is None:
             res.verification_scope = (work, metrics[0])
         if asks_total(question):
@@ -1800,7 +1837,7 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
 
     # 行模式: 返回整行 (argmax / argmin / 列出满足条件的行)
     sb = plan["sort_by"]
-    show_cols = [c for c in work.columns if not _is_long_text(work[c])]
+    show_cols = plan.get("columns") or [c for c in work.columns if not _is_long_text(work[c])]
     if sb:
         key = _to_num(work[sb]) if sb in work.columns else None
         if key is None:
@@ -1813,7 +1850,7 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         order = key.sort_values(ascending=not plan["descending"], kind="stable").index
         ordered = valid.loc[order]
         head = ordered.head(plan["limit"])
-        if len(head) and len(ordered) > len(head):
+        if not plan.get("columns") and len(head) and len(ordered) > len(head):
             thr = key.loc[head.index[-1]]
             ties = ordered[key.loc[ordered.index] == thr]
             extra = ties[~ties.index.isin(head.index)].head(MAX_TIE_ROWS)
@@ -1832,7 +1869,7 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
             res.totals[f"{sb}合计"] = int(tot) if tot == int(tot) else tot
             res.total_columns[f"{sb}合计"] = sb
         return res
-    shown = work[show_cols].head(MAX_RESULT_ROWS)
+    shown = work[show_cols].head(plan["limit"] if plan.get("columns") else MAX_RESULT_ROWS)
     res = ExecResult(show_cols, shown.values.tolist(), total, matched, fdesc, notes, mode="rows",
                      pct_cols=_rate_cols(work, show_cols))
     if matched > len(shown):
@@ -2429,6 +2466,14 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
                     return outcome
                 return RowLevelOutcome("uncomputed", plan=plan)
             vplan = validate_plan(plan, df)
+            ranges = [item["value"] for item in vplan.get("filters", ()) if item["op"] == "outside"]
+            if ranges:
+                tokens = re.findall(r"(?:(?<!\d)[+-])?\d+(?:[.,]\d+)*", question)
+                stated = {_numeric_literal(token) for token in tokens}
+                stated.update(_numeric_literal(token.replace(".", "").replace(",", "."))
+                              for token in tokens if "," in token)
+                if any(not set(bounds.values()) <= stated for bounds in ranges):
+                    raise PlanError("范围上下限必须出现在所问条件中")
             # 严格模式: 筛选值在列里不存在就报错, 交回规划器重写; 重写后 (第二次) 仍然没有 -> 如实按 0 行回答。
             # 缓存里取出的计划一律走严格模式。
             with execution_timer():

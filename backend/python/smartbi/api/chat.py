@@ -1310,13 +1310,17 @@ def _has_unrequested_threshold(plan, allowed_numbers):
         value = plan.get("value")
         if type(value) in (int, float) and str(value) not in allowed_numbers:
             return True
+        if plan.get("op") == "outside" and isinstance(value, dict):
+            if any(str(bound) not in allowed_numbers for bound in value.values()):
+                return True
         return any(_has_unrequested_threshold(item, allowed_numbers) for item in plan.values())
     if isinstance(plan, list):
         return any(_has_unrequested_threshold(item, allowed_numbers) for item in plan)
     return False
 
 
-async def _bound_upload_json(request, factory_id, upload_id, locale, *, restricted=False, query=None):
+async def _bound_upload_json(request, factory_id, upload_id, locale, *, restricted=False, query=None,
+                             previous_question=None):
     from smartbi.config import get_pg_pool
     from smartbi.services.row_level_qa import all_field_names, answer_row_level, load_upload_frame, parse_plan
     from smartbi.services.upload_answer_binding import bind_upload_answer, unavailable_upload_answer
@@ -1354,9 +1358,12 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                         outcome = await asyncio.wait_for(answer_row_level(
                             query, frame, all_field_names(None, frame), plan,
                             daily_locale=locale if daily_request(query) else None,
+                            bind_answer=not restricted,
+                            previous_question=previous_question,
                         ), _UPLOAD_LLM_SOFT_TIMEOUT_S)
                     bound = await bind_upload_answer(outcome, query, locale, select,
-                                                     timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S)
+                                                     timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
+                                                     previous_question=previous_question)
                     # Typed results use only approved columns and checked
                     # scopes. Legacy direct renderers still need the full text mask.
                     if restricted and (contains_amount_label(bound.text)
@@ -1462,7 +1469,10 @@ async def general_analysis(request: GeneralAnalysisRequest, http_request: Reques
         source = await _general_analysis_source(request, factory_id, upload_id)
         _, source_upload_id = source
         if source_upload_id is not None or selected_upload or upload_id is not None:
-            return await _bound_upload_json(request, factory_id, source_upload_id, locale)
+            return await _bound_upload_json(
+                request, factory_id, source_upload_id, locale,
+                previous_question=_upload_history_questions(analysis_context),
+            )
     result = await _general_analysis(request, http_request, locale, factory_id, upload_id, analysis_context,
                                      source=source)
     if locale == DEFAULT_AI_LOCALE:
@@ -3398,7 +3408,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     if upload_grounding and full_source:
                         if chat_session_parent and (selected_upload or
                                 str(chat_session_parent.get("parent_upload_id")) == str(row_upload_id)):
-                            bound_parent_question = chat_session_parent.get("parent_query")
+                            questions = [turn["q"] for turn in chat_session_parent.get("turns_history", ())
+                                         if isinstance(turn.get("q"), str) and turn["q"].strip()]
+                            bound_parent_question = "\n".join(questions[-6:]) or chat_session_parent.get("parent_query")
+                        elif selected_upload:
+                            bound_parent_question = _upload_history_questions(question_context)
                         if daily_request(request.effective_query) and not single_row_day_lookup(
                             request.effective_query, _rl_df, _rl_fm,
                         ):
@@ -3412,13 +3426,13 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         key = result_key(
                             cache_scope, "chat-upload-bound-result",
                             (row_upload_id, row_data_version, _rl_fm, question_context, locale),
-                            question=request.effective_query, prompt_version="upload-bound-result-v1",
+                            question=request.effective_query, prompt_version="upload-bound-result-v2",
                             model_version="insights-routing-v1",
                         )
                         bound_cache = await leases.enter_async_context(analysis_result(key))
                         if bound_cache.entry.hit:
                             cached_bound = bound_cache.entry.value
-                            if cached_bound.get("schema") == "upload-bound-result-v1":
+                            if cached_bound.get("schema") == "upload-bound-result-v2":
                                 bound = BoundUploadAnswer(cached_bound["text"], computed=True,
                                                           direct=cached_bound["direct"])
                                 for event in publish_upload(
@@ -3571,7 +3585,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         bound = BoundUploadAnswer(chart_answer, computed=True)
                 if bound_cache is not None and bound.computed and not _upload_aggregate_answer:
                     await bound_cache.store({
-                        "schema": "upload-bound-result-v1", "text": bound.text, "direct": bound.direct,
+                        "schema": "upload-bound-result-v2", "text": bound.text, "direct": bound.direct,
                         "daily": _upload_aggregate_answer,
                         "charts": charts if charts is not None else _rl_out.charts if bound.direct and _rl_out else [],
                         "blocks": _rl_out.blocks if bound.direct and _rl_out else None,
@@ -4774,6 +4788,12 @@ def _selected_upload_context(context: Optional[Dict[str, Any]], upload_id: Optio
         and isinstance(item.get("content"), str) and item["content"].strip()
     ]
     return {"history": selected_history} if selected_history else None
+
+
+def _upload_history_questions(context):
+    history = (context or {}).get("history", [])
+    questions = [item["content"][:400] for item in history if item["role"] == "user"]
+    return "\n".join(questions[-6:]) or None
 
 
 def _build_analysis_ctx(query: str, context: Optional[Dict[str, Any]]) -> str:
