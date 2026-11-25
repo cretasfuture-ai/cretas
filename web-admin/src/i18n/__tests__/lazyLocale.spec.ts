@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import indexSource from '../index.ts?raw';
+import { localeBundle } from '../../../scripts/i18n/localeBundle';
 import manifest from '../../locales/locales.json';
 import enCommon from '../../locales/en-US/common.json';
 import itProduction from '../../locales/it-IT/production.json';
@@ -21,9 +22,14 @@ const enValue = (enCommon as Record<string, string>)[enKey];
 const itKey = Object.keys(itProduction)[0];
 
 describe('公共词条按需加载（B054）', () => {
-  it('同步 glob 的目录等于 locales.json 的默认语言（两份一致的钉）', () => {
-    expect(indexSource).toContain(`'../locales/${manifest.defaultLocale}/{common,nav,validation,errors,list-ui}.json'`);
-    expect(indexSource).toContain(`'!../locales/${manifest.defaultLocale}/{common,nav,validation,errors,list-ui}.json'`);
+  it('同步词条的目录跟随 locales.json 的默认语言，换默认语言不用改页面代码', () => {
+    for (const code of [manifest.defaultLocale, 'it-IT']) {
+      const load = localeBundle({ ...manifest, defaultLocale: code }).load as (id: string) => string | undefined;
+      const source = load('\0virtual:cretas-shared-catalogs')!;
+      expect(source).toContain(`glob("/src/locales/${code}/{common,nav,validation,errors,list-ui}.json", { eager: true`);
+      expect(source).toContain(`"!/src/locales/${code}/{common,nav,validation,errors,list-ui}.json"`);
+    }
+    expect(indexSource).not.toContain(manifest.defaultLocale);
   });
 
   it('冷启动只有默认语言词条；切到 en-US 先加载完再生效，期间不闪 key', async () => {

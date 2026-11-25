@@ -1,23 +1,16 @@
 import { watch } from 'vue';
 import { createI18n } from 'vue-i18n';
 import { expandCatalogs } from './catalog.mjs';
+import { defaultShared, lazyShared } from 'virtual:cretas-shared-catalogs';
 import { defaultLocale, effectiveLocale, supportedLocales } from './preferences';
 import { localeChain } from './localeRegistry';
 import { pseudoLocale, pseudoMessage } from './pseudoLocale';
 
-// B054: 默认语言(zh-CN)公共词条同步进入口——它是所有语言的回退根；其余语言的公共词条按需加载，
-// 切换语言时先加载完再切（见 ensureLocale / watch）。此 glob 的目录必须等于 locales.json 的
-// defaultLocale，由 src/i18n/__tests__/lazyLocale.spec.ts 钉住。
-const defaultShared = import.meta.glob<string>('../locales/zh-CN/{common,nav,validation,errors,list-ui}.json', {
-  eager: true, query: '?raw', import: 'default',
-});
-const lazyShared = import.meta.glob<string>([
-  '../locales/*/{common,nav,validation,errors,list-ui}.json',
-  '!../locales/zh-CN/{common,nav,validation,errors,list-ui}.json',
-], { query: '?raw', import: 'default' });
+// B054: 默认语言公共词条同步进入口——它是所有语言的回退根；其余语言的公共词条按需加载，
+// 切换语言时先加载完再切（见 ensureLocale / watch）。默认语言目录由 localeBundle 插件按 locales.json 生成。
 const modules = import.meta.glob<string>([
-  '../locales/*/*.json',
-  '!../locales/*/{common,nav,validation,errors,list-ui}.json',
+  '/src/locales/*/*.json',
+  '!/src/locales/*/{common,nav,validation,errors,list-ui}.json',
 ], { query: '?raw', import: 'default' });
 
 const loadedCatalogs: Record<string, Record<string, string>> = {
@@ -71,7 +64,7 @@ function catalogLocaleOf(code: string): string {
 
 async function loadLocale(code: string): Promise<void> {
   if (loadedLocales.has(code)) return;
-  const prefix = `../locales/${catalogLocaleOf(code)}/`;
+  const prefix = `/src/locales/${catalogLocaleOf(code)}/`;
   const paths = [
     ...Object.keys(lazyShared).filter(path => path.startsWith(prefix)),
     ...[...loadedModules].map(module => `${prefix}${module}.json`).filter(path => path in modules),
@@ -84,7 +77,7 @@ async function loadLocale(code: string): Promise<void> {
 }
 
 function hasLazyFiles(code: string): boolean {
-  const prefix = `../locales/${catalogLocaleOf(code)}/`;
+  const prefix = `/src/locales/${catalogLocaleOf(code)}/`;
   return Object.keys(lazyShared).some(path => path.startsWith(prefix));
 }
 
@@ -137,7 +130,7 @@ export async function loadLocaleModule(module: string): Promise<void> {
   return exclusive(async () => {
     if (loadedModules.has(module)) return;
     const catalogs = await Promise.all([...loadedLocales].map(async value => {
-      const path = `../locales/${catalogLocaleOf(value)}/${module}.json`;
+      const path = `/src/locales/${catalogLocaleOf(value)}/${module}.json`;
       const read = modules[path];
       return { value, path, raw: read ? await read() : undefined };
     }));
