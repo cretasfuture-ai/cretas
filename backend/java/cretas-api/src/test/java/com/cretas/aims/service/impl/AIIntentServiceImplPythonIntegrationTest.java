@@ -136,6 +136,30 @@ class AIIntentServiceImplPythonIntegrationTest {
                         any(), anyString(), any());
     }
 
+    /** B355-S1A: 缓存键不含上传源 ⇒ 带已验证上传源的一轮不读也不写按原话缓存; 同一句不带上传源照常命中 (阳性对照)。 */
+    @Test
+    void verifiedUploadSourceNeitherReadsNorWritesTheUtteranceCache() {
+        IntentMatchResult cached = buildRealMatch("CACHED_INTENT", "各产品销售额占比");
+        when(cache.get(anyString(), anyString(), anyString(), anyString())).thenReturn(cached);
+        IntentMatchResult py = buildRealMatch("PY_INTENT", "各产品销售额占比");
+        when(pythonClient.match(any(PythonIntentMatchRequest.class))).thenReturn(py);
+
+        IntentMatchResult withUpload;
+        try (var scope = com.cretas.aims.service.execution.UploadRecognitionScope.open(77L)) {
+            withUpload = service.recognizeIntentWithConfidence("各产品销售额占比", "F001", 3, 22L, "admin", null);
+        }
+        assertSemanticMatch(py, withUpload);
+        verify(cache, never()).get(anyString(), anyString(), anyString(), anyString());
+        verify(cache, never()).put(anyString(), anyString(), anyString(), anyString(), any());
+        var sent = org.mockito.ArgumentCaptor.forClass(PythonIntentMatchRequest.class);
+        verify(pythonClient, times(1)).match(sent.capture());
+        assertEquals(77L, sent.getValue().getUploadSource().getUploadId());
+
+        assertSemanticMatch(cached, service.recognizeIntentWithConfidence(
+                "各产品销售额占比", "F001", 3, 22L, "admin", null));
+        verify(pythonClient, times(1)).match(any(PythonIntentMatchRequest.class));
+    }
+
     @Test
     void pythonRealMatch_isCachedAndReturned_legacyNotCalled() {
         when(cache.get(anyString(), anyString(), anyString(), anyString())).thenReturn(null);

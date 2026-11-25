@@ -219,7 +219,7 @@ class UploadAnalysisEntryServiceTest {
         return m;
     }
 
-    private String historyOfLastCall() {
+    private String historyOfLastCall() throws Exception {
         ArgumentCaptor<PythonSmartBIClient.GeneralAnalysisCall> call =
                 ArgumentCaptor.forClass(PythonSmartBIClient.GeneralAnalysisCall.class);
         verify(smartBi, org.mockito.Mockito.atLeastOnce())

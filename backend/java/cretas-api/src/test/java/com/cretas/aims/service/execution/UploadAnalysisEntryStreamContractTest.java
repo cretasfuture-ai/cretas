@@ -562,6 +562,8 @@ class UploadAnalysisEntryStreamContractTest {
         }
 
         void enableTaskState() {
+            // 与 prod 配置一致: 「报工」是这个意图配置的关键词 (V20261101_48), 「继续报工」靠它点名恢复
+            complete.setKeywords("[\"报工\",\"报产量\",\"完成工序\"]");
             taskState = new ConversationTaskStateService(repo);
             taskState.setEnabled(true);
             ReflectionTestUtils.setField(service, "taskStateService", taskState);
