@@ -24,9 +24,13 @@ import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.service.OssService;
 import com.cretas.aims.service.PermissionService;
 import com.cretas.aims.service.SopAgentOrchestrator;
+import com.cretas.aims.service.consent.LlmEgressGuard;
+import com.cretas.aims.service.consent.ProcessSecretSampleFilter;
 import com.cretas.aims.service.execution.ToolPermissionChain;
 import com.cretas.aims.service.impl.SopAgentOrchestratorImpl;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -58,6 +62,7 @@ class SopUploadAnalysisTest {
     private static final String STORAGE_URL = "https://media.example/F006/files/sop/upload";
     private static final String QUERY = "Signature=synthetic%2Bproof%3D&Expires=987654";
     private static final String READ_URL = STORAGE_URL + "?" + QUERY;
+    private static final String PDF_TEXT = "步骤一 清洗原料\n步骤二 切分原料\n步骤三 装袋封口";
     private static final String STEPS = """
             {"steps":[{"name":"Wash"},{"name":"Cut"},{"name":"Pack"}],"metadata":{"productName":"Vegetables"}}
             """;
@@ -72,6 +77,7 @@ class SopUploadAnalysisTest {
     private final ChatCompletionResponse vision = mock(ChatCompletionResponse.class);
     private final ToolRegistry registry = mock(ToolRegistry.class);
     private final SopParseDocumentTool parser = spy(new SopParseDocumentTool());
+    private final SopAnalyzeComplexityTool analyzer = new SopAnalyzeComplexityTool();
     private SopController controller;
 
     @BeforeEach
@@ -96,7 +102,6 @@ class SopUploadAnalysisTest {
         ReflectionTestUtils.setField(orchestrator, "toolPermissionChain", chain);
         ReflectionTestUtils.setField(orchestrator, "writeGuardService", new WriteGuardService());
 
-        SopAnalyzeComplexityTool analyzer = new SopAnalyzeComplexityTool();
         SkuUpdateComplexityTool updater = new SkuUpdateComplexityTool();
         for (ToolExecutor tool : List.of(parser, analyzer, updater)) {
             ReflectionTestUtils.setField(tool, "objectMapper", mapper);
@@ -150,16 +155,119 @@ class SopUploadAnalysisTest {
 
         SopUploadResponse response = upload("image/png", "sop.png", true);
 
+        assertThat(response.getDisplayUrl()).isEqualTo(READ_URL);
+        assertThat(response.getDisplayError()).isNull();
         assertThat(response.getAnalysisResult().getSuccess()).isTrue();
         assertThat(parseOutput(response).toString()).contains("Wash")
                 .doesNotContain("synthetic", QUERY, encodedUrl, encodedQuery, decodedQuery, mixedEncoding);
-        assertThat(mapper.writeValueAsString(response)).contains(STORAGE_URL)
+        ObjectNode uploadFields = mapper.valueToTree(response);
+        uploadFields.remove("displayUrl");
+        assertThat(uploadFields.toString()).contains(STORAGE_URL)
                 .doesNotContain("synthetic", "987654", mixedEncoding);
         var prompt = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(model).chat(anyString(), prompt.capture());
         assertThat(prompt.getValue()).contains("Wash").doesNotContain("synthetic", "987654", mixedEncoding);
         assertThat(logs.getAll()).contains("sop_parse_document", "sku_update_complexity")
                 .doesNotContain("synthetic", "987654", mixedEncoding);
+    }
+
+    @Test
+    void signingFailureReturnsReadableDisplayError(CapturedOutput logs) {
+        String message = "附件暂时打不开，请重试。";
+        when(oss.signBusinessRead(FACTORY, STORAGE_URL, "files/sop", "images/sop"))
+                .thenThrow(new BusinessException(503, message));
+
+        SopUploadResponse response = upload("image/png", "sop.png", true);
+
+        assertThat(response.getFileUrl()).isEqualTo(STORAGE_URL);
+        assertThat(response.getDisplayUrl()).isNull();
+        assertThat(response.getDisplayError()).isEqualTo(message);
+        assertThat(logs.getAll()).doesNotContain(QUERY);
+    }
+
+    @Test
+    void signedTextPdfUsesRulesWhenRedactionIsRefused() throws Exception {
+        doReturn(PDF_TEXT).when(parser).extractPdfText(READ_URL);
+        var protectedProducts = mock(ProcessSecretSampleFilter.class);
+        when(protectedProducts.protectedProductNames(FACTORY)).thenThrow(new IllegalStateException("lookup failed"));
+        var guard = new LlmEgressGuard(mapper, protectedProducts);
+        ReflectionTestUtils.setField(parser, "llmEgressGuard", guard);
+        ReflectionTestUtils.setField(analyzer, "llmEgressGuard", guard);
+
+        SopUploadResponse response = upload("application/pdf", "sop.pdf", true);
+
+        assertRuleAnalysisFromPdfText(response);
+        assertThat(parseOutput(response).path("parseMethod").asText()).contains("未发给AI");
+        verifyNoInteractions(model);
+    }
+
+    @Test
+    void signedTextPdfUsesRulesWhenAiCallsFail() throws Exception {
+        doReturn(PDF_TEXT).when(parser).extractPdfText(READ_URL);
+        when(model.chat(anyString(), anyString())).thenThrow(new IllegalStateException("AI unavailable"));
+
+        SopUploadResponse response = upload("application/pdf", "sop.pdf", true);
+
+        assertRuleAnalysisFromPdfText(response);
+        assertThat(parseOutput(response).path("parseMethod").asText()).contains("AI解析失败");
+        verify(model).chat(contains("文档解析专家"), contains(PDF_TEXT));
+        verify(model).chat(contains("复杂度分析专家"), contains(PDF_TEXT));
+        verifyNoMoreInteractions(model);
+    }
+
+    @Test
+    void signedTextPdfKeepsExtractedTextAndUsesModelSteps() throws Exception {
+        doReturn(PDF_TEXT).when(parser).extractPdfText(READ_URL);
+        when(model.chat(contains("文档解析专家"), contains(PDF_TEXT))).thenReturn(STEPS);
+
+        SopUploadResponse response = upload("application/pdf", "sop.pdf", true);
+
+        assertThat(response.getAnalysisResult().getSuccess()).isTrue();
+        assertThat(parseOutput(response).path("content").asText()).isEqualTo(PDF_TEXT);
+        assertThat(parseOutput(response).path("steps").findValuesAsText("name"))
+                .containsExactly("Wash", "Cut", "Pack");
+        verify(model).chat(contains("复杂度分析专家"), argThat(prompt -> prompt.contains(PDF_TEXT) && prompt.contains("Pack")));
+        verify(complexities).save(argThat(sku -> sku.getStepCount() == 3));
+    }
+
+    @Test
+    void signedTextPdfWithNonJsonModelReplyStillUsesExtractedText() throws Exception {
+        doReturn(PDF_TEXT).when(parser).extractPdfText(READ_URL);
+        when(model.chat(contains("文档解析专家"), contains(PDF_TEXT))).thenReturn("Unreadable " + READ_URL);
+        when(model.chat(contains("复杂度分析专家"), anyString())).thenThrow(new IllegalStateException("AI unavailable"));
+
+        SopUploadResponse response = upload("application/pdf", "sop.pdf", true);
+
+        assertRuleAnalysisFromPdfText(response);
+        assertThat(response.getAnalysisResultMap().toString()).doesNotContain(QUERY);
+    }
+
+    @Test
+    void signedTextPdfScrubsReadLinkBeforeParsingAndComplexityAnalysis(CapturedOutput logs) throws Exception {
+        String body = PDF_TEXT + "\n操作前确认工作台清洁，检查包装材料和封口设备。完成后按批次记录原料和成品数量。\n参考链接：";
+        String encodedUrl = URLEncoder.encode(READ_URL, StandardCharsets.UTF_8);
+        doReturn(body + READ_URL + "\n" + encodedUrl).when(parser).extractPdfText(READ_URL);
+        when(model.chat(contains("文档解析专家"), anyString())).thenReturn(STEPS);
+
+        SopUploadResponse response = upload("application/pdf", "sop.pdf", true);
+
+        assertThat(response.getAnalysisResult().getSuccess()).isTrue();
+        assertThat(parseOutput(response).path("content").asText()).isEqualTo(body + "\n");
+        var prompt = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(model, times(2)).chat(anyString(), prompt.capture());
+        assertThat(prompt.getAllValues()).allSatisfy(text -> assertThat(text).contains(body)
+                .doesNotContain(READ_URL, encodedUrl, "synthetic", "987654"));
+        assertThat(logs.getAll()).doesNotContain(READ_URL, encodedUrl, "synthetic", "987654");
+    }
+
+    private void assertRuleAnalysisFromPdfText(SopUploadResponse response) {
+        assertThat(response.getAnalysisResult().getSuccess()).isTrue();
+        assertThat(parseOutput(response).path("content").asText()).isEqualTo(PDF_TEXT);
+        assertThat(parseOutput(response).path("steps").isEmpty()).isTrue();
+        JsonNode outputs = mapper.valueToTree(response.getAnalysisResultMap());
+        assertThat(outputs.at("/outputs/complexityResult/data/reason").asText()).contains("基于3个步骤");
+        verify(complexities).save(argThat(sku -> sku.getFactoryId().equals(FACTORY)
+                && sku.getSkuCode().equals("SKU1") && sku.getComplexityLevel() == 1 && sku.getStepCount() == 3));
     }
 
     @Test

@@ -310,27 +310,25 @@ public class SopParseDocumentTool extends AbstractBusinessTool {
 
         // 文档里的公司名、负责人、电话、本厂工艺保密产品名换代号再发; 脱敏不了就只返回原文、不做结构化
         LlmEgressRedactor.Result redacted = llmEgressGuard.texts(EGRESS_SITE, factoryId, userPrompt);
+        SopParseResult result;
         if (redacted.refused()) {
-            SopParseResult result = createEmptyResult(fileUrl, "文档里有无法脱敏的内容, 未发给 AI 解析");
-            if (!signed) result.setContent(pdfText);
+            result = createEmptyResult(fileUrl, "文档里有无法脱敏的内容, 未发给 AI 解析");
             result.setParseMethod("PDFBox文本提取(未发给AI)");
-            return result;
+        } else {
+            try {
+                String response = dashScopeClient.chat(systemPrompt, redacted.text(0));
+                result = parseAiResponse(redacted.restoreJsonText(response), fileUrl);
+                result.setParseMethod("PDFBox文本提取");
+            } catch (Exception e) {
+                log.error("AI解析PDF内容失败: {}", e.getClass().getSimpleName());
+                result = createEmptyResult(fileUrl, "AI解析失败");
+                result.setParseMethod("PDFBox文本提取(AI解析失败)");
+            }
         }
-        try {
-            String response = dashScopeClient.chat(systemPrompt, redacted.text(0));
-            SopParseResult result = parseAiResponse(redacted.restoreJsonText(response), fileUrl);
-            // 保存原始PDF文本
-            if (!signed) result.setContent(pdfText);
-            result.setParseMethod("PDFBox文本提取");
-            return result;
-        } catch (Exception e) {
-            log.error("AI解析PDF内容失败: {}", e.getClass().getSimpleName());
-            // 返回原始文本，但没有结构化的步骤
-            SopParseResult result = createEmptyResult(fileUrl, "AI解析失败");
-            if (!signed) result.setContent(pdfText);
-            result.setParseMethod("PDFBox文本提取(AI解析失败)");
-            return result;
-        }
+        // 已提取的正文可供后续复杂度分析，即使没有结构化步骤。
+        result.setContent(safeText);
+        result.failed = false;
+        return result;
     }
 
     /**

@@ -160,6 +160,11 @@ public class SopController {
                 .uploadedAt(LocalDateTime.now())
                 .uploadedBy(uploader.id())
                 .build();
+        try {
+            response.setDisplayUrl(ossService.signBusinessRead(factoryId, fileUrl, "files/sop", "images/sop"));
+        } catch (BusinessException failure) {
+            response.setDisplayError(failure.getMessage());
+        }
 
         // 8. 如果 autoAnalyze=true 且有 skuCode，直接调用分析
         if (synchronousDefaultAnalysis) {
