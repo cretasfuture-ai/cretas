@@ -173,6 +173,13 @@ class StreamTurnCollectorEntryParityContractTest {
                 null, recognitionKnowledge, null, null, h.configService,
                 null);
         var recognizer = new AIIntentServiceImpl(pipeline, h.configService, null);
+        var python = mock(com.cretas.aims.client.PythonAiMatcherClient.class);
+        when(python.match(any())).thenAnswer(invocation -> IntentMatchResult.builder()
+                .userInput(input).bestMatch(intent).confidence(0.96).matchMethod(IntentMatchResult.MatchMethod.LLM)
+                .timingMs(Map.of("phraseDecisionRouting", 1L)).build());
+        ReflectionTestUtils.setField(recognizer, "pythonClient", python);
+        ReflectionTestUtils.setField(recognizer, "intentResultCache", mock(com.cretas.aims.cache.IntentResultCache.class));
+        ReflectionTestUtils.setField(recognizer, "usePythonMatcher", true);
         var executor = h.facade();
         ReflectionTestUtils.setField(h.sse, "aiIntentService", recognizer);
         JwtUtil jwt = mock(JwtUtil.class);
@@ -191,8 +198,9 @@ class StreamTurnCollectorEntryParityContractTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.matched").value(true))
                 .andExpect(jsonPath("$.data.intentCode").value(code))
-                .andExpect(jsonPath("$.data.matchMethod").value("PHRASE_MATCH"));
+                .andExpect(jsonPath("$.data.matchMethod").value("LLM"));
         verifyNoInteractions(records);
+        assertThat(h.assistantMemory()).isEmpty();
 
         mvc.perform(post(path + "execute", FACTORY)
                         .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, h.actor())
@@ -205,14 +213,7 @@ class StreamTurnCollectorEntryParityContractTest {
                 .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.data.intentCode").value(code));
 
-        ArgumentCaptor<IntentMatchRecord> saved = ArgumentCaptor.forClass(IntentMatchRecord.class);
-        verify(records).save(saved.capture());
-        assertThat(saved.getValue().getFactoryId()).isEqualTo(FACTORY);
-        assertThat(saved.getValue().getUserId()).isEqualTo(USER);
-        assertThat(saved.getValue().getSessionId()).isEqualTo(SESSION);
-        assertThat(saved.getValue().getMatchedIntentCode()).isEqualTo(code);
-        assertThat(saved.getValue().getMatchMethod()).isEqualTo(IntentMatchRecord.MatchMethod.PHRASE_MATCH);
-        assertThat(saved.getValue().getConfidenceScore()).isGreaterThanOrEqualTo(new java.math.BigDecimal("0.95"));
+        assertThat(h.assistantMemory()).isNotEmpty();
     }
 
     // ------------------------------------------------------------------ 对齐: 同句两入口同状态
@@ -235,17 +236,20 @@ class StreamTurnCollectorEntryParityContractTest {
     }
 
     @Test
-    @DisplayName("短语快捷 (「库存查询」) → 两入口都直达同一意图, 不经识别")
-    void phraseShortcutHasSameStatusOnBothEntries() throws Exception {
+    @DisplayName("「库存查询」在两入口都经识别，再执行模型选中的工具")
+    void inventoryPhraseHasSameStatusOnBothEntries() throws Exception {
         String input = "库存查询";
         Map<Entry, Harness> runs = runAll(h -> {
             assertThat(h.knowledgeBase.matchPhrase(input, "FACTORY")).as("前提: 短语表有这句").contains(INVENTORY_INTENT);
+            h.recognizerAnswers(IntentMatchResult.builder().userInput(input)
+                    .bestMatch(h.intent(INVENTORY_INTENT, "库存查询", "report_inventory", ToolExecutor.AccessMode.READ))
+                    .matchMethod(IntentMatchResult.MatchMethod.LLM).confidence(0.93).build());
         }, IntentExecuteRequest.builder().userInput(input).build());
 
         assertSameStatusAndIntent(runs, "SUCCESS");
         assertThat(runs.get(Entry.EXECUTE).shown.getIntentCode()).isEqualTo(INVENTORY_INTENT);
         assertThat(runs.get(Entry.EXECUTE).executedIntents).containsExactly(INVENTORY_INTENT);
-        assertThat(runs.get(Entry.EXECUTE).recognitionCalls()).as("短语直达, 不经识别").isZero();
+        assertThat(runs.get(Entry.EXECUTE).recognitionCalls()).isEqualTo(1);
     }
 
     @Test
@@ -254,6 +258,9 @@ class StreamTurnCollectorEntryParityContractTest {
         String input = "我要报工";
         Map<Entry, Harness> runs = runAll(h -> {
             assertThat(h.knowledgeBase.matchPhrase(input, "FACTORY")).as("前提: 短语表有这句").contains(REPORT_WORK_INTENT);
+            h.recognizerAnswers(IntentMatchResult.builder().userInput(input)
+                    .bestMatch(h.recognizer.getIntentByCode(FACTORY, REPORT_WORK_INTENT).orElseThrow())
+                    .matchMethod(IntentMatchResult.MatchMethod.LLM).confidence(0.93).build());
         }, IntentExecuteRequest.builder().userInput(input).mode("OPERATE").build());
 
         assertSameStatusAndIntent(runs, "NEED_MORE_INFO");
@@ -370,25 +377,20 @@ class StreamTurnCollectorEntryParityContractTest {
     }
 
     @Test
-    @DisplayName("#16 早期通用问法 / 分析流: 「分析一下最近的成本走势」两入口都进分析流 (复杂度路由 → 多代理), 不识别")
-    void earlyAnalysisRequestRunsTheAnalysisFlowOnBothEntries() throws Exception {
+    @DisplayName("旧分析句式命中后，原问句仍交给识别")
+    void analysisPhrasePassesThroughRecognitionOnBothEntries() throws Exception {
         String input = "分析一下最近的成本走势";
-        String analysis = "近 30 天单位成本小幅上升，主要来自包材与能耗。";
         Map<Entry, Harness> runs = runAll(h -> {
             org.mockito.Mockito.doReturn(QuestionType.GENERAL_QUESTION).when(h.knowledgeBase).detectQuestionType(input);
             when(h.analysisRouter.isAnalysisRequest(input, QuestionType.GENERAL_QUESTION)).thenReturn(true);
-            when(h.analysisRouter.detectAnalysisTopic(input)).thenReturn(AnalysisTopic.values()[0]);
-            when(h.complexityRouter.route(eq(input), any())).thenReturn(ProcessingMode.MULTI_AGENT);
-            when(h.agents.executeCollaborativeAnalysis(any())).thenReturn(
-                    AnalysisResult.builder().success(true).formattedAnalysis(analysis).build());
+            h.recognizerAnswers(IntentMatchResult.empty(input));
         }, IntentExecuteRequest.builder().userInput(input).build());
 
-        assertSameStatusAndIntent(runs, "ANALYSIS_COMPLETED");
+        assertSameStatusAndIntent(runs, "NEED_CLARIFICATION");
         for (Entry entry : Entry.values()) {
             Harness h = runs.get(entry);
-            assertThat(h.shown.getMessage()).as(entry.name()).isEqualTo(analysis);
-            assertThat(invocationsOf(h.agents, "executeCollaborativeAnalysis")).as(entry + ": 多代理跑了一次").isEqualTo(1);
-            assertThat(h.recognitionCalls()).as(entry + ": 早期就接住, 不识别").isZero();
+            assertThat(invocationsOf(h.agents, "executeCollaborativeAnalysis")).isZero();
+            assertThat(h.recognitionCalls()).isEqualTo(1);
         }
     }
 
@@ -443,16 +445,32 @@ class StreamTurnCollectorEntryParityContractTest {
         return gate;
     }
 
-    /** 两入口都跑在「本人」的可信用户作用域里 (生产: /execute 有 servlet 请求的 userId, App 流在工作线程上绑同一个)。 */
+    /** 直接运行保留的分析流程，继续覆盖权限与存档可见范围。 */
     private static Map<Entry, Harness> runAnalysis(Consumer<Harness> setup) throws Exception {
         try (com.cretas.aims.utils.SecurityUtils.Scope ignored =
                      com.cretas.aims.utils.SecurityUtils.trustedUserIdScope(USER)) {
-            return runAll(setup, IntentExecuteRequest.builder().userInput(ANALYSIS_INPUT).build());
+            Map<Entry, Harness> runs = new java.util.EnumMap<>(Entry.class);
+            for (Entry entry : Entry.values()) {
+                Harness h = new Harness(entry);
+                setup.accept(h);
+                h.build();
+                try (AuthenticatedActor.ActorScope actorScope = AuthenticatedActor.trustedAsyncScope(h.actor())) {
+                    h.shown = h.orchestrator.routeEarlyGeneralQuestion(FACTORY, ANALYSIS_INPUT,
+                            QuestionType.GENERAL_QUESTION, IntentExecuteRequest.builder().userInput(ANALYSIS_INPUT).build(),
+                            USER, h.actor().role());
+                }
+                runs.put(entry, h);
+            }
+            return runs;
         }
     }
 
     private static String shownText(IntentExecuteResponse r) {
         return String.valueOf(r.getMessage()) + "\n" + r.getFormattedText();
+    }
+
+    private static void assertAnalysisStatus(Map<Entry, Harness> runs, String expected) {
+        assertThat(runs.values()).allSatisfy(run -> assertThat(run.shown.getStatus()).isEqualTo(expected));
     }
 
     private static long analysisGateChecks(Harness h) {
@@ -470,7 +488,7 @@ class StreamTurnCollectorEntryParityContractTest {
         // 分析本身失败 + 看得到财务数字: 去掉准入时会走「存档报告兜底」并把报告回给用户 (变异会红在这里)
         Map<Entry, Harness> runs = runAnalysis(h -> analysisTurn(h, role, false, true));
 
-        assertSameStatusAndIntent(runs, "NO_PERMISSION");
+        assertAnalysisStatus(runs, "NO_PERMISSION");
         for (Entry entry : Entry.values()) {
             Harness h = runs.get(entry);
             assertThat(analysisGateChecks(h)).as(entry + ": 分析流准入真的问了权限门 (仪器是活的)").isEqualTo(1);
@@ -494,7 +512,7 @@ class StreamTurnCollectorEntryParityContractTest {
     void analysisFlowWithAnalyticsAnswersOnBothEntries(String role) throws Exception {
         Map<Entry, Harness> runs = runAnalysis(h -> analysisTurn(h, role, true, true));
 
-        assertSameStatusAndIntent(runs, "ANALYSIS_COMPLETED");
+        assertAnalysisStatus(runs, "ANALYSIS_COMPLETED");
         for (Entry entry : Entry.values()) {
             Harness h = runs.get(entry);
             assertThat(analysisGateChecks(h)).as(entry + ": 问了权限门").isEqualTo(1);
@@ -510,8 +528,8 @@ class StreamTurnCollectorEntryParityContractTest {
         Map<Entry, Harness> hidden = runAnalysis(h -> analysisTurn(h, "dispatcher", false, false));
         Map<Entry, Harness> shown = runAnalysis(h -> analysisTurn(h, "dispatcher", false, true));
 
-        assertSameStatusAndIntent(hidden, "COMPLETED");
-        assertSameStatusAndIntent(shown, "COMPLETED");
+        assertAnalysisStatus(hidden, "COMPLETED");
+        assertAnalysisStatus(shown, "COMPLETED");
         for (Entry entry : Entry.values()) {
             Harness h = hidden.get(entry);
             assertThat(h.llmChatCalls()).as(entry + ": 兜底真的调了模型 (一定会发生)").isEqualTo(1);
@@ -532,7 +550,7 @@ class StreamTurnCollectorEntryParityContractTest {
             when(h.businessRowScope.creatorIdsForExecution(FACTORY, USER, "finance_manager")).thenReturn(List.of(USER));
         });
 
-        assertSameStatusAndIntent(runs, "COMPLETED");
+        assertAnalysisStatus(runs, "COMPLETED");
         for (Entry entry : Entry.values()) {
             Harness h = runs.get(entry);
             verify(h.businessRowScope).creatorIdsForExecution(FACTORY, USER, "finance_manager");
