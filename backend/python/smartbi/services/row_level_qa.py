@@ -192,7 +192,7 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 
 输出 JSON, 字段如下 (不用的可省略):
 {{
- "intent": "compute" | "no_metric" | "none",
+ "intent": "compute" | "no_metric" | "overview" | "none",
  "missing": "intent=no_metric 时写缺的指标名",
  "filters": [{{"col": "字段名", "op": "==|!=|>|>=|<|<=|outside|contains|present|is_null", "value": 值}}],
  "group_by": ["字段名"],
@@ -210,7 +210,7 @@ stat 使用 mean、max、min 或 total，例如 ["mean"] 或 ["max","min"]。
 2. 问「哪台/哪个产品 ... 最多/累计」: group_by + metrics(sum/count) + sort_by。
 3. 问「哪些 ... 没/超标/未」: 先用 filters 筛选, 再按需 group_by / 直接列行。
 4. 同范围、同量纲的合计比用 func=ratio，num/den 填组成它的数量列，不对率列求 mean。份额或量纲率用下列 operation。
-5. 字段名必须原样取自上面的列表。数据里没有被问的指标 (如问产量但无产量列、问成本但无成本列): intent=no_metric。问题不需要查具体数据 (闲聊/泛泛总结): intent=none。
+5. 字段名必须原样取自上面的列表。数据里没有被问的指标 (如问产量但无产量列、问成本但无成本列): intent=no_metric。问题没有具体的运算对象、只要求概括或描述整张表本身 (表里有什么、整体情况): intent=overview，由服务端按整表事实生成概述，不要自己写数值。问题不需要查具体数据 (闲聊): intent=none。问题要求具体的比较、比值、原因、建议或图表但无法用上述运算表达时，不要用 overview，用 intent=none。
 6. 全部筛选/聚合都针对整张表, 不要自己估算数值。
 7. 问「一共/总共/合计/总计」: 要的是求和 (sum), 不是最大值; 不要只取排名第一的一项。
 8. is_null 匹配空白、空串和 null；present 匹配有值（零也有值）。两者都不带 value。明细可以选择源表的文字列。
@@ -925,7 +925,7 @@ def _plan_intent(plan):
         raise PlanError("计划必须是对象")
     intent = plan.get("intent", "compute")
     # Historical ordinary plans use "query" as an alias for "compute".
-    allowed = ("compute",) if "operation" in plan else ("compute", "query", "none", "no_metric")
+    allowed = ("compute",) if "operation" in plan else ("compute", "query", "none", "no_metric", "overview")
     if not isinstance(intent, str) or intent not in allowed:
         raise PlanError("计划 intent 无效")
     return intent
@@ -2284,6 +2284,7 @@ class RowLevelOutcome:
     direct_computed: bool = False
     exact_plan: bool = False
     native_refusal: bool = False
+    overview: bool = False          # 规划器显式选择 intent="overview"（kind 仍为 none）
 
 
 def _production_detail_answer(
@@ -2546,6 +2547,9 @@ async def _run_planner(question, df, field_names, llm_call, field_meta, upload_k
             intent = _plan_intent(plan)
         except PlanError as error:
             return RowLevelOutcome("uncomputed", UNCOMPUTED_NOTE.format(reason=str(error)), plan=plan)
+        if intent == "overview":
+            # Only an explicit planner choice; intent=none stays "no usable plan" for bound answers.
+            return RowLevelOutcome("none", plan=plan, overview=True)
         if intent == "none":
             return RowLevelOutcome("none", plan=plan)
         if intent == "no_metric":

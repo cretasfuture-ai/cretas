@@ -2156,6 +2156,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 "processingTimeMs": int((time.time() - start_time) * 1000),
                 **(cache_fields or {}), **reason_fields(bound.reason),
             }
+            if bound.operation:
+                payload["operation"] = bound.operation
             if blocks is not None:
                 payload["blocks"] = blocks
             elif bound.direct and outcome and outcome.blocks:

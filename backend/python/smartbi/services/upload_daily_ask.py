@@ -1610,7 +1610,9 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
         payload = blocks.payload(heading, items)
         if kind == "text_listing":
             return RowLevelOutcome(kind, text=body, charts=charts, blocks=payload)
-        return RowLevelOutcome(kind, answer=body, charts=charts, blocks=payload)
+        # body is rendered by this calculator from the frame; mark it so the binding
+        # step publishes it without inferring "deterministic" from the mere presence of text.
+        return RowLevelOutcome(kind, answer=body, charts=charts, blocks=payload, direct_computed=True)
 
     # A daily chart on a whole-table total must account for every included row.
     groups = dates[detail].dt.strftime("%Y-%m-%d") if dates is not None and dates[detail].notna().all() else None

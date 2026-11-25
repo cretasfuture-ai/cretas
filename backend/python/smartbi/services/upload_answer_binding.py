@@ -73,6 +73,7 @@ class BoundUploadAnswer:
     charts: list[dict] = field(default_factory=list)
     chart_source_id: int | None = None
     charts_ready: bool = True
+    operation: str | None = None
 
 
 def publish_upload_charts(bound: BoundUploadAnswer, source_id: int | None, *, restricted=False):
@@ -80,7 +81,10 @@ def publish_upload_charts(bound: BoundUploadAnswer, source_id: int | None, *, re
     if (restricted or not bound.computed or bound.reason or not bound.charts_ready
             or source_id is None or bound.chart_source_id != source_id):
         return []
-    return bound.charts
+    from smartbi.services.question_chart import with_ask_chart_title_fit
+
+    # Same narrow-canvas title wrapping the pre-binding upload answers carried.
+    return [with_ask_chart_title_fit(chart) for chart in bound.charts]
 
 
 def bind_upload_product_share(question, frame, locale, source_id):
@@ -247,17 +251,17 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
                              source_id=None, restricted=False, frame=None, field_meta=None):
     if outcome is None:
         return unavailable_upload_answer(locale, "no_usable_plan")
-    if outcome.kind == "none" and outcome.plan is not None and frame is not None:
-        # The planner decided that no specific calculation is asked for: this
-        # is a general description of the table. Answer it from this turn's
-        # frame (already the approved projection for restricted callers).
-        # A planner that failed (uncomputed) never reaches here.
+    if outcome.kind == "none" and outcome.overview and frame is not None:
+        # The planner explicitly chose intent="overview": a description of the
+        # table itself. Answer it from this turn's frame (already the approved
+        # projection for restricted callers). intent=none or a failed planner
+        # never reaches here and is refused below as no_usable_plan.
         from smartbi.services.upload_overview import overview_upload_text
 
         text = overview_upload_text(frame, field_meta, locale)
         if text:
-            return BoundUploadAnswer(text, computed=True)
-        return unavailable_upload_answer(locale, "no_source")
+            return BoundUploadAnswer(text, computed=True, operation="overview")
+        return unavailable_upload_answer(locale, "restricted" if restricted else "no_source")
     if outcome.native_refusal:
         return BoundUploadAnswer(outcome.text, "missing_metric" if outcome.kind == "refuse" else "no_usable_plan")
     if outcome.kind == "refuse":
@@ -271,8 +275,7 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
             )[_LOCALES[locale]]
             return BoundUploadAnswer(text, "missing_metric")
         return unavailable_upload_answer(locale, "missing_metric")
-    if outcome.direct_computed or (outcome.plan is None and (outcome.blocks or (
-            outcome.kind == "computed" and outcome.answer))):
+    if outcome.direct_computed or (outcome.plan is None and outcome.blocks):
         # These responses are produced by the existing deterministic upload
         # calculators, never by the narrative model or a text cache.
         text = outcome.answer or (outcome.text if outcome.kind == "text_listing" else "")
