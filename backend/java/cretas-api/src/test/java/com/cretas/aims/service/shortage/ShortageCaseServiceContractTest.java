@@ -58,7 +58,8 @@ class ShortageCaseServiceContractTest {
     @BeforeEach
     void setUp() {
         service = new ShortageCaseService(analysis, cases, lines, events, supply, orders, units,
-                com.cretas.aims.service.discipline.DisciplineFixtures.policy(discipline));
+                com.cretas.aims.service.discipline.DisciplineFixtures.policy(discipline),
+                mock(org.springframework.transaction.PlatformTransactionManager.class));
         // 单位契约桩: kg ≡ 千克 ≡ 公斤, 其余按字面 (够区分 kg / g / 箱)
         when(units.areEquivalent(eq("F1"), anyString(), anyString())).thenAnswer(i -> canon(i.getArgument(1)).equals(canon(i.getArgument(2))));
         SalesOrder so = new SalesOrder();
@@ -342,7 +343,7 @@ class ShortageCaseServiceContractTest {
         ShortageCase c = service.refreshForSalesOrder("F1", "SO-1", "SO_FINANCE_APPROVED").orElseThrow();
         assertThat(c.getStage()).isEqualTo(Stage.DETECTED);
         available = new BigDecimal("10");
-        return service.refreshForMaterial("F1", "M1", "MATERIAL_BATCH_RELEASED") == 1
+        return service.refreshForMaterial("F1", "M1", "MATERIAL_BATCH_RELEASED").refreshed() == 1
                 ? caseStore.get(c.getId()) : null;
     }
 

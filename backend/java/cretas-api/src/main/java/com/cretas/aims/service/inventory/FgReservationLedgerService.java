@@ -105,7 +105,8 @@ public class FgReservationLedgerService {
     @Transactional
     public BigDecimal releaseAllForOrder(String factoryId, String salesOrderId) {
         if (finishedGoodsReservationLock != null) {
-            finishedGoodsReservationLock.beforeMultiBatchWrite(factoryId);
+            // Cancellation releases after its commit; a shipment already holds this lock.
+            finishedGoodsReservationLock.beforeBackgroundMultiBatchWrite(factoryId);
         }
         // Shipment and approval use batch -> ledger as well. Lock all batch
         // rows first, including group-pool rows reserved by this order.

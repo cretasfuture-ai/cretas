@@ -59,6 +59,9 @@ public class SupplyChainOrchestrator {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.cretas.aims.service.inventory.FinishedGoodsReservationLock finishedGoodsReservationLock;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.cretas.aims.service.asyncops.AsyncTaskFailureLedger asyncTaskFailureLedger;
+
     private static final Logger log = LoggerFactory.getLogger(SupplyChainOrchestrator.class);
 
     private final InventoryMatchingService inventoryMatchingService;
@@ -705,6 +708,13 @@ public class SupplyChainOrchestrator {
                             generateSuggestionsIsolated(factoryId, orderId, planId, planNumber, shortfalls, createdBy);
                         } catch (Exception e) {
                             log.error("采购建议生成失败（已提交生产计划）: PP={}", planNumber, e);
+                            // The plan is committed, so the async boundary cannot see this failure.
+                            if (asyncTaskFailureLedger != null) {
+                                asyncTaskFailureLedger.record(
+                                        SupplyChainOrchestrator.class.getName() + ".generateSuggestionsAfterCommit",
+                                        factoryId, planId, e,
+                                        "生产计划 " + planNumber + " 已建但采购建议没有生成，请按该计划的缺料清单补建采购单");
+                            }
                         }
                     }
                 });
@@ -755,7 +765,7 @@ public class SupplyChainOrchestrator {
             // Serialize the PO-AUTO number allocator for this factory, then
             // recheck the committed sales order and plan in cancellation order.
             if (finishedGoodsReservationLock != null) {
-                finishedGoodsReservationLock.beforeMultiBatchWrite(factoryId);
+                finishedGoodsReservationLock.beforeBackgroundMultiBatchWrite(factoryId);
             }
             var order = salesOrderRepository.findByIdAndFactoryIdForUpdate(orderId, factoryId).orElse(null);
             if (order == null || order.getStatus() == SalesOrderStatus.CANCELLED

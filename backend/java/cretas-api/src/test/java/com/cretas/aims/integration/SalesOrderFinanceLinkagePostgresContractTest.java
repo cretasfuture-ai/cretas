@@ -23,6 +23,7 @@ import com.cretas.aims.entity.inventory.SalesOrder;
 import com.cretas.aims.entity.inventory.SalesOrderItem;
 import com.cretas.aims.entity.sales.SalesDeliveryItemBatchAllocation;
 import com.cretas.aims.event.SalesOrderFinanceApprovedEvent;
+import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.listener.inventory.SalesOrderReservationReleaseListener;
 import com.cretas.aims.service.BatchConsumptionService;
 import com.cretas.aims.service.PermissionService;
@@ -73,6 +74,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.interceptor.AsyncUncaughtExceptionHandler;
@@ -97,6 +99,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -104,6 +107,7 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -123,10 +127,13 @@ import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -329,6 +336,8 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         assertThat(workers.awaitTermination(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
         runtime.submitted.clear();
         runtime.failures.clear();
+        reservationWait("writeTimeout", Duration.ofSeconds(15));
+        reservationWait("backgroundTimeout", Duration.ofSeconds(120));
         // Generated DDL has a global plan-number key, while PP-AUTO's sequence starts per factory.
         jdbc.update("DELETE FROM production_plans WHERE factory_id = ?", factory);
     }
@@ -658,7 +667,8 @@ class SalesOrderFinanceLinkagePostgresContractTest {
                     reservationLock.beforeReservation(factory))));
             group = workers.submit(() -> tx().executeWithoutResult(status ->
                     groupReservationLock.beforeReservation(factory)));
-            assertThat(waitForBlockedTransaction(writer.get(), new CountDownLatch(1), true)).isTrue();
+            assertThat(waitForBlockedTransaction(writer.get(), new CountDownLatch(1),
+                    " AND wait_event = 'advisory'")).isTrue();
         } finally {
             releaseOtherFactory.countDown();
             finish(held);
@@ -734,7 +744,8 @@ class SalesOrderFinanceLinkagePostgresContractTest {
                     contenderRead.countDown();
                 }
             })) : launchPending();
-            waited = waitForBlockedTransaction(backend.get(), contenderRead, true);
+            // Which lock makes the contender wait is not the contract; the outcome below is.
+            waited = waitForBlockedTransaction(backend.get(), contenderRead, "");
         } finally {
             firstMayCommit.countDown();
             try {
@@ -747,6 +758,309 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         assertThat(runtime.failures).isEmpty();
         assertThat(asyncFailureCount()).isZero();
         assertThat(waited).as("contender must wait on the first inventory writer").isTrue();
+    }
+
+    @Test
+    void shipmentOfTwoBatchesInReverseIdOrderDoesNotDeadlockWithLinkage() throws Exception {
+        String low = batch(InventoryOwnership.COMPANY_OWNED, "10", stockedProduct, "a-" + factory);
+        String high = batch(InventoryOwnership.COMPANY_OWNED, "10", stockedProduct, "z-" + factory);
+        String id = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct);
+        String shipment = shipment(null, "2", high, low);
+        // The allocation query has no ORDER BY; without this index the planner cannot hand rows back in batch order.
+        jdbc.execute("DROP INDEX IF EXISTS idx_sdiba_batch");
+        assertThat(jdbc.queryForList("SELECT a.finished_goods_batch_id FROM sales_delivery_item_batch_allocations a "
+                + "WHERE a.factory_id = ? AND a.delivery_item_id = (SELECT i.id::text FROM sales_delivery_items i "
+                + "WHERE i.delivery_record_id = ?)", String.class, factory, shipment))
+                .as("fixture: the shipment must visit the high batch first").containsExactly(high, low);
+
+        crossLockOrderWithLinkage(id, low, () -> sales.shipDelivery(factory, shipment, userId));
+
+        assertThat(jdbc.queryForObject("SELECT status FROM sales_delivery_records WHERE id = ?", String.class, shipment))
+                .isEqualTo("SHIPPED");
+        assertThat(batchQuantity(low, "shipped_quantity")).isEqualByComparingTo("2");
+        assertThat(batchQuantity(high, "shipped_quantity")).isEqualByComparingTo("2");
+        assertThat(reservedFor(id)).isEqualByComparingTo("6");
+        assertThat(batchReserved(low).add(batchReserved(high))).isEqualByComparingTo("6");
+        assertThat(plans(id)).isEmpty();
+    }
+
+    @Test
+    void stocktakeOfTwoBatchesInReverseIdOrderDoesNotDeadlockWithLinkage() throws Exception {
+        String low = batch(InventoryOwnership.COMPANY_OWNED, "10", stockedProduct, "a-" + factory);
+        String high = batch(InventoryOwnership.COMPANY_OWNED, "10", stockedProduct, "z-" + factory);
+        String id = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct);
+        String count = stocktakeOf("8", high, low);
+
+        crossLockOrderWithLinkage(id, low, () -> stocktakes.apply(count, factory, userId));
+
+        assertThat(jdbc.queryForObject("SELECT status FROM factory_stocktakes WHERE id = ?", String.class, count))
+                .isEqualTo("APPLIED");
+        assertThat(batchQuantity(low, "produced_quantity")).isEqualByComparingTo("8");
+        assertThat(batchQuantity(high, "produced_quantity")).isEqualByComparingTo("8");
+        assertThat(reservedFor(id)).isEqualByComparingTo("6");
+        assertThat(batchReserved(low).add(batchReserved(high))).isEqualByComparingTo("6");
+        assertThat(plans(id)).isEmpty();
+    }
+
+    /**
+     * Linkage locks low then high. A third transaction holds low, so linkage queues on it first; then the
+     * writer, which visits high before low, runs until it blocks. Without the admission lock the writer
+     * already owns high and queues behind linkage on low: releasing the third transaction closes the cycle.
+     */
+    private void crossLockOrderWithLinkage(String orderId, String lowBatch, Runnable writeStock) throws Exception {
+        CountDownLatch lowHeld = new CountDownLatch(1);
+        CountDownLatch releaseLow = new CountDownLatch(1);
+        AtomicInteger holder = new AtomicInteger();
+        AtomicInteger writer = new AtomicInteger();
+        Future<?> held = workers.submit(() -> tx().executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT id FROM finished_goods_batches WHERE id = ? FOR UPDATE", String.class, lowBatch);
+            holdTransaction(holder, lowHeld, releaseLow);
+        }));
+        List<Future<?>> linkage;
+        Future<?> write;
+        try {
+            await(lowHeld);
+            approve(orderId);
+            linkage = launchPending();
+            assertThat(waitForBlockedTransaction(holder.get())).as("linkage queues on the low batch first").isTrue();
+            write = workers.submit(() -> tx().executeWithoutResult(status -> {
+                writer.set(backendPid());
+                writeStock.run();
+            }));
+            assertThat(waitUntilBlocked(writer)).as("the stock writer has run as far as it can").isTrue();
+        } finally {
+            releaseLow.countDown();
+            finish(held);
+        }
+        finish(linkage);
+        finish(write);
+        assertThat(runtime.failures).isEmpty();
+        assertThat(asyncFailureCount()).isZero();
+    }
+
+    @Test
+    void materialRefreshReleasesEachOrderBeforeLockingTheNext() throws Exception {
+        List<String> ids = openCasesInRefreshOrder();
+        List<Boolean> freeWhileSecondIsAnalyzed = new ArrayList<>();
+        doAnswer(call -> {
+            if (ids.get(1).equals(call.getArgument(1))) {
+                freeWhileSecondIsAnalyzed.add(orderRowIsFree(ids.get(0)));
+                freeWhileSecondIsAnalyzed.add(orderRowIsFree(ids.get(1)));
+            }
+            return call.callRealMethod();
+        }).when(analysis).analyzeForSalesOrder(eq(factory), anyString());
+
+        var result = shortageCases.refreshForMaterial(factory, rawMaterial, "MATERIAL_RECEIVED");
+
+        assertThat(result.refreshed()).isEqualTo(2);
+        assertThat(result.failedOrderIds()).isEmpty();
+        // The second entry proves the probe can see a held row lock.
+        assertThat(freeWhileSecondIsAnalyzed).containsExactly(true, false);
+    }
+
+    @Test
+    void oneFailedOrderIsReportedAndDoesNotStopOrUndoTheOthers() throws Exception {
+        List<String> ids = openCasesInRefreshOrder();
+        materialShortageForStockedProduct(new BigDecimal("2"));
+        doAnswer(call -> {
+            if (ids.get(0).equals(call.getArgument(1))) {
+                throw new IllegalStateException("fixture: first order cannot be analyzed");
+            }
+            return call.callRealMethod();
+        }).when(analysis).analyzeForSalesOrder(eq(factory), anyString());
+
+        var result = shortageCases.refreshForMaterial(factory, rawMaterial, "MATERIAL_RECEIVED");
+
+        assertThat(result.refreshed()).isEqualTo(1);
+        assertThat(result.failedOrderIds()).containsExactly(ids.get(0));
+        assertThat(lastRefreshReason(ids.get(0))).isEqualTo("BEFORE");
+        assertThat(lastRefreshReason(ids.get(1))).isEqualTo("MATERIAL_RECEIVED");
+    }
+
+    private List<String> openCasesInRefreshOrder() {
+        materialShortageForStockedProduct();
+        List<String> ids = List.of(order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct),
+                order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct)).stream().sorted().toList();
+        ids.forEach(id -> assertThat(shortageCases.refreshForSalesOrder(factory, id, "BEFORE")).isPresent());
+        return ids;
+    }
+
+    private String lastRefreshReason(String orderId) {
+        return jdbc.queryForObject("SELECT last_refresh_reason FROM shortage_cases WHERE factory_id = ? AND source_id = ?",
+                String.class, factory, orderId);
+    }
+
+    /** Probes from another connection. */
+    private boolean orderRowIsFree(String orderId) throws Exception {
+        return workers.submit(() -> {
+            try {
+                tx().executeWithoutResult(status -> jdbc.queryForObject(
+                        "SELECT id FROM sales_orders WHERE id = ? FOR UPDATE NOWAIT", String.class, orderId));
+                return true;
+            } catch (org.springframework.dao.DataAccessException failure) {
+                assertThat(failure.getMostSpecificCause()).isInstanceOfSatisfying(SQLException.class,
+                        pgFailure -> assertThat(pgFailure.getSQLState()).isEqualTo("55P03"));
+                return false;
+            }
+        }).get(WAIT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void shipmentThatCannotGetTheInventoryLockFailsReadablyAndWritesNothing() throws Exception {
+        String batch = batch(InventoryOwnership.COMPANY_OWNED, "10");
+        String shipment = shipment(batch, "4");
+        reservationWait("writeTimeout", Duration.ofMillis(300));
+
+        whileHolding(() -> reservationLock.beforeMultiBatchWrite(factory), () -> {
+            assertThatThrownBy(() -> sales.shipDelivery(factory, shipment, userId)).satisfies(this::isBusyConflict);
+            // A caller that swallows the conflict still cannot commit what it wrote before it.
+            assertThatThrownBy(() -> tx().executeWithoutResult(status -> {
+                jdbc.update("UPDATE factories SET name = 'partial' WHERE id = ?", factory);
+                assertThatThrownBy(() -> sales.shipDelivery(factory, shipment, userId)).satisfies(this::isBusyConflict);
+            })).isInstanceOf(UnexpectedRollbackException.class);
+            assertThat(jdbc.queryForObject("SELECT name FROM factories WHERE id = ?", String.class, factory))
+                    .isEqualTo(factory);
+            assertThat(jdbc.queryForObject("SELECT status FROM sales_delivery_records WHERE id = ?",
+                    String.class, shipment)).isEqualTo("DRAFT");
+            assertThat(batchQuantity(batch, "shipped_quantity")).isEqualByComparingTo("0");
+            return null;
+        });
+
+        sales.shipDelivery(factory, shipment, userId);
+        assertThat(batchQuantity(batch, "shipped_quantity")).isEqualByComparingTo("4");
+    }
+
+    private void isBusyConflict(Throwable failure) {
+        assertThat(failure).isInstanceOfSatisfying(BusinessException.class, conflict -> {
+            assertThat(conflict.getCode()).isEqualTo(409);
+            assertThat(conflict.getErrorCode()).isEqualTo(FinishedGoodsReservationLock.CODE_BUSY);
+            assertThat(conflict.getMessage()).contains("本厂正在处理其他库存操作，请稍后再试");
+            assertThat(conflict.getActionHint()).isNotBlank();
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0", "7s"})
+    void admissionPutsTheCallersLockTimeoutBack(String before) {
+        List<java.util.function.Consumer<String>> admissions = List.of(reservationLock::beforeReservation,
+                reservationLock::beforeMultiBatchWrite, reservationLock::beforeBackgroundMultiBatchWrite);
+        for (var admission : admissions) {
+            tx().executeWithoutResult(status -> {
+                jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, before);
+                admission.accept(factory);
+                assertThat(jdbc.queryForObject("SHOW lock_timeout", String.class)).isEqualTo(before);
+            });
+        }
+    }
+
+    @Test
+    void linkageThatCannotGetTheInventoryLockIsRecordedOnceAndWritesNothing() throws Exception {
+        String batch = batch(InventoryOwnership.COMPANY_OWNED, "10");
+        String id = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct, missingProduct);
+        reservationWait("backgroundTimeout", Duration.ofMillis(300));
+
+        whileHolding(() -> reservationLock.beforeMultiBatchWrite(factory), () -> {
+            approve(id);
+            finish(launchPending());
+            return null;
+        });
+
+        assertThat(asyncFailureCount()).isEqualTo(1);
+        assertThat(failedMethods()).singleElement().asString().contains("SupplyChainOrchestrator.onSalesOrderFinanceApproved");
+        assertThat(orderStatus(id)).isEqualTo("FINANCE_APPROVED");
+        assertThat(reservedFor(id)).isZero();
+        assertThat(batchReserved(batch)).isZero();
+        assertThat(plans(id)).isEmpty();
+    }
+
+    @Test
+    void cancellationWhoseReleaseCannotGetTheInventoryLockIsRecorded() throws Exception {
+        String batch = batch(InventoryOwnership.COMPANY_OWNED, "10");
+        String id = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
+        reserveFixture(id, batch, "6");
+        reservationWait("backgroundTimeout", Duration.ofMillis(300));
+
+        whileHolding(() -> reservationLock.beforeMultiBatchWrite(factory), () -> {
+            // The cancellation itself has committed before the release is attempted.
+            assertThat(catchThrowable(() -> sales.cancelOrder(factory, id, "测试取消", userId)))
+                    .satisfiesAnyOf(none -> assertThat(none).isNull(),
+                            afterCommit -> assertThat(afterCommit).isInstanceOf(UnexpectedRollbackException.class));
+            return null;
+        });
+
+        assertThat(orderStatus(id)).isEqualTo("CANCELLED");
+        assertThat(batchReserved(batch)).isEqualByComparingTo("6");
+        assertThat(failedMethods()).singleElement().asString().contains("SalesOrderReservationReleaseListener.onSalesOrderCancelled");
+    }
+
+    @Test
+    void purchaseSuggestionThatCannotGetTheInventoryLockIsRecordedAndKeepsThePlan() throws Exception {
+        String id = order(SalesOrderStatus.PENDING_FINANCE_REVIEW, null, stockedProduct);
+        materialShortageForStockedProduct();
+        reservationWait("backgroundTimeout", Duration.ofMillis(300));
+
+        whileHolding(() -> reservationLock.beforeReservation(factory), () -> {
+            approve(id);
+            finish(launchPending());
+            return null;
+        });
+
+        assertAutoPlan(id, false);
+        assertThat(purchaseSuggestions()).isEmpty();
+        assertThat(failedMethods()).singleElement().asString().contains("SupplyChainOrchestrator.generateSuggestionsAfterCommit");
+    }
+
+    @Test
+    void shipmentCompletingAnOrderFailsReadablyWhenItsReservationCannotBeReleased() {
+        String batch = batch(InventoryOwnership.COMPANY_OWNED, "20");
+        String id = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
+        reserveFixture(id, batch, "6");
+        String shipment = shipment(id, "6", batch);
+        doThrow(new IllegalStateException("fixture: release failed")).when(ledger).releaseAllForOrder(factory, id);
+
+        assertThatThrownBy(() -> sales.shipDelivery(factory, shipment, userId))
+                .isInstanceOfSatisfying(BusinessException.class, conflict -> {
+                    assertThat(conflict.getCode()).isEqualTo(409);
+                    assertThat(conflict.getMessage()).contains("本次发货没有生效");
+                    assertThat(conflict.getErrorCode()).isEqualTo("RESERVATION_RELEASE_FAILED");
+                });
+        assertThat(jdbc.queryForObject("SELECT status FROM sales_delivery_records WHERE id = ?", String.class, shipment))
+                .isEqualTo("DRAFT");
+        assertThat(orderStatus(id)).isEqualTo("FINANCE_APPROVED");
+        assertThat(batchQuantity(batch, "shipped_quantity")).isEqualByComparingTo("0");
+        assertThat(batchReserved(batch)).isEqualByComparingTo("6");
+
+        doCallRealMethod().when(ledger).releaseAllForOrder(factory, id);
+        sales.shipDelivery(factory, shipment, userId);
+        assertThat(orderStatus(id)).isEqualTo("COMPLETED");
+        assertThat(batchQuantity(batch, "shipped_quantity")).isEqualByComparingTo("6");
+        assertThat(batchReserved(batch)).isZero();
+    }
+
+    private void whileHolding(Runnable lock, java.util.concurrent.Callable<?> work) throws Exception {
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger holder = new AtomicInteger();
+        Future<?> held = workers.submit(() -> tx().executeWithoutResult(status -> {
+            lock.run();
+            holdTransaction(holder, locked, release);
+        }));
+        try {
+            await(locked);
+            work.call();
+        } finally {
+            release.countDown();
+            finish(held);
+        }
+    }
+
+    private void reservationWait(String field, Duration wait) {
+        ReflectionTestUtils.setField(reservationLock, field, wait);
+    }
+
+    private List<String> failedMethods() {
+        return jdbc.queryForList("SELECT method_signature FROM async_task_failures WHERE factory_id = ?",
+                String.class, factory);
     }
 
     private void holdTransaction(AtomicInteger pid, CountDownLatch ready, CountDownLatch release) {
@@ -1038,10 +1352,17 @@ class SalesOrderFinanceLinkagePostgresContractTest {
     }
 
     private String shipment(String batchId, String quantity) {
+        return shipment(null, quantity, batchId);
+    }
+
+    /** Allocations are stored in the given batch order. */
+    private String shipment(String salesOrderId, String quantityEach, String... batchIds) {
+        BigDecimal each = new BigDecimal(quantityEach);
         return tx().execute(status -> {
             SalesDeliveryRecord record = new SalesDeliveryRecord();
             record.setFactoryId(factory);
             record.setDeliveryNumber("SHIP-" + factory);
+            record.setSalesOrderId(salesOrderId);
             record.setCustomerId(customerId);
             record.setShippedBy(userId);
             record.setDeliveryDate(LocalDate.now());
@@ -1051,23 +1372,31 @@ class SalesOrderFinanceLinkagePostgresContractTest {
             item.setDeliveryRecordId(record.getId());
             item.setProductTypeId(stockedProduct);
             item.setProductName(PRODUCT_NAME);
-            item.setDeliveredQuantity(new BigDecimal(quantity));
+            item.setDeliveredQuantity(each.multiply(BigDecimal.valueOf(batchIds.length)));
             item.setUnit("kg");
             item.setUnitPrice(BigDecimal.TEN);
             em.persist(item);
-            var allocation = new SalesDeliveryItemBatchAllocation();
-            allocation.setFactoryId(factory);
-            allocation.setDeliveryItemId(item.getId().toString());
-            allocation.setFinishedGoodsBatchId(batchId);
-            allocation.setBatchNumber(em.find(FinishedGoodsBatch.class, batchId).getBatchNumber());
-            allocation.setAllocatedQty(new BigDecimal(quantity));
-            allocation.setUnit("kg");
-            em.persist(allocation);
+            for (String batchId : batchIds) {
+                var allocation = new SalesDeliveryItemBatchAllocation();
+                allocation.setFactoryId(factory);
+                allocation.setDeliveryItemId(item.getId().toString());
+                allocation.setFinishedGoodsBatchId(batchId);
+                allocation.setBatchNumber(em.find(FinishedGoodsBatch.class, batchId).getBatchNumber());
+                allocation.setAllocatedQty(each);
+                allocation.setUnit("kg");
+                em.persist(allocation);
+                em.flush();
+            }
             return record.getId();
         });
     }
 
     private String stocktake(String batchId, String actualQuantity) {
+        return stocktakeOf(actualQuantity, batchId);
+    }
+
+    /** Lines are stored in the given batch order. */
+    private String stocktakeOf(String actualEach, String... batchIds) {
         return tx().execute(status -> {
             FactoryStocktake stocktake = new FactoryStocktake();
             stocktake.setFactoryId(factory);
@@ -1078,14 +1407,18 @@ class SalesOrderFinanceLinkagePostgresContractTest {
             stocktake.setStatus(FactoryStocktake.Status.APPROVED);
             stocktake.setInitiatedBy(userId);
             stocktake.setInitiatedAt(LocalDateTime.now());
-            FactoryStocktakeItem item = new FactoryStocktakeItem();
-            item.setStocktake(stocktake);
-            item.setFinishedGoodsBatchId(batchId);
-            item.setProductTypeId(stockedProduct);
-            item.setQuantityUnit("kg");
-            item.setSystemQty(BigDecimal.TEN);
-            item.setActualQty(new BigDecimal(actualQuantity));
-            stocktake.setItems(List.of(item));
+            List<FactoryStocktakeItem> items = new ArrayList<>();
+            for (String batchId : batchIds) {
+                FactoryStocktakeItem item = new FactoryStocktakeItem();
+                item.setStocktake(stocktake);
+                item.setFinishedGoodsBatchId(batchId);
+                item.setProductTypeId(stockedProduct);
+                item.setQuantityUnit("kg");
+                item.setSystemQty(BigDecimal.TEN);
+                item.setActualQty(new BigDecimal(actualEach));
+                items.add(item);
+            }
+            stocktake.setItems(items);
             em.persist(stocktake);
             return stocktake.getId();
         });
@@ -1105,12 +1438,16 @@ class SalesOrderFinanceLinkagePostgresContractTest {
     }
 
     private void materialShortageForStockedProduct() {
-        var requirement = new MaterialRequirement(rawMaterial, "缺货原料", BigDecimal.ONE, null, "kg");
+        materialShortageForStockedProduct(BigDecimal.ONE);
+    }
+
+    private void materialShortageForStockedProduct(BigDecimal missing) {
+        var requirement = new MaterialRequirement(rawMaterial, "缺货原料", missing, null, "kg");
         when(bom.expandBOM(eq(factory), eq(stockedProduct), any())).thenReturn(List.of(requirement));
         var materials = new MaterialCheckResult();
         materials.setAllSatisfied(false);
         var shortfall = new MaterialShortfall(rawMaterial, "缺货原料",
-                BigDecimal.ONE, BigDecimal.ZERO, BigDecimal.ONE, "kg");
+                missing, BigDecimal.ZERO, missing, "kg");
         materials.setShortfalls(List.of(shortfall));
         when(bom.checkPickableAvailability(eq(factory), eq(List.of(requirement)))).thenReturn(materials);
     }
@@ -1185,23 +1522,34 @@ class SalesOrderFinanceLinkagePostgresContractTest {
 
     private boolean waitForBlockedTransaction(int blockerPid, CountDownLatch reachedWithoutBlocking)
             throws InterruptedException {
-        return waitForBlockedTransaction(blockerPid, reachedWithoutBlocking, false);
+        return waitForBlockedTransaction(blockerPid, reachedWithoutBlocking, reachedWithoutBlocking == null
+                ? "" : " AND query ILIKE '%finished_goods_batches%'");
     }
 
     private boolean waitForBlockedTransaction(int blockerPid, CountDownLatch reachedWithoutBlocking,
-                                              boolean advisory) throws InterruptedException {
+                                              String waitFilter) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS - 2);
         do {
             if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
                     + "WHERE application_name = ? AND wait_event_type = 'Lock' AND ? = ANY (pg_blocking_pids(pid))"
-                    + (reachedWithoutBlocking == null ? "" : advisory
-                            ? " AND wait_event = 'advisory'"
-                            : " AND query ILIKE '%finished_goods_batches%'") + ")",
+                    + waitFilter + ")",
                     Boolean.class, SCHEMA, blockerPid))) {
                 return true;
             }
             if (reachedWithoutBlocking != null && reachedWithoutBlocking.getCount() == 0) {
                 return false;
+            }
+            Thread.sleep(20);
+        } while (System.nanoTime() < deadline);
+        return false;
+    }
+
+    private boolean waitUntilBlocked(AtomicInteger pid) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS - 2);
+        do {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    + "WHERE pid = ? AND wait_event_type = 'Lock')", Boolean.class, pid.get()))) {
+                return true;
             }
             Thread.sleep(20);
         } while (System.nanoTime() < deadline);

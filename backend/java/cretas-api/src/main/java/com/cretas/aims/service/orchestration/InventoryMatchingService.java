@@ -252,43 +252,12 @@ public class InventoryMatchingService {
     }
 
     /**
-     * Legacy 3-arg 重载 (test / 无 SO 上下文) —— 不建预留台账, 仅直接累加 batch.reserved。
+     * 在 {@link #lockReservationCandidates} 已锁定的候选批次上按传入顺序（先到期先出）预留。
      *
-     * @deprecated 生产路径请用 {@link #reserveStock(String, String, String, String, BigDecimal)}
-     *             以建立 per-SO 预留台账 (可精确释放, 防孤儿)。
+     * <p>可用总量不足时记 WARN 但不抛（调用方按 {@link #checkAvailability} 结果决策）。
+     * {@code salesOrderId != null} 时每笔预留写一条 ACTIVE 台账行 (via
+     * {@link FgReservationLedgerService#reserve})，让取消 / 发货 / 完成能精确释放。
      */
-    @Deprecated
-    @Transactional
-    public void reserveStock(String factoryId, String productTypeId, BigDecimal quantity) {
-        reserveStock(factoryId, null, null, productTypeId, quantity);
-    }
-
-    /**
-     * 按 FEFO（先到期先出）策略对指定产品类型的成品批次执行库存预留, <b>并建立 per-SO 预留台账</b>。
-     *
-     * <p>从到期日最早的批次开始依次预留，直至满足所需数量或批次耗尽。
-     * 若可用总量不足，记录 WARN 日志但不抛出异常（调用方可根据 {@link #checkAvailability} 结果决策）。
-     *
-     * <p>{@code salesOrderId != null} 时, 每笔批次预留写一条 ACTIVE 台账行 (via
-     * {@link FgReservationLedgerService#reserve}) —— 让 SO 取消 / 发货 / 完成能精确释放, 根治孤儿。
-     * {@code salesOrderId == null} (legacy/test) 时退回匿名 reserved 累加, 不建台账。
-     *
-     * @param factoryId         工厂 ID
-     * @param salesOrderId      销售订单 ID (归属主体, null=legacy 匿名)
-     * @param salesOrderItemId  销售订单行 ID (可空)
-     * @param productTypeId     产品类型 ID
-     * @param quantity          需要预留的数量
-     */
-    @Transactional
-    public void reserveStock(String factoryId, String salesOrderId, String salesOrderItemId,
-                             String productTypeId, BigDecimal quantity) {
-        SalesOrder sourceOrder = salesOrderId == null
-                ? null
-                : salesOrderRepository.findById(salesOrderId).orElse(null);
-        reserveStock(factoryId, salesOrderId, salesOrderItemId, productTypeId, quantity,
-                findCandidates(factoryId, sourceOrder, productTypeId));
-    }
-
     @Transactional(propagation = Propagation.MANDATORY)
     public void reserveStock(String factoryId, String salesOrderId, String salesOrderItemId,
                              String productTypeId, BigDecimal quantity, List<FinishedGoodsBatch> batches) {

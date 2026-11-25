@@ -5660,8 +5660,14 @@ public class SalesServiceImpl implements SalesService {
             if (reservationLedgerService != null && order.getId() != null) {
                 try {
                     reservationLedgerService.releaseAllForOrder(order.getFactoryId(), order.getId());
-                } catch (Exception e) {
-                    log.error("整单完成预留清扫失败(不影响发货): SO={}", order.getId(), e);
+                } catch (BusinessException e) {
+                    throw e;
+                } catch (RuntimeException e) {
+                    // 清扫与发货同一事务: 内层失败已把事务标成只能回滚, 吞掉只会在提交时变成一个读不懂的 500。
+                    log.error("整单完成预留清扫失败, 本次发货整体回滚: SO={}", order.getId(), e);
+                    throw new BusinessException(409, ErrorMessages.text("salesDelivery.reservationReleaseFailed"), e)
+                            .withCode("RESERVATION_RELEASE_FAILED")
+                            .withHint(ErrorMessages.text("salesDelivery.reservationReleaseFailedHint"));
                 }
             }
         } else if (anyDelivered) {
