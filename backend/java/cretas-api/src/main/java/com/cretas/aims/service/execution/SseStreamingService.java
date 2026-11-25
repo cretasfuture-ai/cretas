@@ -158,6 +158,10 @@ public class SseStreamingService {
     @Autowired(required = false)
     private ResultFormatterService resultFormatterService;
 
+    /** B355-S1A 单一入口第一片: 上传表作为决策候选 (开关默认关)。 */
+    @Autowired(required = false)
+    private UploadAnalysisEntryService uploadAnalysisEntry;
+
     @Autowired(required = false)
     private SlotFillingService slotFillingService;
 
@@ -484,6 +488,17 @@ public class SseStreamingService {
             sendSseEvent(emitter, "start", startEvent);
 
             String userInput = request.getUserInput();
+
+            // B355-S1A 单一入口: 新契约 + 已选上传表 + 本厂开关打开时, 上传表是决策模型的一个能力候选。
+            // 选中即经上传流给出终态; 选了系统能力 / 先问 / 没答出来则原样交给下面的原流程。旧客户端与开关关时不进来。
+            if (uploadAnalysisEntry != null && uploadAnalysisEntry.applies(factoryId, request)) {
+                UploadAnalysisEntryService.Outcome uploadOutcome =
+                        uploadAnalysisEntry.run(factoryId, request, userId, userRole);
+                if (uploadOutcome.isTerminal()) {
+                    streamTerminalResponse(emitter, uploadOutcome.terminal(), startTime);
+                    return;
+                }
+            }
 
             if (isPaginationRequest(request)) {
                 executePaginationRequest(emitter, factoryId, request, userId, userRole, startTime);
