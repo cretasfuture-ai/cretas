@@ -2309,7 +2309,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             except Exception as e:
                 logger.warning(f"[chat-session] phase 0 lookup failed (non-fatal): {e}")
 
-        synthesis_requested = False
         try:
             # P2 综合分析 (multi-dim synthesis) router — runs FIRST, BEFORE the
             # single-dataset gold-ops + xlsx template routers, so a free-form
@@ -2328,7 +2327,6 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     if (
                         production_synthesis or match_comprehensive_synthesis(user_q)
                     ):
-                        synthesis_requested = True
                         from smartbi.agent.synthesis_engine import (
                             ComprehensiveSynthesisEngine,
                         )
@@ -3093,7 +3091,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
 
             stages["selection"] = time.perf_counter() - selection_started
             if not data:
-                if allow_upload_read and (upload_id or validated_upload_id) and not synthesis_requested:
+                if allow_upload_read and (upload_id or validated_upload_id):
                     for event in publish_upload(unavailable_upload_answer(locale, "no_source")):
                         yield event
                     return
@@ -3176,7 +3174,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             import pandas as pd
             df = coerce_numeric_columns(pd.DataFrame(data))
             source_upload_id = _question_chart_upload_id or (validated_upload_id if sheet_cache_source else None)
-            upload_grounding = bool(source_upload_id) and not synthesis_requested
+            upload_grounding = bool(source_upload_id)
 
             # ── Filter index columns ──
             _idx_patterns = {'行次', '序号', '编号', '行号', '项目编号', 'index', 'no', 'no.', 'id', 'row_num', 'row_number', 'sn'}
