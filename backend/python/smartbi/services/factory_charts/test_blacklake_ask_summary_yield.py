@@ -6,14 +6,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from smartbi.api import factory_production_gold
 from smartbi.services import external_production
 from smartbi.services.external_production import ExternalCost
-from . import blacklake_ask, blacklake_yield
-from .cost_scope import FULL, CostScope
+from . import blacklake_ask, blacklake_yield, conversation, engine
+from .cost_scope import FULL, SCOPED, UNAVAILABLE, CostScope
 from .test_blacklake_production import FACTORY, PERIOD, PREFIX, _ask, _report, _QUESTIONS, blacklake_app  # noqa: F401
 
 _HAN = re.compile(r"[一-鿿]")
@@ -47,6 +46,12 @@ def test_all_zero_says_so_and_lists_nothing():
     assert text == "11 月各工序不良数量全部为 0（共 2 项）。"
 
 
+def test_all_zero_with_unknown_entries_does_not_contradict_itself():
+    text = _summary({"KG": _pts(切配=0, 蒸煮=0, 包装=None)})
+    assert text.splitlines()[0] == "11 月各工序不良数量：有数据的 2 项全部为 0。"
+    assert "另有 1 项没有可用的报工数据" in text and "全部为 0（" not in text
+
+
 def test_no_data_at_all_is_not_reported_as_zero():
     text = _summary({"KG": _pts(切配=None)}, metric="defect_rate")
     assert "全部为 0" not in text and "没有可用的报工数据，无法计算" in text
@@ -55,7 +60,7 @@ def test_no_data_at_all_is_not_reported_as_zero():
 def test_units_stay_separate_and_each_group_is_descending():
     text = _summary({"KG": _pts(甲=1, 乙=9), "盒": _pts(丙=3, 丁=40)})
     lines = text.splitlines()
-    assert "KG组 乙（9.00 KG）" in lines[0] and "盒组 丁（40 盒）" in lines[0]
+    assert "按 KG 计，最高的是乙（9.00 KG）" in lines[0] and "按 盒 计，最高的是丁（40 盒）" in lines[0]
     assert lines[1] == "KG：乙 9.00 KG；甲 1.00 KG。" and lines[2] == "盒：丁 40 盒；丙 3 盒。"
 
 
@@ -84,179 +89,170 @@ async def test_all_zero_defects_through_the_ask_entry(blacklake_app):
     assert "KG：" not in data["answer"] and data["status"] == "answered"
 
 
-# ── yield ───────────────────────────────────────────────────────────────────
-
-def _order(code, product, unit="KG", qty=8):
-    return {"work_order_code": code, "cost_date": date(2026, 11, 3), "product_code": product,
-            "product_name": f"产品{product}", "output_unit": unit, "output_qty": Decimal(qty),
-            "material_cost": Decimal(1), "labor_cost": Decimal(1), "total_cost": Decimal(2),
-            "unit_cost": Decimal(1), "snapshot_collected_at": SNAPSHOT}
 
 
-def _issue(code, qty=10, unit="kg"):
-    return {"line_id": f"{code}-1", "issue_date": date(2026, 11, 3), "work_order_code": code,
-            "material_code": "M", "material_name": "料", "unit": unit, "quantity": Decimal(qty),
-            "effective_unit_price": Decimal(1), "issue_cost": Decimal(1), "price_source": "x",
-            "signed_cost_amount": Decimal(-1), "snapshot_collected_at": SNAPSHOT}
+# ── yield, through the product entry (configured_blacklake_ask.answer) ──────
+
+def _order(code, product, name, out, snap=SNAPSHOT):
+    return {"work_order_code": code, "cost_date": date(2026, 11, 18), "product_code": product,
+            "product_name": name, "output_unit": "KG", "output_qty": Decimal(out), "material_cost": Decimal(10),
+            "labor_cost": Decimal(1), "total_cost": Decimal(11), "unit_cost": Decimal(1),
+            "snapshot_collected_at": snap}
 
 
-def _cost(orders, issues):
+def _issue(order, qty, snap=SNAPSHOT):
+    return {"line_id": f"{order}-L", "work_order_code": order, "issue_date": date(2026, 11, 18),
+            "material_code": "M", "material_name": "料", "unit": "KG", "quantity": Decimal(qty),
+            "effective_unit_price": Decimal(1), "issue_cost": Decimal(qty), "price_source": "x",
+            "signed_cost_amount": Decimal(0), "snapshot_collected_at": snap}
+
+
+def _cost(*, only=None):
+    """甲产品 A: 80/100 comparable + one order without issues. 乙产品 B: 30/60. 丙产品 C00001: no issues at all."""
+    orders = [_order("W1", "A", "甲产品", 80), _order("W2", "A", "甲产品", 50), _order("W3", "B", "乙产品", 30),
+              _order("W4", "C00001", "丙产品", 5)]
+    issues = [_issue("W1", 100), _issue("W3", 60)]
+    if only:
+        orders = [row for row in orders if row["product_code"] in only]
     return ExternalCost({"project_cost": SNAPSHOT, "production_issue": SNAPSHOT}, orders, issues)
 
 
-def _mixed():
-    # WO1 yields 8/10 = 80%; WO2 has no issues; WO3 mixes 盒 output with kg issues.
-    return _cost([_order("WO1", "A"), _order("WO2", "A"), _order("WO3", "B", unit="盒")],
-                 [_issue("WO1"), _issue("WO3")])
-
-
 @pytest.fixture
-def cost_env(blacklake_app, monkeypatch):
-    app, _, _, _ = blacklake_app
-    state = SimpleNamespace(read=AsyncMock(return_value=_mixed()), can_view=True,
-                            access=AsyncMock(return_value=CostScope(FULL)))
-    monkeypatch.setattr(external_production, "load_external_cost", state.read)
-    monkeypatch.setattr(factory_production_gold, "load_external_cost", state.read)
-    monkeypatch.setattr(factory_production_gold, "_can_view_cost", lambda _role: state.can_view)
-    monkeypatch.setattr(factory_production_gold.process_secret, "resolve_cost_scope", state.access)
-    app.include_router(factory_production_gold.router, prefix="/api/smartbi")
+def cost_ask(blacklake_app, monkeypatch):
+    app, *_ = blacklake_app
+    state = SimpleNamespace(cost=_cost(), can_view=True, scope=CostScope(FULL), calls=[])
+
+    async def read_cost(factory_id, start, end, *, configured_source=False):
+        assert configured_source
+        state.calls.append((start, end))
+        if isinstance(state.cost, Exception):
+            raise state.cost
+        return state.cost
+
+    monkeypatch.setattr(external_production, "has_configured_blacklake", AsyncMock(return_value=True))
+    monkeypatch.setattr(external_production, "load_external_cost", read_cost)
+    monkeypatch.setattr(factory_production_gold, "_can_view_cost", lambda _: state.can_view)
+    monkeypatch.setattr(factory_production_gold.process_secret, "resolve_cost_scope",
+                        AsyncMock(side_effect=lambda *_: state.scope))
+    monkeypatch.setattr("common.llm_router.call_chain", AsyncMock(return_value=None))
+    conversation.clear_contexts()
     return app, state
 
 
-async def _ask_locale(app, locale, question="11 月出成率是多少？"):
+async def _yield_ask(app, question, locale="zh-CN", **scope):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(f"{PREFIX}/factory-analysis", headers={"Accept-Language": locale},
-                                     json={**PERIOD, "question": question})
+        response = await client.post(f"{PREFIX}/factory-analysis", headers={"Accept-Language": locale}, json={
+            "source": "business", "question": question, "year": 2026, "periodType": "month_range",
+            "startMonth": 11, "endMonth": 11, **scope})
     assert response.status_code == 200, response.text
     return response.json()["data"]
 
 
-@pytest.mark.asyncio
-async def test_yield_answer_equals_the_cost_page_reading(cost_env):
-    app, state = cost_env
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = (await client.get("/api/smartbi/factory/external-cost",
-                                 params={"startDate": "2026-11-01", "endDate": "2026-11-30"})).json()["data"]
-    data = await _ask_locale(app, "zh-CN")
-    page_rate = float(page["summary"]["yieldRate"])
-    assert page_rate == 80.0 and page["summary"]["yieldComparableOrders"] == 1
-    assert f"{page_rate:.1f}%" in data["answer"]
-    assert "按 1 张可比工单计算（共 3 张工单）" in data["answer"]
-    # Both exits asked the same reader with the same period.
-    page_call, ask_call = state.read.await_args_list[0], state.read.await_args_list[1]
-    assert page_call.args == ask_call.args == (FACTORY, date(2026, 11, 1), date(2026, 11, 30))
-    assert OLD_REFUSAL not in data["answer"] and data["status"] == "answered"
-    # Period, why the other two were left out, and the snapshot time.
-    assert data["answer"].startswith("11 月出成率为 80.0%")
-    assert "没有领料记录 1 张" in data["answer"] and "无法换算成同一重量单位 1 张" in data["answer"]
-    assert "采集于 2026-11-23 08:01 北京时间" in data["answer"]
+def _page_rate(state, product=None):
+    payload = external_production.external_cost_payload(state.cost)
+    row = payload["summary"] if product is None else next(r for r in payload["products"] if r["productCode"] == product)
+    return f"{Decimal(row['yieldRate']).quantize(Decimal('0.1'))}%"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("denied", ("role", "scope"))
-async def test_yield_without_cost_access_keeps_the_old_reply(cost_env, denied):
-    app, state = cost_env
-    if denied == "role":
-        state.can_view = False
-    else:
-        state.access.return_value = SimpleNamespace(is_full=False, reason="partial")
-    expected = {"role": "当前身份没有查看成本数据的权限，不能显示出成率。",
-                "scope": "当前成本授权范围没有覆盖全部黑湖工单，不能显示出成率。"}[denied]
-    data = await _ask_locale(app, "zh-CN")
-    assert data["answer"] == expected  # Reason from the permission check, no numbers, no stale "no input data" line.
-    assert not re.search(r"\d", data["answer"]) and "不含投入量" not in data["answer"]
+async def test_yield_equals_cost_page_and_names_scope(cost_ask):
+    app, state = cost_ask
+    data = await _yield_ask(app, "11 月出成率是多少？")
+    answer = data["answer"]
+    assert data["status"] == "answered", answer
+    assert answer.startswith("2026-11-01 至 2026-11-30，全厂出成率为 " + _page_rate(state) + "，按 2 张可比工单计算（共 4 张工单）"), answer
+    assert "没有领料记录 2 张" in answer and "2026-11-23" in answer and "2026-11-01 至 2026-11-30" in answer
+    assert "黑湖数据不含投入量" not in answer
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("locale", "word"), [("en-US", "does not have permission"), ("it-IT", "non ha il permesso")])
-async def test_yield_denial_is_localized(cost_env, locale, word):
-    app, state = cost_env
-    state.can_view = False
-    data = await _ask_locale(app, locale)
-    assert word in data["answer"] and not _HAN.search(data["answer"]) and not re.search(r"\d", data["answer"])
+async def test_yield_for_one_product_never_gives_the_factory_figure(cost_ask):
+    app, state = cost_ask
+    data = await _yield_ask(app, "11 月甲产品出成率是多少？")
+    assert data["status"] == "answered", data["answer"]
+    assert data["answer"].startswith("2026-11-01 至 2026-11-30，甲产品（A）出成率为 " + _page_rate(state, "A") + "，按 1 张可比工单计算（共 2 张工单）")
+    assert "全厂" not in data["answer"].split("。")[0] and _page_rate(state) not in data["answer"].split("。")[0]
+    assert data["analysisSubject"] == engine._subject_id("id", "blacklake:A")
 
 
-@pytest.mark.asyncio
-async def test_yield_read_failure_is_unavailable_not_answered(cost_env):
-    app, state = cost_env
-    state.read.side_effect = RuntimeError("fixture cost read failure")
-    data = await _ask_locale(app, "zh-CN")
-    assert data["status"] == "unavailable" and data["answer"] == "黑湖出成率数据读取失败，请重试。"
+async def test_yield_for_product_without_cost_records_does_not_fall_back_to_factory(cost_ask):
+    app, state = cost_ask
+    state.cost = _cost(only={"B"})
+    data = await _yield_ask(app, "11 月产品 A00001 的出成率是多少？")
+    assert data["status"] == "unavailable"
+    assert "这个产品在本期黑湖工单里没有成本记录，不能给出成率" in data["answer"]
+    assert _page_rate(state) not in data["answer"] and "全厂" not in data["answer"]
 
 
-@pytest.mark.asyncio
-async def test_yield_without_a_cost_source_keeps_the_old_reply(cost_env):
-    app, state = cost_env
-    state.read.return_value = None
-    data = await _ask_locale(app, "zh-CN")
-    assert data["answer"] == OLD_REFUSAL
+async def test_yield_for_chosen_subject_missing_from_snapshot_says_so(cost_ask):
+    app, state = cost_ask
+    data = await _yield_ask(app, "出成率是多少", analysisSubject=engine._subject_id("id", "blacklake:ZZ999999"))
+    assert data["status"] == "unavailable"
+    assert "没有成本记录，不能给出成率" in data["answer"] and "全厂" not in data["answer"]
 
 
-@pytest.mark.asyncio
-async def test_yield_with_zero_comparable_orders_explains_why(cost_env):
-    app, state = cost_env
-    state.read.return_value = _cost([_order("WO1", "A"), _order("WO2", "A")], [])
-    data = await _ask_locale(app, "zh-CN")
-    assert "有 2 张工单，但没有一张能算出出成率" in data["answer"]
-    assert "没有领料记录 2 张" in data["answer"] and "%" not in data["answer"].split("原因")[0]
-    assert OLD_REFUSAL not in data["answer"]
+async def test_yield_follow_up_keeps_the_product_from_the_previous_turn(cost_ask):
+    app, state = cost_ask
+    first = await _yield_ask(app, "11 月甲产品出成率是多少？")
+    follow = await _yield_ask(app, "出成率是多少", analysisSubject=first["analysisSubject"])
+    assert follow["answer"].startswith("2026-11-01 至 2026-11-30，甲产品（A）出成率为 " + _page_rate(state, "A"))
+    assert "全厂" not in follow["answer"].split("。")[0]
+    # The client may send nothing but the question and the context the server returned.
+    carried = await _yield_ask(app, "出成率是多少", contextId=first["contextId"])
+    assert carried["answer"].startswith("2026-11-01 至 2026-11-30，甲产品（A）出成率为 " + _page_rate(state, "A")), carried["answer"]
 
 
-@pytest.mark.asyncio
-async def test_yield_without_any_work_order_says_so(cost_env):
-    app, state = cost_env
-    state.read.return_value = _cost([], [])
-    data = await _ask_locale(app, "zh-CN")
-    assert "没有工单，无法计算出成率" in data["answer"]
+async def test_yield_zero_comparable_orders_says_cannot_calculate_and_why(cost_ask):
+    app, state = cost_ask
+    state.cost = _cost(only={"C00001"})
+    data = await _yield_ask(app, "11 月出成率是多少？")
+    assert data["status"] == "unavailable"
+    assert "没有一张能算出出成率，所以不能给出出成率" in data["answer"] and "没有领料记录 1 张" in data["answer"]
+    assert "%" not in data["answer"].split("原因")[0]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("locale", "expected"), [
-    ("en-US", "production yield was 80.0%, from 1 comparable work orders out of 3"),
-    ("it-IT", "la resa di produzione è 80,0%, calcolata su 1 ordini confrontabili su 3"),
+@pytest.mark.parametrize(("role", "scope", "expected"), [
+    (False, CostScope(FULL), "当前身份没有查看成本数据的权限，不能显示出成率"),
+    (True, CostScope(SCOPED, reason="只授权部分产品"), "当前成本授权范围没有覆盖全部黑湖工单，不能显示出成率"),
+    (True, CostScope(UNAVAILABLE, reason="授权服务不可用"), "暂时无法核对成本权限"),
 ])
-async def test_yield_is_localized(cost_env, locale, expected):
-    app, _ = cost_env
-    data = await _ask_locale(app, locale)
-    assert expected in data["answer"] and not _HAN.search(data["answer"]), data["answer"]
+async def test_yield_denied_callers_get_the_reason_and_no_numbers(cost_ask, role, scope, expected):
+    app, state = cost_ask
+    state.can_view, state.scope = role, scope
+    data = await _yield_ask(app, "11 月出成率是多少？")
+    assert data["status"] == "unavailable" and expected in data["answer"]
+    assert not re.search(r"\d+(\.\d)?%|张工单", data["answer"].split("来源")[0]), data["answer"]
 
 
-def test_product_scope_uses_that_products_row_and_reasons():
-    from smartbi.services.external_production import external_cost_payload
+@pytest.mark.parametrize(("locale", "question", "factory_wide", "orders"), [
+    ("en-US", "11 月出成率是多少？", "factory-wide production yield was ", "comparable work orders out of 4"),
+    ("it-IT", "11 月出成率是多少？", "intera fabbrica è ", "ordini confrontabili (ordini totali: 4"),
+])
+async def test_yield_answers_are_localized(cost_ask, locale, question, factory_wide, orders):
+    app, state = cost_ask
+    data = await _yield_ask(app, question, locale)
+    answer = data["answer"]
+    assert data["status"] == "answered", answer
+    assert factory_wide in answer and orders in answer and not _HAN.search(answer), answer
+    assert (_page_rate(state).replace(".", ",") if locale == "it-IT" else _page_rate(state)) in answer
 
-    payload = external_cost_payload(_mixed())
-    a = blacklake_yield.answer(payload, "11 月", "A", "zh-CN", with_source=False)
-    assert "产品A（A）出成率为 80.0%" in a
-    assert "按 1 张可比工单计算（共 2 张工单）" in a and "80.0%" in a
-    b = blacklake_yield.answer(payload, "11 月", "B", "zh-CN", with_source=False)
-    assert "没有一张能算出出成率" in b and "无法换算成同一重量单位 1 张" in b
-    c = blacklake_yield.answer(payload, "11 月", "ZZ", "zh-CN", with_source=False)
-    assert "没有工单，无法计算出成率" in c
+
+async def test_yield_read_failure_is_unavailable_not_answered(cost_ask):
+    app, state = cost_ask
+    state.cost = RuntimeError("db down")
+    data = await _yield_ask(app, "11 月出成率是多少？")
+    assert data["status"] == "unavailable" and "黑湖快照读取失败" in data["answer"]
 
 
-@pytest.mark.asyncio
-async def test_configured_route_answers_yield_and_respects_access(blacklake_app, monkeypatch):
-    app, rows, read, _ = blacklake_app
-    state = SimpleNamespace(read=AsyncMock(return_value=_mixed()), can_view=True)
-    monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 11, 24))
-    monkeypatch.setattr(external_production, "has_configured_blacklake", AsyncMock(return_value=True))
+async def test_yield_by_stage_says_only_whole_work_orders_have_a_yield(cost_ask, monkeypatch):
+    app, state = cost_ask
+    monkeypatch.setattr(external_production, "load_external_production",
+                        AsyncMock(return_value=external_production.ExternalProduction(SNAPSHOT, [])))
+    data = await _yield_ask(app, "11 月各工序出成率是多少？")
+    assert "没有按工序拆分" in data["answer"] and "%" not in data["answer"].split("来源")[0]
 
-    async def read_configured(factory_id, start, end, *, configured_source):
-        return await read(factory_id, start, end)
 
-    monkeypatch.setattr(external_production, "load_external_production", read_configured)
-    monkeypatch.setattr(external_production, "load_external_cost", state.read)
-    monkeypatch.setattr(factory_production_gold, "_can_view_cost", lambda _role: state.can_view)
-    monkeypatch.setattr(factory_production_gold.process_secret, "resolve_cost_scope",
-                        AsyncMock(return_value=CostScope(FULL)))
-    monkeypatch.setattr("common.llm_router.call_chain", AsyncMock(return_value=None))
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        ok = (await client.post(f"{PREFIX}/factory-analysis", json={
-            "question": "11 月出成率是多少", "periodType": "all", "year": 2026})).json()["data"]
-        state.can_view = False
-        denied = (await client.post(f"{PREFIX}/factory-analysis", json={
-            "question": "11 月出成率是多少", "periodType": "all", "year": 2026})).json()["data"]
-    assert "出成率为 80.0%" in ok["answer"] and "采集于 2026-11-23 08:01 北京时间" in ok["answer"]
-    assert state.read.await_args_list[0].kwargs == {"configured_source": True}
-    assert denied["answer"].startswith("当前身份没有查看成本数据的权限，不能显示出成率。")
-    assert "80.0" not in denied["answer"] and "不含投入量" not in denied["answer"]
+async def test_yield_for_unknown_product_named_in_words_does_not_fall_back_to_factory(cost_ask):
+    app, state = cost_ask
+    data = await _yield_ask(app, "11 月丁产品出成率是多少？")
+    assert data["status"] == "unavailable"
+    assert "没有成本记录，不能给出成率" in data["answer"], data["answer"]
+    assert _page_rate(state) not in data["answer"] and "全厂" not in data["answer"]

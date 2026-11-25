@@ -384,17 +384,26 @@ async def external_production_overview(request: Request, factory_id: str | None 
 COST_ROLE_DENIED = "当前身份没有成本查看权限"
 
 
-async def external_cost_permission_message(request: Request, tenant: str, role: Optional[str], data) -> Optional[str]:
-    """Why this caller may not see Blacklake cost data (None = allowed). The cost page and ask share it."""
+async def external_cost_denial(request: Request, tenant: str, role: Optional[str], data) -> tuple[Optional[str], Optional[str]]:
+    """(kind, message) why this caller may not see Blacklake cost data; (None, None) = allowed.
+
+    kind is 'role', 'scope' (authorization does not cover every work order) or 'unavailable'
+    (authorization could not be checked). The cost page and the ask flow share this decision.
+    """
     if not _can_view_cost(role):
-        return COST_ROLE_DENIED
+        return "role", COST_ROLE_DENIED
     if data.work_orders or data.issues:
         # Blacklake's product codes are not Cretas product IDs. Until a
         # verified mapping exists, only full factory cost access is sufficient.
         scope = await process_secret.resolve_cost_scope(request, tenant, [])
         if not scope.is_full:
-            return scope.reason or "当前成本授权范围不包含全部黑湖工单"
-    return None
+            return ("unavailable" if scope.is_unavailable else "scope"), (
+                scope.reason or "当前成本授权范围不包含全部黑湖工单")
+    return None, None
+
+
+async def external_cost_permission_message(request: Request, tenant: str, role: Optional[str], data) -> Optional[str]:
+    return (await external_cost_denial(request, tenant, role, data))[1]
 
 
 @router.get("/external-cost")

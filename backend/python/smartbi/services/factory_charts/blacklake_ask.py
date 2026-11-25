@@ -398,16 +398,21 @@ def _defect_summary(intent, rows, period, locale, label_of):
     for unit, points in groups.items():
         top = points[0]["value"]
         names = tr("、", ", ", ", ").join(label_of(row["label"]) for row in points if row["value"] == top)
-        leaders.append(f"{shown(unit)} {names} ({_value(top, unit, intent.metric, locale)})"
-                       if locale != DEFAULT_AI_LOCALE else
-                       f"{shown(unit)}组 {names}（{_value(top, unit, intent.metric, locale)}）")
+        amount = _value(top, unit, intent.metric, locale)
+        leaders.append(tr(f"按 {unit} 计，最高的是{names}（{amount}）",
+                          f"in {shown(unit)} the highest is {names} ({amount})",
+                          f"in {shown(unit)} il valore più alto è {names} ({amount})"))
     if hit:
-        first = tr(f"{subject}：共 {total} 个分项，{hit} 项有不良，最高的是 " + separator.join(leaders) + stop,
+        first = tr(f"{subject}：共 {total} 个分项，{hit} 项有不良；" + separator.join(leaders) + stop,
                    f"{subject}: {hit} of {total} {'entry has' if total == 1 else 'entries have'} defects; "
-                   "the highest is " + separator.join(leaders) + stop,
+                   + separator.join(leaders) + stop,
                    f"{subject}: {hit} {'voce' if hit == 1 else 'voci'} su {total} "
-                   f"{'presenta' if hit == 1 else 'presentano'} non conformità; il valore più alto è "
+                   f"{'presenta' if hit == 1 else 'presentano'} non conformità; "
                    + separator.join(leaders) + stop)
+    elif zero and missing:
+        first = tr(f"{subject}：有数据的 {zero} 项全部为 0。",
+                   f"{subject}: all {zero} entries with data are 0.",
+                   f"{subject}: tutte le {zero} voci con dati sono 0.")
     elif zero:
         first = tr(f"{subject}全部为 0（共 {zero} 项）。", f"{subject} is 0 for all {zero} entries.",
                    f"{subject} è 0 per tutte le {zero} voci.")

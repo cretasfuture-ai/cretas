@@ -3,16 +3,15 @@
 The number comes straight from ``load_external_cost`` + ``external_cost_payload`` (the
 ``/external-cost`` endpoint's pair) and the same permission check. No second formula here.
 """
-import calendar
-from dataclasses import dataclass
 from collections import Counter
-from datetime import date
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 from functools import partial
 
 from common.ai_output_language import DEFAULT_AI_LOCALE
 from smartbi.services import external_production
 
+from . import conversation, engine
 from .blacklake_ask import localized_text
 
 # Why a work order is left out of the yield (keys come from external_production._order_yield).
@@ -30,45 +29,50 @@ _REASONS = {
 }
 
 
-def period_dates(period: dict) -> tuple[date | None, date | None]:
-    """Same range the production report uses for the ask period."""
-    if period.get("startDate") and period.get("endDate"):
-        return date.fromisoformat(period["startDate"]), date.fromisoformat(period["endDate"])
-    if period.get("periodType") == "all":
-        return None, None
-    year, start, end = period["year"], period["startMonth"], period["endMonth"]
-    return date(year, start, 1), date(year, end, calendar.monthrange(year, end)[1])
-
-
 @dataclass(frozen=True)
 class Denied:
-    """The caller may not see Blacklake cost data. kind: 'role' or 'scope'."""
+    """The caller may not see Blacklake cost data. kind: 'role', 'scope' or 'unavailable' (check failed)."""
     kind: str
 
 
 def denied_text(denied, locale=DEFAULT_AI_LOCALE):
-    """Say why, with no numbers. Wording follows the permission check, not the old 'no input data' line."""
+    """Say why, with no numbers. Wording follows the permission check."""
+    tr = partial(localized_text, locale)
     if denied.kind == "role":
-        return localized_text(locale, "当前身份没有查看成本数据的权限，不能显示出成率。",
-                              "Your role does not have permission to view cost data, so the production yield cannot be shown.",
-                              "Il tuo ruolo non ha il permesso di vedere i dati dei costi, quindi la resa di produzione non può essere mostrata.")
-    return localized_text(locale, "当前成本授权范围没有覆盖全部黑湖工单，不能显示出成率。",
-                          "Your cost access does not cover all Blacklake work orders, so the production yield cannot be shown.",
-                          "Il tuo accesso ai costi non copre tutti gli ordini di produzione di Blacklake, quindi la resa non può essere mostrata.")
+        return tr("当前身份没有查看成本数据的权限，不能显示出成率。",
+                  "Your role does not have permission to view cost data, so the production yield cannot be shown.",
+                  "Il tuo ruolo non ha il permesso di vedere i dati dei costi, quindi la resa di produzione non può essere mostrata.")
+    if denied.kind == "unavailable":
+        return tr("暂时无法核对成本权限，请稍后重试，所以不能显示出成率。",
+                  "Cost permissions cannot be verified right now. Please try again later; the production yield is not shown.",
+                  "Al momento non è possibile verificare i permessi sui costi. Riprova più tardi; la resa di produzione non viene mostrata.")
+    return tr("当前成本授权范围没有覆盖全部黑湖工单，不能显示出成率。",
+              "Your cost access does not cover all Blacklake work orders, so the production yield cannot be shown.",
+              "Il tuo accesso ai costi non copre tutti gli ordini di produzione di Blacklake, quindi la resa non può essere mostrata.")
+
+
+def by_stage_text(locale=DEFAULT_AI_LOCALE):
+    return localized_text(
+        locale,
+        "黑湖只有整张工单的出成率，没有按工序拆分的投入量，所以不能给出各工序的出成率。整体出成率可以直接问「出成率」。",
+        "Blacklake only has a yield for whole work orders and no input quantities by stage, so a per-stage yield "
+        "cannot be given. Ask for the production yield to get the overall figure.",
+        "Blacklake ha la resa solo per ordini di produzione interi e nessuna quantità in ingresso per fase, quindi non "
+        "è possibile indicare la resa per fase. Chiedi la resa di produzione per il dato complessivo.")
 
 
 async def read(http_request, factory_id, start, end, *, configured_source=False):
     """The cost page's payload; Denied when the caller may not see it; None when there is no Blacklake cost source."""
-    from smartbi.api.factory_production_gold import COST_ROLE_DENIED, external_cost_permission_message
+    from smartbi.api.factory_production_gold import external_cost_denial
 
     data = await (external_production.load_external_cost(factory_id, start, end, configured_source=True)
                   if configured_source else external_production.load_external_cost(factory_id, start, end))
     if data is None:
         return None
     role = getattr(http_request.state, "role", None)
-    message = await external_cost_permission_message(http_request, factory_id, role, data)
+    kind, message = await external_cost_denial(http_request, factory_id, role, data)
     if message:  # Same decision as the cost page.
-        return Denied("role" if message == COST_ROLE_DENIED else "scope")
+        return Denied(kind)
     return external_production.external_cost_payload(data)
 
 
@@ -76,6 +80,47 @@ def collected_at(payload):
     """Oldest of the two snapshots the yield is built from."""
     stamps = [payload.get(key) for key in ("costCollectedAt", "issueCollectedAt") if payload.get(key)]
     return min(stamps) if stamps else None
+
+
+def cost_subjects(payload):
+    """Products that have work orders in the cost snapshot, with the same ids the ask flow uses."""
+    subjects = []
+    for row in payload["products"]:
+        code, name = row["productCode"], row["productName"] or row["productCode"]
+        if code:
+            subjects.append({"id": engine._subject_id("id", f"blacklake:{code}"), "sku": code, "name": name,
+                             "label": f"{name} · {code}" if name != code else code})
+    return subjects
+
+
+def pick_product(payload, question, *, chosen=None, carried=None, code=None):
+    """Which product the question is about: ('one', subject), ('all', None), ('none', None) or ('ambiguous', None).
+
+    Exact matches against the cost snapshot only. A product that was asked for but is not in the snapshot is
+    'none'; it never falls back to the factory-wide figure.
+    """
+    subjects = cost_subjects(payload)
+    by_id = {item["id"]: item for item in subjects}
+    if chosen:
+        return ("one", by_id[chosen]) if chosen in by_id else ("none", None)
+    if code:
+        match = next((item for item in subjects if item["sku"] == code), None)
+        return ("one", match) if match else ("none", None)
+    subject_id, error = conversation.resolve_subject(question, subjects)
+    if subject_id:
+        return "one", by_id[subject_id]
+    # Exact product name written in the question (no sentence rules, a plain containment check).
+    named = [item for item in subjects if len(item["name"]) >= 2 and item["name"] != item["sku"]
+             and item["name"] in question]
+    if len(named) == 1:
+        return "one", named[0]
+    if named:
+        return "ambiguous", None
+    if error:
+        return ("ambiguous" if "多个" in error else "none"), None
+    if carried:
+        return ("one", by_id[carried]) if carried in by_id else ("none", None)
+    return "all", None
 
 
 def _rate(value, locale):
@@ -86,66 +131,66 @@ def _rate(value, locale):
 def _reasons(orders, locale):
     counts = Counter(row["yieldUnavailableReason"] for row in orders if row["yieldUnavailableReason"])
     tr = partial(localized_text, locale)
-    sep = tr("、", ", ", ", ")
-    return sep.join(
+    return tr("、", ", ", ", ").join(
         tr(f"{_REASONS[key][0]} {count} 张", f"{_REASONS[key][1]}: {count}", f"{_REASONS[key][2]}: {count}")
         for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     )
 
 
-def answer(payload, period, product, locale=DEFAULT_AI_LOCALE, *, with_source=True):
-    """Yield, comparable/total work orders, period, snapshot time and why orders were left out."""
+def answer(payload, period, kind, product, locale=DEFAULT_AI_LOCALE):
+    """(text, answered): yield, comparable/total work orders, period and why orders were left out."""
     tr = partial(localized_text, locale)
-    orders = payload["workOrders"]
-    scope = payload["summary"]
-    subject = ""
-    if product:
-        scope = next((row for row in payload["products"] if row["productCode"] == product), None)
-        orders = [row for row in orders if row["productCode"] == product]
-        name = next((row["productName"] for row in orders if row["productName"]), None)
-        subject = f"{name}（{product}）" if name and name != product else product
+    if kind == "none":
+        return tr(f"{period}这个产品在本期黑湖工单里没有成本记录，不能给出成率。",
+                  f"{period}this product has no cost records in this period's Blacklake work orders, so no yield can be given.",
+                  f"{period}questo prodotto non ha registrazioni di costo negli ordini di produzione Blacklake di questo "
+                  "periodo, quindi non è possibile indicare la resa."), False
+    if kind == "ambiguous":
+        return tr(f"{period}问题里的产品名对应多个产品，请写明产品编码。",
+                  f"{period}the product name matches several products. Please give the product code.",
+                  f"{period}il nome del prodotto corrisponde a più prodotti. Indica il codice prodotto."), False
+    orders, scope = payload["workOrders"], payload["summary"]
+    label = None
+    if kind == "one":
+        sku = product["sku"]
+        scope = next((row for row in payload["products"] if row["productCode"] == sku), None)
+        orders = [row for row in orders if row["productCode"] == sku]
+        label = tr(f"{product['name']}（{sku}）", f"{product['name']} ({sku})", f"{product['name']} ({sku})")
+        if product["name"] == sku:
+            label = sku
+    who_zh = label or "全厂"
+    who = label or tr("全厂", "factory-wide", "dell'intera fabbrica")
+    lead = who + tr("", ": ", ": ") if label else ""
     total = scope["workOrderCount"] if scope else 0
     comparable = scope["yieldComparableOrders"] if scope else 0
     stop = tr("。", ".", ".")
-    source = ""
-    stamp = collected_at(payload)
-    if with_source and stamp:
-        moment = external_production.collected_label(stamp, timezone_label=tr("北京时间", "Beijing time", "ora di Pechino"))
-        source = tr(f"来源：黑湖 · 采集于 {moment}。", f"Source: Blacklake · collected at {moment}.",
-                    f"Fonte: Blacklake · rilevazione del {moment}.")
     if not total:
-        text = tr(f"{period}{subject}在黑湖快照里没有工单，无法计算出成率。",
-                  f"{period}the Blacklake snapshot has no work orders{f' for {subject}' if subject else ''}, "
-                  "so production yield cannot be calculated.",
-                  f"{period}lo snapshot di Blacklake non contiene ordini di produzione"
-                  f"{f' per {subject}' if subject else ''}, quindi non è possibile calcolare la resa.")
-        return " ".join(part for part in (text, source) if part)
+        return tr(f"{period}{who_zh}在黑湖快照里没有工单，不能给出出成率。",
+                  f"{period}{lead}the Blacklake snapshot has no work orders"
+                  f"{'' if label else ' for the whole factory'}, so production yield cannot be given.",
+                  f"{period}{lead}lo snapshot di Blacklake non contiene ordini di produzione"
+                  f"{'' if label else ' per l’intera fabbrica'}, quindi non è possibile indicare la resa."), False
     reasons = _reasons(orders, locale)
     if not comparable:
-        text = tr(f"{period}{subject}黑湖有 {total} 张工单，但没有一张能算出出成率，所以无法给出出成率。原因：{reasons}。",
-                  f"{period}{subject + ': ' if subject else ''}Blacklake has {total} work orders but none can produce a "
-                  f"yield, so production yield cannot be calculated. Reasons: {reasons}.",
-                  f"{period}{subject + ': ' if subject else ''}Blacklake ha {total} ordini di produzione ma nessuno "
-                  f"consente di calcolare la resa. Motivi: {reasons}.")
-        return " ".join(part for part in (text, source) if part)
+        return tr(f"{period}{who_zh}有 {total} 张工单，但没有一张能算出出成率，所以不能给出出成率。原因：{reasons}。",
+                  f"{period}{lead}Blacklake has {total} work order{'s' if total != 1 else ''} but none can produce "
+                  f"a yield, so production yield cannot be given. Reasons: {reasons}.",
+                  f"{period}{lead}Blacklake ha {total} ordin{'e' if total == 1 else 'i'} di produzione ma nessuno "
+                  f"consente di calcolare la resa. Motivi: {reasons}."), False
     rate = _rate(scope["yieldRate"], locale)
-    text = tr(f"{period}{subject}出成率为 {rate}，按 {comparable} 张可比工单计算（共 {total} 张工单），"
-              "即可比工单产出重量÷领料重量。",
-              f"{period}{subject + ': ' if subject else ''}production yield was {rate}, from {comparable} comparable "
-              f"work orders out of {total} (output weight divided by issued material weight).",
-              f"{period}{subject + ': ' if subject else ''}la resa di produzione è {rate}, calcolata su {comparable} "
-              f"ordini confrontabili su {total} (peso prodotto diviso peso del materiale prelevato).")
-    parts = [text]
-    if total > comparable:
-        parts.append(tr(f"另有 {total - comparable} 张工单没有进入计算：{reasons}{stop}",
-                        f"{total - comparable} work orders were left out: {reasons}{stop}",
-                        f"{total - comparable} ordini sono stati esclusi dal calcolo: {reasons}{stop}"))
-    if source:
-        parts.append(source)
-    return " ".join(parts)
-
-
-def failure_text(locale):
-    return localized_text(locale, "黑湖出成率数据读取失败，请重试。",
-                          "Could not read the Blacklake yield data. Please try again.",
-                          "Impossibile leggere i dati di resa di Blacklake. Riprova.")
+    en_orders = lambda n: f"{n} work order{'s' if n != 1 else ''}"
+    text = tr(f"{period}{who_zh}出成率为 {rate}，按 {comparable} 张可比工单计算（共 {total} 张工单）。"
+              "算法：可比工单的产出重量÷领料重量。",
+              f"{period}{who + ' ' if not label else lead}production yield was {rate}, from {comparable} comparable "
+              f"{en_orders(comparable)[len(str(comparable)) + 1:]} out of {total} (output weight divided by issued "
+              "material weight).",
+              f"{period}{lead}la resa di produzione{'' if label else ' ' + who} è {rate}, calcolata su {comparable} "
+              f"ordin{'e confrontabile' if comparable == 1 else 'i confrontabili'} (ordini totali: {total}; peso prodotto diviso "
+              "peso del materiale prelevato).")
+    left = total - comparable
+    if not left:
+        return text, True
+    return text + tr("", " ", " ") + tr(
+        f"另有 {left} 张工单没有进入计算：{reasons}{stop}",
+        f"{en_orders(left)} {'was' if left == 1 else 'were'} left out: {reasons}{stop}",
+        f"{left} ordin{'e è stato escluso' if left == 1 else 'i sono stati esclusi'} dal calcolo: {reasons}{stop}"), True
