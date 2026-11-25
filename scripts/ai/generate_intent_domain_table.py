@@ -28,7 +28,7 @@ PY_OUT = ROOT / "backend/python/ai/data/intent-domain-table.json"
 
 CATALOG_VERSION = "2026-11-25.415"
 # 本版表内容的摘要 (content_sha256)。改了规则 / 人工清单 / 业务词 / 次域 ⇒ 生成脚本 rc=1, 直到同时升 CATALOG_VERSION 并更新这里。
-CONTENT_SHA256 = "693aa0b568a64b3f5b3e14b9630f9fc4d436095575c95f556e925ef948adecf9"
+CONTENT_SHA256 = "3fc9422ff283354e5be9ae69af7d143c7c02d8f1add2d285abf62bf3c605ff93"
 
 DOMAINS = [
     ("PRODUCTION", "生产", "生产计划/批次/工序任务/排产/产能/生产效率与出成率"),

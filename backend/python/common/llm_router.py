@@ -71,6 +71,8 @@ import httpx
 
 from common.llm_client import (
     EgressRedactionError,
+    _egress_all_factories,
+    _egress_factory,
     current_egress_tokens,
     get_decision_http_client,
     get_llm_http_client,
@@ -1004,6 +1006,16 @@ def _refuse_reason(account: str, model: str,
     exp = _SAFE_MODELS.get((account, model))
     if exp is not None and today >= exp:
         return "expired"                 # free grant lapsed → may bill → hard-drop
+    return None
+
+
+def _configured_candidate_refusal(account: str, model: str) -> Optional[str]:
+    # The default builder applies the paid-generative gate when it constructs
+    # SLOT_MODELS. A database-supplied list must pass the same gate.
+    if account in _PAID_ACCOUNTS and not _paid_generative_enabled(account):
+        return "paid_generative_disabled"
+    if account == ALIYUN_DECISION_PAIR[0] and model == ALIYUN_DECISION_PAIR[1]:
+        return "native_only"
     return None
 
 
@@ -2757,6 +2769,32 @@ async def text_with_finish_reason(generate: Awaitable[str]) -> Tuple[str, Option
         _finish_reason_observer.reset(token)
 
 
+_MEDIA_TYPES = frozenset({
+    "image_url", "video_url", "audio_url", "input_audio",
+    "input_image", "input_video", "file", "input_file",
+})
+
+
+def is_vision_request(slot: SLOT, messages: List[Any]) -> bool:
+    return slot in (SLOT.VL, SLOT.WAREHOUSE_VL) or any(
+        isinstance(part, dict) and isinstance(part.get("type"), str) and part["type"] in _MEDIA_TYPES
+        for message in messages
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+
+
+def _require_vision_factory(slot: SLOT, payload: Dict[str, Any]) -> None:
+    # Public manual chat and authenticated internal callers can already have
+    # all-factory redaction enabled. The /api/llm endpoints check their own tenant.
+    if (
+        is_vision_request(slot, payload.get("messages") or [])
+        and not _egress_factory()
+        and not _egress_all_factories.get()
+    ):
+        raise EgressRedactionError("NoEgressFactoryError")
+
+
 async def call_chain(
     slot: SLOT,
     payload: Dict[str, Any],
@@ -2770,6 +2808,7 @@ async def call_chain(
 ) -> Dict[str, Any]:
     """见 ``_call_chain_attempts``。先查好本厂工艺保密产品名 (在每次尝试的超时之外, 库慢不会被当成供应商超时
     去熔断健康的供应商; 换下一家重试也不再查库); 查不了抛 EgressRedactionError, 一个字节都不发。"""
+    _require_vision_factory(slot, payload)
     names_token = await prefetch_names_for_request()
     try:
         body = await _call_chain_attempts(slot, payload, chain, timeout, total_timeout,
@@ -2826,7 +2865,10 @@ async def _call_chain_attempts(
     Returns parsed JSON response from the first successful provider.
     Raises RuntimeError if all providers exhaust.
     """
-    slot_chain = SLOT_MODELS.get(slot, [])
+    from common.ai_level_context import configured_chain
+    from common.llm_metrics import begin_level_candidate, finish_level_candidate
+    level_chain = configured_chain(slot.value)
+    slot_chain = SLOT_MODELS.get(slot, []) if level_chain is None else list(level_chain)
     has_media = any(
         isinstance(message, dict) and isinstance(message.get("content"), list)
         for message in payload.get("messages", [])
@@ -2834,11 +2876,13 @@ async def _call_chain_attempts(
     is_factory_chart_plan = slot is SLOT.CHART and chart_background is not None
     if is_factory_chart_plan:
         if chart_background:
-            slot_chain = [_AURORA_CHART_PAIR]
+            if level_chain is None:
+                slot_chain = [_AURORA_CHART_PAIR]
             attempt_limit = CHART_PLAN_BACKGROUND_ATTEMPT_TIMEOUT_SECONDS
             chain_limit = CHART_PLAN_BACKGROUND_CHAIN_TIMEOUT_SECONDS
         else:
-            slot_chain = [_LOCAL_PAIR]
+            if level_chain is None:
+                slot_chain = [_LOCAL_PAIR]
             attempt_limit = CHART_PLAN_ATTEMPT_TIMEOUT_SECONDS
             chain_limit = CHART_PLAN_CHAIN_TIMEOUT_SECONDS
         timeout = attempt_limit if timeout is None else min(timeout, attempt_limit)
@@ -2873,7 +2917,8 @@ async def _call_chain_attempts(
         # SAME helper in call_chain_stream so the two paths cannot drift. The router
         # cannot detect a paid 200, so refusing non-ON / expired models here IS the
         # billing guard.
-        _refuse = _refuse_reason(account, model)
+        _refuse = (_configured_candidate_refusal(account, model) if level_chain is not None else None)
+        _refuse = _refuse or _refuse_reason(account, model)
         if _refuse:
             logger.error(
                 f"[llm_router] slot={slot.value} refusing {account}/{model} "
@@ -2921,6 +2966,8 @@ async def _call_chain_attempts(
                 continue
             holds_local = True
 
+        candidate_usage = begin_level_candidate()
+        accepted = False
         try:
             logger.debug(f"[llm_router] slot={slot.value} try {account}/{model}")
             request_timeout = _budgeted_attempt_timeout(
@@ -3017,6 +3064,7 @@ async def _call_chain_attempts(
                 _quota_record_success(cb_key)
                 _log_cache_and_record_budget(slot.value, account, model, body_json)
                 logger.info(f"[llm_router] slot={slot.value} OK via {account}/{model}")
+                accepted = True
                 return body_json
 
             if account == _AURORA_CHART_PAIR[0] and resp.status_code == 429:
@@ -3080,6 +3128,7 @@ async def _call_chain_attempts(
             errors.append(f"{account}/{model}: {reason}")
             continue
         finally:
+            finish_level_candidate(candidate_usage, accepted=accepted)
             if holds_local:
                 _local_release()
 
@@ -3129,6 +3178,9 @@ async def _post_decisions(
     pair: Optional[Tuple[str, str]] = None,
 ) -> Any:
     """Post one redacted, budgeted Decisions request through its lane's pool."""
+    from common.ai_level_context import configured_chain
+    if configured_chain("decision") is not None:
+        raise LLMChainExhausted(slot_label, ["native: configured_chain"])
     account, model = pair or DECISION_CHOICE_PAIR
     cb_key = f"{account}/{model}"
     proxy_url = egress_proxy_url()
@@ -3176,6 +3228,8 @@ async def _post_decisions(
 
     outcome = "cancelled"
     healthy = None
+    from common.llm_metrics import begin_level_candidate, finish_level_candidate
+    candidate_usage = begin_level_candidate()
     try:
         resp = await asyncio.wait_for(send(), timeout=timeout)
         if not (200 <= resp.status_code < 300):
@@ -3227,6 +3281,7 @@ async def _post_decisions(
             healthy = False
         raise LLMChainExhausted(slot_label, [f"{cb_key}: {type(exc).__name__}"]) from None
     finally:
+        finish_level_candidate(candidate_usage, accepted=outcome == "success")
         _decisions_guard.finish(admission, healthy=healthy)
         record_decision_outcome(slot_label, outcome)
 
@@ -3381,8 +3436,11 @@ async def call_aliyun_decision_choice(
     429 = 限流: 进熔断(连续 2 次 → 60 秒跳过); 带额度耗尽特征的 403/429 → 长跳过(`_is_quota_exhausted`)。
     ``timeout`` 含排队等并发名额的时间。
     """
-    account, model = ALIYUN_DECISION_PAIR
     slot_label = "aliyun_decision"
+    from common.ai_level_context import configured_chain
+    if configured_chain("decision") is not None:
+        raise LLMChainExhausted(slot_label, ["native: configured_chain"])
+    account, model = ALIYUN_DECISION_PAIR
     cb_key = f"{account}/{model}"
     url = (os.getenv(ALIYUN_DECISION_URL_ENV) or "").strip()
     if not url:
@@ -3404,6 +3462,9 @@ async def call_aliyun_decision_choice(
         raise ValueError("decision choices must be non-empty and unique")
 
     names_token = await prefetch_names_for_request()
+    from common.llm_metrics import begin_level_candidate, finish_level_candidate
+    candidate_usage = begin_level_candidate()
+    accepted = False
     try:
         client = _client_for(account)
         redacted, _tokens = await client.redact_chat_payload(
@@ -3451,8 +3512,10 @@ async def call_aliyun_decision_choice(
             "prompt_tokens": usage.get("input_tokens") or 0,
             "completion_tokens": usage.get("output_tokens") or 0}})
         logger.info(f"[llm_router] aliyun decision OK via {cb_key} ({parsed.get('latency_ms')}ms model)")
+        accepted = True
         return dist
     finally:
+        finish_level_candidate(candidate_usage, accepted=accepted)
         reset_prefetched_names(names_token)
 
 
@@ -3474,6 +3537,7 @@ async def call_chain_stream(
     include_completion: bool = False,
 ) -> AsyncIterator[Dict[str, Any]]:
     """见 ``_call_chain_stream_attempts``; 与 ``call_chain`` 一样先查好保密产品名, 查不了就不发。"""
+    _require_vision_factory(slot, payload)
     names_token = await prefetch_names_for_request()
     try:
         async for event in _call_chain_stream_attempts(
@@ -3523,7 +3587,9 @@ async def _call_chain_stream_attempts(
 
     Raises RuntimeError if all providers exhaust BEFORE any delta is yielded.
     """
-    slot_chain = SLOT_MODELS.get(slot, [])
+    from common.ai_level_context import configured_chain
+    level_chain = configured_chain(slot.value)
+    slot_chain = SLOT_MODELS.get(slot, []) if level_chain is None else list(level_chain)
     if chain is not None:
         slot_chain = [(ac, m) for (ac, m) in slot_chain if ac in chain]
     if not slot_chain:
@@ -3552,7 +3618,8 @@ async def _call_chain_stream_attempts(
         # ⛔ Unified billing-safety gate — SAME _refuse_reason as call_chain. This
         # path historically LACKED the expiry gate (billing-audit CRITICAL 3); now
         # unified via one helper so the two paths cannot drift.
-        _refuse = _refuse_reason(account, model)
+        _refuse = (_configured_candidate_refusal(account, model) if level_chain is not None else None)
+        _refuse = _refuse or _refuse_reason(account, model)
         if _refuse:
             logger.error(
                 f"[llm_router_stream] slot={slot.value} refusing {account}/{model} "
@@ -3688,6 +3755,8 @@ async def _call_chain_stream_attempts(
                         if err_label:
                             stream_error_text = json.dumps({"type": err_label}, ensure_ascii=False)
                             if first_delta_yielded:
+                                from common.llm_metrics import mark_level_stream_incomplete
+                                mark_level_stream_incomplete()
                                 rest = restorer.flush()
                                 if rest:
                                     yield {"type": "delta", "text": rest}
@@ -3779,6 +3848,8 @@ async def _call_chain_stream_attempts(
                         logger.debug(f"[llm_router_stream] usage record skipped: {_e}")
                     yield {"type": "usage", "tokens": stream_in + stream_out}
                 if not first_delta_yielded:
+                    from common.llm_metrics import mark_level_stream_incomplete
+                    mark_level_stream_incomplete()
                     _cb_record_failure(cb_key)
                     if stream_error_text and _is_quota_exhausted(200, stream_error_text):
                         _quota_record_exhausted(cb_key)
@@ -3796,12 +3867,14 @@ async def _call_chain_stream_attempts(
                 # Successful stream — record CB success and return
                 _cb_record_success(cb_key)
                 _quota_record_success(cb_key)
-                if include_completion:
-                    normal = (is_complete_finish_reason(finish_reason)
-                              and (not is_anthropic or protocol_done)
-                              and not stream_error_text)
-                    if normal:
-                        yield {"type": "complete", "finish_reason": finish_reason}
+                normal = (is_complete_finish_reason(finish_reason)
+                          and (not is_anthropic or protocol_done)
+                          and not stream_error_text)
+                if not normal:
+                    from common.llm_metrics import mark_level_stream_incomplete
+                    mark_level_stream_incomplete()
+                if include_completion and normal:
+                    yield {"type": "complete", "finish_reason": finish_reason}
                 return
 
         except (asyncio.TimeoutError, httpx.TimeoutException):
