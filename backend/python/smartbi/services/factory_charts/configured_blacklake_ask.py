@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from common.ai_output_language import request_ai_locale
 from smartbi.services import external_production as snapshots
-from . import blacklake_ask, blacklake_cost, blacklake_production, conversation, engine, native_period, relative_period
+from . import blacklake_ask, blacklake_cost, blacklake_production, blacklake_yield, conversation, engine, native_period, relative_period
 from .sources import dates
 
 
@@ -609,7 +609,19 @@ async def answer(
             result = _production_answer(rows, metric_question, tr, localized_period=localized_period, locale=locale)
         elif metric == "report":
             product_code = selected["sku"] if selected else explicit_code
-            result, charts, catalog = _report_answer(metric_question, scope, period, data, rows, product_code, locale)
+            reading = None
+            intent = blacklake_ask.recognize(metric_question)
+            if intent and intent.kind == "yield":
+                # Same reading and permission as the cost page; no access keeps the old reply.
+                reading = await blacklake_yield.read(http_request, factory_id, start, end, configured_source=True)
+            if reading is not None:
+                result = blacklake_yield.answer(
+                    reading, blacklake_ask.period_name(period, locale, exact_dates=True), product_code, locale,
+                    with_source=False)
+                collected, stale = blacklake_yield.collected_at(reading), reading["stale"]
+            else:
+                result, charts, catalog = _report_answer(metric_question, scope, period, data, rows,
+                                                         product_code, locale)
         elif metric == "cost":
             result = _cost_answer(rows, metric_question, tr)
         elif metric == "yield":

@@ -381,6 +381,19 @@ async def external_production_overview(request: Request, factory_id: str | None 
     return {"success": True, "data": data, "message": ""}
 
 
+async def external_cost_permission_message(request: Request, tenant: str, role: Optional[str], data) -> Optional[str]:
+    """Why this caller may not see Blacklake cost data (None = allowed). The cost page and ask share it."""
+    if not _can_view_cost(role):
+        return "当前身份没有成本查看权限"
+    if data.work_orders or data.issues:
+        # Blacklake's product codes are not Cretas product IDs. Until a
+        # verified mapping exists, only full factory cost access is sufficient.
+        scope = await process_secret.resolve_cost_scope(request, tenant, [])
+        if not scope.is_full:
+            return scope.reason or "当前成本授权范围不包含全部黑湖工单"
+    return None
+
+
 @router.get("/external-cost")
 async def external_cost(
     request: Request,
@@ -403,15 +416,7 @@ async def external_cost(
         return {"success": False, "data": None, "message": "黑湖成本数据读取失败，请重试"}
     if data is None:
         return {"success": True, "data": None, "message": ""}
-    permission_message = None
-    if not _can_view_cost(role):
-        permission_message = "当前身份没有成本查看权限"
-    elif data.work_orders or data.issues:
-        # Blacklake's product codes are not Cretas product IDs. Until a
-        # verified mapping exists, only full factory cost access is sufficient.
-        scope = await process_secret.resolve_cost_scope(request, tenant, [])
-        if not scope.is_full:
-            permission_message = scope.reason or "当前成本授权范围不包含全部黑湖工单"
+    permission_message = await external_cost_permission_message(request, tenant, role, data)
     return {"success": True, "data": external_cost_payload(data, permission_message=permission_message), "message": ""}
 
 
