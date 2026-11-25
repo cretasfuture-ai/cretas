@@ -1431,21 +1431,17 @@ public class SseStreamingService {
                 turnSteps.captureReadMemory(request, result, intent);
             }
             applySharedResultSteps(result, intent, toolName, factoryId, userId);
-        };
-        prepare.accept(response);
-
-        if (factoryFollowUpService != null
-                && com.cretas.aims.util.RetiredAnalysisContext.isKnownFactoryDomain(resolveFactoryDomainForTenantCheck(factoryId))) {
-            try {
-                response.setFollowUps(factoryFollowUpService.suggest(
-                        factoryId, userId, userRole, intent, response.getStatus()));
-            } catch (Exception e) {
-                // An unavailable suggestion dependency must not discard the completed business answer.
-                log.warn("[SSE] Factory follow-up lookup unavailable: {}", e.getMessage());
-                response.setFollowUps(List.of());
+            if (factoryFollowUpService != null
+                    && com.cretas.aims.util.RetiredAnalysisContext.isKnownFactoryDomain(resolveFactoryDomainForTenantCheck(factoryId))) {
+                try {
+                    result.setFollowUps(factoryFollowUpService.suggest(factoryId, userId, userRole, intent, result.getStatus()));
+                } catch (Exception e) {
+                    // An unavailable suggestion dependency must not discard the completed business answer.
+                    log.warn("[SSE] Factory follow-up lookup unavailable: {}", e.getMessage());
+                    result.setFollowUps(List.of());
+                }
             }
-        }
-
+        };
         response = ToolReadPriceGuard.beforeSend(response, prepare);
         if (request.getSessionId() != null && !request.getSessionId().isBlank()) {
             response.setSessionId(request.getSessionId());

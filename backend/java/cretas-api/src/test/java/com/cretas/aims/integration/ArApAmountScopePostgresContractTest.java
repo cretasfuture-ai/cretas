@@ -1,6 +1,7 @@
 package com.cretas.aims.integration;
 
 import com.cretas.aims.ai.client.DashScopeClient;
+import com.cretas.aims.ai.dto.ToolCall;
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
 import com.cretas.aims.ai.tool.ToolRbacEnforcer;
 import com.cretas.aims.ai.tool.ToolRbacGuard;
@@ -26,6 +27,7 @@ import com.cretas.aims.entity.enums.ArApTransactionType;
 import com.cretas.aims.entity.enums.CounterpartyType;
 import com.cretas.aims.entity.finance.ArApTransaction;
 import com.cretas.aims.i18n.RequestLocaleContext;
+import com.cretas.aims.mcp.MCPServerAdapter;
 import com.cretas.aims.repository.*;
 import com.cretas.aims.repository.calibration.ToolCallCacheRepository;
 import com.cretas.aims.repository.config.FactoryModuleConfigRepository;
@@ -46,11 +48,14 @@ import com.cretas.aims.service.calibration.CorrectionAgentService;
 import com.cretas.aims.service.calibration.ExternalVerifierService;
 import com.cretas.aims.service.calibration.SelfCorrectionService;
 import com.cretas.aims.service.calibration.ToolResultValidatorService;
+import com.cretas.aims.service.calibration.ToolCallRedundancyService;
 import com.cretas.aims.service.calibration.impl.ToolCallRedundancyServiceImpl;
 import com.cretas.aims.service.execution.IntentTurnSharedSteps;
 import com.cretas.aims.service.execution.SseStreamingService;
 import com.cretas.aims.service.execution.StreamTurnCollector;
 import com.cretas.aims.service.execution.ToolDispatchService;
+import com.cretas.aims.service.execution.ToolPermissionChain;
+import com.cretas.aims.service.execution.ToolReadPriceGuard;
 import com.cretas.aims.service.execution.WorkdeskOutputSummarizer;
 import com.cretas.aims.service.finance.FinanceRowScopeQuery;
 import com.cretas.aims.service.finance.FinancePaymentReferenceLock;
@@ -61,6 +66,7 @@ import com.cretas.aims.service.impl.IntentExecutorServiceImpl;
 import com.cretas.aims.service.impl.ReportServiceImpl;
 import com.cretas.aims.service.impl.ResultFormatterServiceImpl;
 import com.cretas.aims.service.intent.IntentConfigManagementService;
+import com.cretas.aims.service.intent.FrontlineAiWriteGrantService;
 import com.cretas.aims.service.report.ArApReportProjection;
 import com.cretas.aims.service.report.impl.ProductionReportServiceImpl;
 import com.cretas.aims.service.report.impl.ReportExportServiceImpl;
@@ -118,12 +124,16 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -587,6 +597,235 @@ class ArApAmountScopePostgresContractTest {
     private record ReplyInput(JsonNode finance, String formatted, String message) {}
 
     @Test
+    void pendingOrdinaryAndStreamedReadsReplayWithTheCurrentLedgerDecision() throws Exception {
+        enableUnifiedToolReadAccess();
+        seedLedgerOwners();
+        for (boolean streamed : List.of(false, true)) {
+            for (boolean revoke : List.of(false, true)) {
+                setFinanceLevel("rw");
+                setLedgerScope("ALL");
+                var tool = spy(ledgerReportTool());
+                var calls = new AtomicInteger();
+                doAnswer(call -> {
+                    Object result = call.callRealMethod();
+                    if (calls.incrementAndGet() == 1) changeLedgerAccess(revoke);
+                    return result;
+                }).when(tool).execute(any(ToolCall.class), anyMap());
+                var summarizer = mock(WorkdeskOutputSummarizer.class);
+                doAnswer(call -> {
+                    IntentExecuteResponse reply = call.getArgument(0);
+                    assertPublishedLedger(financeData(reply), revoke);
+                    return null;
+                }).when(summarizer).apply(any(), eq(FACTORY));
+                var reply = financeTurn(streamed, tool, finance, UUID.randomUUID().toString(), summarizer);
+                assertPublishedLedger(financeData(reply), revoke);
+                verify(summarizer).apply(any(), eq(FACTORY));
+                assertThat(calls.get()).isEqualTo(2);
+                assertThat(mapper.writeValueAsString(reply)).doesNotContain("14080.10", "1777.99");
+            }
+        }
+    }
+
+    @Test
+    void cacheHitIsRecheckedBeforePublishingAndReplayBypassesTheCache() throws Exception {
+        enableUnifiedToolReadAccess();
+        seedLedgerOwners();
+        var cache = mock(ToolCallRedundancyService.class, delegatesTo(redundancy));
+        ReflectionTestUtils.setField(dispatch, "redundancyService", cache);
+        // Production finance tool names deliberately disable result caching. Exercise the same
+        // report projection through a cacheable read name to cover the dispatch cache-hit branch.
+        var tool = spy(ledgerReportTool());
+        String cacheableName = "ledger_cache_probe";
+        doReturn(cacheableName).when(tool).getToolName();
+        var changeAfterHit = new AtomicReference<Runnable>();
+        var hits = new AtomicInteger();
+        doAnswer(call -> {
+            Optional<String> hit = redundancy.getCachedResult(call.getArgument(0), call.getArgument(1), call.getArgument(2));
+            if (hit.isPresent()) {
+                hits.incrementAndGet();
+                Runnable change = changeAfterHit.getAndSet(null);
+                if (change != null) change.run();
+            }
+            return hit;
+        }).when(cache).getCachedResult(anyString(), eq(cacheableName), anyMap());
+        for (boolean streamed : List.of(false, true)) {
+            for (boolean revoke : List.of(false, true)) {
+                setFinanceLevel("rw");
+                setLedgerScope("ALL");
+                String session = UUID.randomUUID().toString();
+                var first = financeTurn(streamed, tool, finance, session, null);
+                assertThat(financeData(first).path("accountsReceivable").decimalValue()).isEqualByComparingTo("14080.10");
+                int beforeHits = hits.get();
+                var stable = financeTurn(streamed, tool, finance, session, null);
+                assertThat(stable.getMetadata()).containsEntry("cached", true);
+                assertThat(hits.get()).isEqualTo(beforeHits + 1);
+                changeAfterHit.set(() -> changeLedgerAccess(revoke));
+                var updated = financeTurn(streamed, tool, finance, session, null);
+                assertThat(hits.get()).isEqualTo(beforeHits + 2);
+                assertThat(updated.getMetadata()).doesNotContainKey("cached");
+                assertPublishedLedger(financeData(updated), revoke);
+                assertThat(mapper.writeValueAsString(updated)).doesNotContain("14080.10", "1777.99");
+            }
+        }
+    }
+
+    @Test
+    void aChangedOwnerSetReplaysEvenWhenTheLedgerModeIsStillOwners() throws Exception {
+        enableUnifiedToolReadAccess();
+        seedLedgerOwners();
+        setLedgerScope("SELF_AND_BELOW");
+        jdbc.update("UPDATE users SET reports_to=? WHERE id=?", finance.id(), priceHidden.id());
+        var tool = spy(ledgerReportTool());
+        var calls = new AtomicInteger();
+        doAnswer(call -> {
+            String result = (String) call.callRealMethod();
+            if (calls.incrementAndGet() == 1) {
+                assertThat(result).contains("14080.10");
+                jdbc.update("UPDATE users SET reports_to=NULL WHERE id=?", priceHidden.id());
+            }
+            return result;
+        }).when(tool).execute(any(ToolCall.class), anyMap());
+        var reply = financeTurn(true, tool, finance, UUID.randomUUID().toString(), null);
+        assertPublishedLedger(financeData(reply), false);
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @Test
+    void aSecondScopeChangeReturnsARefusalAcrossTheThreeEntries() throws Exception {
+        enableUnifiedToolReadAccess();
+        seedLedgerOwners();
+        for (String entry : List.of("ordinary", "sse", "mcp")) {
+            setLedgerScope("ALL");
+            var calls = new AtomicInteger();
+            var tool = spy(ledgerReportTool());
+            doAnswer(call -> {
+                Object result = call.callRealMethod();
+                setLedgerScope(calls.incrementAndGet() == 1 ? "SELF" : null);
+                return result;
+            }).when(tool).execute(any(ToolCall.class), anyMap());
+            if (entry.equals("mcp")) {
+                assertThat(mcp(tool, finance.id(), 403).path("error").path("message").asText())
+                        .isEqualTo(ToolReadPriceGuard.CHANGED_MESSAGE);
+            } else {
+                var reply = financeTurn(entry.equals("sse"), tool, finance, UUID.randomUUID().toString(), null);
+                assertThat(reply.getStatus()).isEqualTo("NO_PERMISSION");
+                assertThat(reply.getMessage()).isEqualTo(ToolReadPriceGuard.CHANGED_MESSAGE);
+                assertThat(reply.getResultData()).isNull();
+            }
+            assertThat(calls.get()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void typedPlatformAndFactoryActorsWithTheSameIdStayDistinctAndMcpUsesTheVerifiedFactoryUser() throws Exception {
+        enableUnifiedToolReadAccess();
+        seedLedgerOwners();
+        setLedgerScope("ALL");
+        var tool = ledgerReportTool();
+        // #2179's finance module admission excludes platform users. Exercise both subjects
+        // at the egress of a read without that module gate, using the real ledger projection.
+        var identityProbe = spy(ledgerReportTool());
+        doReturn("ledger_identity_probe").when(identityProbe).getToolName();
+        doReturn(Set.of()).when(identityProbe).getRequiredPermissions();
+        for (boolean streamed : List.of(false, true)) {
+            var factory = financeTurn(streamed, identityProbe, priceHidden, UUID.randomUUID().toString(), null);
+            assertBalances(financeData(factory), false);
+            var platformReply = financeTurn(streamed, identityProbe, platform, null, null);
+            assertThat(financeData(platformReply).path("accountsReceivable").decimalValue())
+                    .isEqualByComparingTo("14080.10");
+            assertThat(financeTurn(streamed, tool, platform, null, null).getStatus())
+                    .isEqualTo("PERMISSION_DENIED");
+        }
+        assertThat(mcpFinance(tool, finance.id()).path("accountsReceivable").decimalValue())
+                .isEqualByComparingTo("14080.10");
+        assertThat(mcp(tool, Long.MAX_VALUE, 403).path("error").path("message").asText())
+                .contains("principal is unavailable");
+        for (boolean revoke : List.of(false, true)) {
+            setFinanceLevel("rw");
+            setLedgerScope("ALL");
+            var changingTool = spy(ledgerReportTool());
+            var calls = new AtomicInteger();
+            doAnswer(call -> {
+                Object result = call.callRealMethod();
+                if (calls.incrementAndGet() == 1) changeLedgerAccess(revoke);
+                return result;
+            }).when(changingTool).execute(any(ToolCall.class), anyMap());
+            assertPublishedLedger(mcpFinance(changingTool, finance.id()), revoke);
+            assertThat(calls.get()).isEqualTo(2);
+        }
+    }
+
+    private void seedLedgerOwners() {
+        jdbc.update("UPDATE ar_ap_transactions SET operated_by=? WHERE factory_id=?", finance.id(), FACTORY);
+        addLedger(FACTORY, "other-owner", "CUSTOMER", "AR_INVOICE", "1777.99");
+        jdbc.update("UPDATE ar_ap_transactions SET operated_by=? WHERE id='other-owner'", priceHidden.id());
+    }
+
+    private void setLedgerScope(String scope) {
+        jdbc.update("DELETE FROM factory_role_data_scopes WHERE factory_id=? AND role_code=?", FACTORY, finance.role());
+        jdbc.update("INSERT INTO factory_role_data_scopes VALUES (?, ?, ?)", FACTORY, finance.role(), scope);
+    }
+
+    private void changeLedgerAccess(boolean revoke) {
+        if (revoke) {
+            setFinanceLevel("-");
+        } else {
+            setLedgerScope("SELF");
+        }
+    }
+
+    private void enableUnifiedToolReadAccess() {
+        ReflectionTestUtils.setField(dispatch, "toolPriceAdvice", advice);
+        ReflectionTestUtils.setField(dispatch, "arApAmountAccess", amountAccess);
+    }
+
+    private ReportFinanceTool ledgerReportTool() {
+        var tool = new ReportFinanceTool();
+        ReflectionTestUtils.setField(tool, "objectMapper", mapper);
+        ReflectionTestUtils.setField(tool, "priceView", advice);
+        ReflectionTestUtils.setField(tool, "reportService", reports);
+        return tool;
+    }
+
+    private IntentExecuteResponse financeTurn(boolean streamed, AbstractBusinessTool tool, AuthenticatedActor actor,
+                                              String session, WorkdeskOutputSummarizer summarizer) throws Exception {
+        var intent = AIIntentConfig.builder().intentCode("REPORT_FINANCE").intentName("Report")
+                .intentCategory("REPORT").toolName(tool.getToolName()).build();
+        return streamed ? stream(tool, intent, session, actor, null, summarizer)
+                : ordinary(tool, intent, actor, session, summarizer);
+    }
+
+    private JsonNode mcpFinance(ReportFinanceTool tool, long userId) throws Exception {
+        var result = mcp(tool, userId, 200).path("result");
+        assertThat(result.path("isError").asBoolean(true)).isFalse();
+        return mapper.readTree(result.path("content").path(0).path("text").asText()).path("data").path("data");
+    }
+
+    private JsonNode mcp(ReportFinanceTool tool, long userId, int statusCode) throws Exception {
+        String name = tool.getToolName();
+        when(registry.getExecutor(name)).thenReturn(Optional.of(tool));
+        var adapter = new MCPServerAdapter(registry, mapper, new WriteGuardService(), users, "pg-contract-key",
+                FACTORY, Long.toString(userId), finance.role(), name);
+        ReflectionTestUtils.setField(adapter, "toolPriceAdvice", advice);
+        ReflectionTestUtils.setField(adapter, "arApAmountAccess", amountAccess);
+        ReflectionTestUtils.setField(adapter, "toolPermissionChain",
+                new ToolPermissionChain(toolRbac, mock(FrontlineAiWriteGrantService.class)));
+        MockMvc mvc = standaloneSetup(adapter).setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
+        String body = mvc.perform(post("/api/mcp/tools/call").header("X-MCP-API-Key", "pg-contract-key")
+                        .contentType("application/json").content(mapper.writeValueAsString(Map.of(
+                                "jsonrpc", "2.0", "id", "ledger", "method", "tools/call", "params", Map.of(
+                                        "name", name, "arguments", Map.of("period", "week"), "context",
+                                        Map.of("userId", finance.id(), "userRole", "platform_admin"))))))
+                .andExpect(status().is(statusCode)).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        return mapper.readTree(body);
+    }
+
+    private static void assertPublishedLedger(JsonNode report, boolean revoked) {
+        assertBalances(report, !revoked);
+        if (!revoked) assertThat(report.path("arApScopeApplied").asBoolean()).isTrue();
+    }
+
+    @Test
     void operatingReportHistoryAndDownloadsUseTheCurrentReadersLedgerDecision() throws Exception {
         var codec = new com.cretas.aims.service.reports.OperatingReportCodec(mapper);
         var projection = new com.cretas.aims.service.reports.OperatingReportProjection(codec);
@@ -786,6 +1025,12 @@ class ArApAmountScopePostgresContractTest {
 
     private IntentExecuteResponse ordinary(AbstractBusinessTool tool, AIIntentConfig intent,
                                            AuthenticatedActor actor, WorkdeskOutputSummarizer summarizer) throws Exception {
+        return ordinary(tool, intent, actor, null, summarizer);
+    }
+
+    private IntentExecuteResponse ordinary(AbstractBusinessTool tool, AIIntentConfig intent,
+                                           AuthenticatedActor actor, String session,
+                                           WorkdeskOutputSummarizer summarizer) throws Exception {
         AIIntentService recognition = toolRecognition(tool, intent, actor);
         var orchestrator = new IntentExecutionOrchestrator(recognition, null, null, null, null, null,
                 mapper, null, null, null, null, registry, null, null, null, null, null, dispatch, null, null);
@@ -806,7 +1051,7 @@ class ArApAmountScopePostgresContractTest {
                 .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
         String body = mvc.perform(post("/api/mobile/{factoryId}/ai-intents/execute", FACTORY)
                         .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor).header("Authorization", "Bearer fixture")
-                        .contentType("application/json").content(mapper.writeValueAsString(intentRequest(intent, null))))
+                        .contentType("application/json").content(mapper.writeValueAsString(intentRequest(intent, session))))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
         return mapper.treeToValue(mapper.readTree(body).path("data"), IntentExecuteResponse.class);
     }

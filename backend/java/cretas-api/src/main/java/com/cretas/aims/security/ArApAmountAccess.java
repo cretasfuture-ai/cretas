@@ -59,11 +59,20 @@ public class ArApAmountAccess {
 
     public Decision forActor(String factoryId, AuthenticatedActor actor) {
         Decision carried = WORKER.get();
-        var denied = new Decision(factoryId, actor, Scope.DENIED, List.of());
         if (carried != null) {
             return Objects.equals(actor, carried.actor()) && Objects.equals(factoryId, carried.factoryId())
-                    ? carried : denied;
+                    ? carried : denied(factoryId, actor);
         }
+        return refreshForActor(factoryId, actor);
+    }
+
+    static Decision denied(String factoryId, AuthenticatedActor actor) {
+        return new Decision(factoryId, actor, Scope.DENIED, List.of());
+    }
+
+    /** Read current permissions even inside an SSE worker's captured scope. */
+    public Decision refreshForActor(String factoryId, AuthenticatedActor actor) {
+        var denied = denied(factoryId, actor);
         if (actor == null || factoryId == null || factoryId.isBlank()) return denied;
         if (actor.isPlatformAdmin()) {
             return actor.hasFactoryBypass() ? new Decision(factoryId, actor, Scope.FACTORY, List.of()) : denied;
@@ -71,7 +80,9 @@ public class ArApAmountAccess {
         if (!factoryId.equals(actor.factoryId())) return denied;
         try {
             var user = users.findByIdAndFactoryId(actor.id(), factoryId)
-                    .filter(u -> Boolean.TRUE.equals(u.getIsActive())).orElse(null);
+                    .filter(u -> Boolean.TRUE.equals(u.getIsActive()))
+                    .filter(u -> actor.role() != null && actor.role().equalsIgnoreCase(u.getRoleCode()))
+                    .orElse(null);
             if (user == null || !prices.canViewArApAmounts(user)) return denied;
             var scope = scopes.resolveForLedger(user);
             if (scope.getScope() == DataScope.ALL) return new Decision(factoryId, actor, Scope.FACTORY, List.of());
