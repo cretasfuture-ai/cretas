@@ -507,6 +507,38 @@ def _postgres_reachability_gate():
         mp.undo()
 
 
+# ── Analysis-cache isolation (round 9) ─────────────────────────
+@pytest.fixture(autouse=True)
+def _isolated_analysis_cache_namespace(monkeypatch):
+    """Each test gets its own Redis key namespace for the analysis cache, whatever the env says.
+
+    A leftover hash from an earlier test (or another run on the same db) can no longer turn a miss
+    into a hit or the other way round. This test's keys are removed afterwards.
+    """
+    import uuid
+
+    try:
+        from common import smartbi_analysis_cache as cache
+    except ImportError:
+        yield
+        return
+    tag = "{cretas:smartbi:analysis:v1:t" + uuid.uuid4().hex[:12] + "}"
+    suffix = {"_VALUES": "values", "_INDEX": "insertion-order", "_SEQUENCE": "sequence", "_REVOKED": "revoked"}
+    for name, tail in suffix.items():
+        monkeypatch.setattr(cache, name, f"{tag}:{tail}")
+    yield
+    url = os.environ.get("SMARTBI_ANALYSIS_REDIS_URL")
+    if url:
+        try:
+            import redis as _redis
+
+            client = _redis.Redis.from_url(url)
+            client.delete(*(getattr(cache, name) for name in suffix))
+            client.close()
+        except Exception:  # cleanup only; no Redis means nothing was written
+            pass
+
+
 @pytest.fixture
 def egress_as_factory_request(monkeypatch):
     """路由 / 出口单测 (测的是换供应商、回退、校验, 不是保密名单) 按「本厂请求、本厂没有保密产品」跑。
