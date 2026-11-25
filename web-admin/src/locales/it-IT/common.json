@@ -520,7 +520,7 @@
   "common.blacklakeCost.unitSwitchHint": "I costi unitari in unità di misura diverse non vengono confrontati nello stesso grafico. Cambia unità per vederli.",
   "common.blacklakeCost.missingUnitCost": "{count} prodotti non hanno il costo unitario e restano fuori dal grafico (non contati come 0).",
   "common.blacklakeCost.laborOnlyNote": "I prodotti contrassegnati “{mark}” non hanno costo dei materiali in Blacklake. Restano nel grafico ma non nell’analisi sotto di esso.",
-  "common.blacklakeCost.unitBasis": "Solo prodotti misurati in {unit}, ponderati sulla produzione effettiva. I prodotti con ordini a costo negativo e quelli solo manodopera restano nel grafico ma sono esclusi dall’analisi.",
+  "common.blacklakeCost.unitBasis": "Solo prodotti misurati in {unit}, ponderati sulle quantità effettivamente prodotte. I prodotti con ordini di produzione a costo negativo e quelli solo manodopera restano nel grafico ma sono esclusi dall’analisi.",
   "common.concept.title": "Gestione {name}",
   "common.concept.intro": "Per inserire ",
   "common.concept.beforeLink": ", vai a ",
