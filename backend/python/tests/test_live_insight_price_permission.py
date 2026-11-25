@@ -299,6 +299,13 @@ async def test_live_general_chat_grant_revoke_and_project_input(entry, monkeypat
         assert all(str(value) not in prompt for value in leaked for prompt in (*planner_prompts, *decisions))
 
     if source == "upload":
+        # The overview of a restricted caller is built from the projected rows only: its
+        # totals/ranges cover the output column and none of the amount columns.
+        plan["now"] = {"intent": "overview"}
+        overview = (await client.post(path, json=body, headers=auth)).json()
+        assert "产量：合计 73" in overview["answer"] and "共 1 行" in overview["answer"]
+        assert all(str(value) not in json.dumps(overview, ensure_ascii=False) for value in leaked)
+        assert not any(name in overview["answer"] for name in ("销售额", "材料成本", "未识别数值"))
         # Negative control: while the grant is absent an amount question is refused and shows no amount.
         plan["now"] = amount_plan
         refused = (await client.post(path, json=body, headers=auth)).json()
