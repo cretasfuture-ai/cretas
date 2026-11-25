@@ -61,7 +61,7 @@ const loadedModules = new Set<string>();
 let queue: Promise<unknown> = Promise.resolve();
 function exclusive<T>(job: () => Promise<T>): Promise<T> {
   const run = queue.then(job);
-  queue = run.catch(() => undefined);
+  queue = run.catch(() => {});
   return run;
 }
 
@@ -78,12 +78,19 @@ async function loadLocale(code: string): Promise<void> {
   ];
   const entries = await Promise.all(paths.map(async path => [path, await (lazyShared[path] ?? modules[path])()] as const));
   loadedCatalogs[code] = Object.fromEntries(entries);
-  i18n.global.setLocaleMessage(code, messagesFor(code, loadedCatalogs[code]));
+  // merge 而不是 set：不覆盖外部先注入的词条
+  i18n.global.mergeLocaleMessage(code, messagesFor(code, loadedCatalogs[code]));
   loadedLocales.add(code);
 }
 
+function hasLazyFiles(code: string): boolean {
+  const prefix = `../locales/${catalogLocaleOf(code)}/`;
+  return Object.keys(lazyShared).some(path => path.startsWith(prefix));
+}
+
 function chainLoaded(locale: string): boolean {
-  return localeChain(locale).every(entry => loadedLocales.has(entry.code));
+  // 没有任何目录文件的语言（运行时自行注入词条）无需等待
+  return localeChain(locale).every(entry => loadedLocales.has(entry.code) || !hasLazyFiles(entry.code));
 }
 
 function ensureLocale(locale: string): Promise<void> {
@@ -111,11 +118,16 @@ watch(effectiveLocale, locale => {
   });
 }, { immediate: true, flush: 'sync' });
 
+/** 加载全部语言词条（vitest setup 用：让既有用例保持「切语言即时生效」的同步语义，生产路径不调用） */
+export async function preloadAllLocales(): Promise<void> {
+  for (const code of supportedLocales) await ensureLocale(code);
+}
+
 /** 等当前语言的词条加载并生效；加载失败会抛出（不吞错），再次调用即重试 */
 export async function whenLocaleReady(): Promise<void> {
   await switching;
   const locale = effectiveLocale.value;
-  if (chainLoaded(locale) && i18n.global.locale.value === locale) return;
+  if (chainLoaded(locale)) return;
   await ensureLocale(locale);
   if (effectiveLocale.value === locale) applyLocale(locale);
 }

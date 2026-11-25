@@ -55,7 +55,7 @@ async function open(): Promise<void> {
   activeIndex.value = 0;
   visible.value = true;
   // 首次打开才加载拼音库；失败由 pinyinLoadError 在列表区显示，继续输入会重试
-  void ensurePinyin().catch(() => undefined);
+  void ensurePinyin().catch(() => {});
   await nextTick();
   inputRef.value?.focus();
 }

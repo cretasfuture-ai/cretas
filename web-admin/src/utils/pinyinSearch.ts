@@ -83,7 +83,7 @@ export function matchesTextOrPinyin(text: string | null | undefined, query: stri
   // 读取 pinyinFn.value 使调用方的 computed 在加载完成后重算；未加载就触发加载（错误已记录在 pinyinLoadError）
   const pinyin = pinyinFn.value;
   if (!pinyin) {
-    void ensurePinyin().catch(() => undefined);
+    void ensurePinyin().catch(() => {});
     return false;
   }
 
@@ -142,12 +142,12 @@ export function usePinyinFilter<T>(
 
   function handleFilter(value: string): void {
     query.value = value || '';
-    if (query.value) void ensurePinyin().catch(() => undefined);
+    if (query.value) void ensurePinyin().catch(() => {});
   }
 
   function handleVisibleChange(visible: boolean): void {
     if (!visible) query.value = '';
-    else void ensurePinyin().catch(() => undefined);
+    else void ensurePinyin().catch(() => {});
   }
 
   const filtered = computed(() => {
