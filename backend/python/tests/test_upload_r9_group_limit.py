@@ -47,8 +47,10 @@ def body_labels(done):
 async def test_fifteen_groups_says_fifteen_shows_ten_and_totals_all(monkeypatch):
     done = await ask(monkeypatch, "各产品产量分别是多少", PRODUCTS, grouped("产品"))
     answer = done["answer"]
-    assert "共 15 组" in answer and "展示前 10 组" in answer
-    assert f"全部 15 组合计 = {PRODUCTS_TOTAL:,.2f}" in answer
+    assert "共 15 组，按合计「产量」降序展示前 10 组。" in answer
+    # Round 10: no total of the groups that were left out, and no number in the note at all.
+    assert "组合计" not in answer and f"{PRODUCTS_TOTAL:,.2f}" not in answer and "1,215" not in answer
+    assert answer.splitlines()[-1].count("=") == 0 and not re.search(r"\d\.\d\d", answer.splitlines()[-1])
     assert len(body_labels(done)) == 10
     assert sorted(chart_labels(done)) == sorted(body_labels(done)), "chart and text must show the same groups"
 
@@ -62,14 +64,50 @@ async def test_explicit_top_n_says_how_it_was_cut(monkeypatch):
 DAYS = [{"日期": f"2026-{10 + (i // 31):02}-{i % 31 + 1:02}", "产量": 100 - i} for i in range(40)]   # 40 days, falling
 
 
-async def test_trend_is_in_time_order_capped_at_31_points_and_says_so(monkeypatch):
-    done = await ask(monkeypatch, "最近产量趋势如何", DAYS, grouped("日期", sort_by="日期", descending=False))
+def unsorted_plan(group):
+    return {"group_by": [group], "metrics": [{"name": "合计", "func": "sum", "col": "产量"}]}
+
+
+async def test_trend_without_a_requested_order_shows_the_latest_31_points_oldest_first(monkeypatch):
+    done = await ask(monkeypatch, "最近产量趋势如何", DAYS, unsorted_plan("日期"))
     answer = done["answer"]
     labels = re.findall(r"日期=(\S+) =", answer)
     assert len(labels) == 31 and labels == sorted(labels), "time order, not value order"
-    assert labels[0] == "2026-10-01"
-    assert "共 40 组" in answer and "按时间顺序展示前 31 组" in answer
+    assert labels[0] == "2026-10-10" and labels[-1] == "2026-11-09", "the latest 31, not the earliest 31"
+    assert "共 40 组，按时间顺序展示最近 31 组。" in answer
     assert chart_labels(done) == labels
+
+
+async def test_planner_date_sort_descending_is_followed_and_the_direction_is_written(monkeypatch):
+    done = await ask(monkeypatch, "最近的产量按天看", DAYS, grouped("日期", sort_by="日期", descending=True))
+    answer = done["answer"]
+    labels = re.findall(r"日期=(\S+) =", answer)
+    assert len(labels) == 31 and labels == sorted(labels, reverse=True)
+    assert labels[0] == "2026-11-09" and "共 40 组，按「日期」降序展示前 31 组。" in answer
+
+
+async def test_planner_date_sort_ascending_is_followed_and_the_direction_is_written(monkeypatch):
+    done = await ask(monkeypatch, "按日期列出产量", DAYS, grouped("日期", sort_by="日期", descending=False))
+    labels = re.findall(r"日期=(\S+) =", done["answer"])
+    assert len(labels) == 31 and labels[0] == "2026-10-01" and labels == sorted(labels)
+    assert "按「日期」升序展示前 31 组。" in done["answer"] and "时间顺序" not in done["answer"]
+
+
+async def test_dates_are_compared_as_dates_not_as_text(monkeypatch):
+    rows = [{"日期": f"2026-{m}-1", "产量": 10 + m} for m in range(1, 10)] + [{"日期": "2026-10-1", "产量": 1}]
+    rows += [{"日期": f"2027-1-{d}", "产量": 50 + d} for d in range(1, 31)]
+    done = await ask(monkeypatch, "最近的产量按天看", rows, grouped("日期", sort_by="日期", descending=True, limit=3))
+    labels = re.findall(r"日期=(\S+) =", done["answer"])
+    assert labels == ["2027-1-30", "2027-1-29", "2027-1-28"]
+
+
+async def test_an_unreadable_date_means_no_time_order_and_no_claim_of_one(monkeypatch):
+    rows = [{"日期": f"{m}月{d}日", "产量": 100 + m * 30 + d} for m in (9, 8) for d in range(1, 21)]
+    done = await ask(monkeypatch, "按日产量", rows, unsorted_plan("日期"))
+    assert "时间顺序" not in done["answer"] and "共 40 组，按合计「产量」降序展示前 10 组。" in done["answer"]
+    rows = [{"日期": f"2026-10-{d:02}", "产量": d} for d in range(1, 40) if d < 32] + [{"日期": "待定", "产量": 999}]
+    done = await ask(monkeypatch, "按日产量", rows, grouped("日期", sort_by="日期", descending=True))
+    assert "时间顺序" not in done["answer"]
 
 
 async def test_short_trend_is_complete_and_has_no_cut_note(monkeypatch):
@@ -101,10 +139,11 @@ async def test_detail_rows_say_how_many_matched_and_how_many_are_shown(monkeypat
 
 
 @pytest.mark.parametrize("locale,expected", [
-    ("en-US", ("15 groups in total", "first 10", f"total of all 15 groups = {PRODUCTS_TOTAL:,.2f}")),
-    ("it-IT", ("15 gruppi in totale", "primi 10", "totale di tutti i 15 gruppi")),
+    ("en-US", ("15 groups in total; showing the first 10 by Total “产量” descending.",)),
+    ("it-IT", ("15 gruppi in totale; mostrati i primi 10 per Totale «产量» decrescente.",)),
 ])
 async def test_cut_note_in_every_language(monkeypatch, locale, expected):
     done = await ask(monkeypatch, "per prodotto", PRODUCTS, grouped("产品"), locale=locale)
     for part in expected:
         assert part in done["answer"], part
+    assert "total of all" not in done["answer"] and "totale di tutti" not in done["answer"]

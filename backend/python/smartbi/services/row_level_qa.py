@@ -975,6 +975,8 @@ class ExecResult:
     group_shown: int = 0
     group_order: str = ""          # "time" | name of the sort column
     group_descending: bool = True
+    group_order_func: str = ""     # server-side operation behind the ranking ("" for a plain column)
+    group_order_col: str = ""      # server-side column behind the ranking
 
 
 def strip_code_hash(s: str) -> str:
@@ -1920,18 +1922,36 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         out = pd.DataFrame(recs, columns=cols)
         pct_cols = {m["name"] for m in metrics if m["func"] == "ratio"}
         sb = plan["sort_by"] if plan["sort_by"] in cols else (metrics[0]["name"])
-        # A listing or trend over a date column (no explicit top-N) is read in time order.
-        ranked = bool(plan.get("sort_explicit")) and plan["sort_by"] not in gb
-        time_order = (len(gb) == 1 and not ranked and not plan.get("limit_explicit") and not plan.get("include_ties")
-                      and not plan.get("all_week_groups")
-                      and _has_date_role(work[gb[0]], roles.get(gb[0])))
-        if time_order:
-            when = pd.to_datetime(out[gb[0]], errors="coerce")
-            out = out.assign(_when=when).sort_values("_when", kind="stable", na_position="last").drop(columns="_when")
-            shown = out.head(TIME_POINT_LIMIT)
+        # Dates are compared as parsed dates. If any group's date cannot be read there is no time order:
+        # the ranking below is used as before and nothing claims "in time order".
+        when = None
+        if len(gb) == 1 and not plan.get("all_week_groups") and _has_date_role(work[gb[0]], roles.get(gb[0])):
+            parsed = pd.to_datetime(out[gb[0]], errors="coerce")
+            if len(parsed) and parsed.notna().all():
+                when = parsed
+        date_sorted = when is not None and bool(plan.get("sort_explicit")) and plan["sort_by"] == gb[0]
+        # No ranking asked for a listing or trend over dates: the latest points, oldest first.
+        trend = (when is not None and not plan.get("sort_explicit") and not plan.get("limit_explicit")
+                 and not plan.get("include_ties"))
+        order_func = order_col = ""
+        if date_sorted:
+            # The planner's own order (column and direction) is followed as given.
+            out = out.assign(_when=when).sort_values("_when", ascending=not plan["descending"], kind="stable")                 .drop(columns="_when")
+            shown = out.head(min(plan["limit"], TIME_POINT_LIMIT) if plan.get("limit_explicit") else TIME_POINT_LIMIT)
+            order_col = gb[0]
+        elif trend:
+            out = out.assign(_when=when).sort_values("_when", kind="stable").drop(columns="_when")
+            shown = out.tail(TIME_POINT_LIMIT)
         else:
             out = out.sort_values(sb, ascending=not plan["descending"], na_position="last")
             shown = out if plan.get("all_week_groups") else out.head(plan["limit"])
+            metric = next((m for m in metrics if m["name"] == sb), None)
+            if metric:
+                order_func = metric["func"]
+                order_col = ("/".join(metric["num"]) + " / " + "/".join(metric["den"])
+                             if metric["func"] == "ratio" else (metric["col"] or ""))
+            else:
+                order_col = sb
         if plan.get("include_ties") and 0 < len(shown) < len(out):
             boundary = shown[sb].iloc[-1]
             shown = out.loc[out.index.isin(shown.index) | out[sb].eq(boundary)]
@@ -1939,7 +1959,8 @@ def _execute_plan(df: pd.DataFrame, plan: dict, question: str, strict_values: bo
         res = ExecResult(cols, shown.astype(object).values.tolist(), total, matched, fdesc, notes,
                          group_by=gb, mode="grouped", metric_functions={m["name"]: m["func"] for m in metrics},
                          group_count=len(out), group_shown=len(shown),
-                         group_order="time" if time_order else sb, group_descending=bool(plan["descending"]))
+                         group_order="time" if trend else sb, group_descending=bool(plan["descending"]),
+                         group_order_func=order_func, group_order_col=order_col)
         code_groups = set(identifier_columns(gb, list(roles.values()), df))
         groups = []
         for row in res.rows:

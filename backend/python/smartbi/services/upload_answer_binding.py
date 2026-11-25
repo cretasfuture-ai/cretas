@@ -248,27 +248,24 @@ def _cut_note(picked, result, locale):
     if result.mode == "grouped" and total > shown > 0:
         number = lambda value: format_fact_number(Decimal(value), 0, locale)  # noqa: E731
         if result.group_order == "time":
-            order = ("按时间顺序", "in time order", "in ordine di tempo")[lang]
+            lines.append((
+                f"共 {number(total)} 组，按时间顺序展示最近 {number(shown)} 组。",
+                f"{number(total)} groups in total; showing the most recent {number(shown)} in time order.",
+                f"{number(total)} gruppi in totale; mostrati gli ultimi {number(shown)} in ordine di tempo.",
+            )[lang])
         else:
+            # Only server-side words: the operation and the column, never the planner's metric name.
             direction = (("降序", "descending", "decrescente") if result.group_descending
                          else ("升序", "ascending", "crescente"))[lang]
-            order = (f"按「{result.group_order}」{direction}", f"by “{result.group_order}” {direction}",
-                     f"per «{result.group_order}» {direction}")[lang]
-        lines.append((
-            f"共 {number(total)} 组，{order}展示前 {number(shown)} 组。",
-            f"{number(total)} groups in total; showing the first {number(shown)} {order}.",
-            f"{number(total)} gruppi in totale; mostrati i primi {number(shown)} {order}.",
-        )[lang])
-        facts = [fact for selection in picked for fact in selection.facts]
-        for name, value in result.totals.items():
-            column = result.total_columns.get(name, "")
-            fact = next((f for f in facts if (f.numerator.scope.col or "") == column), None)
-            unit, precision = (fact.unit, fact.precision) if fact else ("", 0)
-            figure = _format_fact_number(value, unit, precision, locale)
+            column = _display_label(result.group_order_col or result.group_order, markdown=False)
+            func = _OPERATIONS.get(result.group_order_func)
+            operation = func[lang] if func else ""
+            order = (f"按{operation}「{column}」{direction}", f"by {operation + ' ' if operation else ''}“{column}” {direction}",
+                     f"per {operation + ' ' if operation else ''}«{column}» {direction}")[lang]
             lines.append((
-                f"全部 {number(total)} 组合计 = {figure}",
-                f"total of all {number(total)} groups = {figure}",
-                f"totale di tutti i {number(total)} gruppi = {figure}",
+                f"共 {number(total)} 组，{order}展示前 {number(shown)} 组。",
+                f"{number(total)} groups in total; showing the first {number(shown)} {order}.",
+                f"{number(total)} gruppi in totale; mostrati i primi {number(shown)} {order}.",
             )[lang])
     elif result.mode == "rows" and result.matched_rows > len(result.rows) > 0 and not result.group_by:
         matched = format_fact_number(Decimal(result.matched_rows), 0, locale)

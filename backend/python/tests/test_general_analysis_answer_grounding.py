@@ -164,11 +164,11 @@ async def test_source_supported_reason_rollup_and_share_are_preserved(monkeypatc
     assert (total, expected["传送带"], expected["伺服报警"], subtotal, percent) == (984, 300, 243, 543, "55.2%")
     body = done["answer"]
     assert done["source"] == "upload_bound_facts"
-    # New contract (round 9, M2): a result cut for display ends with the group-count note and the
-    # all-groups total (984 + 37 = 1,021). Every line before it is still one scoped fact.
+    # Contract (round 10): a result cut for display ends with the group-count note only; no total
+    # of the groups left out (984 + 37 = 1,021 must not appear). Every line before it is one scoped fact.
     lines = body.splitlines()
     note = [i for i, line in enumerate(lines) if line.startswith("共 2 组")]
-    assert len(note) == 1 and lines[note[0] + 1:] == ["全部 2 组合计 = 1,021.00 min"]
+    assert len(note) == 1 and lines[note[0] + 1:] == [] and "1,021" not in done["answer"]
     body = "\n".join(lines[:note[0]])
     assert all("日期 == 2026-10" in line and "甲线" in line for line in body.splitlines()), body
     assert f"机台=甲线 = {total:.2f} min" in body
