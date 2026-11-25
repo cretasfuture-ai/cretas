@@ -504,6 +504,8 @@ class SalesDeliveryBatchAllocationServiceWarehouseTest {
         when(finishedGoodsBatchRepository.findAvailableCustomerOwnedBatchesByWarehouse(
                 FID, PRODUCT_ID, WH_LOG_ID, "CUS-1", "SO-CUSTOMER-1"))
                 .thenReturn(List.of(owned));
+        // 没有预留：本单能发的就是未预留量。
+        when(reservationLedgerService.shippableIn("SO-CUSTOMER-1", owned)).thenReturn(new BigDecimal("2"));
 
         var result = service.recommendFifo(
                 FID, ITEM_ID, PRODUCT_ID, new BigDecimal("2"), "kg", "WH-LOG");

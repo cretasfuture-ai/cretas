@@ -1732,9 +1732,11 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         approveAndLink(first);
         String output = report((String) plans(first).getFirst().get("id"), "4");
         if (ending.equals("CANCEL")) {
+            // 计划还没全做完才能随订单取消（全做完的取消本来就被拦）。
+            jdbc.update("UPDATE production_plans SET status = 'IN_PROGRESS' WHERE source_order_id = ?", first);
             cancel(first);
         } else {
-            shipBy("AUTO", unallocated(first, "6"), first, stock, "6");
+            shipBy("ALLOCATED", unallocated(first, "6"), first, stock, "6");
             shortClose(first);
         }
         drain();
@@ -1772,7 +1774,14 @@ class SalesOrderFinanceLinkagePostgresContractTest {
         String own = batchIn("WH-FG", "2");
         String foreign = batchIn("WH-FG", "1");
         String foreignOrder = order(SalesOrderStatus.FINANCE_APPROVED, null, stockedProduct);
-        jdbc.update("UPDATE sales_orders SET factory_id = 'ELSEWHERE' WHERE id = ?", foreignOrder);
+        String elsewhere = factory + "-B";
+        tx().executeWithoutResult(status -> {
+            Factory other = new Factory();
+            other.setId(elsewhere);
+            other.setName(elsewhere);
+            em.persist(other);
+        });
+        jdbc.update("UPDATE sales_orders SET factory_id = ? WHERE id = ?", elsewhere, foreignOrder);
         sourceOrder(foreign, foreignOrder);
         String id = orderOf("11", stockedProduct);
         sourceOrder(own, id);

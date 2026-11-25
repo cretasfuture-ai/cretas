@@ -170,11 +170,9 @@ public class FgReservationLedgerService {
         if (batchIds.isEmpty()) {
             return result;
         }
-        for (FgReservationLedger row : ledgerRepository.findActiveByBatchIds(batchIds)) {
-            if (row.getReservedQty() != null && row.getSalesOrderId() != null) {
-                result.computeIfAbsent(row.getFinishedGoodsBatchId(), id -> new java.util.HashMap<>())
-                        .merge(row.getSalesOrderId(), row.getReservedQty(), BigDecimal::add);
-            }
+        for (Object[] row : ledgerRepository.sumActiveByBatchAndOrder(batchIds)) {
+            result.computeIfAbsent((String) row[0], id -> new java.util.HashMap<>())
+                    .put((String) row[1], (BigDecimal) row[2]);
         }
         return result;
     }

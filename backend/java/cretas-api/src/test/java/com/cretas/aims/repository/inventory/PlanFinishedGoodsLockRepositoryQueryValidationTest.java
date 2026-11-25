@@ -157,8 +157,12 @@ class PlanFinishedGoodsLockRepositoryQueryValidationTest {
         FgReservationLedger released = reservation("F-LOCK", ownBatch.getId());
         released.setStatus(FgReservationLedger.Status.RELEASED);
         entityManager.persist(released);
-        assertThat(ledger.findActiveByBatchIds(List.of(ownBatch.getId())))
-                .extracting(FgReservationLedger::getFinishedGoodsBatchId).containsExactly("RESERVED");
+        assertThat(ledger.sumActiveByBatchAndOrder(List.of(ownBatch.getId()))).singleElement().satisfies(row -> {
+            assertThat(row[0]).isEqualTo("RESERVED");
+            assertThat(row[1]).isEqualTo("SO-LOCK");
+            assertThat((java.math.BigDecimal) row[2]).isEqualByComparingTo(
+                    reservation("F-LOCK", ownBatch.getId()).getReservedQty());
+        });
     }
 
     private String warehouse(String factoryId, String code) {
