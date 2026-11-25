@@ -136,15 +136,19 @@ async def test_fallback_reason_reaches_real_sse_done(monkeypatch, caplog, case, 
         )
     assert len(calls) == 1 and not captures
     assert bool(trace) is (case != "plan")
+    assert any(kind == "status" for kind, _ in events)
+    assert not done.get("cacheHit")
     assert all(sensitive not in str(event) and "987654" not in str(event) for event in events)
     records = [entry.getMessage() for entry in caplog.records if entry.getMessage().startswith("[ask] request_id=")]
     if expected is None:
         assert_complete(events, done)
         assert_total(done, locale)
         assert trace[0][0] == "enter" and trace[1][0] == "return"
+        assert done["charts"] == [] and not done.get("blocks")
         assert records == []
         return
     assert_reason(events, done, expected)
+    assert not done.get("blocks")
     [record] = records
     timing = re.fullmatch(
         rf"\[ask\] request_id=ask-fallback-test-01 reason={expected}"
@@ -190,10 +194,22 @@ async def test_structured_selector_never_publishes_offscope_or_foreign_text(monk
         return
     october = [row for row in rows if row["日期"].startswith("2026-10")]
     assert len(october) == 2 and not done.get("incompleteReason")
+    assert done["source"] == "upload_bound_facts"
     for row in october:
         assert f"产品ID={row['产品ID']} = {amount(row['产量kg'], locale)} kg" in done["answer"]
         assert amount(row["产量kg"] * 100 / row["投入kg"], locale) + "%" in done["answer"]
     assert all("日期 == 2026-10" in line for line in done["answer"].splitlines())
+    charts = {chart["option"]["yAxis"]["name"]: chart["option"] for chart in done["charts"]}
+    assert charts.keys() == {"kg", "%"}
+    for unit, option in charts.items():
+        categories = option["xAxis"]["data"]
+        [measure] = option["series"]
+        assert set(categories) == {row["产品ID"] for row in october}
+        assert measure["name"] == "产量kg" and len(measure["data"]) == len(october)
+        actual = dict(zip(categories, measure["data"]))
+        expected = {row["产品ID"]: row["产量kg"] if unit == "kg" else row["产量kg"] * 100 / row["投入kg"]
+                    for row in october}
+        assert actual == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("locale,parts", [
@@ -205,6 +221,9 @@ async def test_structured_selector_never_publishes_offscope_or_foreign_text(monk
 ])
 async def test_bound_rows_reach_asgi_after_verifier_finishes(monkeypatch, locale, parts):
     async def paused(candidates):
+        [candidate] = candidates
+        assert candidate["operation"] == "rows" and candidate["columns"] == ["日期", "产品ID", "产量kg"]
+        assert candidate["matched_count"] == len(ROWS) and candidate["returned_count"] == len(ROWS)
         await asyncio.sleep(0.03)
         return match(candidates, [{"id": f"unapproved-{n}", "text": part} for n, part in enumerate(parts)])
 
@@ -216,6 +235,8 @@ async def test_bound_rows_reach_asgi_after_verifier_finishes(monkeypatch, locale
     assert trace[0][1] < trace[1][1] <= first[0]
     assert first[1] == done["answer"] and not done.get("incompleteReason")
     assert "2026-08-08" in done["answer"] and all(row["产品ID"] in done["answer"] for row in ROWS)
+    assert f"产量kg: {amount(ROWS[-1]['产量kg'], locale)}" in done["answer"] and "产量kg: 120" in done["answer"]
+    assert done["charts"] == []  # Duplicate source dates are preserved as separate text rows.
     assert all(part not in str(event) for event in events if event[0] in BODY_EVENTS for part in parts)
 
 
@@ -264,8 +285,11 @@ async def test_observation_date_is_not_a_verification_deadline(monkeypatch, body
     assert all("完成数据校验" not in str(event) and body not in str(event) for event in events)
     if observed_date:
         assert done["answer"].count("日期: 2026-08-08") == len(ROWS)
+        assert all(row["产品ID"] in done["answer"] for row in ROWS)
     else:
         assert_total(done, "zh-CN")
+        assert all(row["产品ID"] not in done["answer"] for row in ROWS)
+    assert all("实施期限" not in str(event) for event in events if event[0] in BODY_EVENTS)
 
 
 @pytest.mark.parametrize("locale,observation,advice", [
@@ -284,6 +308,8 @@ async def test_source_date_waits_for_verification_and_excludes_advice(monkeypatc
     assert len(trace) == 2 and not done.get("incompleteReason")
     assert trace[-1][1] <= next(at for at, kind, _ in sent if kind == "chunk")
     assert done["answer"].count("2026-08-08") == len(ROWS)
+    assert all(row["产品ID"] in done["answer"] for row in ROWS)
+    assert f"产量kg: {amount(ROWS[-1]['产量kg'], locale)}" in done["answer"]
     assert all(advice not in str(event) and observation not in str(event) for event in events if event[0] in BODY_EVENTS)
 
 
@@ -299,6 +325,8 @@ async def test_late_advice_does_not_replace_bound_observation(monkeypatch):
     )
     assert trace[-1][1] <= next(at for at, kind, _ in sent if kind == "chunk")
     assert not done.get("incompleteReason") and done["answer"].count("2026-08-08") == len(ROWS)
+    assert f"Matched {len(ROWS)} / {len(ROWS)} rows" in done["answer"]
+    assert f"产量kg: {amount(ROWS[-1]['产量kg'], 'en-US')}" in done["answer"]
     assert all(advice not in str(event) and "as scheduled by the factory" not in str(event) for event in events)
 
 
@@ -314,9 +342,11 @@ async def test_unverified_tail_cannot_publish_unbound_data(monkeypatch, complete
     assert len(trace) == 2
     if complete:
         assert_total(done, "en-US")
+        assert "2026-08-08" not in done["answer"] and "A01" not in done["answer"]
     else:
         assert_reason(events, done, "provider_incomplete")
         assert "284.16" not in done["answer"]
+        assert not done.get("blocks")
     assert all("另一种语言" not in str(event) for event in events)
 
 
@@ -352,6 +382,7 @@ async def test_foreign_verification_progress_does_not_publish_mixed_sentence(mon
     assert trace[-1][1] <= next(at for at, kind, _ in sent if kind == "chunk")
     assert_reason(events, done, "provider_incomplete")
     assert all(fragment not in done["answer"] for fragment in (progress, prose, "未经核对的数据"))
+    assert ("verification" if locale == "en-US" else "verifica") in done["answer"]
 
 
 async def test_chinese_incomplete_numeric_sentence_stays_buffered_during_provider_pause(monkeypatch):
@@ -365,6 +396,7 @@ async def test_chinese_incomplete_numeric_sentence_stays_buffered_during_provide
     assert_reason(events, done, "provider_incomplete")
     assert len(trace) == 2 and trace[-1][1] <= next(at for at, kind, _ in sent if kind == "chunk")
     assert "284.16" not in done["answer"]
+    assert not done.get("blocks") and all(row["产品ID"] not in done["answer"] for row in ROWS)
 
 
 async def test_chinese_provider_interruption_never_sends_english_sentence(monkeypatch):
