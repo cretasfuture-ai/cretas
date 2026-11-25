@@ -1370,11 +1370,15 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                     bound = await bind_upload_answer(outcome, query, locale, select,
                                                      timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
                                                      previous_question=previous_question,
-                                                     source_id=upload_id, restricted=restricted)
+                                                     source_id=upload_id, restricted=restricted,
+                                                     frame=frame)
                     # Typed results use only approved columns and checked
                     # scopes. Legacy direct renderers still need the full text mask.
+                    # The projection above removed every restricted column, so
+                    # "missing field" for this caller means "not permitted".
                     if restricted and (contains_amount_label(bound.text)
-                                       or (bound.direct and _has_restricted_price_text(bound.text))):
+                                       or (bound.direct and _has_restricted_price_text(bound.text))
+                                       or bound.reason in ("missing_metric", "no_usable_plan")):
                         bound = unavailable_upload_answer(locale, "restricted")
         except asyncio.TimeoutError:
             bound = unavailable_upload_answer(locale, "deadline_exceeded")
@@ -3510,7 +3514,12 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                                 _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
                                 timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
                             )
-                            for event in publish_upload(bound, daily=_upload_aggregate_answer):
+                            for event in publish_upload(
+                                bound, daily=_upload_aggregate_answer,
+                                blocks=upload_missing_field_blocks(
+                                    _rl_out.missing, request.effective_query, _rl_df, _rl_fm, locale,
+                                ) if bound.reason == "missing_metric" and full_source else None,
+                            ):
                                 yield event
                             return
                         refusal_blocks = upload_missing_field_blocks(
@@ -3580,6 +3589,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
                             timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
                             previous_question=bound_parent_question, source_id=source_upload_id,
+                            frame=_rl_df, field_meta=_rl_fm,
                         )
                     else:
                         bound = unavailable_upload_answer(locale, "no_source")

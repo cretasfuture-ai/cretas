@@ -1701,8 +1701,6 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
         lines = [message("grouped", group=_display_label(group_label))]
         shares = {}
         valid_share = grand_total > 0 and not amounts.lt(0).any()
-        if rollup == "share" and not valid_share:
-            return RowLevelOutcome("uncomputed")
         for code, value in totals.items():
             if "share" in signals and (valid_share if rollup == "share" else grand_total):
                 shares[code] = value / grand_total
@@ -1722,6 +1720,14 @@ def _answer_parsed_aggregate(frame, locale, *, roles, metric, group, date_col, s
         heading, table = blocks.grouped(label, group_label, totals, time_series=group == date_col, shares=shares,
                                         force_table=bool(rollup))
         items = [table]
+        if rollup == "share" and not shares:
+            note = {
+                "zh-CN": "数据包含负值或合计为零，无法计算占比。",
+                "en-US": "Shares are unavailable because the data contains negative values or the total is zero.",
+                "it-IT": "Le quote non sono disponibili perché i dati contengono valori negativi o il totale è zero.",
+            }[locale]
+            lines.append(note)
+            items.append({"type": "note", "text": note})
         operation = "group_share" if shares else "group"
         return answered(lines, [chart], heading, items, operation, groups)
     if anomaly:

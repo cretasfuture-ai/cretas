@@ -231,7 +231,8 @@ GROUP_LABELS = [
     ("uuid", "fedcba98-7654-4321-8000-123456789012"),
 ]
 TOTAL_FIELDS = [
-    ("amount-header", "金额（万元）", {}, "金额（万元）合计：53.00 元"),
+    # The header declares 万元, so 21 + 32 is 53.00 万元 (main printed the wrong unit "元").
+    ("amount-header", "金额（万元）", {}, "金额（万元）合计：53.00 万元"),
     ("amount-unit", "产量", {"单位": "万元"}, "产量合计：53.00 万元"),
     ("multiline-header", "产量\n(kg)", {}, "产量合计：53.00 kg"),
 ]

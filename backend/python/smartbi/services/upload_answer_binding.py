@@ -28,9 +28,11 @@ _REFUSALS = {
         "Non ho potuto calcolare il risultato richiesto perché nel foglio mancano i campi necessari.",
     ),
     "restricted": (
-        "未能计算所问指标，当前权限下没有可用的对应计算结果。",
-        "I could not calculate the requested result from the data available with your current access.",
-        "Non ho potuto calcolare il risultato richiesto con i dati accessibili con le tue autorizzazioni.",
+        "本次按价格权限仅分析非金额经营数据。未能计算所问指标，当前权限下没有可用的对应计算结果。",
+        "Only non-monetary operating data was analyzed. I could not calculate the requested result "
+        "from the data available with your current access.",
+        "Sono stati analizzati solo i dati operativi non monetari. Non ho potuto calcolare il risultato "
+        "richiesto con i dati accessibili con le tue autorizzazioni.",
     ),
     "no_usable_plan": (
         "未能计算所问指标，当前上传表没有与所问口径匹配的计算结果。",
@@ -242,9 +244,20 @@ the main question. Otherwise return {"decision":"unavailable"}. No prose, values
 
 
 async def bind_upload_answer(outcome, question, locale, select, *, timeout, previous_question=None,
-                             source_id=None, restricted=False):
+                             source_id=None, restricted=False, frame=None, field_meta=None):
     if outcome is None:
         return unavailable_upload_answer(locale, "no_usable_plan")
+    if outcome.kind == "none" and outcome.plan is not None and frame is not None:
+        # The planner decided that no specific calculation is asked for: this
+        # is a general description of the table. Answer it from this turn's
+        # frame (already the approved projection for restricted callers).
+        # A planner that failed (uncomputed) never reaches here.
+        from smartbi.services.upload_overview import overview_upload_text
+
+        text = overview_upload_text(frame, field_meta, locale)
+        if text:
+            return BoundUploadAnswer(text, computed=True)
+        return unavailable_upload_answer(locale, "no_source")
     if outcome.native_refusal:
         return BoundUploadAnswer(outcome.text, "missing_metric" if outcome.kind == "refuse" else "no_usable_plan")
     if outcome.kind == "refuse":
@@ -258,7 +271,8 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
             )[_LOCALES[locale]]
             return BoundUploadAnswer(text, "missing_metric")
         return unavailable_upload_answer(locale, "missing_metric")
-    if outcome.direct_computed or (outcome.plan is None and outcome.blocks):
+    if outcome.direct_computed or (outcome.plan is None and (outcome.blocks or (
+            outcome.kind == "computed" and outcome.answer))):
         # These responses are produced by the existing deterministic upload
         # calculators, never by the narrative model or a text cache.
         text = outcome.answer or (outcome.text if outcome.kind == "text_listing" else "")

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
@@ -1372,8 +1373,11 @@ _READING_WITH_UNIT = re.compile(r"^([+-]?(?:[\d,.]+)(?:[eE][+-]?\d+)?)\s*([^\d\s
 
 
 def _unit_parts(raw):
-    key = str(raw).strip()
-    return _RATE_UNIT_ALIASES.get(key.casefold(), key.casefold())
+    # One normalisation for every unit comparison: full/half width, case,
+    # and the registered aliases (kg = 千克 = 公斤). Different dimensions
+    # stay different strings, so they are still refused as mixed units.
+    key = unicodedata.normalize("NFKC", str(raw)).strip().casefold()
+    return _RATE_UNIT_ALIASES.get(key, key)
 
 
 def _measure_values(frame, col, roles, *, legacy=False):
@@ -1389,7 +1393,7 @@ def _measure_values(frame, col, roles, *, legacy=False):
     unit = _unit_parts(declared)
     row_columns = [name for name in frame if _UNIT_HEADER.fullmatch(name)]
     uses_row_unit = (not declared or roles.get(col, {}).get("uses_row_unit")
-                     or _USES_ROW_UNIT.search(col) or _metric_base(col) == "良品数")
+                     or _USES_ROW_UNIT.search(col))
     if row_columns and uses_row_unit and has_value.any():
         row_units = frame.loc[has_value, row_columns].apply(lambda col: col.fillna("").map(_unit_parts))
         distinct = set(row_units.to_numpy().flat)
