@@ -1,0 +1,16 @@
+{
+  "issues.importRecon.tab": "导入对账",
+  "issues.importRecon.hint": "文件导入后，两份来源表对不上的地方。只提醒，不拦截，也不会改任何数字；说明原因后可以关闭。",
+  "issues.importRecon.srcTitle": "导入对账",
+  "issues.importRecon.chip": "导入对账",
+  "issues.importRecon.title": "{date} {product} 两份来源对不上，差 {diff}",
+  "issues.importRecon.body": "{fileA}·{sheetA} 写 {a}；{fileB}·{sheetB} 写 {b}",
+  "issues.importRecon.missing": "没有这一条",
+  "issues.importRecon.cause": "可能原因：{sheet} 备注写着“{quote}”",
+  "issues.importRecon.link": "去看上传的文件",
+  "issues.importRecon.noAccess": "当前账号没有读取导入对账所需的模块权限，不读取（不是“没有问题”）。",
+  "issues.importRecon.measured": "最近一次核了 {compared} 项，{found} 项对不上",
+  "issues.importRecon.notMeasured": "没核：{reason}",
+  "issues.importRecon.noRun": "还没有对账记录：上传两份产量表后会自动核对",
+  "issues.importRecon.readFailed": "读取失败：{reason}。这一路不显示、也不算进数量；刷新会重新读取。"
+}

@@ -1,0 +1,16 @@
+{
+  "issues.importRecon.tab": "Riconciliazione importazioni",
+  "issues.importRecon.hint": "Punti in cui due fogli di origine non coincidono dopo l'importazione di un file. È solo un avviso: nulla viene bloccato e nessun numero viene modificato. Puoi chiudere la voce dopo aver indicato il motivo.",
+  "issues.importRecon.srcTitle": "Riconciliazione importazioni",
+  "issues.importRecon.chip": "Riconciliazione importazioni",
+  "issues.importRecon.title": "{date} {product}: le due origini differiscono di {diff}",
+  "issues.importRecon.body": "{fileA}·{sheetA} indica {a}; {fileB}·{sheetB} indica {b}",
+  "issues.importRecon.missing": "voce assente",
+  "issues.importRecon.cause": "Causa possibile: la nota in {sheet} dice “{quote}”",
+  "issues.importRecon.link": "Vedi i file caricati",
+  "issues.importRecon.noAccess": "Questo account non ha il permesso di leggere la riconciliazione delle importazioni, quindi non è stata letta (non significa che non ci siano problemi).",
+  "issues.importRecon.measured": "Ultimo controllo: {compared} voci confrontate, {found} non coincidono",
+  "issues.importRecon.notMeasured": "Non controllato: {reason}",
+  "issues.importRecon.noRun": "Nessuna riconciliazione ancora: parte da sola dopo il caricamento di due fogli di produzione",
+  "issues.importRecon.readFailed": "Lettura non riuscita: {reason}. Questa origine non viene mostrata né conteggiata; aggiorna per riprovare."
+}

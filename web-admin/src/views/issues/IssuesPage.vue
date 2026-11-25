@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
+import { useT } from '@/i18n-pilot/useT';
 import { useIssues } from './useIssues';
 import CloseIssueDialog from './CloseIssueDialog.vue';
 import {
@@ -14,6 +15,9 @@ const auth = useAuthStore();
 const route = useRoute();
 const router = useRouter();
 const { S, reload, applyDisposition } = useIssues();
+const { t } = useT();
+/** 导入对账页签的文案是词条 key，其余页签仍是原文。 */
+const catText = (c: { i18n?: boolean }, v: string) => (c.i18n ? t(v) : v);
 onMounted(() => { void reload(); });
 watch(() => auth.factoryId, () => { void reload(); });
 
@@ -43,7 +47,8 @@ const list = computed(() => S.issues
 /** 本页签涉及的来源里读失败 / 不适用的，逐条写原因（G-2）。 */
 const srcNotes = computed(() => SRC_IDS.map((id) => S.src[id])
   .filter((s) => (tab.value === 'all' ? !s.categories.every((c) => separateIds.has(c)) : s.categories.includes(tab.value))
-    && (s.state === 'error' || s.state === 'na' || (s.id === 'dataSuspect' && tab.value === 'suspect' && /只查了/.test(s.note)))));
+    && (s.state === 'error' || s.state === 'na' || (s.id === 'dataSuspect' && tab.value === 'suspect' && /只查了/.test(s.note))
+      || (s.id === 'importRecon' && tab.value === 'importRecon'))));
 
 const ref0 = (i: Issue): IssueRef => {
   if (i.sourceType === 'DATA_SUSPECT') throw new Error('数据疑点不能在这里关闭或转待办');
@@ -103,14 +108,14 @@ const conclusionText = (i: Issue) => {
       <button role="tab" :aria-selected="tab === 'all'" :class="{ on: tab === 'all' }" data-testid="issues-tab-all" @click="setTab('all')">
         全部<b v-if="allBadge !== null" class="badge" data-testid="issues-tab-all-badge">{{ allBadge }}</b>
       </button>
-      <button v-for="c in RENDERED_CATEGORIES" :key="c.id" role="tab" :title="c.hint" :aria-selected="tab === c.id"
+      <button v-for="c in RENDERED_CATEGORIES" :key="c.id" role="tab" :title="catText(c, c.hint)" :aria-selected="tab === c.id"
         :class="{ on: tab === c.id }" :data-testid="`issues-tab-${c.id}`" @click="setTab(c.id)">
-        {{ c.label }}<b v-if="badge(c.id) !== null" class="badge" :data-testid="`issues-tab-${c.id}-badge`">{{ badge(c.id) }}</b>
+        {{ catText(c, c.label) }}<b v-if="badge(c.id) !== null" class="badge" :data-testid="`issues-tab-${c.id}-badge`">{{ badge(c.id) }}</b>
       </button>
     </div>
 
     <el-card class="card" shadow="never">
-      <p v-if="cat" class="hint">{{ cat.hint }}</p>
+      <p v-if="cat" class="hint">{{ catText(cat, cat.hint) }}</p>
       <p v-if="cat?.reason" class="reason" :data-testid="`issues-reason-${cat.id}`">{{ cat.reason }}</p>
       <p v-if="S.dispositionState === 'error'" class="bad" data-testid="issues-disposition-error">{{ S.dispositionNote }}</p>
       <p v-for="s in srcNotes" :key="s.id" :class="['src-note', { bad: s.state === 'error' }]" :data-testid="`issues-src-${s.id}`">

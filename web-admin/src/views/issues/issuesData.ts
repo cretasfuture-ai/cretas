@@ -24,7 +24,7 @@ import { ROLE_LABELS } from '@/utils/enumDisplay';
 
 export const READ_TIMEOUT_MS = 10_000;
 
-export type IssueCategory = 'report' | 'rule' | 'reconcile' | 'gap' | 'suspect';
+export type IssueCategory = 'report' | 'rule' | 'reconcile' | 'gap' | 'importRecon' | 'suspect';
 export type SrcState = 'idle' | 'loading' | 'ok' | 'na' | 'error';
 
 export interface CategoryDef {
@@ -37,6 +37,8 @@ export interface CategoryDef {
   reason?: string;
   /** true ⇒ 单列（R30 数据疑点不当异常）：不进「全部」，行上没有关闭 / 转待办。 */
   separate?: boolean;
+  /** true ⇒ label / hint 是词条 key（issues.*），渲染时用 t() 取当前语言。 */
+  i18n?: boolean;
 }
 
 export const CATEGORY_DEFS: readonly CategoryDef[] = [
@@ -52,6 +54,7 @@ export const CATEGORY_DEFS: readonly CategoryDef[] = [
     reason: '只在有外部软件接口授权的工厂出现；授权判定在 P10 上线。',
   },
   { id: 'gap', label: '数据缺口', rendered: true, hint: '缺数据、算不出的地方：交付风险数据不够判断、每日差异核对没量到' },
+  { id: 'importRecon', label: 'issues.importRecon.tab', hint: 'issues.importRecon.hint', rendered: true, i18n: true },
   {
     id: 'suspect', label: '数据疑点', rendered: true, separate: true,
     hint: '最近 14 天称重报工里明显像录错的记录（出成率 ≥100%、开始和结束时间相同、单位明显不符）。不当异常，不改原值；找对应的人核对后在原记录更正。',
@@ -79,7 +82,7 @@ export interface Issue {
   readOnly?: boolean;
 }
 
-export type SrcId = 'shortage' | 'risk' | 'paramDeviation' | 'costDeviation' | 'coldChain' | 'dailyRun' | 'dataSuspect';
+export type SrcId = 'shortage' | 'risk' | 'paramDeviation' | 'costDeviation' | 'coldChain' | 'dailyRun' | 'importRecon' | 'dataSuspect';
 
 export interface IssueSrc {
   id: SrcId;
@@ -97,6 +100,8 @@ const SRC_DEF: Record<SrcId, Pick<IssueSrc, 'title' | 'categories'>> = {
   costDeviation: { title: '成本 / 损耗异常', categories: ['rule'] },
   coldChain: { title: '冷链超温', categories: ['rule'] },
   dailyRun: { title: '每日差异核对', categories: ['gap'] },
+  // title 是词条 key 的占位，真正的标题在读取时用 t() 填进来（见 importRecon job）
+  importRecon: { title: '', categories: ['importRecon'] },
   dataSuspect: { title: '称重数据疑点', categories: ['suspect'] },
 };
 export const SRC_IDS = Object.keys(SRC_DEF) as SrcId[];
@@ -107,6 +112,8 @@ type Row = Record<string, unknown>;
 export interface IssuesDeps {
   get: (url: string, config?: Record<string, unknown>) => Promise<ApiRes>;
   timeoutMs?: number;
+  /** 词条翻译（issues.*）。不传 ⇒ 原样返回 key，只给不关心文案的单测用。 */
+  t?: (key: string, values?: Record<string, unknown>) => string;
 }
 
 export interface IssuesContext {
@@ -131,6 +138,11 @@ export const ownerRoleLabel = (v: unknown): string => {
   return ROLE_LABELS[code] ?? code;
 };
 const ownerOf = (r: Row) => str(r.ownerName) || ownerRoleLabel(r.ownerRole) || undefined;
+/** 后端存成 JSON 文本的列；解析不了就用兜底值（不抛，也不当成 0）。 */
+function parseJson<T>(v: unknown, fallback: T): T {
+  if (typeof v !== 'string' || !v.trim()) return fallback;
+  try { return JSON.parse(v) as T; } catch { return fallback; }
+}
 const minute = (v: unknown) => str(v).replace('T', ' ').slice(0, 16);
 export const issueKey = (t: Issue['sourceType'], id: string) => `${t}:${id}`;
 
@@ -145,6 +157,7 @@ const RUN_LABEL: Record<string, string> = { NOT_MEASURED: '没量到', PARTIAL: 
 
 export function createIssuesLoader(deps: IssuesDeps) {
   const timeoutMs = deps.timeoutMs ?? READ_TIMEOUT_MS;
+  const t = deps.t ?? ((key: string) => key);
   const S = reactive({
     factoryId: '',
     busy: false,
@@ -262,6 +275,54 @@ export function createIssuesLoader(deps: IssuesDeps) {
     }];
   };
 
+  /** 导入对账：最近一次运行的结论（量到了几项 / 没核的原因），写进这一路的说明，不当成「没有问题」。 */
+  let importReconNote = '';
+  /** true ⇒ 最近一次跑过但没核成：没有差异条目也不能当「没有问题」，不画 0 角标。 */
+  let importReconUnmeasured = false;
+  const importRecon: Job = async (ctx) => {
+    const diffs = asRows((await read(`/${ctx.factoryId}/import-recon/diffs`)).data);
+    const runs = asRows((await read(`/${ctx.factoryId}/import-recon/runs`)).data);
+    const latest = runs.find((r) => str(r.status) !== 'PENDING' && str(r.status) !== 'RUNNING');
+    // 还没有任何运行 = 没传过东西、无可对账，不算「没核成」；只有跑过但没核成才标 na
+    importReconUnmeasured = !!latest && (str(latest.status) === 'NOT_MEASURED' || str(latest.status) === 'FAILED');
+    if (!latest) {
+      importReconNote = t('issues.importRecon.noRun');
+    } else {
+      const reasons = parseJson<Row[]>(latest.notMeasured, [])
+        .map((n) => str(n.reason)).filter(Boolean).join('；');
+      const status = str(latest.status);
+      const measured = status === 'MEASURED' || status === 'PARTIAL';
+      importReconNote = [
+        measured ? t('issues.importRecon.measured', { compared: str(latest.comparedCount), found: str(latest.foundCount) }) : '',
+        status !== 'MEASURED' ? t('issues.importRecon.notMeasured', { reason: reasons || status }) : '',
+      ].filter(Boolean).join('；');
+    }
+    return diffs.map((r) => {
+      const a = parseJson<Row>(r.sideA, {});
+      const b = parseJson<Row>(r.sideB, {});
+      const value = (s: Row) => (s.present === false || s.value === null || s.value === undefined
+        ? t('issues.importRecon.missing') : `${str(s.value)} ${str(s.unit)}`.trim());
+      const causes = parseJson<Row[]>(r.causes, []).filter((c) => c.type === 'NOTE_QUOTE')
+        .map((c) => t('issues.importRecon.cause', { sheet: str(c.sheet), quote: str(c.quote) }));
+      const diff = Math.abs(Number(r.diffValue));
+      const body = t('issues.importRecon.body', {
+        fileA: str(a.fileName), sheetA: str(a.sheetName), a: value(a),
+        fileB: str(b.fileName), sheetB: str(b.sheetName), b: value(b),
+      });
+      return {
+        key: issueKey('IMPORT_RECON_DIFF', str(r.id)), sourceType: 'IMPORT_RECON_DIFF', sourceId: str(r.id),
+        category: 'importRecon', sourceLabel: t('issues.importRecon.chip'),
+        title: t('issues.importRecon.title', {
+          date: str(r.bizDate).slice(0, 10), product: str(r.productCode),
+          diff: `${Number.isFinite(diff) ? diff : '?'} ${str(r.unit)}`.trim(),
+        }),
+        summary: [body, ...causes].join(' · '),
+        at: minute(r.updatedAt),
+        link: '/smart-bi/upload-status', linkLabel: t('issues.importRecon.link'),
+      } satisfies Issue;
+    });
+  };
+
   let suspectTruncated = false;
   const dataSuspect: Job = async (ctx) => {
     const d = (await read(`/${ctx.factoryId}/production/data-suspects`, { days: 14 })).data as
@@ -288,23 +349,35 @@ export function createIssuesLoader(deps: IssuesDeps) {
     costDeviation: { modules: ['finance', 'production'], job: costDeviation },
     coldChain: { modules: ['quality', 'warehouse'], job: coldChain },
     dailyRun: { modules: ['finance', 'production'], job: dailyRun },
+    importRecon: { modules: ['production', 'quality', 'finance'], job: importRecon },
     dataSuspect: { modules: ['production'], job: dataSuspect },
   };
 
   async function runSource(ctx: IssuesContext, id: SrcId): Promise<Issue[]> {
     const { modules, job } = JOBS[id];
+    if (id === 'importRecon') setSrc(id, { title: t('issues.importRecon.srcTitle') });
     if (!ctx.canRead(modules)) {
-      na(id, `当前账号没有读取${SRC_DEF[id].title}所需的模块权限，不读取（不是「没有问题」）。`);
+      na(id, id === 'importRecon' ? t('issues.importRecon.noAccess')
+        : `当前账号没有读取${SRC_DEF[id].title}所需的模块权限，不读取（不是「没有问题」）。`);
       return [];
     }
     setSrc(id, { state: 'loading', note: '' });
     try {
       const out = await job(ctx);
-      setSrc(id, { state: 'ok', note: id === 'dataSuspect' && suspectTruncated
-        ? `${out.length} 条（最近 14 天称重报工超过 500 条，只查了最近的 500 条，其余没查，不代表没有）` : `${out.length} 条` });
+      if (id === 'importRecon' && importReconUnmeasured && out.length === 0) {
+        setSrc(id, { state: 'na', note: importReconNote });
+        return out;
+      }
+      setSrc(id, { state: 'ok', note: id === 'importRecon' ? importReconNote
+        : id === 'dataSuspect' && suspectTruncated
+          ? `${out.length} 条（最近 14 天称重报工超过 500 条，只查了最近的 500 条，其余没查，不代表没有）` : `${out.length} 条` });
       return out;
     } catch (e) {
-      fail(id, e);
+      if (id === 'importRecon') {
+        setSrc(id, { state: 'error', note: t('issues.importRecon.readFailed', { reason: errMsg(e) }) });
+      } else {
+        fail(id, e);
+      }
       return [];
     }
   }

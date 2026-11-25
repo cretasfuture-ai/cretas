@@ -1,0 +1,16 @@
+{
+  "issues.importRecon.tab": "Import reconciliation",
+  "issues.importRecon.hint": "Places where two source sheets disagree after a file import. This is a reminder only: nothing is blocked and no number is changed. You can close an item after noting the reason.",
+  "issues.importRecon.srcTitle": "Import reconciliation",
+  "issues.importRecon.chip": "Import reconciliation",
+  "issues.importRecon.title": "{date} {product}: the two sources disagree by {diff}",
+  "issues.importRecon.body": "{fileA}·{sheetA} says {a}; {fileB}·{sheetB} says {b}",
+  "issues.importRecon.missing": "no such entry",
+  "issues.importRecon.cause": "Possible cause: the note in {sheet} says “{quote}”",
+  "issues.importRecon.link": "View uploaded files",
+  "issues.importRecon.noAccess": "This account has no permission to read import reconciliation, so it was not read (this does not mean there are no problems).",
+  "issues.importRecon.measured": "Last run compared {compared} items and {found} did not match",
+  "issues.importRecon.notMeasured": "Not checked: {reason}",
+  "issues.importRecon.noRun": "No reconciliation yet: it runs automatically once two output sheets are uploaded",
+  "issues.importRecon.readFailed": "Read failed: {reason}. This source is not shown or counted; refresh to read it again."
+}

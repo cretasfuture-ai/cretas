@@ -17,7 +17,8 @@ export type IssueSourceType =
   | 'PROCESS_PARAM_DEVIATION'
   | 'COST_DEVIATION'
   | 'COLD_CHAIN_ALERT'
-  | 'DAILY_RECONCILE_RUN';
+  | 'DAILY_RECONCILE_RUN'
+  | 'IMPORT_RECON_DIFF';
 
 /** 关闭结论：沿用原型清单（DECISIONS M8），码与后端 IssueDisposition.Conclusion 一致。 */
 export type IssueConclusion = 'HANDLED' | 'FALSE_ALARM' | 'ACCEPTED_DEVIATION';
@@ -71,6 +72,49 @@ export const convertIssueToTodo = (factoryId: string, ref: IssueRef) =>
 
 export const reopenIssue = (factoryId: string, ref: IssueRef) =>
   post<IssueDispositionView>(`${base(factoryId)}/reopen`, ref, SILENT);
+
+// ---------- 导入对账 (B468 S1): ImportReconController @ /api/mobile/{factoryId}/import-recon ----------
+// GET /diffs 未关闭的差异; GET /runs 最近运行 (含「没核」原因); GET /summary 汇总; POST /runs 手动跑一次。
+// 差异本身的关闭 / 转待办走上面的处置接口 (sourceType = IMPORT_RECON_DIFF)。
+export interface ImportReconDiffRow {
+  id: string;
+  bizDate: string | null;
+  productCode: string | null;
+  lotNo: string | null;
+  /** 后端存成 JSON 文本: { fileName, sheetName, present, value, unit, rows[] } */
+  sideA: string;
+  sideB: string;
+  diffValue: number | null;
+  unit: string | null;
+  /** JSON 文本: [{ type: 'NOTE_QUOTE', fileName, sheet, quote }] */
+  causes: string;
+  state: 'OPEN' | 'AUTO_CLOSED' | 'SOURCE_REMOVED';
+  updatedAt: string;
+}
+
+export interface ImportReconRunRow {
+  id: string;
+  status: 'PENDING' | 'RUNNING' | 'MEASURED' | 'PARTIAL' | 'NOT_MEASURED' | 'FAILED';
+  comparedCount: number;
+  foundCount: number;
+  /** JSON 文本: [{ source, reason }] */
+  notMeasured: string;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+const reconBase = (factoryId: string) => `/${factoryId}/import-recon`;
+
+export const listImportReconDiffs = (factoryId: string, params?: { from?: string; to?: string; productCode?: string }) =>
+  get<ImportReconDiffRow[]>(`${reconBase(factoryId)}/diffs`, { params });
+
+export const listImportReconRuns = (factoryId: string) => get<ImportReconRunRow[]>(`${reconBase(factoryId)}/runs`);
+
+export const getImportReconSummary = (factoryId: string, params?: { from?: string; to?: string; productCode?: string }) =>
+  get<{ openCount: number; netDiffByUnit: Record<string, number> }>(`${reconBase(factoryId)}/summary`, { params });
+
+export const triggerImportReconRun = (factoryId: string, body?: { dateFrom?: string; dateTo?: string }) =>
+  post<{ runId: string }>(`${reconBase(factoryId)}/runs`, body ?? {}, SILENT);
 
 /**
  * 关闭前的前端校验（后端同样校验，这里只是让按钮和提示先拦住）：

@@ -40,6 +40,8 @@ function makeGet(overrides: Record<string, Handler> = {}) {
       { reportId: 901, batchId: 5, workProcessTaskId: 7, processOrder: 2, reportDate: '2026-11-14', inputQuantity: 100, inputUnit: 'kg',
         outputQuantity: 105, outputUnit: 'kg', suspects: ['出成率 105.00%，达到或超过 100%'], whoToCheck: '车间（核对称重录入）' },
     ] }) as never;
+    if (url.includes('/import-recon/diffs')) return ok([]) as never;
+    if (url.includes('/import-recon/runs')) return ok([]) as never;
     if (url.includes('/cold-chain/alerts')) return ok([
       { id: 11, equipmentName: '冷库1', status: 'OPEN' },
       { id: 12, equipmentName: '冷库2', status: 'RESOLVED' },
@@ -78,8 +80,9 @@ describe('发现的问题：分类', () => {
   });
 
   it('对账差异没有外部授权判定（P10）⇒ 整类不渲染；数字员工汇报没有来源 ⇒ 写原因、不画数', async () => {
-    expect(RENDERED_CATEGORIES.map((c) => c.id)).toEqual(['report', 'rule', 'gap', 'suspect']);
-    expect(CATEGORY_DEFS.map((c) => c.label)).toEqual(['数字员工汇报', '规则预警', '对账差异', '数据缺口', '数据疑点']);
+    expect(RENDERED_CATEGORIES.map((c) => c.id)).toEqual(['report', 'rule', 'gap', 'importRecon', 'suspect']);
+    expect(CATEGORY_DEFS.map((c) => c.label)).toEqual(
+      ['数字员工汇报', '规则预警', '对账差异', '数据缺口', 'issues.importRecon.tab', '数据疑点']);
     expect(CATEGORY_DEFS.find((c) => c.id === 'report')?.reason).toContain('P8');
     const L = createIssuesLoader({ get: makeGet().get as never });
     await L.load(ctx());
