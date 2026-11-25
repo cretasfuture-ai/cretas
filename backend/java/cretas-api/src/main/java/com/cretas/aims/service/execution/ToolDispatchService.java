@@ -91,8 +91,6 @@ public class ToolDispatchService {
     private static final java.util.Set<String> VOUCHER_REPORT_TOOLS = java.util.Set.of(
             "income_statement_query", "balance_sheet_query", "cashflow_statement_query");
     private static final java.time.ZoneId PURCHASE_FACTORY_ZONE = java.time.ZoneId.of("Asia/Shanghai");
-    @Autowired(required = false)
-    @org.springframework.beans.factory.annotation.Qualifier("purchaseQueryClock")
     private java.time.Clock purchaseQueryClock = java.time.Clock.system(PURCHASE_FACTORY_ZONE);
 
     private java.time.Clock receiptClock = java.time.Clock.systemDefaultZone();
