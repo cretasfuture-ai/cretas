@@ -34,7 +34,7 @@ export function uploadEntryFromFeatureConfig(rows: unknown): boolean {
 export async function getUploadEntryEnabled(factoryId: string | null | undefined): Promise<boolean> {
   if (!factoryId) return false;
   try {
-    const response = await get<unknown>(`/${encodeURIComponent(factoryId)}/feature-config`);
+    const response = await get<unknown>(`/${encodeURIComponent(factoryId)}/feature-config`, { _silent: true });
     return response?.success === true && uploadEntryFromFeatureConfig(response.data);
   } catch {
     return false;
@@ -62,6 +62,8 @@ export interface UploadEntryRequest {
   uploadId: number;
   /** 先问按钮点选: 原样带回按钮上的 intentCode (其后的 id 由服务端按会话重验)。 */
   intentCode?: string;
+  /** 与 RN 同契约的澄清上下文 (clarificationSelection / clarificationCandidates / 按钮参数)。 */
+  context?: Record<string, unknown>;
 }
 
 /** 请求体 (导出给测试逐字核对)。 */
@@ -75,6 +77,7 @@ export function buildUploadEntryBody(params: UploadEntryRequest): Record<string,
   };
   if (params.sessionId) body.sessionId = params.sessionId;
   if (params.intentCode) body.intentCode = params.intentCode;
+  if (params.context && Object.keys(params.context).length) body.context = params.context;
   return body;
 }
 

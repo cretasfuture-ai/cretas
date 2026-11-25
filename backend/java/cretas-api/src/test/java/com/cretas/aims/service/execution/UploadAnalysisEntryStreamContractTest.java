@@ -179,15 +179,47 @@ class UploadAnalysisEntryStreamContractTest {
             verify(h.smartBi, never()).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
             assertThat(h.scopeSeenByRecognition.get()).isNull();
         }
+        // 旧客户端的阴性对照: 无契约版本 + 开关关, 这句话照常被识别 (没带上传源), 与改前逐字相同
         Harness off = new Harness();
         off.upstreamOk();
         off.recognizes(off.pickSystem());
         when(off.thresholds.getString(eq(F), eq(ThresholdKeys.AI_UPLOAD_ENTRY_ENABLED), anyString())).thenReturn("false");
-        off.execute(newContract(QUESTION).build());
+        off.execute(IntentExecuteRequest.builder().userInput(QUESTION).uploadId(UPLOAD_ID).build());
         verify(off.uploads, never()).findById(anyLong());
         verify(off.smartBi, never()).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
         assertThat(off.scopeSeenByRecognition.get()).isNull();
         off.verifyRecognitionCalls(1);   // 阳性对照: 这句话照常被识别了, 只是没带上传源
+    }
+
+    // ---------------------------------------------------------------- B355-S1B M4: 新契约遇入口不可用 = 明确终态
+
+    @Test
+    @DisplayName("新契约(版本+uploadId+current_upload)而本厂开关关: 回 UPLOAD_ENTRY_OFF 终态, 不识别、不验归属、不开上传流")
+    void contractRequestWhileSwitchOffGetsExplicitTerminal() throws Exception {
+        Harness off = new Harness();
+        off.upstreamOk();
+        off.recognizes(off.pickSystem());
+        when(off.thresholds.getString(eq(F), eq(ThresholdKeys.AI_UPLOAD_ENTRY_ENABLED), anyString())).thenReturn("false");
+        IntentExecuteResponse answer = off.execute(newContract(QUESTION).build());
+        assertThat(answer.getIntentCode()).isEqualTo("UPLOAD_ENTRY_OFF");
+        assertThat(answer.getMetadata()).containsEntry("reasonCode", "UPLOAD_ENTRY_OFF");
+        verify(off.uploads, never()).findById(anyLong());
+        verify(off.smartBi, never()).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+        off.verifyRecognitionCalls(0);
+        assertThat(off.count("result")).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("新契约而阈值读失败: 同样回 UPLOAD_ENTRY_OFF, 不识别")
+    void contractRequestWhileThresholdReadFailsGetsExplicitTerminal() throws Exception {
+        Harness h = new Harness();
+        h.upstreamOk();
+        h.recognizes(h.pickSystem());
+        when(h.thresholds.getString(eq(F), eq(ThresholdKeys.AI_UPLOAD_ENTRY_ENABLED), anyString()))
+                .thenThrow(new IllegalStateException("threshold down"));
+        IntentExecuteResponse answer = h.execute(newContract(QUESTION).build());
+        assertThat(answer.getIntentCode()).isEqualTo("UPLOAD_ENTRY_OFF");
+        h.verifyRecognitionCalls(0);
     }
 
     // ---------------------------------------------------------------- ① 挂起任务的回复不进上传入口

@@ -45,7 +45,7 @@ describe('getUploadEntryEnabled', () => {
   it('读到 true 才开; 读取失败 / success=false / 无厂号 都是关', async () => {
     getMock.mockResolvedValueOnce({ success: true, data: [row(true)] });
     await expect(getUploadEntryEnabled('F1')).resolves.toBe(true);
-    expect(getMock).toHaveBeenCalledWith('/F1/feature-config');
+    expect(getMock).toHaveBeenCalledWith('/F1/feature-config', { _silent: true });
     getMock.mockRejectedValueOnce(new Error('boom'));
     await expect(getUploadEntryEnabled('F1')).resolves.toBe(false);
     getMock.mockResolvedValueOnce({ success: false, data: [row(true)] });

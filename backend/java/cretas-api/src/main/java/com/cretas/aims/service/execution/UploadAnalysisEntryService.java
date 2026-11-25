@@ -99,6 +99,29 @@ public class UploadAnalysisEntryService {
         return enabledFor(factoryId);
     }
 
+    /**
+     * 新契约请求明确要求「按所选上传表分析」(contractVersion>=1 + uploadId + sourceScope=current_upload, 无客户端 intentCode)。
+     * 这样的请求而入口不可用 (开关关 / 阈值读失败 / 能力包受限 / 非可信身份) 时, 调用方要回 {@link #entryOff} 终态,
+     * 不能照常识别后由系统能力静默作答; 旧契约 (无版本) 不受影响。
+     */
+    public boolean wantsUploadEntry(IntentExecuteRequest request) {
+        if (request == null) return false;
+        Integer version = request.getContractVersion();
+        return version != null && version >= CONTRACT_VERSION && request.getUploadId() != null
+                && "current_upload".equalsIgnoreCase(request.getSourceScope())
+                && (request.getIntentCode() == null || request.getIntentCode().isBlank())
+                && request.getUserInput() != null && !request.getUserInput().isBlank();
+    }
+
+    public static final String ENTRY_OFF_CODE = "UPLOAD_ENTRY_OFF";
+
+    /** 入口设置已变化: 一个终态, 不识别、不调模型、不写会话。前端按 intentCode 显示三语固定文案并重读开关。 */
+    public static IntentExecuteResponse entryOff() {
+        IntentExecuteResponse base = failure(ENTRY_OFF_CODE, "问数据入口设置已变化，请刷新页面后重新提问。");
+        base.setIntentCode(ENTRY_OFF_CODE);
+        return base;
+    }
+
     boolean enabledFor(String factoryId) {
         return isEnabled(thresholds, factoryId);
     }

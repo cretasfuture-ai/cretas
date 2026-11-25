@@ -224,7 +224,7 @@ describe('AIQuery 问数据统一入口 (B355-S1B)', () => {
     const wrapper = await mountAs();
     (wrapper.vm as unknown as Vm).selectedUploadId = 77;
     await ask(wrapper, '各产品的销售额占比是多少？');
-    expect(lastAssistant(wrapper).content).toBe(message);
+    expect(lastAssistant(wrapper).content).toContain(message);
     expect(chatAnalysisStreamMock).not.toHaveBeenCalled();
     expect(chatAnalysisMock).not.toHaveBeenCalled();
     wrapper.unmount();
@@ -240,36 +240,163 @@ describe('AIQuery 问数据统一入口 (B355-S1B)', () => {
     wrapper.unmount();
   });
 
-  it('先问按钮点选带 intentCode + sessionId; 再点一次得到失效提示, 不静默答旧问题', async () => {
-    const clarify = {
-      status: 'NEED_CLARIFICATION', intentRecognized: true, message: '请选择要分析的数据',
-      suggestedActions: [{ actionCode: 'SELECT_INTENT', actionName: '分析已选的表', parameters: { intentCode: 'UPLOAD_ANALYSIS:77' } }],
-    };
-    const expired = { status: 'FAILED', intentRecognized: false, message: '选项已失效，请重新提问。' };
-    const fetchMock = stubSse(
-      [ev('result', clarify), ev('complete', {})],
-      [ev('result', okResult), ev('complete', {})],
-      [ev('result', expired), ev('complete', {})],
-    );
-    const wrapper = await mountAs();
-    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
-    await ask(wrapper, '各产品的销售额占比是多少？');
-    expect(lastAssistant(wrapper).clarifyActions).toEqual(['分析已选的表']);
-
-    await wrapper.find('[data-testid="suggested-action-0"]').trigger('click');
+  const bodyOf = (fetchMock: ReturnType<typeof stubSse>, n: number) =>
+    JSON.parse(String((fetchMock.mock.calls[n] as unknown as [string, RequestInit])[1].body));
+  const settle = async () => {
     await flushPromises();
     await new Promise(resolve => setTimeout(resolve, 30));
     await flushPromises();
-    const first = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body));
-    const second = JSON.parse(String((fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].body));
-    expect(second).toMatchObject({ intentCode: 'UPLOAD_ANALYSIS:77', sessionId: first.sessionId, uploadId: 77, contractVersion: 1 });
+  };
+  const QUESTION = '上个月黄油卖了多少';
+  const clarify = (sessionId = 'choice-1') => ({
+    status: 'NEED_CLARIFICATION', intentRecognized: true, message: '请选择要分析的数据', sessionId,
+    suggestedActions: [
+      { actionCode: 'SELECT_INTENT', actionName: '分析已选的表', parameters: { intentCode: 'UPLOAD_ANALYSIS:77' } },
+      { actionCode: 'SELECT_INTENT', actionName: '销售排行', parameters: { intentCode: 'SALES_RANK', rankBy: 'qty' } },
+    ],
+  });
+  const entryOff = { status: 'FAILED', intentRecognized: false, intentCode: 'UPLOAD_ENTRY_OFF', message: 'x' };
+
+  it('M1 真点「分析已选的表」: 用服务端选项会话 id, 与聊天会话不同; 之后回到聊天会话', async () => {
+    const fetchMock = stubSse(
+      [ev('result', clarify()), ev('complete', {})],
+      [ev('result', okResult), ev('complete', {})],
+      [ev('result', okResult), ev('complete', {})],
+    );
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    expect(lastAssistant(wrapper).clarifyActions).toEqual(['分析已选的表', '销售排行']);
+
+    await wrapper.find('[data-testid="suggested-action-0"]').trigger('click');
+    await settle();
+    const first = bodyOf(fetchMock, 0);
+    const second = bodyOf(fetchMock, 1);
+    expect(second.sessionId).toBe('choice-1');
+    expect(second.sessionId).not.toBe(first.sessionId);
+    expect(second).toMatchObject({ intentCode: 'UPLOAD_ANALYSIS:77', uploadId: 77, contractVersion: 1, userInput: QUESTION });
     expect(lastAssistant(wrapper).content).toContain('各产品销售额占比如下');
 
-    // 再点一次 (按文字发送同一句): 服务端回失效 -> 原话显示, 没有掉回旧答案
-    await ask(wrapper, '分析已选的表');
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await ask(wrapper, '再问一个');
+    expect(bodyOf(fetchMock, 2).sessionId).toBe(first.sessionId);
+    wrapper.unmount();
+  });
+
+  it('M1 等待选择 / 缺参期间的文字回复用选项会话, 用完回到聊天会话', async () => {
+    const fetchMock = stubSse(
+      [ev('result', { status: 'NEED_MORE_INFO', intentRecognized: true, message: '哪一道工序？', sessionId: 'task-1' }), ev('complete', {})],
+      [ev('result', okResult), ev('complete', {})],
+      [ev('result', okResult), ev('complete', {})],
+    );
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    await ask(wrapper, '切块');
+    await ask(wrapper, '下一题');
+    const chat = bodyOf(fetchMock, 0).sessionId;
+    expect(bodyOf(fetchMock, 1).sessionId).toBe('task-1');
+    expect(bodyOf(fetchMock, 2).sessionId).toBe(chat);
+    wrapper.unmount();
+  });
+
+  it('M2 点系统选项: 气泡显示按钮名, userInput 发原话, 带 intentCode + 同 RN 的澄清上下文', async () => {
+    const fetchMock = stubSse(
+      [ev('result', clarify()), ev('complete', {})],
+      [ev('result', { status: 'COMPLETED', intentRecognized: true, intentCode: 'SALES_RANK', message: '黄油上月销量 12' }), ev('complete', {})],
+    );
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    await wrapper.find('[data-testid="suggested-action-1"]').trigger('click');
+    await settle();
+    const second = bodyOf(fetchMock, 1);
+    expect(second).toMatchObject({
+      userInput: QUESTION, intentCode: 'SALES_RANK', sessionId: 'choice-1',
+      context: { rankBy: 'qty', clarificationSelection: true, clarificationCandidates: ['UPLOAD_ANALYSIS:77', 'SALES_RANK'] },
+    });
+    const users = (wrapper.vm as unknown as Vm).chatHistory.filter(m => m.role === 'user');
+    expect(users[users.length - 1].content).toBe('销售排行');
+    expect(lastAssistant(wrapper).content).toContain('黄油上月销量 12');
+    expect(lastAssistant(wrapper).content).toContain('这是系统数据，不是所选表');
+    wrapper.unmount();
+  });
+
+  it('M3 切表后点旧按钮: 不发请求、不改投, 显示选项已失效', async () => {
+    const fetchMock = stubSse([ev('result', clarify()), ev('complete', {})]);
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    (wrapper.vm as unknown as Vm).selectedUploadId = 88;
+    await wrapper.find('[data-testid="suggested-action-0"]').trigger('click');
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(chatAnalysisStreamMock).not.toHaveBeenCalled();
+    expect(executeIntentMock).not.toHaveBeenCalled();
     expect(lastAssistant(wrapper).content).toBe('选项已失效，请重新提问。');
-    expect(chatAnalysisMock).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('M4 服务端回「入口设置已变化」: 显示三语文案并重读开关, 不走旧路径', async () => {
+    const fetchMock = stubSse(
+      [ev('result', clarify()), ev('complete', {})],
+      [ev('result', entryOff), ev('complete', {})],
+    );
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    const reads = entryEnabledMock.mock.calls.length;
+    entryEnabledMock.mockResolvedValue(false);
+    await ask(wrapper, '再问');
+    await settle();
+    expect(lastAssistant(wrapper).content).toBe('问数据入口设置已变化，请刷新页面后重新提问。');
+    expect(entryEnabledMock.mock.calls.length).toBeGreaterThan(reads);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(chatAnalysisStreamMock).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('M4 重读为关之后再问: 走旧直连路径 (与改前一致)', async () => {
+    stubSse([ev('result', entryOff), ev('complete', {})]);
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    entryEnabledMock.mockResolvedValue(false);
+    await ask(wrapper, QUESTION);
+    await settle();
+    await ask(wrapper, '下一问');
+    expect(chatAnalysisStreamMock).toHaveBeenCalledOnce();
+    wrapper.unmount();
+  });
+
+  it('M5 重试旧气泡: 新会话 id (不省略, 不等于当前聊天会话), 不带 intentCode', async () => {
+    const fetchMock = stubSse(
+      [ev('chunk', '半截')],
+      [ev('result', okResult), ev('complete', {})],
+      [ev('result', okResult), ev('complete', {})],
+    );
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    await ask(wrapper, '第二问');
+    const chat = bodyOf(fetchMock, 0).sessionId;
+    await wrapper.find('.truncated-retry-bar button').trigger('click');
+    await settle();
+    const retry = bodyOf(fetchMock, 2);
+    expect(retry.sessionId).toEqual(expect.any(String));
+    expect(retry.sessionId).not.toBe(chat);
+    expect(retry.intentCode).toBeUndefined();
+    expect(retry).toMatchObject({ userInput: QUESTION, contractVersion: 1, uploadId: 77 });
+    wrapper.unmount();
+  });
+
+  it('后补 3: 操作页选了表的问题不走统一入口 (维持旧路径)', async () => {
+    const fetchMock = stubSse([]);
+    const wrapper = await mountAs();
+    const vm = wrapper.vm as unknown as Vm & { activeAiTab: string };
+    vm.selectedUploadId = 77;
+    vm.activeAiTab = 'operate';
+    await ask(wrapper, QUESTION);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(chatAnalysisStreamMock).toHaveBeenCalledOnce();
     wrapper.unmount();
   });
 });

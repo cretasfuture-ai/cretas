@@ -152,7 +152,7 @@ public class FeatureConfigController {
             throw new BusinessException(403, "外部软件接口授权只能由平台在「工厂管理」里修改");
         }
         if (UPLOAD_ENTRY_MODULE_ID.equals(moduleId) || (config != null && config.containsKey(UPLOAD_ENTRY_KEY))) {
-            throw new BusinessException(403, "问数据统一入口开关只能由平台修改");
+            throw new BusinessException(403, "问数据入口开关在此只读");
         }
         writeLock.lock(factoryId);
         var existing = featureConfigRepository

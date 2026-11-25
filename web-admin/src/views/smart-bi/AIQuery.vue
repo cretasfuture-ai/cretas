@@ -135,6 +135,12 @@ const inputQuery = ref('');
 const inputRef = ref<HTMLInputElement | null>(null);
 
 // 对话历史
+/** 统一入口 (B355-S1B) 这一轮的发送选项; 点选类才有 intentCode / context。 */
+interface UnifiedEntryOptions {
+  intentCode?: string;
+  context?: Record<string, unknown>;
+}
+
 interface ChatMessage {
   pagination?: NonNullable<IntentExecuteResponse['pagination']> & { sessionId: string };
   id: string;
@@ -192,9 +198,11 @@ interface ChatMessage {
   userMessageId?: string;
   analysisRequest?: Parameters<typeof chatAnalysisStream>[0];
   // B355-S1B: 这一轮走了 Java 统一入口 (开关开 + 显式选表)。重试必须沿用同一入口, 不得掉回直连上传问答。
-  unifiedEntry?: { intentCode?: string };
+  unifiedEntry?: UnifiedEntryOptions;
   // 统一入口先问按钮: 点选要带 intentCode + sessionId (与 clarifyActions 同序)。
-  clarifyChoices?: Array<{ label: string; intentCode: string }>;
+  clarifyChoices?: Array<{ label: string; intentCode: string; params: Record<string, unknown> }>;
+  // 先问 / 缺参追问期间服务端另开的会话 id: 点选与等待期间的文字回复必须用它, 用完回到聊天会话。
+  pendingSessionId?: string;
   // Original query for retry button to re-send.
   origQuery?: string;
   // AI Chat Unification (2026-05-13): Tool produced a downloadable file.
@@ -1044,12 +1052,17 @@ function handleIncompleteRetry(message: ChatMessage) {
     historyUploadId: message.historyUploadId,
     userMessageId: message.userMessageId,
     analysisRequest: request,
-    unifiedEntry: message.unifiedEntry,
+    unifiedEntry: message.unifiedEntry ? {} : undefined,
   };
   isTyping.value = true;
   // An older retry can use its captured context without moving the session's latest turn backwards.
   const isLatest = !chatHistory.value.slice(index + 1).some(item => item.role === 'user');
-  startAnalysisStream(message.id, isLatest ? request : { ...request, sessionId: undefined }, message.unifiedEntry);
+  // 统一入口: 点选类气泡重试改回发原问题 (选项会话已用掉, 不带 intentCode); 非最新轮用新会话 id,
+  // 绝不省略 (Java 流入口会把「无会话」接到本人最近活跃会话, 可能是手机上正在等回答的报工)。
+  const unified = message.unifiedEntry;
+  const retryRequest = !unified ? (isLatest ? request : { ...request, sessionId: undefined })
+    : { ...request, sessionId: isLatest ? (unified.intentCode ? getOrCreateChatSessionId() : request.sessionId) : createChatSessionId() };
+  startAnalysisStream(message.id, retryRequest, unified ? {} : undefined);
 }
 
 const incompleteMessages = {
@@ -1199,16 +1212,17 @@ const javaIntentSessionId = ref<string | undefined>(undefined);
 // 只有明确读到 true 才开; 没读完 / 读失败 / 切厂切账号后重新读完之前一律 false (走旧路径, 与改前逐字一致)。
 const uploadEntryOn = ref(false);
 let uploadEntryLoadSeq = 0;
-watch(
-  () => [authStore.factoryId, authStore.user?.id] as const,
-  async ([fid]) => {
+async function reloadUploadEntry(fid: string | null | undefined) {
     const seq = ++uploadEntryLoadSeq;
     uploadEntryOn.value = false;
     if (!fid) return;
     let enabled = false;
     try { enabled = await getUploadEntryEnabled(fid) === true && !uploadEntryBlockedForViewer(fid); } catch { enabled = false; }
     if (seq === uploadEntryLoadSeq) uploadEntryOn.value = enabled;
-  },
+}
+watch(
+  () => [authStore.factoryId, authStore.user?.id] as const,
+  ([fid]) => { void reloadUploadEntry(fid); },
   { immediate: true },
 );
 
@@ -1755,6 +1769,15 @@ function lastAssistantAnswer(): ChatMessage | undefined {
   return undefined;
 }
 
+/** 本轮之前最近一条已结束的助手气泡 (本轮的加载气泡 id 排除在外)。 */
+function lastAssistantAnswerBefore(excludeId: string): ChatMessage | undefined {
+  for (let i = chatHistory.value.length - 1; i >= 0; i--) {
+    const m = chatHistory.value[i];
+    if (m.role === 'assistant' && m.id !== excludeId && !m.loading && !m.streaming) return m;
+  }
+  return undefined;
+}
+
 function tryLocalMetaAnswer(query: string): boolean {
   const prev = lastAssistantAnswer();
   if (!prev) return false;
@@ -1834,7 +1857,7 @@ async function sendMessage(
   displayLabel?: string,
   templateCode?: string,
   pageRequest?: { action: PageAction; token: string; sessionId: string },
-  unifiedChoiceCode?: string,
+  unifiedChoice?: { intentCode: string; sessionId?: string; context?: Record<string, unknown> },
 ) {
   const query = pageRequest ? displayLabel : inputQuery.value.trim();
   if (!query) return;
@@ -1908,6 +1931,26 @@ async function sendMessage(
     explicitlySelected,
   );
 
+  // B355-S1B: 开关开 + 显式选了具体表 => 走 Java 统一入口 (contractVersion + uploadId + sourceScope)。
+  // 开关关 (或没读到) 时 unified 恒为 false, 其余与改前逐字相同。操作页 (有写权限) 的问题仍走旧路径:
+  // 统一入口恒为只读模式, 操作页的写类问题会被拦成「请切换到操作页」而死循环。
+  const unified = uploadEntryOn.value && !pageRequest && !templateCode && explicitlySelected
+    && uploadId !== null && uploadId > 0 && !(activeAiTab.value === 'operate' && hasAnyWrite.value);
+  // 等待选择 / 缺参期间: 点选与文字回复都要用服务端为这次先问另开的会话; 用完回到聊天会话。
+  let entrySessionId: string | undefined;
+  if (unified) {
+    if (unifiedChoice?.sessionId) entrySessionId = unifiedChoice.sessionId;
+    else if (!unifiedChoice) {
+      const prev = lastAssistantAnswerBefore(assistantId);
+      if (prev?.pendingSessionId && prev.unifiedEntry) {
+        entrySessionId = prev.pendingSessionId;
+        prev.pendingSessionId = undefined;
+        prev.clarifyActions = undefined;
+        prev.clarifyChoices = undefined;
+      }
+    }
+  }
+
   const requestParams = {
     query,
     templateCode,
@@ -1917,20 +1960,17 @@ async function sendMessage(
     uploadId: uploadId !== null ? String(uploadId) : undefined,
     uploadExplicitlySelected: uploadId !== null ? explicitlySelected : undefined,
     history: historyForContext.length > 0 ? historyForContext : undefined,
-    sessionId: getOrCreateChatSessionId(),
+    sessionId: entrySessionId ?? getOrCreateChatSessionId(),
     turnId: createChatSessionId(),
   };
-  // B355-S1B: 开关开 + 显式选了具体表 => 走 Java 统一入口 (contractVersion + uploadId + sourceScope)。
-  // 开关关 (或没读到) 时 unified 恒为 false, 下面与改前逐字相同。
-  const unified = uploadEntryOn.value && !pageRequest && !templateCode && explicitlySelected
-    && uploadId !== null && uploadId > 0;
-  startAnalysisStream(assistantId, requestParams, unified ? { intentCode: unifiedChoiceCode } : undefined);
+  startAnalysisStream(assistantId, requestParams, unified
+    ? { intentCode: unifiedChoice?.intentCode, context: unifiedChoice?.context } : undefined);
 }
 
 function startAnalysisStream(
   assistantId: string,
   requestParams: NonNullable<ChatMessage['analysisRequest']>,
-  unifiedEntry?: { intentCode?: string },
+  unifiedEntry?: UnifiedEntryOptions,
 ) {
   const { query } = requestParams;
   // Helper to find the assistant message
@@ -2221,24 +2261,41 @@ function startAnalysisStream(
       settleTerminal();
       const msg = chatHistory.value[getMessageIndex()];
       if (msg) {
-        const picks = (String(res.status || '').toUpperCase() === 'NEED_CLARIFICATION' && Array.isArray(res.suggestedActions))
+        const status = String(res.status || '').toUpperCase();
+        const waiting = status === 'NEED_CLARIFICATION' || status === 'NEED_MORE_INFO' || status === 'CONVERSATION_CONTINUE';
+        const picks = (status === 'NEED_CLARIFICATION' && Array.isArray(res.suggestedActions))
           ? res.suggestedActions
             .filter((a) => a?.actionCode === 'SELECT_INTENT' && typeof a.actionName === 'string' && a.actionName.trim())
-            .map((a) => ({
-              label: String(a.actionName).trim(),
-              intentCode: String((a as { parameters?: { intentCode?: unknown } }).parameters?.intentCode ?? ''),
-            }))
+            .map((a) => {
+              const params = ((a as { parameters?: Record<string, unknown> }).parameters ?? {}) as Record<string, unknown>;
+              const { intentCode, ...rest } = params;
+              return { label: String(a.actionName).trim(), intentCode: String(intentCode ?? ''), params: rest };
+            })
             .slice(0, 8)
           : [];
-        msg.content = customerSafeAnswer(res.message || res.formattedText || t('common.ask.analysisFailed'));
         msg.loading = false;
         msg.streaming = false;
         msg.origQuery = query;
-        if (picks.length > 0) {
-          msg.clarifyActions = picks.map((p) => p.label);
-          msg.clarifyChoices = picks.filter((p) => p.intentCode);
-          if (msg.clarifyChoices.length !== picks.length) msg.clarifyChoices = undefined;
+        if (res.intentCode === 'UPLOAD_ENTRY_OFF') {
+          // 入口设置在页面打开后变了: 三语固定文案, 重读开关 (之后的提问按新开关走)。
+          msg.content = t('common.ask.uploadEntryChanged');
+          msg.incompleteAnswer = true;
+          void reloadUploadEntry(authStore.factoryId);
+        } else if (waiting) {
+          msg.content = customerSafeAnswer(res.message || res.formattedText || t('common.ask.moreDetails'));
+          // 选项 / 缺参追问另开了会话: 点选与下一句文字回复用它 (用完回到聊天会话)
+          if (res.sessionId) msg.pendingSessionId = res.sessionId;
+          if (picks.length > 0) {
+            msg.clarifyActions = picks.map((p) => p.label);
+            msg.clarifyChoices = picks.filter((p) => p.intentCode);
+            if (msg.clarifyChoices.length !== picks.length) msg.clarifyChoices = undefined;
+          }
+        } else if (status === 'COMPLETED' || status === 'SUCCESS') {
+          // 选着表却由系统能力作答: 说明这不是所选表里的数
+          msg.content = `${t('common.ask.systemDataNotice')}
+${customerSafeAnswer(res.message || res.formattedText || '')}`.trim();
         } else {
+          msg.content = withNoWriteNote(customerSafeAnswer(res.message || res.formattedText || t('common.ask.analysisFailed')));
           msg.incompleteAnswer = true;
         }
       }
@@ -2250,6 +2307,7 @@ function startAnalysisStream(
     sessionId: requestParams.sessionId,
     uploadId: Number(requestParams.uploadId),
     intentCode: unifiedEntry.intentCode,
+    context: unifiedEntry.context,
   }, unifiedCallbacks);
 }
 
@@ -2261,15 +2319,44 @@ function unifiedErrorText(text: string): string {
   return text;
 }
 
-/** 先问按钮: 统一入口的选项带 intentCode + sessionId 点选; 其它(旧)选项仍按问题文字发送。 */
+/**
+ * 先问按钮: 统一入口的选项按「那条气泡」的上下文点选 —— 原话 + intentCode + 选项会话 id + 同 RN 的澄清上下文;
+ * 气泡所属的表与当前选择不一致 / 开关已关 / 选项会话已没有 => 显示「选项已失效」, 绝不改投别的表或旧路径。
+ * 没有 clarifyChoices 的(旧)选项仍按问题文字发送。
+ */
 function onClarifyClick(message: ChatMessage, index: number, label: string) {
   const choice = message.clarifyChoices?.[index];
-  if (choice && uploadEntryOn.value && message.unifiedEntry && !isTyping.value) {
-    inputQuery.value = label;
-    void sendMessage(undefined, undefined, undefined, choice.intentCode);
+  if (!choice) { triggerRelatedFollowup(label); return; }
+  if (isTyping.value) return;
+  const uploadId = message.sourceUploadId;
+  const stillValid = uploadEntryOn.value && !!message.unifiedEntry && !!message.pendingSessionId
+    && !!uploadId && uploadId === effectiveUploadId.value && hasExplicitUpload.value;
+  if (!stillValid) {
+    message.clarifyActions = undefined;
+    message.clarifyChoices = undefined;
+    chatHistory.value.push({
+      id: `u-${Date.now()}`, role: 'user', content: label, timestamp: new Date(),
+    }, {
+      id: `a-${Date.now()}`, role: 'assistant', content: t('common.ask.choiceExpired'), timestamp: new Date(),
+    });
+    scrollToBottom(true);
     return;
   }
-  triggerRelatedFollowup(label);
+  const sessionId = message.pendingSessionId;
+  const candidates = (message.clarifyChoices ?? []).map((c) => c.intentCode);
+  message.pendingSessionId = undefined;
+  message.clarifyActions = undefined;
+  message.clarifyChoices = undefined;
+  inputQuery.value = message.origQuery || label;
+  void sendMessage(label, undefined, undefined, {
+    intentCode: choice.intentCode,
+    sessionId,
+    context: {
+      ...choice.params,
+      clarificationSelection: true,
+      clarificationCandidates: candidates,
+    },
+  });
 }
 
 /**
