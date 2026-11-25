@@ -60,25 +60,58 @@ const trendInsight = computed(() => {
       && (row.materialCost ?? 0) >= 0 && !row.hasMaterialCredit && !excluded.has(row.costDate)
       ? [{ label: row.costDate, value: row.totalCost }] : []));
 });
+// 平均单位成本按计量单位分组：不同单位不放进同一条轴
+const unitGroups = computed(() => {
+  const groups = new Map<string, { unit: string; orders: number; products: number }>();
+  for (const row of props.data.products) {
+    for (const item of row.unitCosts) {
+      const group = groups.get(item.unit) ?? { unit: item.unit, orders: 0, products: 0 };
+      group.orders += item.workOrderCount;
+      group.products += 1;
+      groups.set(item.unit, group);
+    }
+  }
+  const byName = new Intl.Collator('zh-CN', { numeric: true });
+  return [...groups.values()].sort((a, b) =>
+    b.orders - a.orders || b.products - a.products || byName.compare(a.unit, b.unit));
+});
+const pickedUnit = ref<string | null>(null);
+// 数据换了、所选单位不存在时回到工单数最多的单位
+const costUnit = computed(() => unitGroups.value.some(group => group.unit === pickedUnit.value)
+  ? pickedUnit.value : unitGroups.value[0]?.unit ?? null);
+const unitCostMissingProducts = computed(() => props.data.products.filter(row => !row.unitCosts.length).length);
+const unitCostTitle = computed(() => `产品平均单位成本（元/${costUnit.value ?? '单位'}）`);
+const laborOnlyMark = '仅人工';
 const productPoints = computed(() => {
-  const points = props.data.products.flatMap(row => row.totalCost === null ? [] : [{
-    label: row.productName ? `${row.productName} · ${row.productCode}` : row.productCode,
-    name: row.productName || row.productCode,
-    value: row.totalCost,
-    code: row.productCode,
-  }]);
+  const unit = costUnit.value;
+  const points = props.data.products.flatMap(row => {
+    const item = row.unitCosts.find(entry => entry.unit === unit);
+    if (!item) return [];
+    const name = row.productName || row.productCode;
+    const labor = isLaborOnly(item);
+    const mark = labor ? `（${laborOnlyMark}）` : '';
+    return [{
+      label: (row.productName ? `${row.productName} · ${row.productCode}` : row.productCode) + mark,
+      name,
+      mark,
+      value: item.cost,
+      code: row.productCode,
+      labor,
+    }];
+  });
   const nameCounts = new Map<string, number>();
   for (const { name } of points) {
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
   return points.map(point => ({
     ...point,
-    axisLabel: nameCounts.get(point.name) === 1 ? point.name : point.label,
-  }));
+    axisLabel: nameCounts.get(point.name) === 1 ? point.name + point.mark : point.label,
+  })).sort((a, b) => b.value - a.value);
 });
+// 只含人工的产品留在图上并标明，不进图下分析；负成本工单的产品同样不进分析
 const productAnalysisPoints = computed(() => {
   const excluded = new Set(negativeOrders.value.map(row => row.productCode));
-  return productPoints.value.filter(row => row.value >= 0 && !excluded.has(row.code));
+  return productPoints.value.filter(row => row.value >= 0 && !row.labor && !excluded.has(row.code));
 });
 
 const money = (value: number | null, digits = 2) => fmtMoney(value, digits);
@@ -251,10 +284,23 @@ onBeforeUnmount(() => {
       </el-card>
 
       <el-card v-if="products.length" shadow="never">
-        <template #header><h3>产品成本对比（元）</h3></template>
-        <BlacklakeBarChart :points="productPoints" :analysis-points="productAnalysisPoints" title="产品工单总成本"
-          :factory-id="factoryId" :basis="`${basis} 含负成本工单的产品保留在图上，未纳入分析。`"
-          :data-version="dataVersion" cost />
+        <template #header><h3>{{ unitCostTitle }}</h3></template>
+        <el-radio-group v-if="unitGroups.length > 1" v-model="pickedUnit" size="small" class="unit-switch"
+          aria-label="计量单位">
+          <el-radio-button v-for="group in unitGroups" :key="group.unit" :value="group.unit">{{ group.unit }}</el-radio-button>
+        </el-radio-group>
+        <p v-if="unitGroups.length > 1" class="basis">不同计量单位的单位成本不放在同一张图里比较，请切换单位查看。</p>
+        <p v-if="unitCostMissingProducts" class="basis">
+          {{ unitCostMissingProducts }} 个产品缺少单位成本，未列入图中（不按 0 计）。
+        </p>
+        <p v-if="productPoints.some(point => point.labor)" class="basis">
+          标「{{ laborOnlyMark }}」的产品黑湖未计材料成本，留在图上，不进图下分析。
+        </p>
+        <BlacklakeBarChart :points="productPoints" :analysis-points="productAnalysisPoints"
+          :title="unitCostTitle" :unit-cost-unit="costUnit ?? undefined"
+          :factory-id="factoryId"
+          :basis="`${basis} 仅含计量单位为 ${costUnit} 的产品，按实际产出量加权。含负成本工单的产品和只含人工的产品保留在图上，未纳入分析。`"
+          :data-version="`${dataVersion}|unit-cost|${costUnit}`" cost />
         <el-table :data="products" row-key="productCode" max-height="340" stripe
           :default-sort="{ prop: 'totalCost', order: 'descending' }" @sort-change="productSort = $event">
           <el-table-column prop="productName" label="产品" min-width="190" sortable="custom">
@@ -361,6 +407,7 @@ onBeforeUnmount(() => {
 .metric-label { margin-bottom: 8px; }
 .unit-cost strong { font-size: 16px; }
 .basis { margin: 0; font-size: 13px; }
+.unit-switch { margin-bottom: 8px; }
 h3 { margin: 0; }
 .cost-chart { height: 268px; }
 .el-pagination { margin-top: 12px; }
