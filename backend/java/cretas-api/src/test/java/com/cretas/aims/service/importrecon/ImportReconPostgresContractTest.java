@@ -22,8 +22,10 @@ import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -43,7 +45,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * 导入对账在真实 PostgreSQL 上 (B468 S1 验收 10): 部分唯一索引、并发入队只留 1 条 PENDING、新 Repository 查询在真实 JPA 上下文里能跑。
  * 需要 CRETAS_WORKFLOW_PG_URL + CRETAS_WORKFLOW_PG_VERIFY=true (一次性库, 由 DisposablePostgresTargetGuard 把关)。
- * H2 不支持部分索引, 所以 ddl-auto=create 建完表后, 把真实迁移脚本原样执行一遍, 测的就是上线的那份 SQL。
+ * H2 不支持部分索引; 而 ddl-auto=create 建的表没有列默认值和 CHECK, 迁移的 CREATE TABLE IF NOT EXISTS 会被跳过。
+ * 所以先删掉 Hibernate 建的这三张表, 再原样执行真实迁移, 测的才是上线的那份 SQL (及实体与它的映射)。
  */
 @EnabledIfEnvironmentVariable(named = "CRETAS_WORKFLOW_PG_URL", matches = ".+")
 @DataJpaTest(showSql = false)
@@ -80,11 +83,13 @@ class ImportReconPostgresContractTest {
     @Autowired ImportReconEnqueuer enqueuer;
     @Autowired ImportReconRunRepository runs;
     @Autowired ImportReconDiffRepository diffs;
+    @Autowired PlatformTransactionManager txManager;
 
     private final String factory = "F-RECON-" + UUID.randomUUID().toString().substring(0, 8);
 
     @BeforeEach
     void applyRealMigration() throws Exception {
+        jdbc.execute("DROP TABLE IF EXISTS import_recon_diffs, import_recon_runs, import_recon_source_profiles");
         try (Connection c = dataSource.getConnection()) {
             ScriptUtils.executeSqlScript(c, new ClassPathResource("db/flyway/V20261126_01__import_reconciliation.sql"));
         }
@@ -146,8 +151,14 @@ class ImportReconPostgresContractTest {
                 Integer.class, factory)).isEqualTo(2);
     }
 
+    /** 带锁查询与认领更新都要在事务里 (生产由 ImportReconRunStore 的 @Transactional 提供)。 */
     @Test
     void newRepositoryQueriesRunOnARealJpaContext() {
+        // 不用方法级 @Transactional: 那样 @BeforeEach 的 DROP 会占着表锁, 迁移走另一条连接就互相等死
+        new TransactionTemplate(txManager).executeWithoutResult(status -> checkRepositoryQueries());
+    }
+
+    private void checkRepositoryQueries() {
         insertRun("PENDING");
         insertDiff("K2");
         assertThat(runs.lockByFactoryIdAndStatus(factory, ImportReconRun.Status.PENDING)).hasSize(1);

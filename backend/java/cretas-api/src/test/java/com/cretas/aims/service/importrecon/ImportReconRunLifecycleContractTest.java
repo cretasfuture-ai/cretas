@@ -269,10 +269,11 @@ class ImportReconRunLifecycleContractTest {
         TransactionTemplate outer = new TransactionTemplate(txManager);
         String[] result = new String[1];
 
-        assertThat(outer.execute(status -> {
+        String outcome = outer.execute(status -> {
             result[0] = enqueuer.enqueue(tooLong, 1L, ImportReconRun.Trigger.UPLOAD);
             return "outer-committed";
-        })).isEqualTo("outer-committed");
+        });
+        assertThat(outcome).isEqualTo("outer-committed");
 
         assertThat(result[0]).as("入队失败返回 null, 不抛").isNull();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM import_recon_runs WHERE factory_id = ?",
