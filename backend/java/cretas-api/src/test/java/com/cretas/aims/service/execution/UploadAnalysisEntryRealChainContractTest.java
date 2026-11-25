@@ -133,11 +133,14 @@ class UploadAnalysisEntryRealChainContractTest {
             if ("READ".equals(mode)) {   // OPERATE 的过滤器对查不到配置的码本来就不剔除 (既有行为); 澄清层下面照样不收
                 assertThat(candidateCodes(unstamped)).as(mode).containsExactly(SYSTEM);
             }
-            assertThat(codes(clarification.clarify(unstamped, F, 22L, ROLE, mode))).as(mode).containsExactly(SYSTEM);
+            // 既有规则: 决策层要用户选、却只剩 1 个系统项 ⇒ 只给「重新描述」; 上传项没有因为模型列了它就出现
+            assertThat(codes(clarification.clarify(unstamped, F, 22L, ROLE, mode))).as(mode).isEmpty();
 
             IntentMatchResult stamped = recognize(mode, true, asked(SYSTEM, UPLOAD));
             assertThat(stamped.getVerifiedUploadSourceId()).as(mode).isEqualTo(UPLOAD_ID);
             assertThat(candidateCodes(stamped)).as(mode).containsExactly(SYSTEM, UPLOAD);
+            assertThat(codes(clarification.clarify(stamped, F, 22L, ROLE, mode))).as(mode)
+                    .containsExactly(SYSTEM, UPLOAD + ":" + UPLOAD_ID);
         }
     }
 
