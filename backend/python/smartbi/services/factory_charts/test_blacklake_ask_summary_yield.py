@@ -131,6 +131,10 @@ def cost_ask(blacklake_app, monkeypatch):
 
     monkeypatch.setattr(external_production, "has_configured_blacklake", AsyncMock(return_value=True))
     monkeypatch.setattr(external_production, "load_external_cost", read_cost)
+    state.reports = [_report("2026-11-18", "A", "甲产品", "成品入库", "KG", 5, 0),
+                     _report("2026-11-18", "B", "乙产品", "成品入库", "KG", 5, 0)]
+    monkeypatch.setattr(external_production, "load_external_production", AsyncMock(
+        side_effect=lambda *_, **__: external_production.ExternalProduction(SNAPSHOT, state.reports)))
     monkeypatch.setattr(factory_production_gold, "_can_view_cost", lambda _: state.can_view)
     monkeypatch.setattr(factory_production_gold.process_secret, "resolve_cost_scope",
                         AsyncMock(side_effect=lambda *_: state.scope))
@@ -164,40 +168,59 @@ async def test_yield_equals_cost_page_and_names_scope(cost_ask):
     assert "黑湖数据不含投入量" not in answer
 
 
-async def test_yield_for_one_product_never_gives_the_factory_figure(cost_ask):
+A_ID = engine._subject_id("id", "blacklake:A")
+
+
+async def test_yield_for_the_chosen_product_never_gives_the_factory_figure(cost_ask):
     app, state = cost_ask
-    data = await _yield_ask(app, "11 月甲产品出成率是多少？")
+    data = await _yield_ask(app, "11 月出成率是多少？", analysisSubject=A_ID)
+    first = data["answer"].split("。")[0]
     assert data["status"] == "answered", data["answer"]
-    assert data["answer"].startswith("2026-11-01 至 2026-11-30，甲产品（A）出成率为 " + _page_rate(state, "A") + "，按 1 张可比工单计算（共 2 张工单）")
-    assert "全厂" not in data["answer"].split("。")[0] and _page_rate(state) not in data["answer"].split("。")[0]
-    assert data["analysisSubject"] == engine._subject_id("id", "blacklake:A")
+    assert first.startswith("2026-11-01 至 2026-11-30，甲产品 · A出成率为 " + _page_rate(state, "A") + "，按 1 张可比工单计算（共 2 张工单）"), first
+    assert "全厂" not in first and _page_rate(state) not in first
+    # The next turn sends only the context: the product is still A.
+    carried = await _yield_ask(app, "出成率是多少", contextId=data["contextId"])
+    assert "甲产品 · A出成率为 " + _page_rate(state, "A") in carried["answer"], carried["answer"]
 
 
-async def test_yield_for_product_without_cost_records_does_not_fall_back_to_factory(cost_ask):
+@pytest.mark.parametrize("question", ["11 月甲产品出成率是多少？", "11 月丙产品（大）出成率是多少？", "11 月C00001出成率是多少？"])
+async def test_yield_naming_an_unresolved_product_asks_instead_of_giving_any_number(cost_ask, question):
     app, state = cost_ask
-    state.cost = _cost(only={"B"})
-    data = await _yield_ask(app, "11 月产品 A00001 的出成率是多少？")
-    assert data["status"] == "unavailable"
-    assert "这个产品在本期黑湖工单里没有成本记录，不能给出成率" in data["answer"]
-    assert _page_rate(state) not in data["answer"] and "全厂" not in data["answer"]
+    data = await _yield_ask(app, question)
+    assert data["status"] in {"clarification", "unavailable"}, data["answer"]
+    assert "%" not in data["answer"] and "全厂" not in data["answer"], data["answer"]
+    if data["status"] == "clarification":  # The open question also guards the next turn.
+        follow = await _yield_ask(app, "出成率是多少", contextId=data["contextId"])
+        assert follow["status"] == "clarification" and "%" not in follow["answer"], follow["answer"]
 
 
-async def test_yield_for_chosen_subject_missing_from_snapshot_says_so(cost_ask):
+async def test_yield_for_a_chosen_product_is_held_back_when_the_question_names_another(cost_ask):
+    app, state = cost_ask
+    data = await _yield_ask(app, "11 月乙产品出成率是多少？", analysisSubject=A_ID)
+    assert data["status"] == "clarification" and "%" not in data["answer"], data["answer"]
+    same = await _yield_ask(app, "11 月甲产品出成率是多少？", analysisSubject=A_ID)
+    assert same["status"] == "answered" and _page_rate(state, "A") in same["answer"], same["answer"]
+
+
+@pytest.mark.parametrize("question", ["11 月产品出成率是多少？", "11 月各产品出成率", "11 月产品小龙虾出成率是多少？"])
+async def test_yield_without_a_resolvable_product_keeps_the_existing_question(cost_ask, question):
+    app, state = cost_ask
+    data = await _yield_ask(app, question)
+    assert data["status"] == "clarification" and "无法核实该产品" in data["answer"], data["answer"]
+    # The unresolved product still guards the next turn: no factory-wide figure for another metric or for yield.
+    for later in ("成品入库每日良品量是多少", "出成率是多少"):
+        follow = await _yield_ask(app, later, contextId=data["contextId"])
+        assert follow["status"] == "clarification" and not re.search(r"全厂|KG|%", follow["answer"]), follow["answer"]
+
+
+async def test_yield_for_chosen_product_missing_from_the_period_keeps_it_for_the_next_turn(cost_ask):
     app, state = cost_ask
     data = await _yield_ask(app, "出成率是多少", analysisSubject=engine._subject_id("id", "blacklake:ZZ999999"))
     assert data["status"] == "unavailable"
-    assert "没有成本记录，不能给出成率" in data["answer"] and "全厂" not in data["answer"]
-
-
-async def test_yield_follow_up_keeps_the_product_from_the_previous_turn(cost_ask):
-    app, state = cost_ask
-    first = await _yield_ask(app, "11 月甲产品出成率是多少？")
-    follow = await _yield_ask(app, "出成率是多少", analysisSubject=first["analysisSubject"])
-    assert follow["answer"].startswith("2026-11-01 至 2026-11-30，甲产品（A）出成率为 " + _page_rate(state, "A"))
-    assert "全厂" not in follow["answer"].split("。")[0]
-    # The client may send nothing but the question and the context the server returned.
-    carried = await _yield_ask(app, "出成率是多少", contextId=first["contextId"])
-    assert carried["answer"].startswith("2026-11-01 至 2026-11-30，甲产品（A）出成率为 " + _page_rate(state, "A")), carried["answer"]
+    assert "没有找到所问的产品，不能给出出成率" in data["answer"] and "全厂" not in data["answer"]
+    for later in ("成品入库每日良品量是多少", "出成率是多少"):
+        follow = await _yield_ask(app, later, contextId=data["contextId"])
+        assert not re.search(r"全厂|KG：|%", follow["answer"]), follow["answer"]
 
 
 async def test_yield_zero_comparable_orders_says_cannot_calculate_and_why(cost_ask):
@@ -248,11 +271,3 @@ async def test_yield_by_stage_says_only_whole_work_orders_have_a_yield(cost_ask,
                         AsyncMock(return_value=external_production.ExternalProduction(SNAPSHOT, [])))
     data = await _yield_ask(app, "11 月各工序出成率是多少？")
     assert "没有按工序拆分" in data["answer"] and "%" not in data["answer"].split("来源")[0]
-
-
-async def test_yield_for_unknown_product_named_in_words_does_not_fall_back_to_factory(cost_ask):
-    app, state = cost_ask
-    data = await _yield_ask(app, "11 月丁产品出成率是多少？")
-    assert data["status"] == "unavailable"
-    assert "没有成本记录，不能给出成率" in data["answer"], data["answer"]
-    assert _page_rate(state) not in data["answer"] and "全厂" not in data["answer"]

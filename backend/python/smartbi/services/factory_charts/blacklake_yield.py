@@ -3,6 +3,7 @@
 The number comes straight from ``load_external_cost`` + ``external_cost_payload`` (the
 ``/external-cost`` endpoint's pair) and the same permission check. No second formula here.
 """
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
@@ -11,7 +12,6 @@ from functools import partial
 from common.ai_output_language import DEFAULT_AI_LOCALE
 from smartbi.services import external_production
 
-from . import conversation, engine
 from .blacklake_ask import localized_text
 
 # Why a work order is left out of the yield (keys come from external_production._order_yield).
@@ -82,45 +82,33 @@ def collected_at(payload):
     return min(stamps) if stamps else None
 
 
-def cost_subjects(payload):
-    """Products that have work orders in the cost snapshot, with the same ids the ask flow uses."""
-    subjects = []
-    for row in payload["products"]:
-        code, name = row["productCode"], row["productName"] or row["productCode"]
-        if code:
-            subjects.append({"id": engine._subject_id("id", f"blacklake:{code}"), "sku": code, "name": name,
-                             "label": f"{name} · {code}" if name != code else code})
-    return subjects
+def names_another_product(payload, question, selected=None):
+    """The question contains a product from the cost snapshot other than the one the ask flow resolved.
 
-
-def pick_product(payload, question, *, chosen=None, carried=None, code=None):
-    """Which product the question is about: ('one', subject), ('all', None), ('none', None) or ('ambiguous', None).
-
-    Exact matches against the cost snapshot only. A product that was asked for but is not in the snapshot is
-    'none'; it never falls back to the factory-wide figure.
+    Only used to hold back a figure, never to pick a product.
     """
-    subjects = cost_subjects(payload)
-    by_id = {item["id"]: item for item in subjects}
-    if chosen:
-        return ("one", by_id[chosen]) if chosen in by_id else ("none", None)
-    if code:
-        match = next((item for item in subjects if item["sku"] == code), None)
-        return ("one", match) if match else ("none", None)
-    subject_id, error = conversation.resolve_subject(question, subjects)
-    if subject_id:
-        return "one", by_id[subject_id]
-    # Exact product name written in the question (no sentence rules, a plain containment check).
-    named = [item for item in subjects if len(item["name"]) >= 2 and item["name"] != item["sku"]
-             and item["name"] in question]
-    if len(named) == 1:
-        return "one", named[0]
-    if named:
-        return "ambiguous", None
-    if error:
-        return ("ambiguous" if "多个" in error else "none"), None
-    if carried:
-        return ("one", by_id[carried]) if carried in by_id else ("none", None)
-    return "all", None
+    def normal(text):
+        return unicodedata.normalize("NFKC", text).casefold()
+
+    text = normal(question)
+    own = normal(selected["label"]) if selected else ""
+    words = {normal(word)
+             for row in payload["products"] for word in (row["productCode"], row["productName"]) if word}
+    return any(len(word) >= 2 and word in text and word not in own for word in words)
+
+
+def name_product_text(locale=DEFAULT_AI_LOCALE):
+    return localized_text(locale, "没有认出要看哪个产品，请写完整的产品名和编码。",
+                          "The product could not be identified. Please give its full name and code.",
+                          "Non è stato possibile identificare il prodotto. Indica nome completo e codice.")
+
+
+def no_product_text(period, locale=DEFAULT_AI_LOCALE):
+    return localized_text(
+        locale, f"{period}黑湖报工里没有找到所问的产品，不能给出出成率。",
+        f"{period}the product in question was not found in the Blacklake production reports, so no yield can be given.",
+        f"{period}il prodotto richiesto non è presente nelle registrazioni di produzione Blacklake, "
+        "quindi non è possibile indicare la resa.")
 
 
 def _rate(value, locale):
@@ -137,27 +125,16 @@ def _reasons(orders, locale):
     )
 
 
-def answer(payload, period, kind, product, locale=DEFAULT_AI_LOCALE):
+def answer(payload, period, product=None, locale=DEFAULT_AI_LOCALE):
     """(text, answered): yield, comparable/total work orders, period and why orders were left out."""
     tr = partial(localized_text, locale)
-    if kind == "none":
-        return tr(f"{period}这个产品在本期黑湖工单里没有成本记录，不能给出成率。",
-                  f"{period}this product has no cost records in this period's Blacklake work orders, so no yield can be given.",
-                  f"{period}questo prodotto non ha registrazioni di costo negli ordini di produzione Blacklake di questo "
-                  "periodo, quindi non è possibile indicare la resa."), False
-    if kind == "ambiguous":
-        return tr(f"{period}问题里的产品名对应多个产品，请写明产品编码。",
-                  f"{period}the product name matches several products. Please give the product code.",
-                  f"{period}il nome del prodotto corrisponde a più prodotti. Indica il codice prodotto."), False
     orders, scope = payload["workOrders"], payload["summary"]
     label = None
-    if kind == "one":
+    if product:
         sku = product["sku"]
         scope = next((row for row in payload["products"] if row["productCode"] == sku), None)
         orders = [row for row in orders if row["productCode"] == sku]
-        label = tr(f"{product['name']}（{sku}）", f"{product['name']} ({sku})", f"{product['name']} ({sku})")
-        if product["name"] == sku:
-            label = sku
+        label = product["label"]
     who_zh = label or "全厂"
     who = label or tr("全厂", "factory-wide", "dell'intera fabbrica")
     lead = who + tr("", ": ", ": ") if label else ""

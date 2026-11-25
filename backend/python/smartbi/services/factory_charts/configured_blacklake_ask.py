@@ -434,30 +434,6 @@ def _report_answer(question, scope, period, snapshot, rows, product, locale):
     return result, charts, candidates
 
 
-async def _yield_turn(request, http_request, factory_id, scope, period, question, start, end, locale, respond):
-    """Yield answer from the cost page's own reading; None when the factory has no Blacklake cost source."""
-    reading = await blacklake_yield.read(http_request, factory_id, start, end, configured_source=True)
-    if reading is None:
-        return None
-    if isinstance(reading, blacklake_yield.Denied):
-        return respond(scope, period, blacklake_yield.denied_text(reading, locale), "unavailable")
-    tr = partial(blacklake_ask.localized_text, locale)
-    subjects = blacklake_yield.cost_subjects(reading)
-    kind, product = blacklake_yield.pick_product(
-        reading, question, chosen=request.analysis_subject, carried=scope.get("analysis_subject"),
-        code=blacklake_ask.explicit_code(question))
-    scope = {**scope}
-    scope.pop("blacklakePendingQuestion", None)
-    if kind == "one":
-        scope["analysis_subject"] = product["id"]
-    elif kind == "all":
-        scope.pop("analysis_subject", None)
-    text, answered = blacklake_yield.answer(
-        reading, blacklake_ask.period_name(period, locale, exact_dates=True), kind, product, locale)
-    return respond(scope, period, text + _provenance(blacklake_yield.collected_at(reading), reading["stale"], tr),
-                   "answered" if answered else "unavailable", subjects, product["label"] if product else None)
-
-
 async def answer(
     request, http_request, factory_id: str, scope: dict, source: str, *, require_subject: bool = False,
     pending_period: str | None = None, scope_error: str | None = None,
@@ -583,13 +559,6 @@ async def answer(
         phrase = _unconsumed_period(period_question, bounded=bool(start and end))
         if phrase or dated and period["periodType"] == "all" and start is None and end is None:
             return ask_for_period(scope, phrase)
-        report_intent = blacklake_ask.recognize(metric_question) if metric == "report" else None
-        if report_intent and report_intent.kind == "yield":
-            # Yield comes from the cost snapshot, so it needs neither production rows nor their row limit.
-            turn = await _yield_turn(request, http_request, factory_id, scope, period, metric_question, start, end,
-                                     locale, respond)
-            if turn:
-                return turn
         if metric in {"production", "report", "yield"}:
             data = await snapshots.load_external_production(factory_id, start, end, configured_source=True)
             rows = data.rows if data else []
@@ -634,14 +603,36 @@ async def answer(
 
         charts, catalog = [], []
         localized_period = None
+        result = unanswered = None
         if metric == "production":
             if locale != "zh-CN" and _foreign_production_period(metric_question) is not None:
                 localized_period = period
             result = _production_answer(rows, metric_question, tr, localized_period=localized_period, locale=locale)
         elif metric == "report":
             product_code = selected["sku"] if selected else explicit_code
-            result, charts, catalog = _report_answer(metric_question, scope, period, data, rows,
-                                                     product_code, locale)
+            intent = blacklake_ask.recognize(metric_question)
+            # Same reading and permission as the cost page; None = no Blacklake cost source.
+            reading = (await blacklake_yield.read(http_request, factory_id, start, end, configured_source=True)
+                       if intent and intent.kind == "yield" else None)
+            if isinstance(reading, blacklake_yield.Denied):
+                unanswered = blacklake_yield.denied_text(reading, locale)
+            elif reading is not None:
+                collected, stale = blacklake_yield.collected_at(reading), reading["stale"]
+                if (selected or not error and not explicit_code) and blacklake_yield.names_another_product(
+                        reading, request.question, selected):
+                    scope["blacklakePendingQuestion"] = metric_question
+                    return respond(scope, period, blacklake_yield.name_product_text(locale)
+                                   + _provenance(collected, stale, tr), "clarification", products, subject_pending=True)
+                if not selected and (error or explicit_code):
+                    unanswered = blacklake_yield.no_product_text(
+                        blacklake_ask.period_name(period, locale, exact_dates=True), locale)
+                else:
+                    text, answered = blacklake_yield.answer(
+                        reading, blacklake_ask.period_name(period, locale, exact_dates=True), selected, locale)
+                    result, unanswered = (text, None) if answered else (None, text)
+            else:
+                result, charts, catalog = _report_answer(metric_question, scope, period, data, rows,
+                                                         product_code, locale)
         elif metric == "cost":
             result = _cost_answer(rows, metric_question, tr)
         elif metric == "yield":
@@ -661,7 +652,8 @@ async def answer(
                      "Blacklake non dispone di registrazioni per rispondere a questa domanda nel periodo selezionato.")
         if metric == "report":
             prefix = ""
-            missing = blacklake_ask.no_data_answer(blacklake_ask.period_name(period, locale, exact_dates=True), locale)
+            missing = unanswered or blacklake_ask.no_data_answer(
+                blacklake_ask.period_name(period, locale, exact_dates=True), locale)
         if metric == "cost" and rows and re.search(r"工单总成本.*趋势|每日.*工单总成本", metric_question):
             dataset = blacklake_cost.dataset_for(rows, collected)
             candidates, _ = engine.build([dataset], SimpleNamespace(**scope), True)
