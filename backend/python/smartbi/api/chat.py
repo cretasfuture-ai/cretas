@@ -1290,6 +1290,63 @@ def _restricted_operating_rows(rows, *, sample_only=True) -> list[dict]:
     return restricted
 
 
+_PLAIN_NUMBER = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+
+
+def _restricted_cell(field, value):
+    """Classify one cell for a caller without price access: keep / missing / drop (restricted)."""
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        return "missing"
+    if isinstance(value, str) and not value.strip():
+        return "missing"
+    if isinstance(value, bool):
+        return "drop"
+    measure = bool(OPERATING_MEASURE.fullmatch(field))
+    if isinstance(value, (int, float)):
+        return "keep" if measure else "drop"
+    if not isinstance(value, str):
+        return "drop"
+    if contains_amount_label(value) or contains_amount(value):
+        return "drop"
+    if not measure and _PLAIN_NUMBER.fullmatch(value.strip()):
+        return "drop"
+    return "keep"
+
+
+def _restricted_upload_frame(frame):
+    """Project the full upload for a caller without price access.
+
+    Row count and missing cells stay those of the original table. Only columns that are
+    not approved operating fields, and cells whose text carries an amount, are removed;
+    readable business numbers and dimensions ("1,200", "B01", "500g", dates) stay. Cells
+    removed for permission are counted per column in ``frame.attrs["restricted_cells"]``
+    so no total can pretend to cover them.
+    """
+    import pandas as pd
+
+    allowed = [col for col in frame.columns
+               if OPERATING_MEASURE.fullmatch(str(col).strip()) or str(col).strip().lower() in _OPERATING_DIMENSIONS]
+    records, dropped = [], {}
+    for source in frame[allowed].to_dict("records") if allowed else [{}] * len(frame):
+        row = {}
+        for col, value in source.items():
+            field = str(col).strip()
+            state = _restricted_cell(field, value)
+            if state == "keep":
+                row[col] = value
+            elif state == "drop":
+                dropped[col] = dropped.get(col, 0) + 1
+        records.append(row)
+    from smartbi.api.gold_reads import _apply_rbac_strip
+
+    records = [{k: v for k, v in _apply_rbac_strip(row, None).items() if v is not None} for row in records]
+    projected = pd.DataFrame(records, columns=allowed, index=frame.index)
+    projected.attrs["source_sheet"] = frame.attrs.get("source_sheet")
+    projected.attrs["source_columns"] = tuple(allowed)
+    projected.attrs["restricted_cells"] = dropped
+    return projected
+
+
 async def _select_upload_facts(generator, prompt, system):
     answer, reason = await text_with_finish_reason(generator._call_llm(prompt, system, max_tokens=450))
     return answer if is_complete_finish_reason(reason) else ""
@@ -1319,6 +1376,24 @@ def _has_unrequested_threshold(plan, allowed_numbers):
     return False
 
 
+async def _load_upload_field_meta(conn, upload_id, factory_id):
+    """Field roles of this upload, the same rows the stream route reads."""
+    try:
+        rows = await conn.fetch(
+            """SELECT fd.original_name, fd.standard_name, fd.is_measure, fd.is_dimension, fd.is_time
+               FROM smart_bi_pg_field_definitions fd
+               JOIN smart_bi_pg_excel_uploads u ON u.id = fd.upload_id
+               WHERE fd.upload_id = $1 AND u.factory_id = $2
+               ORDER BY fd.display_order""",
+            upload_id, factory_id,
+        )
+        metas = [dict(row) for row in rows]
+        return [meta for meta in metas if meta.get("original_name")]
+    except Exception:
+        logger.warning("field definitions lookup failed for JSON upload answer", exc_info=True)
+        return []
+
+
 async def _bound_upload_json(request, factory_id, upload_id, locale, *, restricted=False, query=None,
                              previous_question=None):
     from smartbi.config import get_pg_pool
@@ -1339,10 +1414,9 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
             if pool is not None:
                 async with pool.acquire() as conn:
                     frame = await load_upload_frame(conn, upload_id, factory_id)
+                    field_meta = await _load_upload_field_meta(conn, upload_id, factory_id)
                 if restricted:
-                    import pandas as pd
-
-                    frame = pd.DataFrame(_restricted_operating_rows(frame.to_dict("records"), sample_only=False))
+                    frame = _restricted_upload_frame(frame)
                 if not frame.empty:
                     share = None if restricted else bind_upload_product_share(query, frame, locale, upload_id)
                     if share is not None:
@@ -1359,10 +1433,16 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                                 return ""
                         return raw
 
-                    outcome = None if restricted else answer_upload_aggregate(query, frame, None, locale)
+                    # A column that lost cells to the permission projection must not feed a
+                    # total, a ranking or a grouping: those would silently cover fewer cells.
+                    calc_frame = frame
+                    if restricted:
+                        calc_frame = frame.drop(columns=list(frame.attrs.get("restricted_cells") or {}))
+                        calc_frame.attrs["source_columns"] = tuple(calc_frame.columns)
+                    outcome = None if restricted else answer_upload_aggregate(query, frame, field_meta, locale)
                     if outcome is None:
                         outcome = await asyncio.wait_for(answer_row_level(
-                            query, frame, all_field_names(None, frame), plan,
+                            query, calc_frame, all_field_names(field_meta, calc_frame), plan,
                             daily_locale=locale if daily_request(query) else None,
                             bind_answer=not restricted,
                             previous_question=previous_question,
@@ -1371,7 +1451,7 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                                                      timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
                                                      previous_question=previous_question,
                                                      source_id=upload_id, restricted=restricted,
-                                                     frame=frame)
+                                                     frame=frame, field_meta=field_meta)
                     # Typed results use only approved columns and checked
                     # scopes. Legacy direct renderers still need the full text mask.
                     # The projection above removed every restricted column, so
