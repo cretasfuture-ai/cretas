@@ -103,6 +103,20 @@ async def test_unrequested_sample_claim_cold_and_warm(monkeypatch, reordered_pro
     assert_complete(events, warm)
     assert warm["cacheHit"] and warm["answer"] == done["answer"]
 
+    # Poisoned record: the same key now holds the unrequested sample claim as its text. It must not be served.
+    import copy
+
+    poisoned = MemoryCache()
+    for key, (revision, value) in cache.values.items():
+        value = copy.deepcopy(value)
+        if value.get("schema") == "upload-bound-result-v5":
+            value["text"] = claim
+        poisoned.values[key] = (revision, value)
+    events, served = await post_planned(monkeypatch, question, reordered_production, plan, locale=locale,
+                                        cache=poisoned)
+    assert claim not in served["answer"] and "407" not in served["answer"]
+    assert number("416.10", locale) in served["answer"]
+
 
 @pytest.mark.parametrize("locale,question,plan,expected,absent", [
     ("zh-CN", "请列出前2行生产记录。", {"intent": "compute", "columns": ["产品ID", "产量"], "limit": 2},

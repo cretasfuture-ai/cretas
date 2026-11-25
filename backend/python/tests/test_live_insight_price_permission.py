@@ -299,6 +299,16 @@ async def test_live_general_chat_grant_revoke_and_project_input(entry, monkeypat
         assert all(str(value) not in prompt for value in leaked for prompt in (*planner_prompts, *decisions))
 
     if source == "upload":
+        # New contract (round 9): a restricted caller's upload answer is rebuilt from the projected rows on
+        # every request and is never written to or read from the cache (no hot entry exists to replay after a
+        # grant change). The old assertion (second restricted call is a cache hit) is replaced by its
+        # stronger opposite, checked on both routes and with a token-less response.
+        for route in (path, path + "-stream"):
+            for _ in range(2):
+                response = await client.post(route, json=body, headers=auth)
+                reply = response.json() if route == path else dict(_events(response))["done"]
+                assert reply["answer"] == hidden["answer"] and not reply["cacheHit"] and not reply.get("cacheToken")
+    if source == "upload":
         # The overview of a restricted caller is built from the projected rows only: its
         # totals/ranges cover the output column and none of the amount columns.
         plan["now"] = {"intent": "overview"}
@@ -323,6 +333,14 @@ async def test_live_general_chat_grant_revoke_and_project_input(entry, monkeypat
     else:
         assert "78,123.00" in visible["answer"] or "78123" in visible["answer"]
         assert all(str(value) not in visible["answer"] for value in (54321, 72489, 71234))
+        # Permitted caller: the bound answer is cached (hot), the vote invalidates it, the next ask recomputes.
+        cold = dict(_events(await client.post(path + "-stream", json=body, headers=auth)))["done"]
+        warm = dict(_events(await client.post(path + "-stream", json=body, headers=auth)))["done"]
+        assert cold["answer"] == warm["answer"] and warm["cacheHit"] and warm.get("cacheToken")
+        vote = await client.post("/api/smartbi/analysis-feedback", headers=auth, json={"cache_token": warm["cacheToken"]})
+        assert vote.json() == {"success": True, "data": {"invalidated": True}}
+        after = dict(_events(await client.post(path + "-stream", json=body, headers=auth)))["done"]
+        assert not after["cacheHit"] and after["answer"] == warm["answer"]
     policy.allowed = False
     if source == "upload":
         plan["now"] = {"intent": "compute", "metrics": [{"name": "产量", "func": "sum", "col": "产量"}]}

@@ -164,7 +164,13 @@ async def test_source_supported_reason_rollup_and_share_are_preserved(monkeypatc
     assert (total, expected["传送带"], expected["伺服报警"], subtotal, percent) == (984, 300, 243, 543, "55.2%")
     body = done["answer"]
     assert done["source"] == "upload_bound_facts"
-    assert all("日期 == 2026-10" in line and "甲线" in line for line in body.splitlines())
+    # New contract (round 9, M2): a result cut for display ends with the group-count note and the
+    # all-groups total (984 + 37 = 1,021). Every line before it is still one scoped fact.
+    lines = body.splitlines()
+    note = [i for i, line in enumerate(lines) if line.startswith("共 2 组")]
+    assert len(note) == 1 and lines[note[0] + 1:] == ["全部 2 组合计 = 1,021.00 min"]
+    body = "\n".join(lines[:note[0]])
+    assert all("日期 == 2026-10" in line and "甲线" in line for line in body.splitlines()), body
     assert f"机台=甲线 = {total:.2f} min" in body
     assert all(f"停机原因={key} = {value:.2f} min" in body for key, value in expected.items())
     assert all(value not in str(events) for value in ("12,000", "乙线 · 停机原因", "53.2%"))
@@ -589,7 +595,10 @@ async def test_review_synthesis_fallback_with_default_upload_keeps_original(monk
         request_options={"upload_explicitly_selected": False}, post=True,
     )
     assert "synthesis fixture unavailable" in caplog.text
-    assert done["answer"] == answer and not done["answer_corrected"]
+    # Round 9 (M5) replaces "keeps the original model prose": an uploaded table never gets model prose,
+    # even after the synthesis engine fails. With no server-verified facts the answer is a refusal.
+    assert done["answer"] != answer and "43" not in done["answer"] and "建议立即复核" not in done["answer"]
+    assert done.get("incompleteReason") == "no_usable_plan" and done["source"] != "llm"
 
 
 @pytest.mark.parametrize(("locale", "query", "observation", "judgments", "note"), [

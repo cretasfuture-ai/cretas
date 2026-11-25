@@ -364,7 +364,7 @@ async def test_planned_computed_answer_publishes_the_outcome_blocks(monkeypatch,
 
     events, refused, _, _ = await post(monkeypatch, question, source_rows,
                                        plans=[{"intent": "none"}], answer="MODEL-PROSE")
-    assert "blocks" not in refused or refused["blocks"] != marker
+    assert "blocks" not in refused and marker["conclusion"]["text"] not in json.dumps(refused, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("old_version", ["deterministic-v5"])
@@ -390,3 +390,34 @@ async def test_main_format_deterministic_record_is_never_replayed(monkeypatch, s
     from smartbi.services import upload_daily_ask
     assert answer_blocks.DETERMINISTIC_CACHE_VERSION != old_version
     assert upload_daily_ask._ROLLUP_CACHE_VERSION != "upload-rollup-r11-review-v1"
+
+
+async def test_old_version_record_is_not_echoed_when_the_selection_times_out(monkeypatch, source_rows):
+    """M3: an old-version record seeded under the same question is never shown on a timeout (SSE route)."""
+    import asyncio
+    from smartbi.api import chat
+
+    cache = MemoryCache()
+    question = "「产量」合计多少？"
+    current_result_key = answer_blocks.result_key
+
+    def old_key(*args, **kwargs):
+        kwargs["model_version"] = "deterministic-v5"
+        return current_result_key(*args, **kwargs)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(answer_blocks, "result_key", old_key)
+        await post(monkeypatch, question, source_rows, cache=cache)
+    assert cache.values
+    for _revision, value in cache.values.values():
+        value["outcome"]["text"] = value["outcome"]["answer"] = "STALE 合计：53.00 元"
+
+    async def never_returns(_generator, _prompt, _system):
+        await asyncio.sleep(1)
+        return ""
+
+    monkeypatch.setattr(chat, "_UPLOAD_LLM_SOFT_TIMEOUT_S", 0.04)
+    monkeypatch.setattr(chat, "_select_upload_facts", never_returns)
+    events, done, _, _ = await post(monkeypatch, question, source_rows, cache=cache)
+    assert "STALE" not in json.dumps(events, ensure_ascii=False, default=str) and "53.00 元" not in done["answer"]
+    assert not done["cacheHit"]

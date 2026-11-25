@@ -298,12 +298,13 @@ async def test_truncated_detail_chart_and_its_summary_are_not_served(monkeypatch
     full_max = max(Decimal(str(row["产量"])) for row in source_rows)
     assert len(source_rows) > 50 and full_max != Decimal("164.16")
     cache = MemoryCache()
-    for _ in range(2):
+    for expected_hit in (False, True):
         events, done, prompts, _ = await post(
             monkeypatch, question, source_rows, locale=locale, cache=cache, answer="MODEL " + summary,
             plans=[{"intent": "overview"}],
         )
         assert_complete(events, done)
+        assert bool(done.get("cacheHit")) is expected_hit and done.get("operation") == "overview"
         assert not prompts and "MODEL" not in done["answer"] and summary not in done["answer"]
         assert str(len(source_rows)) in done["answer"] and number(full_max, locale) in done["answer"]
         assert "164" not in done["answer"] and not done["charts"]

@@ -1293,6 +1293,11 @@ def _restricted_operating_rows(rows, *, sample_only=True) -> list[dict]:
 _PLAIN_NUMBER = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
 
 
+def _bound_text_digest(text) -> str:
+    """A stored bound answer is replayed only if its text still matches what was stored with it."""
+    return hashlib.sha256(f"upload-bound-result-v5|{text}".encode("utf-8")).hexdigest() if isinstance(text, str) else ""
+
+
 def _restricted_cell(field, value):
     """Classify one cell for a caller without price access: keep / missing / drop (restricted)."""
     if value is None or (isinstance(value, float) and not math.isfinite(value)):
@@ -3527,7 +3532,8 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         bound_cache = await leases.enter_async_context(analysis_result(key))
                         if bound_cache.entry.hit:
                             cached_bound = bound_cache.entry.value
-                            if cached_bound.get("schema") == "upload-bound-result-v5":
+                            if (cached_bound.get("schema") == "upload-bound-result-v5"
+                                    and cached_bound.get("digest") == _bound_text_digest(cached_bound.get("text"))):
                                 bound = BoundUploadAnswer(cached_bound["text"], computed=True,
                                                           direct=cached_bound["direct"], charts=cached_bound["charts"],
                                                           chart_source_id=cached_bound["chart_source_id"],
@@ -3677,6 +3683,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 if bound_cache is not None and bound.computed and not _upload_aggregate_answer and bound.charts_ready:
                     await bound_cache.store({
                         "schema": "upload-bound-result-v5", "text": bound.text, "direct": bound.direct,
+                        "digest": _bound_text_digest(bound.text),
                         "daily": _upload_aggregate_answer,
                         "charts": bound.charts,
                         "chart_source_id": bound.chart_source_id, "operation": bound.operation,
