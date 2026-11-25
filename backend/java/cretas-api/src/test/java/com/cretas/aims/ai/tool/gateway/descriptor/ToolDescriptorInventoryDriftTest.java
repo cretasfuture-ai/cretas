@@ -210,7 +210,7 @@ class ToolDescriptorInventoryDriftTest {
         // 2026-11-03 strict sweep + organizer rulings: role gates and declared codes per GatedDataToolAiPathPermissionTest.
         assertThat(countOverride(tools, flags -> flags.requiresPermission())).isEqualTo(95);
         assertThat(countOverride(tools, flags -> flags.hasPermission())).isEqualTo(74);
-        assertThat(countOverride(tools, flags -> flags.requiredPermissions())).isEqualTo(196);
+        assertThat(countOverride(tools, flags -> flags.requiredPermissions())).isEqualTo(197);
         // 2026-11-05: canvas_product_process_workflow_config explicitly versions fixed-share preview (v1.1.0).
         assertThat(countOverride(tools, flags -> flags.version())).isEqualTo(27);
         assertThat(countOverride(tools, flags -> flags.domainTags())).isEqualTo(41);
