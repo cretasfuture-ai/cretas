@@ -1,5 +1,8 @@
 package com.cretas.aims.service.smartbi.impl;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.cretas.aims.client.PythonSmartBIClient;
 import com.cretas.aims.dto.smartbi.ExcelParseResponse;
 import com.cretas.aims.entity.importrecon.ImportReconRun;
@@ -12,6 +15,8 @@ import com.cretas.aims.service.smartbi.DynamicDataPersistenceService.DynamicPers
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionSynchronizationUtils;
@@ -26,6 +31,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -107,14 +113,39 @@ class ImportReconPersistHookContractTest {
 
     @Test
     void aFailureWhileQueuingNeverBreaksTheUploadOrTheCommit() {
-        doThrow(new RuntimeException("cretas 库不可用")).when(enqueuer).enqueue(any(), any(), any());
+        doThrow(new RuntimeException("insert failed, 客户单价 28.53")).when(enqueuer).enqueue(any(), any(), any());
+        Logger log = (Logger) LoggerFactory.getLogger(DynamicDataPersistenceServiceImpl.class);
+        ListAppender<ILoggingEvent> app = new ListAppender<>();
+        app.start();
+        log.addAppender(app);
+        try {
+            DynamicPersistenceResult r = svc.persistDynamic("F1", oneRow(), List.of(), "周生产表.xlsx");
+            assertThat(r.isSuccess()).isTrue();
 
-        DynamicPersistenceResult r = svc.persistDynamic("F1", oneRow(), List.of(), "周生产表.xlsx");
-        assertThat(r.isSuccess()).isTrue();
-
-        // afterCommit 里的异常会冒给调用方 ⇒ 钩子必须自己兜住
-        assertThatCode(TransactionSynchronizationUtils::triggerAfterCommit).doesNotThrowAnyException();
+            // afterCommit 里的异常会冒给调用方 ⇒ 钩子必须自己兜住
+            assertThatCode(TransactionSynchronizationUtils::triggerAfterCommit).doesNotThrowAnyException();
+        } finally {
+            log.detachAppender(app);
+        }
         verify(enqueuer).enqueue("F1", 77L, ImportReconRun.Trigger.UPLOAD);
+        // 异常原文可能带业务数据: 日志里只有类名
+        assertThat(app.list).extracting(ILoggingEvent::getFormattedMessage)
+                .anyMatch(m -> m.contains("java.lang.RuntimeException")).noneMatch(m -> m.contains("28.53"));
+    }
+
+    @Test
+    void theParsedRegionIsKeptSoThatTwoRegionsOfOneSheetAreNotTakenForAReUpload() {
+        ExcelParseResponse region = oneRow();
+        region.setSourceRegion("12-20");
+        svc.persistDynamic("F1", region, List.of(), "周生产表.xlsx");
+        svc.persistDynamic("F1", oneRow(), List.of(), "周生产表.xlsx");
+
+        ArgumentCaptor<SmartBiPgExcelUpload> saved = ArgumentCaptor.forClass(SmartBiPgExcelUpload.class);
+        verify(uploadRepo, atLeastOnce()).save(saved.capture());
+        assertThat(saved.getAllValues()).anyMatch(u -> u.getContextInfo() != null
+                && "12-20".equals(u.getContextInfo().get("sourceRegion")));
+        assertThat(saved.getAllValues()).anyMatch(u -> u.getContextInfo() == null
+                || !u.getContextInfo().containsKey("sourceRegion"));
     }
 
     @Test

@@ -2,9 +2,16 @@ package com.cretas.aims.service.importrecon;
 
 import com.cretas.aims.entity.importrecon.ImportReconDiff;
 import com.cretas.aims.entity.importrecon.ImportReconRun;
+import com.cretas.aims.entity.importrecon.ImportReconSourceProfile;
+import com.cretas.aims.entity.smartbi.enums.UploadStatus;
+import com.cretas.aims.entity.smartbi.postgres.SmartBiDynamicData;
+import com.cretas.aims.entity.smartbi.postgres.SmartBiPgExcelUpload;
 import com.cretas.aims.integration.DisposablePostgresTargetGuard;
 import com.cretas.aims.repository.importrecon.ImportReconDiffRepository;
 import com.cretas.aims.repository.importrecon.ImportReconRunRepository;
+import com.cretas.aims.repository.importrecon.ImportReconSourceProfileRepository;
+import com.cretas.aims.repository.smartbi.postgres.SmartBiDynamicDataRepository;
+import com.cretas.aims.repository.smartbi.postgres.SmartBiPgExcelUploadRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,15 +36,21 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -53,7 +66,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test")
 @EntityScan(basePackages = "com.cretas.aims.entity")
-@EnableJpaRepositories(basePackages = "com.cretas.aims.repository.importrecon")
+@EnableJpaRepositories(basePackages = {"com.cretas.aims.repository.importrecon",
+        "com.cretas.aims.repository.smartbi.postgres"})
 @Import({ImportReconRunStore.class, ImportReconEnqueuer.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class ImportReconPostgresContractTest {
@@ -83,6 +97,10 @@ class ImportReconPostgresContractTest {
     @Autowired ImportReconEnqueuer enqueuer;
     @Autowired ImportReconRunRepository runs;
     @Autowired ImportReconDiffRepository diffs;
+    @Autowired ImportReconSourceProfileRepository profiles;
+    @Autowired ImportReconRunStore store;
+    @Autowired SmartBiPgExcelUploadRepository uploads;
+    @Autowired SmartBiDynamicDataRepository dynamicData;
     @Autowired PlatformTransactionManager txManager;
 
     private final String factory = "F-RECON-" + UUID.randomUUID().toString().substring(0, 8);
@@ -93,12 +111,124 @@ class ImportReconPostgresContractTest {
         try (Connection c = dataSource.getConnection()) {
             ScriptUtils.executeSqlScript(c, new ClassPathResource("db/flyway/V20261126_01__import_reconciliation.sql"));
         }
+        profiles.saveAndFlush(profile(factory, "s".repeat(64), true));
     }
 
     @AfterEach
     void clean() {
         jdbc.update("DELETE FROM import_recon_diffs WHERE factory_id LIKE 'F-RECON-%'");
         jdbc.update("DELETE FROM import_recon_runs WHERE factory_id LIKE 'F-RECON-%'");
+        jdbc.update("DELETE FROM import_recon_source_profiles WHERE factory_id LIKE 'F-RECON-%'");
+        jdbc.update("DELETE FROM smart_bi_dynamic_data WHERE factory_id LIKE 'F-RECON-%'");
+        jdbc.update("DELETE FROM smart_bi_pg_excel_uploads WHERE factory_id LIKE 'F-RECON-%'");
+    }
+
+    private static ImportReconSourceProfile profile(String factoryId, String signature, boolean enabled) {
+        ImportReconSourceProfile p = new ImportReconSourceProfile();
+        p.setFactoryId(factoryId);
+        p.setHeaderSignature(signature);
+        p.setRole(ImportReconSourceProfile.Role.OUTPUT_BY_DAY);
+        p.setColumnMap(ImportReconEngineContractTest.CAPACITY_MAP);
+        p.setIndependent(true);
+        p.setEnabled(enabled);
+        return p;
+    }
+
+    // ---------- 批号长度 (H3): 几十个批号的差异必须能存下, 且按原样读回 ----------
+
+    @Test
+    void aDiffWithVeryManyLotsIsStoredWhole() {
+        String lots = IntStream.range(0, 400).mapToObj(i -> "261013-TB002-" + i).collect(Collectors.joining(","));
+        String runId = enqueuer.enqueue(factory, 1L, ImportReconRun.Trigger.UPLOAD);
+        ImportReconEngine.DiffDraft d = new ImportReconEngine.DiffDraft("K-LOTS", ImportReconEngine.RULE_F3,
+                LocalDate.of(2026, 10, 13), "TB002", "pt-b", lots, "{\"present\":true}", "{\"present\":false}",
+                new BigDecimal("6"), "箱", "[]", "f".repeat(64));
+
+        store.finish(runId, new ImportReconEngine.Result(List.of(d), 1, Set.of(), List.of()));
+
+        assertThat(lots.length()).isGreaterThan(5000);
+        assertThat(diffs.findByFactoryIdAndDedupKey(factory, "K-LOTS").orElseThrow().getLotNo()).isEqualTo(lots);
+        assertThat(runs.findById(runId).orElseThrow().getStatus()).isEqualTo(ImportReconRun.Status.MEASURED);
+
+        // 两侧都量到且不差 ⇒ 自动关; 又差了 ⇒ 重新打开
+        store.finish(runId, new ImportReconEngine.Result(List.of(), 1, Set.of("K-LOTS"), List.of()));
+        assertThat(diffs.findByFactoryIdAndDedupKey(factory, "K-LOTS").orElseThrow().getState())
+                .isEqualTo(ImportReconDiff.State.AUTO_CLOSED);
+        store.finish(runId, new ImportReconEngine.Result(List.of(d), 1, Set.of(), List.of()));
+        assertThat(diffs.findByFactoryIdAndDedupKey(factory, "K-LOTS").orElseThrow().getState())
+                .isEqualTo(ImportReconDiff.State.OPEN);
+    }
+
+    @Test
+    void aProfileIsUniquePerFactoryAndHeaderAndOnlyEnabledOnesCount() {
+        assertThatThrownBy(() -> profiles.saveAndFlush(profile(factory, "s".repeat(64), true)))
+                .hasMessageContaining("uk_import_recon_source_profiles");
+        profiles.saveAndFlush(profile(factory, "t".repeat(64), false));
+        assertThat(profiles.findByFactoryIdOrderByCreatedAtAsc(factory)).hasSize(2);
+        assertThat(profiles.findByFactoryIdAndEnabledTrueAndRoleIn(factory, ImportReconRunStore.ROLES)).hasSize(1);
+        assertThat(profiles.existsByFactoryIdAndEnabledTrueAndRoleIn("other", ImportReconRunStore.ROLES)).isFalse();
+        assertThat(profiles.findByFactoryIdAndHeaderSignature("other", "s".repeat(64))).isEmpty();
+        // JSONB 原样读回, 能解析
+        assertThat(ImportReconColumnMap.parse(profiles.findByFactoryIdAndHeaderSignature(factory, "s".repeat(64))
+                .orElseThrow().getColumnMap()).kgColumn()).isEqualTo("折合公斤数");
+    }
+
+    // ---------- 上传头 / 行 / 解析中 (smartbi 表, 与生产同一份实体映射) ----------
+
+    @Test
+    void theUploadQueriesOnlySeeThisFactorysRecentCompletedUploads() {
+        String other = factory + "-X";
+        Long a = upload(factory, "a.xlsx", UploadStatus.COMPLETED, Map.of("sourceRegion", "12-20"));
+        Long b = upload(factory, "b.xlsx", UploadStatus.COMPLETED, null);
+        upload(other, "a.xlsx", UploadStatus.COMPLETED, null);
+        Long old = upload(factory, "old.xlsx", UploadStatus.COMPLETED, null);
+        jdbc.update("UPDATE smart_bi_pg_excel_uploads SET updated_at = NOW() - INTERVAL '300 days', "
+                + "created_at = NOW() - INTERVAL '300 days' WHERE id = ?", old);
+        upload(factory, "a.xlsx", UploadStatus.PARSING, null);
+
+        LocalDateTime since = LocalDateTime.now().minusDays(180);
+        List<Object[]> heads = uploads.findReconHeads(factory, since, 10);
+        assertThat(heads).extracting(h -> ((Number) h[0]).longValue()).containsExactly(b, a);
+        assertThat(heads.get(1)).containsExactly(a, "a.xlsx", "Sheet1", 3, "12-20", factory);
+        assertThat(heads.get(0)[4]).isNull();
+        assertThat(uploads.findReconHeads(factory, since, 1)).hasSize(1);
+
+        assertThat(uploads.findFileNames(factory, List.of(a, b))).containsExactlyInAnyOrder("a.xlsx", "b.xlsx");
+        assertThat(uploads.findFileNames(other, List.of(a, b))).isEmpty();
+        Set<UploadStatus> busy = Set.of(UploadStatus.PARSING, UploadStatus.RETRYING);
+        LocalDateTime recent = LocalDateTime.now().minusMinutes(30);
+        assertThat(uploads.existsByFactoryIdAndUploadStatusInAndUpdatedAtAfter(factory, busy, recent)).isTrue();
+        assertThat(uploads.existsByFactoryIdAndUploadStatusInAndUpdatedAtAfter(other, busy, recent)).isFalse();
+        assertThat(uploads.existsByFactoryIdAndUploadStatusInAndUpdatedAtAfterAndFileNameIn(
+                factory, busy, recent, List.of("a.xlsx"))).isTrue();
+        assertThat(uploads.existsByFactoryIdAndUploadStatusInAndUpdatedAtAfterAndFileNameIn(
+                factory, busy, recent, List.of("b.xlsx"))).isFalse();
+        assertThat(uploads.existsByFactoryIdAndUploadStatusInAndUpdatedAtAfter(
+                factory, busy, LocalDateTime.now().plusMinutes(1))).as("卡死很久的不算").isFalse();
+
+        for (int i = 0; i < 3; i++) {
+            SmartBiDynamicData d = new SmartBiDynamicData();
+            d.setFactoryId(factory);
+            d.setUploadId(a);
+            d.setRowIndex(i);
+            d.setRowData(Map.of("编码", "TA00" + i));
+            dynamicData.saveAndFlush(d);
+        }
+        var first = dynamicData.findSliceByFactoryIdAndUploadIdOrderByRowIndex(factory, a, PageRequest.of(0, 2));
+        assertThat(first.getContent()).extracting(SmartBiDynamicData::getRowIndex).containsExactly(0, 1);
+        assertThat(first.hasNext()).isTrue();
+        assertThat(dynamicData.findSliceByFactoryIdAndUploadIdOrderByRowIndex(other, a, PageRequest.of(0, 2))).isEmpty();
+    }
+
+    private Long upload(String factoryId, String file, UploadStatus status, Map<String, Object> context) {
+        SmartBiPgExcelUpload u = new SmartBiPgExcelUpload();
+        u.setFactoryId(factoryId);
+        u.setFileName(file);
+        u.setSheetName("Sheet1");
+        u.setRowCount(3);
+        u.setUploadStatus(status);
+        u.setContextInfo(context);
+        return uploads.saveAndFlush(u).getId();
     }
 
     @Test
@@ -166,14 +296,28 @@ class ImportReconPostgresContractTest {
         assertThat(runs.countByFactoryIdAndStatus(factory, ImportReconRun.Status.PENDING)).isEqualTo(1);
         assertThat(diffs.findByFactoryIdAndDedupKey(factory, "K2")).isPresent();
         assertThat(diffs.countByFactoryIdAndState(factory, ImportReconDiff.State.OPEN)).isEqualTo(1);
-        assertThat(diffs.findByFactoryIdAndStateOrderByBizDateDescProductCodeAsc(
-                factory, ImportReconDiff.State.OPEN, PageRequest.of(0, 5))).hasSize(1);
+        LocalDate d = LocalDate.of(2026, 10, 13);
+        LocalDate max = LocalDate.of(9999, 12, 31);
+        LocalDate min = LocalDate.of(1900, 1, 1);
+        var open = ImportReconDiff.State.OPEN;
+        assertThat(diffs.search(factory, open, min, max, "", PageRequest.of(0, 5))).hasSize(1);
+        assertThat(diffs.search(factory, open, d.plusDays(1), max, "", PageRequest.of(0, 5))).isEmpty();
+        assertThat(diffs.search(factory, open, min, max, "NOPE", PageRequest.of(0, 5))).isEmpty();
+        assertThat(diffs.search("other", open, min, max, "", PageRequest.of(0, 5))).isEmpty();
+        assertThat(diffs.totalsByUnit(factory, open, min, max, "")).hasSize(1);
+        assertThat(diffs.totalsByUnit("other", open, min, max, "")).isEmpty();
+        assertThat(diffs.findByFactoryIdAndStateAndDedupKeyIn(factory, open, List.of("K2", "K9"))).hasSize(1);
+        assertThat(diffs.findByFactoryIdAndStateAndDedupKeyIn("other", open, List.of("K2"))).isEmpty();
+        LocalDateTime settled = LocalDateTime.now().plusMinutes(1);
+        assertThat(runs.findByStatusAndUpdatedAtLessThanEqualOrderByStartedAtAsc(
+                ImportReconRun.Status.PENDING, settled, PageRequest.of(0, 50))).isNotEmpty();
         String id = runs.findByFactoryIdOrderByStartedAtDesc(factory, PageRequest.of(0, 1)).get(0).getId();
-        assertThat(runs.claim(id, java.time.LocalDateTime.now())).isEqualTo(1);
-        assertThat(runs.claim(id, java.time.LocalDateTime.now())).as("已认领不能再认领").isZero();
+        assertThat(runs.claim(id, LocalDateTime.now().minusDays(1))).as("还没静默").isZero();
+        assertThat(runs.claim(id, settled)).isEqualTo(1);
+        assertThat(runs.claim(id, settled)).as("已认领不能再认领").isZero();
         assertThat(runs.findByIdAndFactoryId(id, "other")).isEmpty();
         assertThat(runs.findByStatusAndUpdatedAtBefore(ImportReconRun.Status.RUNNING,
-                java.time.LocalDateTime.now().plusMinutes(1))).extracting(ImportReconRun::getId).contains(id);
+                LocalDateTime.now().plusMinutes(1))).extracting(ImportReconRun::getId).contains(id);
     }
 
     private void insertRun(String status) {

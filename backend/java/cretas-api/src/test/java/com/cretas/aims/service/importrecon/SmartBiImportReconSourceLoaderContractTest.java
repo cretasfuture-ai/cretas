@@ -2,42 +2,46 @@ package com.cretas.aims.service.importrecon;
 
 import com.cretas.aims.entity.smartbi.enums.UploadStatus;
 import com.cretas.aims.entity.smartbi.postgres.SmartBiDynamicData;
-import com.cretas.aims.entity.smartbi.postgres.SmartBiPgExcelUpload;
 import com.cretas.aims.repository.smartbi.postgres.SmartBiDynamicDataRepository;
 import com.cretas.aims.repository.smartbi.postgres.SmartBiPgExcelUploadRepository;
+import jakarta.persistence.EntityManager;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.data.domain.PageImpl;
+import org.mockito.ArgumentCaptor;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.SliceImpl;
 
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 对账读来源的租户边界 (B468 S1): 只读本厂的上传和行; 别厂上传即使被仓储漏出来也不能进对账; 超大上传跳过并如实记录。
+ * 对账读来源的租户边界与内存边界 (B468 S1): 只读本厂的上传和行; 一页一页读、读完一页清一页; 读够就停。
  */
 class SmartBiImportReconSourceLoaderContractTest {
 
     private final SmartBiPgExcelUploadRepository uploads = mock(SmartBiPgExcelUploadRepository.class);
     private final SmartBiDynamicDataRepository data = mock(SmartBiDynamicDataRepository.class);
+    private final EntityManager em = mock(EntityManager.class);
     private final SmartBiImportReconSourceLoader loader = new SmartBiImportReconSourceLoader(uploads, data);
 
-    private static SmartBiPgExcelUpload upload(long id, String factory, String file, int rows) {
-        SmartBiPgExcelUpload u = new SmartBiPgExcelUpload();
-        u.setId(id);
-        u.setFactoryId(factory);
-        u.setFileName(file);
-        u.setSheetName("Sheet1");
-        u.setRowCount(rows);
-        return u;
+    @BeforeEach
+    void setUp() {
+        loader.setEntityManager(em);
     }
 
     private static SmartBiDynamicData row(int idx) {
@@ -49,41 +53,81 @@ class SmartBiImportReconSourceLoaderContractTest {
 
     @Test
     void anotherFactorysUploadLeakedByTheRepositoryNeverEntersTheComparison() {
-        when(uploads.findByFactoryIdAndUploadStatus("F1", UploadStatus.COMPLETED))
-                .thenReturn(List.of(upload(1, "F1", "a.xlsx", 1), upload(2, "OTHER", "b.xlsx", 1)));
-        when(data.findByFactoryIdAndUploadIdOrderByRowIndex(eq("F1"), eq(1L), any(Pageable.class)))
-                .thenReturn(new PageImpl<>(List.of(row(0))));
+        when(uploads.findReconHeads(eq("F1"), any(), anyInt())).thenReturn(List.of(
+                new Object[]{1L, "a.xlsx", "Sheet1", 3, null, "F1"},
+                new Object[]{2L, "b.xlsx", "Sheet1", 3, null, "OTHER"},
+                new Object[]{3L, null, null, null, "0-9", "F1"}));
 
-        ImportReconSourceLoader.Loaded loaded = loader.load("F1");
-
-        assertThat(loaded.sheets()).extracting(ImportReconEngine.SourceSheet::fileName).containsExactly("a.xlsx");
-        verify(data, never()).findByFactoryIdAndUploadIdOrderByRowIndex(eq("OTHER"), anyLong(), any(Pageable.class));
-        verify(data, never()).findByFactoryIdAndUploadIdOrderByRowIndex(any(), eq(2L), any(Pageable.class));
+        assertThat(loader.heads("F1", LocalDateTime.now(), 10)).containsExactly(
+                new ImportReconEngine.Head(1, "a.xlsx", "Sheet1", 3, null),
+                new ImportReconEngine.Head(3, null, null, 0, "0-9"));
     }
 
     @Test
-    void rowsAreAlwaysReadWithTheCallersFactoryId() {
-        when(uploads.findByFactoryIdAndUploadStatus("F1", UploadStatus.COMPLETED))
-                .thenReturn(List.of(upload(1, "F1", "a.xlsx", 1)));
-        when(data.findByFactoryIdAndUploadIdOrderByRowIndex(eq("F1"), eq(1L), any(Pageable.class)))
-                .thenReturn(new PageImpl<>(List.of(row(0))));
+    void rowsAreReadPageByPageWithTheCallersFactoryIdAndEachPageIsReleased() {
+        when(data.findSliceByFactoryIdAndUploadIdOrderByRowIndex(eq("F1"), eq(1L), any(Pageable.class)))
+                .thenAnswer(inv -> {
+                    Pageable p = inv.getArgument(2);
+                    return new SliceImpl<>(List.of(row(p.getPageNumber())), p, p.getPageNumber() < 2);
+                });
+        List<Integer> seen = new ArrayList<>();
 
-        ImportReconSourceLoader.Loaded loaded = loader.load("F1");
+        loader.readRows("F1", 1L, page -> {
+            page.forEach(r -> seen.add(r.index()));
+            return true;
+        });
 
-        assertThat(loaded.sheets()).hasSize(1);
-        assertThat(loaded.sheets().get(0).rows()).hasSize(1);
-        verify(data).findByFactoryIdAndUploadIdOrderByRowIndex(eq("F1"), eq(1L), any(Pageable.class));
+        assertThat(seen).containsExactly(0, 1, 2);
+        verify(em, times(3)).clear();
+        for (int i = 0; i < 3; i++) {
+            verify(data).findSliceByFactoryIdAndUploadIdOrderByRowIndex("F1", 1L,
+                    PageRequest.of(i, SmartBiImportReconSourceLoader.PAGE));
+        }
+        verifyNoMoreInteractions(data);
     }
 
     @Test
-    void anOversizedUploadIsSkippedAndReportedNotSilentlyDropped() {
-        when(uploads.findByFactoryIdAndUploadStatus("F1", UploadStatus.COMPLETED))
-                .thenReturn(List.of(upload(9, "F1", "huge.xlsx", ImportReconSourceLoader.MAX_ROWS + 1)));
+    void readingStopsAsSoonAsTheSinkHasEnough() {
+        when(data.findSliceByFactoryIdAndUploadIdOrderByRowIndex(eq("F1"), eq(1L), any(Pageable.class)))
+                .thenAnswer(inv -> new SliceImpl<>(List.of(row(0)), inv.getArgument(2), true));
 
-        ImportReconSourceLoader.Loaded loaded = loader.load("F1");
+        loader.readRows("F1", 1L, page -> false);
 
-        assertThat(loaded.sheets()).isEmpty();
-        assertThat(loaded.skippedLarge()).containsKey(9L);
-        verify(data, never()).findByFactoryIdAndUploadIdOrderByRowIndex(any(), anyLong(), any(Pageable.class));
+        verify(data, times(1)).findSliceByFactoryIdAndUploadIdOrderByRowIndex(any(), any(), any());
+    }
+
+    @Test
+    void theHeaderSampleIsBoundedAndScopedToTheFactory() {
+        when(data.findSliceByFactoryIdAndUploadIdOrderByRowIndex("F1", 1L, PageRequest.of(0, 20)))
+                .thenReturn(new SliceImpl<>(List.of(row(0))));
+        assertThat(loader.sample("F1", 1L, 20)).hasSize(1);
+        verify(data).findSliceByFactoryIdAndUploadIdOrderByRowIndex("F1", 1L, PageRequest.of(0, 20));
+        verifyNoMoreInteractions(data);
+    }
+
+    @Test
+    void anUnfinishedUploadIsOnlyLookedForAmongFilesOfTheSameNameInTheSameFactory() {
+        LocalDateTime after = LocalDateTime.now().minusMinutes(30);
+        when(uploads.findFileNames("F1", List.of(1L))).thenReturn(List.of("周表.xlsx"));
+        when(uploads.existsByFactoryIdAndUploadStatusInAndUpdatedAtAfterAndFileNameIn(
+                eq("F1"), any(), eq(after), eq(List.of("周表.xlsx")))).thenReturn(true);
+
+        assertThat(loader.hasInFlight("F1", List.of(1L), after)).isTrue();
+        assertThat(loader.hasInFlight("F1", List.of(2L), after)).as("查不到文件名 ⇒ 不等").isFalse();
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Collection<UploadStatus>> st = ArgumentCaptor.forClass(Collection.class);
+        verify(uploads).existsByFactoryIdAndUploadStatusInAndUpdatedAtAfterAndFileNameIn(eq("F1"), st.capture(), any(), any());
+        assertThat(st.getValue()).contains(UploadStatus.PARSING, UploadStatus.RETRYING)
+                .doesNotContain(UploadStatus.COMPLETED, UploadStatus.FAILED);
+        verify(uploads, never()).existsByFactoryIdAndUploadStatusInAndUpdatedAtAfter(any(), any(), any());
+    }
+
+    @Test
+    void aManualRunWaitsForAnyUnfinishedUploadOfTheFactory() {
+        LocalDateTime after = LocalDateTime.now().minusMinutes(30);
+        when(uploads.existsByFactoryIdAndUploadStatusInAndUpdatedAtAfter(eq("F1"), any(), eq(after))).thenReturn(true);
+        assertThat(loader.hasInFlight("F1", List.of(), after)).isTrue();
+        assertThat(loader.hasInFlight("F2", List.of(), after)).isFalse();
     }
 }
