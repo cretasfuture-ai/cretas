@@ -9,6 +9,7 @@ import { defineComponent, onMounted } from 'vue';
 const getMock = vi.fn();
 vi.mock('@/api/request', () => ({ get: (...args: unknown[]) => getMock(...args) }));
 vi.mock('@/store/modules/auth', () => ({ useAuthStore: () => ({ factoryId: 'F006' }) }));
+vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (k: string) => k }) }));
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
 import QualityRateWidget from '../endpoint/QualityRateWidget.vue';
@@ -37,6 +38,7 @@ describe('QualityRateWidget passRate 三态', () => {
     const w = await render({ passRate: null, failRate: 0, totalInspections: 3, pendingBatches: 3 });
     expect(w.find('.qr-value').text()).toBe('-');
     expect(w.text()).not.toContain('0.0%');
+    expect(w.text()).toContain('quality.rateWidget.noPassRate');
   });
 
   it('passRate=0（真 0）仍显示 0.0%', async () => {

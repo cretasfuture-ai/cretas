@@ -157,6 +157,33 @@ class ProcessingServiceImplQualityNullPassRateContractTest {
     }
 
     @Test
+    @DisplayName("趋势：无检验日 / 全待检日 passRate 为 null（日期保留），有读数日正常，真 0 仍是 0")
+    void trendPointsAreNullWhenNoComputablePassRate() {
+        LocalDate today = LocalDate.now();
+        LocalDate pendingDay = today.minusDays(1);
+        LocalDate zeroDay = today.minusDays(2);
+        QualityInspection pending = inspection("PENDING", null);
+        pending.setInspectionDate(pendingDay);
+        QualityInspection zero = inspection("FAIL", BigDecimal.ZERO);
+        zero.setInspectionDate(zeroDay);
+        QualityInspection normal = inspection("PASS", BigDecimal.valueOf(90));
+        givenInspections(List.of(pending, zero, normal));
+
+        List<Map<String, Object>> trends = service.getQualityTrends(F_ID, 5);
+
+        assertThat(trends).hasSize(6);
+        Map<LocalDate, Map<String, Object>> byDate = new java.util.HashMap<>();
+        for (Map<String, Object> point : trends) byDate.put((LocalDate) point.get("date"), point);
+        assertThat(byDate.get(today.minusDays(5))).containsKey("passRate");
+        assertThat(byDate.get(today.minusDays(5)).get("passRate")).isNull();
+        assertThat(byDate.get(today.minusDays(5))).containsEntry("inspectionCount", 0);
+        assertThat(byDate.get(pendingDay).get("passRate")).isNull();
+        assertThat(byDate.get(pendingDay)).containsEntry("inspectionCount", 1);
+        assertThat((BigDecimal) byDate.get(zeroDay).get("passRate")).isEqualByComparingTo("0");
+        assertThat((BigDecimal) byDate.get(today).get("passRate")).isEqualByComparingTo("90");
+    }
+
+    @Test
     @DisplayName("待检混入真读数：只按有 pass_rate 的记录求平均，正常出等级")
     void normalAveragesOnlyReportedRates() {
         givenInspections(List.of(inspection("PASS", BigDecimal.valueOf(100)),

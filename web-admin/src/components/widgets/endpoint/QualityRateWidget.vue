@@ -8,6 +8,7 @@
  */
 import { onMounted, computed } from 'vue';
 import { useRouter } from 'vue-router';
+import { useI18n } from 'vue-i18n';
 import { useAuthStore } from '@/store/modules/auth';
 import { get } from '@/api/request';
 import type { QualityStats } from '@/types/api';
@@ -29,6 +30,7 @@ const props = withDefaults(
   }
 );
 
+const { t } = useI18n();
 const router = useRouter();
 const authStore = useAuthStore();
 
@@ -85,7 +87,7 @@ function goToInspections(): void {
       <div v-if="passRate !== null" class="qr-context">
         合格 vs 不合格 {{ failRate.toFixed(1) }}%
       </div>
-      <div v-else class="qr-context">本月检验尚无合格率（待检）</div>
+      <div v-else class="qr-context">{{ t('quality.rateWidget.noPassRate') }}</div>
       <div v-if="todayInspections > 0" class="qr-today">
         今日新增 {{ todayInspections }} 次检测
       </div>

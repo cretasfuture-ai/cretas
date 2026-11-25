@@ -1919,7 +1919,8 @@ public class ProcessingServiceImpl implements ProcessingService {
                         .filter(rate -> rate != null)
                         .collect(Collectors.toList());
 
-                BigDecimal avgPassRate = BigDecimal.ZERO;
+                // B469: 当天有检验但都没有 pass_rate(待检) → 该点 null, 不补 0。
+                BigDecimal avgPassRate = null;
                 if (!validRates.isEmpty()) {
                     avgPassRate = validRates.stream()
                             .reduce(BigDecimal.ZERO, BigDecimal::add)
@@ -1928,7 +1929,8 @@ public class ProcessingServiceImpl implements ProcessingService {
                 dayTrend.put("passRate", avgPassRate);
                 dayTrend.put("inspectionCount", dayInspections.size());
             } else {
-                dayTrend.put("passRate", BigDecimal.ZERO);
+                // B469: 没有检验的日期保留日期, 合格率 null(不是 0%)。
+                dayTrend.put("passRate", null);
                 dayTrend.put("inspectionCount", 0);
             }
             trends.add(dayTrend);
