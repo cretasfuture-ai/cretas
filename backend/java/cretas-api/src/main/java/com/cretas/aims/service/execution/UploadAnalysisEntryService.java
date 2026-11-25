@@ -100,6 +100,11 @@ public class UploadAnalysisEntryService {
     }
 
     boolean enabledFor(String factoryId) {
+        return isEnabled(thresholds, factoryId);
+    }
+
+    /** 本厂开关的唯一判定 (服务端流入口与 feature-config 下发共用, 读失败 = 关)。 */
+    public static boolean isEnabled(ThresholdResolverService thresholds, String factoryId) {
         try {
             return "true".equalsIgnoreCase(
                     thresholds.getString(factoryId, ThresholdKeys.AI_UPLOAD_ENTRY_ENABLED, "false").trim());

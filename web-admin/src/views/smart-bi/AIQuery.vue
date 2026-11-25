@@ -91,6 +91,7 @@ import { historyForSource } from './components/chat/aiChatContext';
 import { sanitizeCustomerAiText } from './components/chat/customerAiText';
 import { buildJavaIntentChartOption } from './components/chat/javaIntentChartAdapter';
 import { chooseAiQueryRoute } from './components/chat/aiQueryRoute';
+import { getUploadEntryEnabled, streamUploadEntry, uploadEntryBlockedForViewer, type UploadEntryCallbacks } from '@/api/smartbi/uploadEntry';
 import { sanitizeFactoryAiText } from './components/chat/factoryAiText';
 import { fitCompactCategoryLabels, localizeAskChartTitle } from './components/chat/askChartLabels';
 import { askPromptLabel } from './components/chat/askPromptLabel';
@@ -190,6 +191,10 @@ interface ChatMessage {
   incompleteReason?: AnalysisResult['incompleteReason'] | 'connection_interrupted' | 'unknown';
   userMessageId?: string;
   analysisRequest?: Parameters<typeof chatAnalysisStream>[0];
+  // B355-S1B: 这一轮走了 Java 统一入口 (开关开 + 显式选表)。重试必须沿用同一入口, 不得掉回直连上传问答。
+  unifiedEntry?: { intentCode?: string };
+  // 统一入口先问按钮: 点选要带 intentCode + sessionId (与 clarifyActions 同序)。
+  clarifyChoices?: Array<{ label: string; intentCode: string }>;
   // Original query for retry button to re-send.
   origQuery?: string;
   // AI Chat Unification (2026-05-13): Tool produced a downloadable file.
@@ -1039,11 +1044,12 @@ function handleIncompleteRetry(message: ChatMessage) {
     historyUploadId: message.historyUploadId,
     userMessageId: message.userMessageId,
     analysisRequest: request,
+    unifiedEntry: message.unifiedEntry,
   };
   isTyping.value = true;
   // An older retry can use its captured context without moving the session's latest turn backwards.
   const isLatest = !chatHistory.value.slice(index + 1).some(item => item.role === 'user');
-  startAnalysisStream(message.id, isLatest ? request : { ...request, sessionId: undefined });
+  startAnalysisStream(message.id, isLatest ? request : { ...request, sessionId: undefined }, message.unifiedEntry);
 }
 
 const incompleteMessages = {
@@ -1188,6 +1194,23 @@ onBeforeUnmount(() => { isComponentAlive = false; });
 // (337 Tools + Skill orchestration). Python chatAnalysisStream falls
 // through only when Java can't help AND the user has uploaded data.
 const javaIntentSessionId = ref<string | undefined>(undefined);
+
+// ── B355-S1B: 问数据统一入口开关 (本厂 ai.upload_entry.enabled, 由 feature-config 只读下发) ──
+// 只有明确读到 true 才开; 没读完 / 读失败 / 切厂切账号后重新读完之前一律 false (走旧路径, 与改前逐字一致)。
+const uploadEntryOn = ref(false);
+let uploadEntryLoadSeq = 0;
+watch(
+  () => [authStore.factoryId, authStore.user?.id] as const,
+  async ([fid]) => {
+    const seq = ++uploadEntryLoadSeq;
+    uploadEntryOn.value = false;
+    if (!fid) return;
+    let enabled = false;
+    try { enabled = await getUploadEntryEnabled(fid) === true && !uploadEntryBlockedForViewer(fid); } catch { enabled = false; }
+    if (seq === uploadEntryLoadSeq) uploadEntryOn.value = enabled;
+  },
+  { immediate: true },
+);
 
 // ── AI 读写分离 (2026-07-23) ──────────────────────────────────────────
 // 「咨询」tab → mode=READ (写意图被后端拦截); 「操作」tab → mode=OPERATE.
@@ -1811,6 +1834,7 @@ async function sendMessage(
   displayLabel?: string,
   templateCode?: string,
   pageRequest?: { action: PageAction; token: string; sessionId: string },
+  unifiedChoiceCode?: string,
 ) {
   const query = pageRequest ? displayLabel : inputQuery.value.trim();
   if (!query) return;
@@ -1896,16 +1920,25 @@ async function sendMessage(
     sessionId: getOrCreateChatSessionId(),
     turnId: createChatSessionId(),
   };
-  startAnalysisStream(assistantId, requestParams);
+  // B355-S1B: 开关开 + 显式选了具体表 => 走 Java 统一入口 (contractVersion + uploadId + sourceScope)。
+  // 开关关 (或没读到) 时 unified 恒为 false, 下面与改前逐字相同。
+  const unified = uploadEntryOn.value && !pageRequest && !templateCode && explicitlySelected
+    && uploadId !== null && uploadId > 0;
+  startAnalysisStream(assistantId, requestParams, unified ? { intentCode: unifiedChoiceCode } : undefined);
 }
 
-function startAnalysisStream(assistantId: string, requestParams: NonNullable<ChatMessage['analysisRequest']>) {
+function startAnalysisStream(
+  assistantId: string,
+  requestParams: NonNullable<ChatMessage['analysisRequest']>,
+  unifiedEntry?: { intentCode?: string },
+) {
   const { query } = requestParams;
   // Helper to find the assistant message
   const getMessageIndex = () => chatHistory.value.findIndex(m => m.id === assistantId);
   const assistant = chatHistory.value[getMessageIndex()];
   if (!assistant) return;
   assistant.analysisRequest = requestParams;
+  assistant.unifiedEntry = unifiedEntry;
 
   // SSE degradation watchdog: 30s warning + 60s retry button (backend status 心跳会 reset)
   // 200K 行冷缓存聚合实测 35s — 30s 有 brief "网络不稳定" 警告是可接受的,60s 才 retry 兜底
@@ -1944,7 +1977,7 @@ function startAnalysisStream(assistantId: string, requestParams: NonNullable<Cha
   const clearSseWatchdog = clearSseDegradationTimers;
 
   // Try streaming first, fall back to non-streaming
-  activeStreamController = chatAnalysisStream(requestParams, {
+  const callbacks: Parameters<typeof chatAnalysisStream>[1] = {
     onStatus(status: string) {
       const idx = getMessageIndex();
       if (idx !== -1) {
@@ -2147,7 +2180,96 @@ function startAnalysisStream(assistantId: string, requestParams: NonNullable<Cha
       activeStreamController = null;
       scrollToBottom(true);
     },
-  });
+  };
+
+  if (!unifiedEntry) {
+    activeStreamController = chatAnalysisStream(requestParams, callbacks);
+    return;
+  }
+
+  // ── B355-S1B 统一入口: 同一套气泡渲染 (onStatus/onChunk/onDataSource/onCharts/onDone/onInterrupted 复用上面),
+  // 终态恰好一个; 失败/拒绝/失效/先问由服务端原话显示, 绝不再静默改投直连上传问答 (没有 chatAnalysis 兜底)。
+  const settleTerminal = () => {
+    clearSseWatchdog();
+    if (chunkFlushTimer) { clearTimeout(chunkFlushTimer); chunkFlushTimer = null; }
+    chunkBuffer = '';
+    if (typewriterTimer) { clearTimeout(typewriterTimer); typewriterTimer = null; }
+    typewriterQueue = '';
+    isTyping.value = false;
+    activeStreamController = null;
+  };
+  const unifiedCallbacks: UploadEntryCallbacks = {
+    onStatus: callbacks.onStatus,
+    onChunk: callbacks.onChunk,
+    onDataSource: callbacks.onDataSource,
+    onCharts: callbacks.onCharts,
+    onDone: callbacks.onDone,
+    onInterrupted: callbacks.onInterrupted,
+    onError(text: string) {
+      settleTerminal();
+      const msg = chatHistory.value[getMessageIndex()];
+      if (msg) {
+        msg.content = withNoWriteNote(unifiedErrorText(text));
+        msg.loading = false;
+        msg.streaming = false;
+        msg.incompleteAnswer = true;
+        msg.origQuery = query;
+      }
+      scrollToBottom(true);
+    },
+    onOther(res) {
+      settleTerminal();
+      const msg = chatHistory.value[getMessageIndex()];
+      if (msg) {
+        const picks = (String(res.status || '').toUpperCase() === 'NEED_CLARIFICATION' && Array.isArray(res.suggestedActions))
+          ? res.suggestedActions
+            .filter((a) => a?.actionCode === 'SELECT_INTENT' && typeof a.actionName === 'string' && a.actionName.trim())
+            .map((a) => ({
+              label: String(a.actionName).trim(),
+              intentCode: String((a as { parameters?: { intentCode?: unknown } }).parameters?.intentCode ?? ''),
+            }))
+            .slice(0, 8)
+          : [];
+        msg.content = customerSafeAnswer(res.message || res.formattedText || t('common.ask.analysisFailed'));
+        msg.loading = false;
+        msg.streaming = false;
+        msg.origQuery = query;
+        if (picks.length > 0) {
+          msg.clarifyActions = picks.map((p) => p.label);
+          msg.clarifyChoices = picks.filter((p) => p.intentCode);
+          if (msg.clarifyChoices.length !== picks.length) msg.clarifyChoices = undefined;
+        } else {
+          msg.incompleteAnswer = true;
+        }
+      }
+      scrollToBottom(true);
+    },
+  };
+  activeStreamController = streamUploadEntry(authStore.factoryId ?? '', {
+    userInput: query,
+    sessionId: requestParams.sessionId,
+    uploadId: Number(requestParams.uploadId),
+    intentCode: unifiedEntry.intentCode,
+  }, unifiedCallbacks);
+}
+
+/** 统一入口的传输错误文案: 服务端 error 事件的话原样显示; HTTP/网络类用现有词条。 */
+function unifiedErrorText(text: string): string {
+  if (!text) return t('common.ask.queryError');
+  if (text.startsWith('服务请求失败') || text.startsWith('浏览器不支持')) return t('common.ask.serviceUnavailable');
+  if (/fetch|network|ERR_CONNECTION|Failed to/i.test(text)) return t('common.ask.networkError');
+  return text;
+}
+
+/** 先问按钮: 统一入口的选项带 intentCode + sessionId 点选; 其它(旧)选项仍按问题文字发送。 */
+function onClarifyClick(message: ChatMessage, index: number, label: string) {
+  const choice = message.clarifyChoices?.[index];
+  if (choice && uploadEntryOn.value && message.unifiedEntry && !isTyping.value) {
+    inputQuery.value = label;
+    void sendMessage(undefined, undefined, undefined, choice.intentCode);
+    return;
+  }
+  triggerRelatedFollowup(label);
 }
 
 /**
@@ -3092,7 +3214,7 @@ function handleKeydown(event: KeyboardEvent) {
                     type="button"
                     class="clarify-action-btn"
                     :data-testid="`suggested-action-${i}`"
-                    @click="triggerRelatedFollowup(a)"
+                    @click="onClarifyClick(message, i, a)"
                   >
                     {{ a }}
                   </button>
