@@ -54,6 +54,43 @@ async def test_bound_plan_is_rendered_after_completion_without_narrative(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_chart_guard_failure_keeps_the_verified_upload_answer(monkeypatch, analysis_cache, caplog):
+    from smartbi.services import question_chart
+
+    seen = []
+    unverified_chart = {"question_chart": {"display_answer": "未核对 99000 kg"}}
+
+    async def build_chart(*_args, **_kwargs):
+        return unverified_chart
+
+    def fail_on_chart(_query, charts):
+        if unverified_chart in charts:
+            seen.append(unverified_chart)
+            raise ValueError("chart guard could not verify the generated chart")
+        return charts, []
+
+    monkeypatch.setattr(question_chart, "build_question_chart_for_upload", build_chart)
+    monkeypatch.setattr(question_chart, "guard_requested_chart_metrics", fail_on_chart)
+    events, done, narrative, _ = await wire.ask(
+        monkeypatch, "A01 的观测重量是多少？", {UPLOAD: (ROWS, FIELDS)}, sheet_id=str(UPLOAD),
+        plans=[{**PLAN, "publish": "exact"}], answer="未核对 88000 kg", post=True,
+    )
+    assert seen == [unverified_chart] and "chart guard could not verify the generated chart" in caplog.text
+    assert not narrative and not done.get("incompleteReason") and done["charts"] == []
+    assert "A01" in done["answer"] and "1,234.50 kg" in done["answer"]
+    assert [event for event, _ in events].count("done") == 1
+    assert all(event not in ("error", "charts") for event, _ in events)
+    assert "".join(body for event, body in events if event == "chunk") == done["answer"]
+    assert all(value not in str(events) for value in ("99000", "88000"))
+    _, retried, _, _ = await wire.ask(
+        monkeypatch, "A01 的观测重量是多少？", {UPLOAD: (ROWS, FIELDS)}, sheet_id=str(UPLOAD),
+        plans=[{**PLAN, "publish": "exact"}], post=True,
+    )
+    assert seen == [unverified_chart, unverified_chart]
+    assert retried["answer"] == done["answer"] and retried["charts"] == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("mismatch", "locale"), [
     ("unit", "zh-CN"), ("group", "en-US"), ("window", "it-IT"),
 ])

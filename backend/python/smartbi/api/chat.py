@@ -3568,22 +3568,28 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                     else:
                         bound = unavailable_upload_answer(locale, "no_source")
                 charts = None
+                charts_verified = True
                 if full_source and not bound.direct and not _upload_aggregate_answer and not explicit_grouped_total:
-                    charts = _build_stream_charts(
-                        query, df, data, _rl_fm, upload_grounding=True, locale=locale,
-                        truncated_upload_chart=truncated_upload_chart, complete_chart_data=complete_chart_data,
-                        top5_by_dim=locals().get("top5_by_dim"), primary_measure=locals().get("primary_measure"),
-                        measures=locals().get("measures"),
-                    )
-                    charts = await _prefer_question_chart_for_upload(
-                        query, df, charts, source_upload_id, trusted_factory_id, locale=locale,
-                    )
-                    charts, _ = guard_requested_chart_metrics(query, charts)
-                    chart_answer = next((chart["question_chart"]["display_answer"] for chart in charts
-                                         if chart.get("question_chart", {}).get("display_answer")), None)
-                    if product_share and chart_answer:
-                        bound = BoundUploadAnswer(chart_answer, computed=True)
-                if bound_cache is not None and bound.computed and not _upload_aggregate_answer:
+                    try:
+                        charts = _build_stream_charts(
+                            query, df, data, _rl_fm, upload_grounding=True, locale=locale,
+                            truncated_upload_chart=truncated_upload_chart, complete_chart_data=complete_chart_data,
+                            top5_by_dim=locals().get("top5_by_dim"), primary_measure=locals().get("primary_measure"),
+                            measures=locals().get("measures"),
+                        )
+                        charts = await _prefer_question_chart_for_upload(
+                            query, df, charts, source_upload_id, trusted_factory_id, locale=locale,
+                        )
+                        charts, _ = guard_requested_chart_metrics(query, charts)
+                        chart_answer = next((chart["question_chart"]["display_answer"] for chart in charts
+                                             if chart.get("question_chart", {}).get("display_answer")), None)
+                        if product_share and chart_answer:
+                            bound = BoundUploadAnswer(chart_answer, computed=True)
+                    except Exception:
+                        logger.warning("[stream] unable to verify upload charts", exc_info=True)
+                        charts_verified = False
+                        charts = []
+                if bound_cache is not None and bound.computed and not _upload_aggregate_answer and charts_verified:
                     await bound_cache.store({
                         "schema": "upload-bound-result-v2", "text": bound.text, "direct": bound.direct,
                         "daily": _upload_aggregate_answer,

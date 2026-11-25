@@ -259,14 +259,29 @@ async def test_1_stale_cached_aggregate_bundle_with_batch_number_as_measure_no_l
 
 
 async def test_1_fresh_bundle_with_unchanged_roles_is_still_used_not_recomputed(monkeypatch):
+    rows = xingfa_rows()
+    totals = {kind: sum(row["架次"] for row in rows if row["品类"] == kind) for kind in ("花卷", "刀切")}
     fresh = _bundle(XINGFA_FIELDS, ["架次", "醒发分钟", "温度℃", "湿度%"], "架次",
-                    {"品类": [{"label": "刀切", "total": 99.0}, {"label": "花卷", "total": 80.0}]})
-    fresh["agg_lines"].append("- 架次 总计: 188,709,501")          # 仪器: 缓存包里的数确实会进提示词
+                    {"品类": [{"label": kind, "total": total} for kind, total in totals.items()]})
+    fresh["agg_lines"].append("- 架次 总计: 150")
     get_cache().set(5336, fresh)
-    _, _, prompts, _ = await ask(monkeypatch, "10月醒发平均多少分钟？温湿度有无异常？",
-                                 {5336: (xingfa_rows(), XINGFA_FIELDS)})
-    assert get_cache().get(5336) is fresh                         # 角色没变: 缓存包原样保留 (不白白重算)
-    assert "188,709,501" in "".join(prompts)                      # 阳性对照: 同样的装置下, 缓存包里的数读得到
+    chart_inputs = []
+    build = chat_mod._build_stream_charts
+
+    def observe(*args, **kwargs):
+        chart_inputs.append(kwargs["top5_by_dim"])
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(chat_mod, "_build_stream_charts", observe)
+    events, done, prompts, _ = await ask(
+        monkeypatch, "10月醒发平均多少分钟？温湿度有无异常？", {5336: (rows, XINGFA_FIELDS)},
+    )
+    assert get_cache().get(5336) is fresh
+    assert totals == {"花卷": 90, "刀切": 60}
+    assert chart_inputs == [fresh["top5_by_dim"]]
+    assert {"醒发分钟", "温度℃", "湿度%"} <= set(_series_names(events))
+    assert [payload for event, payload in events if event == "charts"] == [done["charts"]]
+    assert not prompts and "188,709,501" not in str(events)
 
 
 def test_1_bundle_staleness_compares_roles_of_shared_fields_only():
