@@ -243,9 +243,9 @@ class AlertEngineServiceImplTest {
                 .severity(AlertSeverity.MID)
                 .message("test")
                 .build();
-        when(eventRepository.findById(eventId)).thenReturn(Optional.of(event));
+        when(eventRepository.findByIdAndFactoryId(eventId, FACTORY_ID)).thenReturn(Optional.of(event));
 
-        AlertEvent result = service.acknowledge(eventId, 99L);
+        AlertEvent result = service.acknowledge(eventId, FACTORY_ID, 99L);
 
         assertEquals(AlertEventStatus.ACKNOWLEDGED, result.getStatus());
         assertEquals(99L, result.getAckedByUserId());
@@ -264,10 +264,10 @@ class AlertEngineServiceImplTest {
                 .severity(AlertSeverity.MID)
                 .message("test")
                 .build();
-        when(eventRepository.findById(eventId)).thenReturn(Optional.of(event));
+        when(eventRepository.findByIdAndFactoryId(eventId, FACTORY_ID)).thenReturn(Optional.of(event));
 
         assertThrows(IllegalStateException.class,
-                () -> service.acknowledge(eventId, 99L));
+                () -> service.acknowledge(eventId, FACTORY_ID, 99L));
         verify(eventRepository, never()).save(any());
     }
 
@@ -275,10 +275,10 @@ class AlertEngineServiceImplTest {
     @DisplayName("acknowledge: 事件不存在 → throw IllegalArgumentException")
     void acknowledge_eventNotFound_throws() {
         UUID eventId = UUID.randomUUID();
-        when(eventRepository.findById(eventId)).thenReturn(Optional.empty());
+        when(eventRepository.findByIdAndFactoryId(eventId, FACTORY_ID)).thenReturn(Optional.empty());
 
         assertThrows(IllegalArgumentException.class,
-                () -> service.acknowledge(eventId, 99L));
+                () -> service.acknowledge(eventId, FACTORY_ID, 99L));
     }
 
     // ==================== resolve ====================
@@ -294,9 +294,9 @@ class AlertEngineServiceImplTest {
                 .severity(AlertSeverity.MID)
                 .message("test")
                 .build();
-        when(eventRepository.findById(eventId)).thenReturn(Optional.of(event));
+        when(eventRepository.findByIdAndFactoryId(eventId, FACTORY_ID)).thenReturn(Optional.of(event));
 
-        AlertEvent result = service.resolve(eventId, 77L);
+        AlertEvent result = service.resolve(eventId, FACTORY_ID, 77L);
 
         assertEquals(AlertEventStatus.RESOLVED, result.getStatus());
         assertEquals(77L, result.getResolvedByUserId());
@@ -317,9 +317,9 @@ class AlertEngineServiceImplTest {
                 .severity(AlertSeverity.MID)
                 .message("test")
                 .build();
-        when(eventRepository.findById(eventId)).thenReturn(Optional.of(event));
+        when(eventRepository.findByIdAndFactoryId(eventId, FACTORY_ID)).thenReturn(Optional.of(event));
 
-        AlertEvent result = service.resolve(eventId, 77L);
+        AlertEvent result = service.resolve(eventId, FACTORY_ID, 77L);
 
         assertEquals(AlertEventStatus.RESOLVED, result.getStatus());
         // resolvedByUserId 不变 (no-op)

@@ -99,7 +99,7 @@ public class AlertEventAcknowledgeTool extends AbstractBusinessTool {
         AlertEvent existing = loadEvent(factoryId, params);
         Long userId = getUserId(context);
 
-        AlertEvent saved = alertEngineService.acknowledge(existing.getId(), userId);
+        AlertEvent saved = alertEngineService.acknowledge(existing.getId(), factoryId, userId);
         log.info("alert_event_acknowledge: factoryId={}, eventId={}, userId={}",
                 factoryId, saved.getId(), userId);
 
