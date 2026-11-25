@@ -755,35 +755,28 @@ async def test_r2_explicit_non_count_units_in_list_and_table_are_left_alone(monk
 @pytest.mark.parametrize("stream", [True, False])
 async def test_r2_generated_question_chart_guard_failure_returns_answer(monkeypatch, caplog, stream):
     from smartbi.api import chat
-    from smartbi.services import question_chart
+    from smartbi.services import upload_answer_binding
 
-    chart = {"question_chart": {"measure": "停机分钟"}, "option": {"series": [{"name": "停机分钟"}]}}
     seen = []
     later_guards = []
 
-    def fail(_query, charts):
-        if chart in charts:
-            seen.append(charts)
-            raise ValueError("generated question chart guard failed")
-        return charts, []
-
-    async def build_upload(*args, **kwargs):
-        return chart
+    def fail(selection, _result, _locale):
+        seen.extend(fact.value for fact in selection.facts)
+        raise ValueError("generated question chart guard failed")
 
     def later_guard(*args):
         later_guards.append(True)
         return "must not replace the fallback answer"
 
-    monkeypatch.setattr(question_chart, "build_question_chart_for_upload", build_upload)
-    monkeypatch.setattr(question_chart, "guard_requested_chart_metrics", fail)
+    monkeypatch.setattr(upload_answer_binding, "_chart_selection", fail)
     monkeypatch.setattr(chat, "detect_numeric_hallucination", later_guard)
     rows = [{"温度℃": 43}]
     plan = {"metrics": [{"func": "max", "col": "温度℃"}]}
     events, result = await bound_endpoint(monkeypatch, stream, "温度是否正常？", rows, plan)
-    assert len(seen) == int(stream) and result["charts"] == []
+    assert seen == [43] and result["charts"] == []
     assert f"温度℃ = {rows[0]['温度℃']:.2f}" in result["answer"] and "无异常" not in result["answer"]
     assert later_guards == []
-    assert ("generated question chart guard failed" in caplog.text) is stream
+    assert "generated question chart guard failed" in caplog.text
     assert not any(kind in ("error", "charts") for kind, _ in events)
 
 

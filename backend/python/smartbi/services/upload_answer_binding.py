@@ -1,7 +1,7 @@
 """Publish upload answers from this turn's executed plan and source rows."""
 
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 import json
 import logging
@@ -68,6 +68,31 @@ class BoundUploadAnswer:
     reason: str | None = None
     computed: bool = False
     direct: bool = False
+    charts: list[dict] = field(default_factory=list)
+    chart_source_id: int | None = None
+    charts_ready: bool = True
+
+
+def publish_upload_charts(bound: BoundUploadAnswer, source_id: int | None, *, restricted=False):
+    """The response may only publish chart data carried by its own bound answer."""
+    if (restricted or not bound.computed or bound.reason or not bound.charts_ready
+            or source_id is None or bound.chart_source_id != source_id):
+        return []
+    return bound.charts
+
+
+def bind_upload_product_share(question, frame, locale, source_id):
+    from smartbi.services.question_chart import build_question_chart, is_product_revenue_share
+
+    # The already-supported standalone share has its own deterministic plan.
+    # Execute it on the verified full source before consulting another planner.
+    if not is_product_revenue_share(question):
+        return None
+    chart = build_question_chart(question, frame, locale=locale)
+    if not chart:
+        return None
+    answer = chart["question_chart"]["display_answer"]
+    return BoundUploadAnswer(answer, computed=True, charts=[chart], chart_source_id=source_id)
 
 
 @dataclass(frozen=True)
@@ -147,13 +172,13 @@ def _filter_label(col, op, value):
     return f"{col} {op}" + (f" {value}" if value is not None else "")
 
 
-def _scope_label(operand, locale):
+def _scope_label(operand, locale, *, markdown=True):
     scope = operand.scope
     label = scope.col or ("行" if locale == "zh-CN" else "rows" if locale == "en-US" else "righe")
     conditions = [_filter_label(col, op, value) for col, op, value in scope.filters]
     if scope.window:
         conditions.append(_fact_window(scope.window))
-    return _display_label(label + (f" ({', '.join(conditions)})" if conditions else ""))
+    return _display_label(label + (f" ({', '.join(conditions)})" if conditions else ""), markdown=markdown)
 
 
 def _render_selected(selection, result, locale):
@@ -216,7 +241,8 @@ Use {"decision":"match","selections":[]} only when the sole executed operation i
 the main question. Otherwise return {"decision":"unavailable"}. No prose, values or new calculations."""
 
 
-async def bind_upload_answer(outcome, question, locale, select, *, timeout, previous_question=None):
+async def bind_upload_answer(outcome, question, locale, select, *, timeout, previous_question=None,
+                             source_id=None, restricted=False):
     if outcome is None:
         return unavailable_upload_answer(locale, "no_usable_plan")
     if outcome.native_refusal:
@@ -237,14 +263,15 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
         # calculators, never by the narrative model or a text cache.
         text = outcome.answer or (outcome.text if outcome.kind == "text_listing" else "")
         if text:
-            return BoundUploadAnswer(text, computed=True, direct=True)
+            return BoundUploadAnswer(text, computed=True, direct=True, charts=outcome.charts if not restricted else [],
+                                     chart_source_id=source_id)
 
     candidates = _executed_selections(outcome)
     if not candidates:
         issue = "adjusted_workdays" if outcome.result and outcome.result.mode == "unsupported_calendar" else None
         return unavailable_upload_answer(locale, "no_usable_plan", issue=issue)
     if outcome.exact_plan:
-        return _render_picked(candidates, outcome.result, locale)
+        return _render_picked(candidates, outcome.result, locale, source_id, restricted)
     try:
         prompt = json.dumps({"question": question, "previous_question": previous_question, "candidates": [
             {"id": candidate.id, **candidate.scope} for candidate in candidates
@@ -267,12 +294,82 @@ async def bind_upload_answer(outcome, question, locale, select, *, timeout, prev
         picked = candidates
     if not picked:
         return unavailable_upload_answer(locale, "no_usable_plan")
-    return _render_picked(picked, outcome.result, locale)
+    return _render_picked(picked, outcome.result, locale, source_id, restricted)
 
 
-def _render_picked(picked, result, locale):
+def _render_picked(picked, result, locale, source_id, restricted):
     for selection in picked:
         for fact in selection.facts:
             if fact.value is None or fact.unavailable:
                 return unavailable_upload_answer(locale, "no_usable_plan", issue=fact.unavailable)
-    return BoundUploadAnswer("\n".join(_render_selected(item, result, locale) for item in picked), computed=True)
+    body = "\n".join(_render_selected(item, result, locale) for item in picked)
+    if restricted or source_id is None:
+        return BoundUploadAnswer(body, computed=True)
+    try:
+        charts = [chart for selection in picked if (chart := _chart_selection(selection, result, locale))]
+    except Exception:
+        logger.warning("Unable to render the bound upload chart", exc_info=True)
+        return BoundUploadAnswer(body, computed=True, charts_ready=False)
+    return BoundUploadAnswer(body, computed=True, charts=charts, chart_source_id=source_id)
+
+
+def _chart_selection(selection, result, locale):
+    from smartbi.services.upload_daily_ask import _chart
+
+    if selection.facts:
+        # Source, filters, windows and tied winners are inherited from the
+        # selected facts. Never rebuild this series from a sheet or its preview.
+        groups = [fact for fact in selection.facts if fact.group and chart_number(fact.value) is not None]
+        if not groups:
+            return None
+        fact = groups[0]
+        axis = _scope_label(fact.numerator, locale, markdown=False)
+        if fact.denominator:
+            axis += " / " + _scope_label(fact.denominator, locale, markdown=False)
+        values = {
+            " · ".join(_display_label(_fmt(value, code=True, strip_hash=key in result.hash_cols), markdown=False)
+                       for key, value in point.group):
+            point.value * (100 if point.unit == "%" and point.operation in {"share", "ratio"} else 1)
+            for point in groups
+        }
+        # If two groups render as the same label, a chart could hide a tie.
+        if len(values) != len(groups):
+            return None
+        chart = _chart("bar", axis, fact.numerator.scope.col or axis, fact.unit, values)
+        chart["option"]["tooltip"]["renderMode"] = "richText"
+        return chart
+
+    if not result.rows:
+        return None
+    # Use only projected columns and the exact displayed rows. Code columns
+    # used as labels are never reinterpreted as measurements.
+    columns = list(zip(*result.rows))
+    metrics = [(name, values) for name, values in zip(result.columns, columns)
+               if name not in result.code_cols
+               and any(not isinstance(value, str) and chart_number(value) is not None for value in values)]
+    dimensions = [name for name in result.columns if name not in {name for name, _ in metrics}]
+    if not metrics or not dimensions:
+        return None
+    label = dimensions[0]
+    labels = [_display_label(_fmt(value, code=True, strip_hash=label in result.hash_cols), markdown=False)
+              for value in columns[result.columns.index(label)]]
+    if len(set(labels)) != len(labels):
+        return None
+    import pandas as pd
+    from smartbi.services.chart_builder import ChartBuilder
+    from smartbi.services.question_chart import build_general_axis_chart
+
+    projected = {label: labels}
+    for name, values in metrics:
+        projected[name] = [None if isinstance(value, str) else chart_number(value) for value in values]
+    frame = pd.DataFrame(projected)
+    measures = [name for name, _ in metrics]
+    title = " / ".join(measures)
+    kind = "line" if all(name in result.pct_cols for name in measures) else "bar"
+    result = build_general_axis_chart(ChartBuilder(), frame=frame, kind=kind, data=frame.to_dict("records"),
+                                      label=label, columns=measures, title=title)
+    if result.get("success"):
+        option = result["config"]
+        option.setdefault("tooltip", {})["renderMode"] = "richText"
+        return {"type": kind, "title": title, "option": option}
+    return None

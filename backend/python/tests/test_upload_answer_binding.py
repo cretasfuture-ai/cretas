@@ -55,27 +55,19 @@ async def test_bound_plan_is_rendered_after_completion_without_narrative(monkeyp
 
 @pytest.mark.asyncio
 async def test_chart_guard_failure_keeps_the_verified_upload_answer(monkeypatch, analysis_cache, caplog):
-    from smartbi.services import question_chart
+    from smartbi.services import upload_answer_binding
 
     seen = []
-    unverified_chart = {"question_chart": {"display_answer": "未核对 99000 kg"}}
+    def fail_on_chart(selection, _result, _locale):
+        seen.append(selection.facts[0].value)
+        raise ValueError("chart guard could not verify the generated chart")
 
-    async def build_chart(*_args, **_kwargs):
-        return unverified_chart
-
-    def fail_on_chart(_query, charts):
-        if unverified_chart in charts:
-            seen.append(unverified_chart)
-            raise ValueError("chart guard could not verify the generated chart")
-        return charts, []
-
-    monkeypatch.setattr(question_chart, "build_question_chart_for_upload", build_chart)
-    monkeypatch.setattr(question_chart, "guard_requested_chart_metrics", fail_on_chart)
+    monkeypatch.setattr(upload_answer_binding, "_chart_selection", fail_on_chart)
     events, done, narrative, _ = await wire.ask(
         monkeypatch, "A01 的观测重量是多少？", {UPLOAD: (ROWS, FIELDS)}, sheet_id=str(UPLOAD),
         plans=[{**PLAN, "publish": "exact"}], answer="未核对 88000 kg", post=True,
     )
-    assert seen == [unverified_chart] and "chart guard could not verify the generated chart" in caplog.text
+    assert seen == [1234.5] and "chart guard could not verify the generated chart" in caplog.text
     assert not narrative and not done.get("incompleteReason") and done["charts"] == []
     assert "A01" in done["answer"] and "1,234.50 kg" in done["answer"]
     assert [event for event, _ in events].count("done") == 1
@@ -86,8 +78,82 @@ async def test_chart_guard_failure_keeps_the_verified_upload_answer(monkeypatch,
         monkeypatch, "A01 的观测重量是多少？", {UPLOAD: (ROWS, FIELDS)}, sheet_id=str(UPLOAD),
         plans=[{**PLAN, "publish": "exact"}], post=True,
     )
-    assert seen == [unverified_chart, unverified_chart]
+    assert seen == [1234.5, 1234.5]
     assert retried["answer"] == done["answer"] and retried["charts"] == []
+
+
+GROUPED = {**PLAN, "publish": "exact", "group_by": ["产品"], "filters": [
+    *PLAN["filters"], {"col": "日期", "op": "==", "value": "2026-05-01"},
+]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan, reason", [
+    ({"intent": "none"}, "no_usable_plan"),
+    ({"intent": "no_metric", "missing": "不存在的重量"}, "missing_metric"),
+    ({**GROUPED, "metrics": [{"func": "sum", "col": "不存在的重量"}]}, "no_usable_plan"),
+    (GROUPED, None),
+])
+async def test_terminal_chart_has_the_bound_measure_date_and_source(monkeypatch, analysis_cache, plan, reason):
+    from tests.test_general_analysis_answer_grounding import post_upload
+
+    question = "2026-05-01 A01 的观测重量按产品列出，不存在的重量不计"
+    tables = {UPLOAD: (ROWS, FIELDS)}
+    events, sse, narrative, _ = await wire.ask(
+        monkeypatch, question, tables, sheet_id=str(UPLOAD), plans=[plan], post=True,
+    )
+    body = post_upload(monkeypatch, question, ROWS, "", plan=plan)
+    assert not narrative and sse.get("incompleteReason") == reason
+    assert body["answer"] == sse["answer"]
+    assert body["charts"] == sse["charts"]
+    assert [payload for event, payload in events if event == "charts"] == ([sse["charts"]] if not reason else [])
+    assert "999" not in str(sse["charts"]) and "B02" not in str(sse["charts"])
+    if reason:
+        assert sse["charts"] == []
+        assert not any(char.isdecimal() for char in sse["answer"])
+    else:
+        [chart] = sse["charts"]
+        data = [row["观测重量(kg)"] for row in ROWS if row["产品"] == "A01" and row["日期"] == "2026-05-01"]
+        assert "2026-05-01" in chart["title"] and "2026-05-02" not in chart["title"]
+        assert chart["option"]["yAxis"]["name"] == "kg"
+        assert chart["option"]["xAxis"]["data"] == ["A01"]
+        assert chart["option"]["series"] == [{"type": "bar", "name": "观测重量(kg)", "data": data}]
+        assert f"产品=A01 = {sum(data):,.2f} kg" in body["answer"]
+
+
+@pytest.mark.asyncio
+async def test_warm_chart_cannot_publish_for_another_source(monkeypatch):
+    from common import smartbi_analysis_cache as storage
+    from tests.analysis_cache_fixtures import MemoryCache
+
+    cache = MemoryCache()
+    monkeypatch.setattr(storage, "get_cache", lambda: cache)
+    inputs = {"sheet_id": str(UPLOAD), "plans": [GROUPED], "post": True}
+    question = "2026-05-01 A01 的观测重量按产品列出"
+    table = {UPLOAD: (ROWS, FIELDS)}
+    _, cold, _, _ = await wire.ask(monkeypatch, question, table, **inputs)
+    hot_frames, hot, _, _ = await wire.ask(monkeypatch, question, table, **inputs)
+    assert cold["charts"] and hot["cacheHit"]
+    assert all(cold.get(key) == hot.get(key) for key in ("answer", "charts", "blocks"))
+    assert [value for event, value in hot_frames if event == "charts"] == [cold["charts"]]
+    [entry] = [value for _, value in cache.values.values() if value.get("schema") == "upload-bound-result-v4"]
+    entry["chart_source_id"] = UPLOAD + 1
+    stale_frames, stale, _, _ = await wire.ask(monkeypatch, question, table, **inputs)
+    assert stale["cacheHit"] and stale["answer"] == cold["answer"]
+    assert stale["charts"] == [] and all(event != "charts" for event, _ in stale_frames)
+
+
+def test_refusal_never_publishes_even_if_a_chart_is_carried():
+    from smartbi.services.upload_answer_binding import BoundUploadAnswer, publish_upload_charts
+
+    carried = [{"type": "bar", "option": {"series": [{"data": [88888]}]}}]
+    for reason in ("missing_metric", "no_usable_plan", "deadline_exceeded", "provider_incomplete",
+                   "restricted", "no_source", "future_reason"):
+        assert publish_upload_charts(BoundUploadAnswer("", reason, True, charts=carried,
+                                                       chart_source_id=UPLOAD), UPLOAD) == []
+    assert publish_upload_charts(BoundUploadAnswer("", charts=carried, chart_source_id=UPLOAD), UPLOAD) == []
+    assert publish_upload_charts(BoundUploadAnswer("", computed=True, charts=carried,
+                                                   chart_source_id=UPLOAD), UPLOAD, restricted=True) == []
 
 
 @pytest.mark.asyncio

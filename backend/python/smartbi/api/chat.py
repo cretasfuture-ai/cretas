@@ -1323,7 +1323,9 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                              previous_question=None):
     from smartbi.config import get_pg_pool
     from smartbi.services.row_level_qa import all_field_names, answer_row_level, load_upload_frame, parse_plan
-    from smartbi.services.upload_answer_binding import bind_upload_answer, unavailable_upload_answer
+    from smartbi.services.upload_answer_binding import (
+        bind_upload_answer, bind_upload_product_share, publish_upload_charts, unavailable_upload_answer,
+    )
     from smartbi.services.upload_daily_ask import answer_upload_aggregate, daily_request
 
     started = time.monotonic()
@@ -1342,6 +1344,10 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
 
                     frame = pd.DataFrame(_restricted_operating_rows(frame.to_dict("records"), sample_only=False))
                 if not frame.empty:
+                    share = None if restricted else bind_upload_product_share(query, frame, locale, upload_id)
+                    if share is not None:
+                        bound = share
+                if not frame.empty and share is None:
                     select = partial(_select_upload_facts, InsightGenerator())
                     requested_numbers = set(re.findall(r"[-+]?\d+(?:\.\d+)?", query)) if restricted else set()
 
@@ -1363,7 +1369,8 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
                         ), _UPLOAD_LLM_SOFT_TIMEOUT_S)
                     bound = await bind_upload_answer(outcome, query, locale, select,
                                                      timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
-                                                     previous_question=previous_question)
+                                                     previous_question=previous_question,
+                                                     source_id=upload_id, restricted=restricted)
                     # Typed results use only approved columns and checked
                     # scopes. Legacy direct renderers still need the full text mask.
                     if restricted and (contains_amount_label(bound.text)
@@ -1374,7 +1381,7 @@ async def _bound_upload_json(request, factory_id, upload_id, locale, *, restrict
         except Exception:
             logger.warning("Unable to bind JSON upload answer", exc_info=True)
     return GeneralAnalysisResponse(success=True, answer=bound.text, aiAnalysis=bound.text,
-                                   charts=outcome.charts if not restricted and bound.direct and outcome else [],
+                                   charts=publish_upload_charts(bound, upload_id, restricted=restricted),
                                    sessionId=request.session_id,
                                    processing_time_ms=int((time.monotonic() - started) * 1000))
 
@@ -2108,7 +2115,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                 yield event
 
     async def analysis_events(leases: AsyncExitStack) -> AsyncGenerator[str, None]:
-        from smartbi.services.upload_answer_binding import BoundUploadAnswer, bind_upload_answer, unavailable_upload_answer
+        from smartbi.services.upload_answer_binding import (
+            BoundUploadAnswer, bind_upload_answer, bind_upload_product_share, publish_upload_charts,
+            unavailable_upload_answer,
+        )
 
         start_time = time.time()
         stages = dict.fromkeys(("selection", "planning", "execution", "generation", "verification"), 0.0)
@@ -2130,12 +2140,11 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             )
             return {"incompleteReason": reason}
 
-        def publish_upload(bound, source_id=None, outcome=None, cache_fields=None, *, daily=False, charts=None,
-                           blocks=None):
+        def publish_upload(bound, source_id=None, outcome=None, cache_fields=None, *, daily=False, blocks=None):
             # Only this terminal payload reaches the locale wrapper and the
             # displayed-turn writer. No draft, cached narrative or translation
             # can add body text after the binding step.
-            charts = charts if charts is not None else outcome.charts if bound.direct and outcome else []
+            charts = publish_upload_charts(bound, source_id)
             source = "upload_daily_rollup" if daily else "row_level_text" if bound.direct else "upload_bound_facts"
             payload = {
                 "success": True, "answer": bound.text, "charts": charts,
@@ -3372,6 +3381,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             no_usable_plan = False
             _rl_out = None
             bound_cache = None
+            bound_share = None
             _rl_df = df
             _rl_fm = field_meta if 'field_meta' in locals() else None
             full_source = False
@@ -3427,22 +3437,26 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         key = result_key(
                             cache_scope, "chat-upload-bound-result",
                             (row_upload_id, row_data_version, _rl_fm, question_context, locale),
-                            question=request.effective_query, prompt_version="upload-bound-result-v3",
+                            question=request.effective_query, prompt_version="upload-bound-result-v4",
                             model_version="insights-routing-v1",
                         )
                         bound_cache = await leases.enter_async_context(analysis_result(key))
                         if bound_cache.entry.hit:
                             cached_bound = bound_cache.entry.value
-                            if cached_bound.get("schema") == "upload-bound-result-v3":
+                            if cached_bound.get("schema") == "upload-bound-result-v4":
                                 bound = BoundUploadAnswer(cached_bound["text"], computed=True,
-                                                          direct=cached_bound["direct"])
+                                                          direct=cached_bound["direct"], charts=cached_bound["charts"],
+                                                          chart_source_id=cached_bound["chart_source_id"])
                                 for event in publish_upload(
                                     bound, source_upload_id, cache_fields=bound_cache.response_fields,
-                                    daily=cached_bound["daily"], charts=cached_bound["charts"],
+                                    daily=cached_bound["daily"],
                                     blocks=cached_bound.get("blocks"),
                                 ):
                                     yield event
                                 return
+
+                    if upload_grounding and full_source and product_share:
+                        bound_share = bind_upload_product_share(user_question, _rl_df, locale, row_upload_id)
 
                     async def _rl_llm(_p: str, _s: str) -> str:
                         async def generate():
@@ -3461,7 +3475,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         return value["answer"]
 
                     _rl_out = None
-                    if upload_grounding and full_source and (
+                    if bound_share is None and upload_grounding and full_source and (
                         not chat_session_parent or explicit_grouped_total or selected_rollup
                         or daily_question == request.effective_query
                     ):
@@ -3472,7 +3486,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         _upload_aggregate_answer = _rl_out is not None
                         if _upload_aggregate_answer:
                             row_cache_fields.update(direct_cache_fields)
-                    if _rl_out is None and daily_question != "":
+                    if bound_share is None and _rl_out is None and daily_question != "":
                         execution_before = stages["execution"]
                         with measure("planning"):
                             _rl_out = await _rl_answer(
@@ -3490,7 +3504,7 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         if _rl_out is None or not (_rl_out.answer or _rl_out.blocks or _rl_out.kind in ("text_listing", "refuse")):
                             _rl_out = daily_refusal(daily_question or request.effective_query, locale)
                         _upload_aggregate_answer = True
-                    if _rl_out.kind == "refuse":
+                    if _rl_out is not None and _rl_out.kind == "refuse":
                         if upload_grounding:
                             bound = await bind_upload_answer(
                                 _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
@@ -3513,17 +3527,18 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                             "processingTimeMs": int((time.time() - start_time) * 1000),
                         })
                         return
-                    _rl_answer_blocks = _rl_out.blocks
-                    if _rl_out.kind == "text_listing":
-                        _rl_text_answer = _rl_out.text
-                    elif _rl_out.answer is not None:
-                        _rl_text_answer = _rl_out.answer
-                        _rl_answer_charts = _rl_out.charts
-                    elif _rl_out.kind in ("computed", "uncomputed"):
-                        _rl_block = "\n" + _rl_out.text
-                        _rl_active = True
-                        _rl_result = _rl_out.result
-                        no_usable_plan = _rl_out.kind == "uncomputed"
+                    if _rl_out is not None:
+                        _rl_answer_blocks = _rl_out.blocks
+                        if _rl_out.kind == "text_listing":
+                            _rl_text_answer = _rl_out.text
+                        elif _rl_out.answer is not None:
+                            _rl_text_answer = _rl_out.answer
+                            _rl_answer_charts = _rl_out.charts
+                        elif _rl_out.kind in ("computed", "uncomputed"):
+                            _rl_block = "\n" + _rl_out.text
+                            _rl_active = True
+                            _rl_result = _rl_out.result
+                            no_usable_plan = _rl_out.kind == "uncomputed"
                 except _RlTooMany as _rl_big:
                     no_usable_plan = True
                     _rl_block = (
@@ -3557,49 +3572,28 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
             complete_chart_data = upload_grounding and full_source and len(_rl_df) == len(data)
 
             if upload_grounding:
-                from smartbi.services.question_chart import guard_requested_chart_metrics
-
                 with measure("verification"):
-                    if full_source:
+                    if bound_share is not None:
+                        bound = bound_share
+                    elif full_source:
                         bound = await bind_upload_answer(
                             _rl_out, request.effective_query, locale, partial(_select_upload_facts, insight_gen),
                             timeout=_UPLOAD_LLM_SOFT_TIMEOUT_S,
-                            previous_question=bound_parent_question,
+                            previous_question=bound_parent_question, source_id=source_upload_id,
                         )
                     else:
                         bound = unavailable_upload_answer(locale, "no_source")
-                charts = None
-                charts_verified = True
-                if full_source and not bound.direct and not _upload_aggregate_answer and not explicit_grouped_total:
-                    try:
-                        charts = _build_stream_charts(
-                            query, df, data, _rl_fm, upload_grounding=True, locale=locale,
-                            truncated_upload_chart=truncated_upload_chart, complete_chart_data=complete_chart_data,
-                            top5_by_dim=locals().get("top5_by_dim"), primary_measure=locals().get("primary_measure"),
-                            measures=locals().get("measures"),
-                        )
-                        charts = await _prefer_question_chart_for_upload(
-                            query, df, charts, source_upload_id, trusted_factory_id, locale=locale,
-                        )
-                        charts, _ = guard_requested_chart_metrics(query, charts)
-                        chart_answer = next((chart["question_chart"]["display_answer"] for chart in charts
-                                             if chart.get("question_chart", {}).get("display_answer")), None)
-                        if product_share and chart_answer:
-                            bound = BoundUploadAnswer(chart_answer, computed=True)
-                    except Exception:
-                        logger.warning("[stream] unable to verify upload charts", exc_info=True)
-                        charts_verified = False
-                        charts = []
-                if bound_cache is not None and bound.computed and not _upload_aggregate_answer and charts_verified:
+                if bound_cache is not None and bound.computed and not _upload_aggregate_answer and bound.charts_ready:
                     await bound_cache.store({
-                        "schema": "upload-bound-result-v3", "text": bound.text, "direct": bound.direct,
+                        "schema": "upload-bound-result-v4", "text": bound.text, "direct": bound.direct,
                         "daily": _upload_aggregate_answer,
-                        "charts": charts if charts is not None else _rl_out.charts if bound.direct and _rl_out else [],
+                        "charts": bound.charts,
+                        "chart_source_id": bound.chart_source_id,
                         "blocks": _rl_out.blocks if bound.direct and _rl_out else None,
                     })
                     row_cache_fields = bound_cache.response_fields
                 for event in publish_upload(bound, source_upload_id, _rl_out, row_cache_fields,
-                                            daily=_upload_aggregate_answer, charts=charts):
+                                            daily=_upload_aggregate_answer):
                     yield event
                 return
 
