@@ -76,6 +76,15 @@ def test_deepseek_logprobs_are_read_at_unit_temperature(model):
         assert llm_router._apply_slot_params(SLOT.DECISION, account, "qwen4-max", want)["temperature"] == 0
 
 
+def test_qwen4_max_never_gets_json_mode():
+    """2026-11-25 (B467) 47 实测: 带 json_object 时 qwen4-max 6/6 把对象写成数组, 去掉后 6/6 对。别的型号照常下发。"""
+    asks = {"messages": [{"role": "user", "content": "只输出 json"}], "response_format": {"type": "json_object"}}
+    for slot in (SLOT.CHART, SLOT.MAPPER, SLOT.DECISION, SLOT.CHAT, SLOT.REVIEW):
+        for account in ("aliyun_a_vl", "aliyun_c_vl"):
+            assert "response_format" not in llm_router._apply_slot_params(slot, account, "qwen4-max", asks)
+            assert llm_router._apply_slot_params(slot, account, "deepseek-v4.1-flash-1017", asks)["response_format"]
+
+
 def test_every_decision_pair_gets_a_real_probability_temperature():
     """链上每个 deepseek 型号都必须在改温度的名单里, 否则换型号时会静默退化。"""
     chain = llm_router.SLOT_MODELS[SLOT.DECISION]

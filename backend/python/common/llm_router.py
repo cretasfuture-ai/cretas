@@ -1840,6 +1840,10 @@ _ALIYUN_ACCOUNTS: frozenset = frozenset({
 # 概率恒为 1, 阈值失去意义。temperature=1 才是真概率。只影响读概率的调用(只看概率, 不用采样出来的那个字)。
 _LOGPROB_UNIT_TEMPERATURE_MODELS: frozenset = frozenset({"deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"})
 
+# 2026-11-25 (B467) 47 实测: qwen4-max 带 response_format=json_object 时把要求的对象写成数组(6/6 错),
+# 去掉这个参数就按提示词给对象(6/6 对, 裸 JSON)。合法性仍由 `_validate_output` 把关。
+_NO_JSON_MODE_MODELS: frozenset = frozenset({"qwen4-max"})
+
 _SLOT_PARAMS: Dict[SLOT, Dict[str, Any]] = {
     SLOT.CHAT:      {"enable_thinking": False},
     SLOT.SIMPLE_TEXT: {"enable_thinking": False},
@@ -2022,6 +2026,8 @@ def _apply_slot_params(slot: SLOT, account: str, model: str,
         p.pop("max_completion_tokens", None)
     if "temperature" in prof:
         p["temperature"] = prof["temperature"]
+    if is_aliyun and model in _NO_JSON_MODE_MODELS:
+        p.pop("response_format", None)
     if is_aliyun and p.get("logprobs") and model in _LOGPROB_UNIT_TEMPERATURE_MODELS:
         p["temperature"] = 1
     if "seed" in prof and is_aliyun:
