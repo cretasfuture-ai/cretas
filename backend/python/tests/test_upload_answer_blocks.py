@@ -333,6 +333,10 @@ async def test_blocks_cache_version_and_legacy_text_fallback(monkeypatch, source
                                            answer="不会使用这段正文。", plans=[{"intent": "overview"}])
     assert_complete(events, again)
     assert not prompts and again["answer"] == plain["answer"] and "blocks" not in again
+    # The repeat is a real cache hit that still says it is an overview (cold and hot responses agree).
+    assert not plain["cacheHit"] and again["cacheHit"]
+    assert plain["operation"] == again["operation"] == "overview"
+    assert again["cacheToken"] == plain["cacheToken"]
 
 
 async def test_planned_computed_answer_publishes_the_outcome_blocks(monkeypatch, source_rows):

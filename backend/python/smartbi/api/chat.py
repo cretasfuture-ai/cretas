@@ -3521,16 +3521,17 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         key = result_key(
                             cache_scope, "chat-upload-bound-result",
                             (row_upload_id, row_data_version, _rl_fm, question_context, locale),
-                            question=request.effective_query, prompt_version="upload-bound-result-v4",
+                            question=request.effective_query, prompt_version="upload-bound-result-v5",
                             model_version="insights-routing-v1",
                         )
                         bound_cache = await leases.enter_async_context(analysis_result(key))
                         if bound_cache.entry.hit:
                             cached_bound = bound_cache.entry.value
-                            if cached_bound.get("schema") == "upload-bound-result-v4":
+                            if cached_bound.get("schema") == "upload-bound-result-v5":
                                 bound = BoundUploadAnswer(cached_bound["text"], computed=True,
                                                           direct=cached_bound["direct"], charts=cached_bound["charts"],
-                                                          chart_source_id=cached_bound["chart_source_id"])
+                                                          chart_source_id=cached_bound["chart_source_id"],
+                                                          operation=cached_bound.get("operation"))
                                 for event in publish_upload(
                                     bound, source_upload_id, cache_fields=bound_cache.response_fields,
                                     daily=cached_bound["daily"],
@@ -3675,10 +3676,10 @@ async def general_analysis_stream(request: GeneralAnalysisRequest, http_request:
                         bound = unavailable_upload_answer(locale, "no_source")
                 if bound_cache is not None and bound.computed and not _upload_aggregate_answer and bound.charts_ready:
                     await bound_cache.store({
-                        "schema": "upload-bound-result-v4", "text": bound.text, "direct": bound.direct,
+                        "schema": "upload-bound-result-v5", "text": bound.text, "direct": bound.direct,
                         "daily": _upload_aggregate_answer,
                         "charts": bound.charts,
-                        "chart_source_id": bound.chart_source_id,
+                        "chart_source_id": bound.chart_source_id, "operation": bound.operation,
                         "blocks": _rl_out.blocks if bound.computed and _rl_out else None,
                     })
                     row_cache_fields = bound_cache.response_fields
