@@ -31,8 +31,10 @@ describe('ListEmptyExplain 组件三态', () => {
   it('uses the empty-state illustration only once real emptiness is established', async () => {
     const w = mount(ListEmptyExplain, { props: { ...base, illustration: 'documents' } });
     expect(w.get('img').attributes('src')).toBe('/clay/empty-documents.webp');
+    expect(w.classes()).toContain('is-illustrated');
     await w.setProps({ filtered: true });
     expect(w.find('img').exists()).toBe(false);
+    expect(w.classes()).not.toContain('is-illustrated');
     await w.setProps({ loadError: '网络异常' });
     expect(w.find('img').exists()).toBe(false);
   });

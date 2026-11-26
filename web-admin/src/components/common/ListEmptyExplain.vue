@@ -20,7 +20,8 @@ const view = computed(() => resolveListEmpty(props));
 </script>
 
 <template>
-  <div class="list-empty-explain" :data-kind="view.kind" data-testid="list-empty-explain">
+  <div class="list-empty-explain" :data-kind="view.kind"
+    :class="{ 'is-illustrated': view.kind === 'empty' && illustration }" data-testid="list-empty-explain">
     <ClayIllustration v-if="view.kind === 'empty' && illustration" :name="`empty-${illustration}`" :width="96" :height="96" />
     <div class="list-empty-title">{{ view.title }}</div>
     <div v-if="view.hint" class="list-empty-hint">{{ view.hint }}</div>
@@ -31,6 +32,7 @@ const view = computed(() => resolveListEmpty(props));
 
 <style scoped>
 .list-empty-explain { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 24px 12px; text-align: center; line-height: 1.6; }
+:global(html[data-theme='dark']) .list-empty-explain.is-illustrated { background: var(--el-bg-color); }
 .list-empty-title { font-size: 14px; color: var(--el-text-color-primary, #303133); }
 .list-empty-hint { font-size: 13px; color: var(--el-text-color-secondary, #909399); max-width: 520px; }
 .list-empty-explain[data-kind='error'] .list-empty-title { color: var(--el-color-danger, #f56c6c); }
