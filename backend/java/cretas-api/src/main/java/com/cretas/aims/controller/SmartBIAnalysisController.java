@@ -318,6 +318,9 @@ public class SmartBIAnalysisController {
                 return String.format("During %s to %s, gross profit was %s yuan.",
                         startDate, endDate, grossProfit.getValue().setScale(2, java.math.RoundingMode.HALF_UP).toPlainString());
             }
+            if (grossProfit != null) {
+                return com.cretas.aims.i18n.ChatReadMessages.text("finance.profitUnavailable");
+            }
         }
         return "Finance data retrieved, please check details.";
     }

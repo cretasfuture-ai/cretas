@@ -41,6 +41,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
 import com.cretas.aims.i18n.AiOutputLanguage;
+import com.cretas.aims.i18n.ChatReadMessages;
 import com.cretas.aims.i18n.RequestLocaleContext;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -480,7 +481,13 @@ public class SmartBIServiceImpl implements SmartBIService {
 
         // 6. 生成响应文本
         // FIX BUG #5 (Apr 15 2026): try LLM-summarized analysis first; fall back to template only if LLM fails
-        String responseText = generateLLMResponseText(factoryId, request.getEffectiveQuery(), intentResult, data);
+        boolean profitUnavailable = intentResult.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS
+                && data instanceof List<?> metrics
+                && metrics.stream().anyMatch(item -> item instanceof MetricResult metric
+                    && MetricCalculatorService.GROSS_PROFIT.equals(metric.getMetricCode()) && metric.getValue() == null);
+        String responseText = profitUnavailable
+                ? ChatReadMessages.text("finance.profitUnavailable")
+                : generateLLMResponseText(factoryId, request.getEffectiveQuery(), intentResult, data);
         if (responseText == null || responseText.isBlank()) {
             responseText = generateResponseText(intentResult, data);
         }
