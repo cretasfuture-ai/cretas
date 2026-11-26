@@ -2,6 +2,7 @@
 import { useT } from '@/i18n-pilot/useT';
 import { computed } from 'vue';
 import { resolveListEmpty } from '@/utils/listEmptyState';
+import ClayIllustration from './ClayIllustration.vue';
 
 const { t: localize } = useT();
 
@@ -11,6 +12,7 @@ const props = defineProps<{
   filtered?: boolean;
   emptyTitle: string;
   emptyHint?: string;
+  illustration?: 'inbound' | 'warehouse' | 'all-clear' | 'quality' | 'documents' | 'chart' | 'people' | 'equipment';
 }>();
 const emit = defineEmits<{ (e: 'retry'): void; (e: 'clear-filter'): void }>();
 
@@ -19,6 +21,7 @@ const view = computed(() => resolveListEmpty(props));
 
 <template>
   <div class="list-empty-explain" :data-kind="view.kind" data-testid="list-empty-explain">
+    <ClayIllustration v-if="view.kind === 'empty' && illustration" :name="`empty-${illustration}`" :width="96" :height="96" />
     <div class="list-empty-title">{{ view.title }}</div>
     <div v-if="view.hint" class="list-empty-hint">{{ view.hint }}</div>
     <button v-if="view.kind === 'error'" type="button" class="list-empty-action" data-testid="list-empty-retry" @click="emit('retry')">{{ localize('common.listemptyexplain.text_b8784c8dd563') }}</button>

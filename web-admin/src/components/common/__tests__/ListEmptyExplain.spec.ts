@@ -28,6 +28,14 @@ describe('resolveListEmpty 判定顺序', () => {
 });
 
 describe('ListEmptyExplain 组件三态', () => {
+  it('uses the empty-state illustration only once real emptiness is established', async () => {
+    const w = mount(ListEmptyExplain, { props: { ...base, illustration: 'documents' } });
+    expect(w.get('img').attributes('src')).toBe('/clay/empty-documents.webp');
+    await w.setProps({ filtered: true });
+    expect(w.find('img').exists()).toBe(false);
+    await w.setProps({ loadError: '网络异常' });
+    expect(w.find('img').exists()).toBe(false);
+  });
   it('无数据说明', () => {
     const w = mount(ListEmptyExplain, { props: base });
     expect(w.attributes('data-kind')).toBe('empty');

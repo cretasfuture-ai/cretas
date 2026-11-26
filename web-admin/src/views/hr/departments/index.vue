@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ClayIllustration from '@/components/common/ClayIllustration.vue';
 import { ref, computed, onMounted } from 'vue';
 import { useAuthStore } from '@/store/modules/auth';
 import { usePermissionStore } from '@/store/modules/permission';
@@ -205,6 +206,10 @@ async function handleDelete(row: TableRow) {
       </div>
 
       <el-table :data="tableData" v-loading="loading" empty-text="暂无数据" stripe border style="width: 100%">
+        <template #empty>
+          <ClayIllustration class="mx-auto" name="empty-people" :width="96" :height="96" />
+          <div>暂无数据</div>
+        </template>
         <el-table-column prop="name" label="部门名称" min-width="150" />
         <el-table-column prop="code" label="部门编码" width="120" />
         <el-table-column prop="parentName" label="上级部门" width="150">
