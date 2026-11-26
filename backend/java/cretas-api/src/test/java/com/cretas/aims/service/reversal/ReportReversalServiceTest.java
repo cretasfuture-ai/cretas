@@ -9,6 +9,7 @@ import com.cretas.aims.entity.workprocess.WorkProcessTask;
 import com.cretas.aims.entity.processentry.ProcessSheetRow;
 import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
 import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.repository.FactorySettingsRepository;
 import com.cretas.aims.repository.ProductionBatchRepository;
 import com.cretas.aims.repository.ProductionReportRepository;
 import com.cretas.aims.repository.MaterialBatchRepository;
@@ -21,11 +22,14 @@ import com.cretas.aims.repository.SemiFinishedInventoryRepository;
 import com.cretas.aims.repository.SemiFinishedInventoryTransactionRepository;
 import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
 import com.cretas.aims.service.reversal.impl.ReportReversalServiceImpl;
+import com.cretas.aims.service.workflow.FactorySelfApprovalGate;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -1341,18 +1345,69 @@ class ReportReversalServiceTest {
             verify(reversalLogRepo, never()).save(any());
         }
     }
-    @Test
-    void submitterCannotApproveEvenWithLegacySelfApprovalReason() {
-        ReportReversalLog pending = ReportReversalLog.builder()
-                .id(LOG_ID).factoryId(FACTORY_ID).batchId(BATCH_ID).submittedBy(SUBMITTED_BY).build();
-        when(reversalLogRepo.findByIdAndFactoryIdForUpdate(LOG_ID, FACTORY_ID)).thenReturn(Optional.of(pending));
 
-        assertThatThrownBy(() -> service.approveReversal(FACTORY_ID, LOG_ID, SUBMITTED_BY, "legacy reason"))
-                .isInstanceOfSatisfying(BusinessException.class, error -> {
-                    assertThat(error.getCode()).isEqualTo(403);
-                    assertThat(error.getErrorCode()).isEqualTo("SELF_APPROVAL_FORBIDDEN");
-                });
-        assertThat(pending.getStatus()).isEqualTo(ReportReversalLog.ReversalStatus.PENDING);
-        verify(reversalLogRepo, never()).save(any());
+    @Nested
+    class FactorySwitchSelfApproval {
+        @Mock
+        private FactorySettingsRepository settingsRepo;
+
+        @BeforeEach
+        void injectGate() {
+            ReflectionTestUtils.setField(service, "selfApprovalGate", new FactorySelfApprovalGate(settingsRepo));
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = ReportReversalLog.ReversalStatus.class, names = {"PENDING", "APPROVED"})
+        void switchOffRejectsSelfApprovalBeforeAnyExecution(ReportReversalLog.ReversalStatus status) {
+            ReportReversalLog request = ownRequest(status);
+            when(settingsRepo.findAllowSelfApprovalByFactoryId(FACTORY_ID)).thenReturn(false);
+
+            assertThatThrownBy(() -> service.approveReversal(FACTORY_ID, LOG_ID, SUBMITTED_BY, "reason"))
+                    .isInstanceOfSatisfying(BusinessException.class, error -> {
+                        assertThat(error.getCode()).isEqualTo(403);
+                        assertThat(error.getErrorCode()).isEqualTo("SELF_APPROVAL_FORBIDDEN");
+                    });
+            assertThat(request.getStatus()).isEqualTo(status);
+            verify(reversalLogRepo, never()).save(any());
+            verify(reportRepo, never()).findYieldReportsByBatch(anyString(), anyLong());
+        }
+
+        @Test
+        void switchOnAllowsSelfApprovalWithReasonAndAudit() {
+            ReportReversalLog request = ownRequest(ReportReversalLog.ReversalStatus.PENDING);
+            when(settingsRepo.findAllowSelfApprovalByFactoryId(FACTORY_ID)).thenReturn(true);
+            when(reportRepo.findYieldReportsByBatch(FACTORY_ID, BATCH_ID)).thenReturn(Collections.emptyList());
+            when(reversalLogRepo.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+            service.approveReversal(FACTORY_ID, LOG_ID, SUBMITTED_BY, "  sole approver  ");
+
+            assertThat(request.getStatus()).isEqualTo(ReportReversalLog.ReversalStatus.DONE);
+            assertThat(request.getApprovedBy()).isEqualTo(SUBMITTED_BY);
+            assertThat(request.isSelfApproved()).isTrue();
+            assertThat(request.getSelfApprovalReason()).isEqualTo("sole approver");
+            verify(reversalLogRepo, atLeastOnce()).save(request);
+        }
+
+        @Test
+        void switchOnStillRequiresReason() {
+            ownRequest(ReportReversalLog.ReversalStatus.PENDING);
+            when(settingsRepo.findAllowSelfApprovalByFactoryId(FACTORY_ID)).thenReturn(true);
+
+            assertThatThrownBy(() -> service.approveReversal(FACTORY_ID, LOG_ID, SUBMITTED_BY))
+                    .isInstanceOfSatisfying(BusinessException.class, error -> {
+                        assertThat(error.getCode()).isEqualTo(422);
+                        assertThat(error.getErrorCode()).isEqualTo(FactorySelfApprovalGate.REASON_REQUIRED);
+                    });
+            verify(reversalLogRepo, never()).save(any());
+        }
+
+        private ReportReversalLog ownRequest(ReportReversalLog.ReversalStatus status) {
+            ReportReversalLog request = ReportReversalLog.builder()
+                    .id(LOG_ID).factoryId(FACTORY_ID).batchId(BATCH_ID).submittedBy(SUBMITTED_BY)
+                    .status(status).reversalScope(ReportReversalLog.ReversalScope.WHOLE_ORDER).build();
+            when(reversalLogRepo.findByIdAndFactoryIdForUpdate(LOG_ID, FACTORY_ID))
+                    .thenReturn(Optional.of(request));
+            return request;
+        }
     }
 }

@@ -11,7 +11,9 @@ import { get, put } from '@/api/request';
 import { handleCatchError } from '@/utils/errorToast';
 import { formatDateTime } from '@/utils/dateFormat';
 import type { TableRow } from '@/types/api';
-import { isSelfApproval } from '@/utils/selfApproval';
+import SelfApprovalReasonField from '@/components/approval/SelfApprovalReasonField.vue';
+import { useSelfApprovalSwitch } from '@/composables/useSelfApprovalSwitch';
+import { isSelfApproval, validateSelfApprovalReason } from '@/utils/selfApproval';
 
 const router = useRouter();
 const { t } = useT();
@@ -19,6 +21,7 @@ const authStore = useAuthStore();
 const permissionStore = usePermissionStore();
 const factoryId = computed(() => authStore.factoryId);
 const canWrite = computed(() => permissionStore.canWrite('production'));
+const { allowSelfApproval } = useSelfApprovalSwitch(factoryId);
 
 // -------- 列表状态 --------
 const loading = ref(false);
@@ -31,6 +34,9 @@ const approvalLoading = ref(false);
 const approvalTarget = ref<TableRow | null>(null);
 const approvalOpinion = ref('');
 const approvalAction = ref<'approve' | 'reject'>('approve');
+const selfApprovalReason = ref('');
+const isSelfApprove = computed(() => approvalAction.value === 'approve'
+  && approvalTarget.value !== null && isOwnRequest(approvalTarget.value));
 const currentUserId = computed(() => authStore.user?.id);
 const cancelTarget = ref<TableRow | null>(null);
 const cancelDialogVisible = ref(false);
@@ -129,6 +135,7 @@ function openApprovalDialog(row: TableRow, action: 'approve' | 'reject') {
   approvalTarget.value = row;
   approvalAction.value = action;
   approvalOpinion.value = '';
+  selfApprovalReason.value = '';
   rejectReasonSelected.value = '数据仍需保留';
   rejectReasonOther.value = '';
   approvalDialogVisible.value = true;
@@ -150,7 +157,15 @@ async function confirmApproval() {
   approvalLoading.value = true;
   try {
     if (approvalAction.value === 'approve') {
-      await put(`/${factoryId.value}/reversals/${logId}/approve`, {});
+      if (isSelfApprove.value) {
+        const invalid = validateSelfApprovalReason(selfApprovalReason.value);
+        if (invalid) {
+          ElMessage({ message: invalid, type: 'error', duration: 0, showClose: true });
+          return;
+        }
+      }
+      await put(`/${factoryId.value}/reversals/${logId}/approve`,
+        isSelfApprove.value ? { selfApprovalReason: selfApprovalReason.value.trim() } : {});
       ElMessage.success('已批准撤回申请，系统正在执行撤回');
     } else {
       await put(`/${factoryId.value}/reversals/${logId}/reject`, { reason: finalReason });
@@ -231,10 +246,8 @@ function goToBatch(batchId: number) {
             <UButton v-if="isOwnRequest(row.original)" size="xs" color="warning" variant="outline" @click="openCancelDialog(row.original)">
               {{ t('production.reversals.cancel') }}
             </UButton>
-            <template v-else>
-              <UButton size="xs" color="success" @click="openApprovalDialog(row.original, 'approve')">批准</UButton>
-              <UButton size="xs" color="error" variant="outline" @click="openApprovalDialog(row.original, 'reject')">驳回</UButton>
-            </template>
+            <UButton v-if="allowSelfApproval || !isOwnRequest(row.original)" size="xs" color="success" @click="openApprovalDialog(row.original, 'approve')">批准</UButton>
+            <UButton v-if="!isOwnRequest(row.original)" size="xs" color="error" variant="outline" @click="openApprovalDialog(row.original, 'reject')">驳回</UButton>
           </div>
           <UButton v-else size="xs" variant="link" @click="goToBatch(row.original.batchId as number)">查看批次</UButton>
         </template>
@@ -316,6 +329,7 @@ function goToBatch(batchId: number) {
               class="mt-3"
               title="批准后将自动执行整单撤回: 原料回补、WIP 作废、成品软删、移动均价重算。此操作不可逆。"
             />
+            <SelfApprovalReasonField v-if="isSelfApprove" v-model="selfApprovalReason" action-label="审批" />
           </template>
         </template>
       </template>

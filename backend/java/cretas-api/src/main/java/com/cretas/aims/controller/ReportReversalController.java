@@ -100,7 +100,7 @@ public class ReportReversalController {
             @RequestBody(required = false) Map<String, String> body,
             HttpServletRequest request) {
         Long userId = (Long) request.getAttribute("userId");
-        // 兼容旧客户端请求体，整单撤回仍禁止本人审批。
+        // 本人审批原因仅在审批人是提交人且工厂允许本人审批时使用。
         String selfApprovalReason = body == null ? null : body.get("selfApprovalReason");
         log.info("SP2 批准撤回: logId={}, approvedBy={}, factoryId={}", logId, userId, factoryId);
         reversalService.approveReversal(factoryId, logId, userId, selfApprovalReason);

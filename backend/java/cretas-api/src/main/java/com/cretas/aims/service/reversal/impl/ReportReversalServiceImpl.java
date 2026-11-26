@@ -48,6 +48,7 @@ import com.cretas.aims.service.yield.PendingInterimFeedService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import com.cretas.aims.service.workflow.FactorySelfApprovalGate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import jakarta.persistence.EntityManager;
@@ -147,6 +148,10 @@ public class ReportReversalServiceImpl implements ReportReversalService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private SalesOrderItemRepository salesOrderItemRepository;
+
+    /** 工厂级本人审批开关。未注入时默认关闭。 */
+    @Autowired(required = false)
+    private FactorySelfApprovalGate selfApprovalGate;
 
     /** 缺口 11 第二轮审查 M1: 撤回某次报工时只解除它自己未放行的待检 (分笔账)。未注入 = 不解除 (保守)。 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -2228,10 +2233,14 @@ public class ReportReversalServiceImpl implements ReportReversalService {
             throw new BusinessException(403, ErrorMessages.text("reportReversal.requestForbidden"))
                     .withHint(ErrorMessages.text("reportReversal.requestForbiddenHint"));
         }
-        if (Objects.equals(log_.getSubmittedBy(), approvedBy)) {
+        FactorySelfApprovalGate.Decision selfDecision = FactorySelfApprovalGate.decide(
+                selfApprovalGate, factoryId, log_.getSubmittedBy() != null && log_.getSubmittedBy().equals(approvedBy),
+                selfApprovalReason);
+        if (selfDecision.forbidden()) {
             throw new BusinessException(403, ErrorMessages.text("reportReversal.selfApprovalForbidden"))
                     .withCode("SELF_APPROVAL_FORBIDDEN")
-                    .withHint(ErrorMessages.text("reportReversal.selfApprovalForbiddenHint"));
+                    .withHint(ErrorMessages.text("reportReversal.selfApprovalForbiddenHint"))
+                    .withHintTarget("审批人");
         }
         // 兼容旧版本在无外层事务时留下的 APPROVED 半执行记录。再次审批只恢复执行，
         // 不改原审批人/审批时间；executeReversal 本身按 DONE 幂等，并在本事务内原子收尾。
@@ -2246,6 +2255,10 @@ public class ReportReversalServiceImpl implements ReportReversalService {
                     "status", String.valueOf(log_.getStatus()),
                     "request", String.valueOf(logId)))
                     .withCode("INVALID_STATUS");
+        }
+        if (selfDecision.selfApproved()) {
+            log_.setSelfApproved(true);
+            log_.setSelfApprovalReason(selfDecision.reason());
         }
         log_.setApprovedBy(approvedBy);
         log_.setApprovedAt(LocalDateTime.now());

@@ -3,7 +3,7 @@
   "production.reversals.cancelled": "Request cancelled",
   "production.reversals.cancelled_at": "Cancelled at",
   "production.reversals.cancel_title": "Cancel request #{request} for batch #{batch}?",
-  "production.reversals.cancel_confirmation": "This closes the approval request. Production reports and inventory stay as they are.",
+  "production.reversals.cancel_confirmation": "This closes the approval request. Production reporting records and inventory remain unchanged.",
   "production.reversals.cancel_back": "Go back",
   "production.reversals.cancel_error": "Could not cancel the request. Refresh the list and try again.",
   "production.analysis_tabs.bom-achievement": "BOM usage comparison",

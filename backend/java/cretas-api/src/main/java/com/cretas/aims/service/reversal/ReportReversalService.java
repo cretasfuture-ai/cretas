@@ -53,7 +53,7 @@ public interface ReportReversalService {
     void approveReversal(String factoryId, Long logId, Long approvedBy);
 
     /**
-     * 兼容原审批请求结构。整单撤回仍要求审批人与提交人不同。
+     * 同上，带本人审批原因。工厂开启「允许本人审批」且原因有效时，提交人可以审批并留痕。
      */
     default void approveReversal(String factoryId, Long logId, Long approvedBy, String selfApprovalReason) {
         approveReversal(factoryId, logId, approvedBy);
