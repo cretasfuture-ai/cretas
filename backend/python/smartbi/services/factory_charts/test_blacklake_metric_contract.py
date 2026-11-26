@@ -21,7 +21,7 @@ COLLECTED = datetime(2026, 11, 26, 0, 1, tzinfo=timezone.utc)
 
 # Production shape of the 2026-11-16..22 window: the only non-zero defects are 砍排修油 363 + 160 KG;
 # finished goods receipt (成品入库) has 9473.73 KG good and 0 defects.
-REPORTS = [
+METRIC_REPORTS = [
     (16, "P1", "嫩滑牛肉片", "砍排修油", "KG", "1200.00", "363"),
     (17, "P1", "嫩滑牛肉片", "砍排修油", "KG", "800.00", "160"),
     (16, "P1", "嫩滑牛肉片", "切配", "KG", "950.00", "0"),
@@ -34,7 +34,7 @@ REPORTS = [
 def _rows():
     return [{"report_date": date(2026, 11, day), "product_code": code, "product_name": name, "process_name": stage,
              "unit": unit, "good_qty": Decimal(good), "defect_qty": Decimal(defect)}
-            for day, code, name, stage, unit, good, defect in REPORTS]
+            for day, code, name, stage, unit, good, defect in METRIC_REPORTS]
 
 
 @pytest.fixture
