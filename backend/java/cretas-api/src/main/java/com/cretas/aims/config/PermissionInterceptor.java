@@ -166,11 +166,7 @@ public class PermissionInterceptor implements HandlerInterceptor {
                     "actions", actionDesc);
         }
 
-        String actionHint = multipleModules
-                ? ErrorMessages.text("guard.permissionMultiHint", "role", roleLabel, "modules", moduleDesc,
-                        "actions", actionDesc, "requirement",
-                        ErrorMessages.text(annotation.requireAll() ? "guard.permissionAllHint" : "guard.permissionAnyHint"))
-                : ErrorMessages.text("guard.permissionSingleHint", "role", roleLabel, "modules", moduleDesc, "actions", actionDesc);
+        String actionHint = ErrorMessages.text("guard.contactFactoryAdmin");
 
         response.setStatus(HttpServletResponse.SC_FORBIDDEN);
         response.setContentType("application/json;charset=UTF-8");
@@ -222,6 +218,7 @@ public class PermissionInterceptor implements HandlerInterceptor {
         return switch (action) {
             case "read", "write", "read_write", "create", "approve" ->
                     ErrorMessages.text("guard.permissionAction." + action);
+            case "price:view" -> ErrorMessages.text("guard.permissionAction.viewPrice");
             default -> action;
         };
     }
