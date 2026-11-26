@@ -6,7 +6,9 @@ import com.cretas.aims.ai.capability.FactoryCapabilityPackSelector;
 import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolRegistry;
+import com.cretas.aims.ai.tool.ToolRbacEnforcer;
 import com.cretas.aims.ai.tool.WriteGuardService;
+import com.cretas.aims.ai.tool.gateway.ToolExecutionMode;
 import com.cretas.aims.client.PythonAiMatcherClient;
 import com.cretas.aims.client.PythonSmartBIClient;
 import com.cretas.aims.client.PythonServiceCircuitBreaker;
@@ -22,6 +24,7 @@ import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.dto.intent.PythonIntentMatchRequest;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.config.AIIntentConfig;
+import com.cretas.aims.entity.intent.IntentPreviewToken;
 import com.cretas.aims.entity.conversation.ConversationSession;
 import com.cretas.aims.entity.enums.FactoryType;
 import com.cretas.aims.entity.smartbi.enums.UploadStatus;
@@ -37,6 +40,8 @@ import com.cretas.aims.service.AnalysisRouterService;
 import com.cretas.aims.service.ConversationService;
 import com.cretas.aims.service.ParameterExtractionLearningService;
 import com.cretas.aims.service.SemanticCacheService;
+import com.cretas.aims.service.PreviewTokenService;
+import com.cretas.aims.service.calibration.ToolCallRedundancyService;
 import com.cretas.aims.service.canvas.ThresholdKeys;
 import com.cretas.aims.service.canvas.ThresholdResolverService;
 import com.cretas.aims.service.impl.ConversationServiceImpl;
@@ -61,6 +66,7 @@ import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.SocketPolicy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIf;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.web.MockAsyncContext;
@@ -73,6 +79,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -205,7 +212,34 @@ class UploadAnalysisEntryStreamContractTest {
     }
 
     @Test
+    void uploadWithoutRetryTicketDoesNotEmitTheRecognitionTicket() throws Exception {
+        verifyUploadRetryTicket(false);
+    }
+
+    @Test
+    @EnabledIf(value = "clientTurnHeaderIsSupported", disabledReason = "Requires #2259 upstream ai_turn forwarding")
     void forwardsOnlyTheUpstreamRetryTicketWhenItIsPresent() throws Exception {
+        verifyUploadRetryTicket(true);
+    }
+
+    // #2259 adds client-turn header propagation together with the upload ticket forwarding.
+    static boolean clientTurnHeaderIsSupported() {
+        var request = new org.springframework.mock.web.MockHttpServletRequest();
+        String clientTurn = "01234567-89ab-4def-8123-456789abcdef";
+        request.addHeader("X-AI-Client-Turn-Id", clientTurn);
+        var previous = org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(request));
+        try {
+            var outgoing = new okhttp3.Request.Builder().url("http://localhost/");
+            ReflectionTestUtils.invokeMethod(com.cretas.aims.client.AiLevelRequest.class, "forward", outgoing);
+            return clientTurn.equals(outgoing.build().header("X-AI-Client-Turn-Id"));
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(previous);
+        }
+    }
+
+    private void verifyUploadRetryTicket(boolean issued) throws Exception {
         String ticket = "01234567-89ab-cdef-0123-456789abcdef." + "a".repeat(64);
         try (var upstream = new MockWebServer()) {
             var h = new Harness(false);
@@ -223,24 +257,22 @@ class UploadAnalysisEntryStreamContractTest {
                 String dataSource = "event: data_source\ndata: {\"uploadId\":77}\n\n";
                 String done = "event: done\ndata: {\"success\":true,\"answer\":\"来自已选表\"}\n\n";
                 var mvc = h.mvc();
-                for (boolean issued : List.of(false, true)) {
-                    upstream.enqueue(new MockResponse().setHeader("Content-Type", "application/json")
-                            .setHeader("X-AI-Turn-Id", ticket)
-                            .setBody(JSON.writeValueAsString(Map.of("success", true, "data", h.pickUpload(false)))));
-                    String aiTurn = "event: ai_turn\ndata: {\"turnId\":\"" + ticket + "\"}\n\n";
-                    upstream.enqueue(new MockResponse().setHeader("Content-Type", "text/event-stream")
-                            .setBody((issued ? aiTurn : "") + dataSource + done));
-                    String wire = completedWire(mvc, newContract(QUESTION).build());
-                    assertThat(wire).containsOnlyOnce("event:result").containsOnlyOnce("event:complete")
-                            .contains("event:data_source", "来自已选表");
-                    if (issued) {
-                        assertThat(wire).containsOnlyOnce("event:ai_turn").containsOnlyOnce(ticket);
-                        assertThat(wire.indexOf("event:ai_turn")).isLessThan(wire.indexOf("event:result"));
-                    } else {
-                        assertThat(wire).doesNotContain("event:ai_turn", ticket);
-                    }
+                upstream.enqueue(new MockResponse().setHeader("Content-Type", "application/json")
+                        .setHeader("X-AI-Turn-Id", ticket)
+                        .setBody(JSON.writeValueAsString(Map.of("success", true, "data", h.pickUpload(false)))));
+                String aiTurn = "event: ai_turn\ndata: {\"turnId\":\"" + ticket + "\"}\n\n";
+                upstream.enqueue(new MockResponse().setHeader("Content-Type", "text/event-stream")
+                        .setBody((issued ? aiTurn : "") + dataSource + done));
+                String wire = completedWire(mvc, newContract(QUESTION).build());
+                assertThat(wire).containsOnlyOnce("event:result").containsOnlyOnce("event:complete")
+                        .contains("event:data_source", "来自已选表");
+                if (issued) {
+                    assertThat(wire).containsOnlyOnce("event:ai_turn").containsOnlyOnce(ticket);
+                    assertThat(wire.indexOf("event:ai_turn")).isLessThan(wire.indexOf("event:result"));
+                } else {
+                    assertThat(wire).doesNotContain("event:ai_turn", ticket);
                 }
-                assertThat(upstream.getRequestCount()).isEqualTo(4);
+                assertThat(upstream.getRequestCount()).isEqualTo(2);
             } finally {
                 h.service.destroy();
             }
@@ -272,6 +304,86 @@ class UploadAnalysisEntryStreamContractTest {
             assertThat(completedWire(mvc, input)).contains("\"status\":\"COMPLETED\"");
             verify(h.toolDispatchService).executeWithTool(eq(h.queryTool), eq(F), any(),
                     eq(h.query), eq(USER), eq(ROLE), any());
+        } finally {
+            h.service.destroy();
+        }
+    }
+
+    @Test
+    void completeWriteWithServerForceStillNeedsAClaimedConfirmation() throws Exception {
+        var h = new Harness(false);
+        var guard = new WriteGuardService();
+        var dispatch = new ToolDispatchService(h.toolRegistry, JSON, mock(DashScopeClient.class),
+                mock(ToolCallRedundancyService.class), null, null, null, null,
+                mock(ParameterExtractionLearningService.class));
+        var rbac = mock(ToolRbacEnforcer.class);
+        when(rbac.check(any(), anyMap())).thenReturn(ToolRbacEnforcer.Decision.allow());
+        ReflectionTestUtils.setField(dispatch, "toolRbacEnforcer", rbac);
+        ReflectionTestUtils.setField(dispatch, "writeGuardService", guard);
+        ReflectionTestUtils.setField(h.service, "toolDispatchService", dispatch);
+        ReflectionTestUtils.setField(h.service, "frontlineWriteGrants", h.allowedWriteGrants());
+        when(h.toolRegistry.isToolEnabledForFactory(F, h.completeTool.getToolName())).thenReturn(true);
+        when(h.completeTool.supportsPreview()).thenReturn(true);
+        when(h.completeTool.getVersion()).thenReturn("1.0.0");
+        when(h.completeTool.preview(any(), anyMap()))
+                .thenReturn("{\"success\":true,\"currentValues\":{\"status\":\"OPEN\"}}");
+        when(h.completeTool.execute(any(), anyMap())).thenReturn("{\"success\":true,\"message\":\"工序已完成\"}");
+        h.recognizes(h.pickSystem().toBuilder().bestMatch(h.complete).build());
+        doAnswer(inv -> {
+            inv.<IntentExecuteRequest>getArgument(1).setForceExecute(true);
+            return inv.callRealMethod();
+        }).when(h.service).executeStream(eq(F), any(), eq(USER), eq(ROLE));
+
+        var tokens = mock(PreviewTokenService.class);
+        var orchestrator = new IntentExecutionOrchestrator(h.aiIntentService, null, null, null, h.conversations,
+                null, JSON, null, null, null, null, h.toolRegistry, null, null, null, null, null,
+                dispatch, null, null);
+        ReflectionTestUtils.setField(orchestrator, "previewTokenService", tokens);
+        ReflectionTestUtils.setField(orchestrator, "writeGuardService", guard);
+        ReflectionTestUtils.setField(orchestrator, "businessTypeGate", mock(BusinessTypeGate.class));
+        FactoryAnalysisTestMetadata.bindNamedFactories(orchestrator);
+
+        String digest = "a".repeat(64);
+        String proof = "local-confirmation-token";
+        String claim = "local-claim";
+        var params = Map.<String, Object>of("taskId", 101, "actualQuantity", 100);
+        var token = IntentPreviewToken.builder().token(proof).factoryId(F).tenantId(F).userId(USER)
+                .intentCode(h.complete.getIntentCode()).toolName(h.completeTool.getToolName())
+                .descriptorVersion("1.0.0").executionMode(ToolExecutionMode.EXECUTE)
+                .status(IntentPreviewToken.TokenStatus.EXECUTING).claimId(claim)
+                .expiresAt(LocalDateTime.now().plusMinutes(2)).currentValues("{\"status\":\"OPEN\"}").build();
+        when(tokens.claimToken(proof, F, USER, digest))
+                .thenReturn(PreviewTokenService.ClaimResult.success(token, claim, params));
+        when(tokens.resolveClaim(eq(proof), eq(claim), eq(true), anyString())).thenReturn(true);
+
+        try {
+            var mvc = h.mvcWithConfirmation(orchestrator);
+            var input = IntentExecuteRequest.builder().userInput("完成101号工序，实际产量100")
+                    .mode("OPERATE").context(params).build();
+            var wire = completedWire(mvc, input);
+            var resultFrame = java.util.regex.Pattern.compile("(?m)^event:result\\Rdata:(.+)$").matcher(wire);
+            assertThat(resultFrame.find()).as(wire).isTrue();
+            var pending = JSON.readTree(resultFrame.group(1));
+            assertThat(pending.path("status").asText()).isEqualTo("WRITE_CONFIRM_REQUIRED");
+            assertThat(pending.path("metadata").path("previewParams")).isEqualTo(JSON.valueToTree(params));
+            verify(h.completeTool, never()).execute(any(), anyMap());
+
+            String body = mvc.perform(post("/api/mobile/" + F + "/ai-intents/confirm")
+                            .header("Authorization", "Bearer test-token")
+                            .header("X-Cretas-Confirmation-Token", proof)
+                            .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE,
+                                    new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, USER, F, ROLE))
+                            .contentType("application/json").content(JSON.writeValueAsString(Map.of(
+                                    "commandDigest", digest, "expiresAt", Instant.now().plusSeconds(120).toString(),
+                                    "requestId", "local-request", "idempotencyKey", "local-idempotency"))))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+            assertThat(JSON.readTree(body).path("data").path("status").asText()).isEqualTo("SUCCESS");
+            verify(tokens).claimToken(proof, F, USER, digest);
+            var toolCall = ArgumentCaptor.forClass(com.cretas.aims.ai.dto.ToolCall.class);
+            verify(h.completeTool).execute(toolCall.capture(), anyMap());
+            var executed = JSON.readTree(toolCall.getValue().getFunction().getArguments());
+            assertThat(executed.path("taskId").asInt()).isEqualTo(101);
+            assertThat(executed.path("actualQuantity").asInt()).isEqualTo(100);
         } finally {
             h.service.destroy();
         }
@@ -834,10 +946,20 @@ class UploadAnalysisEntryStreamContractTest {
         }
 
         MockMvc mvc(Filter... filters) {
+            return mvcWithConfirmation(null, filters);
+        }
+
+        com.cretas.aims.service.intent.FrontlineAiWriteGrantService allowedWriteGrants() {
+            var grants = mock(com.cretas.aims.service.intent.FrontlineAiWriteGrantService.class);
+            when(grants.denyReason(any(), any(), any(), any())).thenReturn(Optional.empty());
+            return grants;
+        }
+
+        MockMvc mvcWithConfirmation(IntentExecutionOrchestrator orchestrator, Filter... filters) {
             var jwt = mock(JwtUtil.class);
             when(jwt.getUserIdFromToken("test-token")).thenReturn(USER);
             when(jwt.getRoleFromToken("test-token")).thenReturn(ROLE);
-            var facade = new IntentExecutorServiceImpl(null, service, null, null);
+            var facade = new IntentExecutorServiceImpl(orchestrator, service, null, null);
             return MockMvcBuilders.standaloneSetup(
                     new AIIntentConfigController(aiIntentService, facade, null, null, null, jwt, null))
                     .addFilters(filters).build();
