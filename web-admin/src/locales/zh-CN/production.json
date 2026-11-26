@@ -6,6 +6,8 @@
   "production.reversals.cancel_confirmation": "撤销后审批将关闭，报工和库存保持原样。",
   "production.reversals.cancel_back": "返回",
   "production.reversals.cancel_error": "撤销申请失败，请刷新列表后重试。",
+  "production.workflow_apply.substitute_cycle_repair": "去处理",
+  "production.workflow_apply.substitute_cycle_open_failed": "无法打开对应的替代料编辑，请重新执行发布检查。",
   "production.analysis_tabs.bom-achievement": "BOM用量对比",
   "production.analysis_tabs.process-io": "工序投入产出对比",
   "production.analysis_tabs.labor-efficiency": "人效双口径对比",

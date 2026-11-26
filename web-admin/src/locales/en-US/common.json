@@ -1,4 +1,6 @@
 {
+  "common.calibrationList.averageCompositeScore30Days": "Average composite score (30 days)",
+  "common.calibrationList.sessionCount": "Sessions",
   "common.ask.prompt.salesThisMonth": "What were sales this month?",
   "common.ask.prompt.lowestMargin": "Which products had the lowest gross profit this month?",
   "common.ask.prompt.mostReceivables": "Which customer owes the most?",
@@ -1712,5 +1714,7 @@
   "common.factoryChart.scopeHint": "Pick a period, then browse the analysis by question below.",
   "common.factoryChart.export": "Export",
   "common.factoryChart.unavailableHint": "{count} more charts cannot be drawn yet because data is missing. Open to see what is missing.",
-  "common.factoryChart.unavailableHide": "Hide details"
+  "common.factoryChart.unavailableHide": "Hide details",
+  "common.dashboard.analysis.sales.emptyNoDataDesc": "Neither the business system nor the uploaded data has sales data for this period.",
+  "common.factoryChart.otherProducts": "Other {count} products"
 }

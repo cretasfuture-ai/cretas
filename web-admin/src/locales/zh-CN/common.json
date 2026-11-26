@@ -1,4 +1,6 @@
 {
+  "common.calibrationList.averageCompositeScore30Days": "近 30 天平均综合得分",
+  "common.calibrationList.sessionCount": "会话数",
   "common.ask.prompt.salesThisMonth": "本月销售额是多少",
   "common.ask.prompt.lowestMargin": "这个月毛利最低的产品是哪些",
   "common.ask.prompt.mostReceivables": "哪个客户欠款最多",
@@ -1712,5 +1714,7 @@
   "common.factoryChart.scopeHint": "选好期间，下面按问题查看分析。",
   "common.factoryChart.export": "导出",
   "common.factoryChart.unavailableHint": "还有 {count} 张图缺少数据暂时画不出，点开看缺什么",
-  "common.factoryChart.unavailableHide": "收起说明"
+  "common.factoryChart.unavailableHide": "收起说明",
+  "common.dashboard.analysis.sales.emptyNoDataDesc": "业务系统和已上传的数据里，都没有该期间的销售数据。",
+  "common.factoryChart.otherProducts": "其他 {count} 个产品"
 }

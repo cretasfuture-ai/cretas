@@ -436,6 +436,13 @@ def _option(series, kind):
                 y_axis[0]['name'] = series.unit
         elif isinstance(y_axis, dict):
             y_axis['name'] = series.unit
+    if kind in ('bar', 'bar_horizontal') and series.unit == '%' and points and all(0 <= v <= 100 for _, v in points):
+        # B484: 良品率/合格率这类占比柱图, 数据最高 100 时 ECharts 自动把轴顶推到 120; 百分比封顶 100。
+        # 只在每个点都落在 0-100 时封顶: 出成率可以超过 100, 那种图不能被截。
+        value_axes = option.get('xAxis' if kind == 'bar_horizontal' else 'yAxis')
+        for axis in value_axes if isinstance(value_axes, list) else [value_axes]:
+            if isinstance(axis, dict) and axis.get('type', 'value') == 'value':
+                axis.update(min=0, max=100)
     if kind == 'bar_horizontal':
         # Long batch/SKU labels can leave a narrow value axis in a chart card.
         option.setdefault('xAxis', {}).setdefault('axisLabel', {})['hideOverlap'] = True
@@ -941,7 +948,11 @@ def _build_dataset(dataset, request, can_price):
     trusted_source = source_key in _TRUSTED_SOURCE_PREFIXES
     if dataset.frame.empty:
         return [], [{'id': dataset.source, 'title': dataset.source, 'missing': ['所选期间没有来源记录']}]
-    if dataset.source.startswith(('cashflow ·', 'receivables ·')):
+    if dataset.source.startswith('cashflow ·'):
+        # finance_sources loads this source only after Java verifies statement amounts.
+        from .financial_addons import build as financial_addons
+        return financial_addons(dataset, request, can_price=True)
+    if dataset.source.startswith('receivables ·'):
         charts, gaps = [], []
     elif dataset.source.startswith(('production-inspection-fused ·', 'uploaded-production-inspection-fused ·')):
         charts, gaps = [], []

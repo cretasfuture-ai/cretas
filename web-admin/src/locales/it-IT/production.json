@@ -6,6 +6,8 @@
   "production.reversals.cancel_confirmation": "L’annullamento chiude la richiesta di approvazione. I dati di registrazione della produzione e le scorte restano invariati.",
   "production.reversals.cancel_back": "Indietro",
   "production.reversals.cancel_error": "Impossibile annullare la richiesta. Aggiorna l’elenco e riprova.",
+  "production.workflow_apply.substitute_cycle_repair": "Modifica i sostituti",
+  "production.workflow_apply.substitute_cycle_open_failed": "Impossibile aprire la modifica dei sostituti corrispondenti. Ripeti il controllo prima della pubblicazione.",
   "production.analysis_tabs.bom-achievement": "Confronto dei consumi della distinta base",
   "production.analysis_tabs.process-io": "Quantità in ingresso e quantità prodotta per fase di produzione",
   "production.analysis_tabs.labor-efficiency": "Produttività del lavoro secondo due criteri",
