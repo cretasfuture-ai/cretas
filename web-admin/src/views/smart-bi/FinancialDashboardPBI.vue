@@ -75,6 +75,9 @@ import {
 
 // Types from PeriodSelector
 import type { PeriodSelection } from '@/components/smartbi/PeriodSelector.vue';
+import { i18n } from '@/i18n';
+
+const { t } = i18n.global;
 
 // ---- State ----
 const isDarkMode = ref(false);
@@ -584,7 +587,7 @@ async function generate(useDemo?: boolean) {
   if (useDemo) isInDemoMode.value = true;
   const id = uploadId.value ?? (uploadIdInput.value ? parseInt(uploadIdInput.value, 10) : null);
   if (!useDemo && !id) {
-    ElMessage.warning('财务看板暂时没有可读取的综合数据，请先看「财务数据分析」页签');
+    ElMessage.warning(t('common.dashboard.analysis.pbi.noData'));
     return;
   }
 
@@ -1694,7 +1697,7 @@ onBeforeUnmount(() => {
 
     <!-- Empty state -->
     <div v-if="!dashboardResponse && !isGenerating" class="empty-state">
-      <SmartBIEmptyState type="no-data" title="暂无可看的财务看板数据" description="财务看板暂时没有可读取的综合数据；可点「更多」里的「用演示数据看看」，或到「财务数据分析」页签看系统数据" :show-action="false" />
+      <SmartBIEmptyState type="no-data" :title="t('common.dashboard.analysis.pbi.emptyTitle')" :description="t('common.dashboard.analysis.pbi.emptyDesc')" :show-action="false" />
     </div>
 
     <!-- Loading skeleton (grid mode) -->

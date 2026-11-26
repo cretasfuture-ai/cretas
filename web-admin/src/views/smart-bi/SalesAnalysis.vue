@@ -1203,8 +1203,8 @@ onUnmounted(() => {
     <el-alert
       v-if="noSystemSalesData && !loading"
       type="info"
-      title="所选期间没有销售数据"
-      description="请调整日期范围、统计维度或产品类别后再看。"
+      :title="t('common.dashboard.analysis.sales.emptyTitle')"
+      :description="t('common.dashboard.analysis.sales.emptyDesc')"
       show-icon
       :closable="false"
       style="margin-bottom: 16px"

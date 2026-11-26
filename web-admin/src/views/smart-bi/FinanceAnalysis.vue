@@ -183,21 +183,21 @@ const dataQualityWarning = computed(() => {
   const kpi = kpiData.value;
   // Extremely negative profit values indicate incorrect data
   if ((kpi.grossProfit && kpi.grossProfit < -100000000) || (kpi.netProfit && kpi.netProfit < -100000000)) {
-    return '系统财务数据可能不完整，显示的利润值异常偏大。请核对财务数据。';
+    return t('common.dashboard.analysis.quality.profitAbnormal');
   }
   // Per-tab zero checks
   const tab = analysisType.value;
   if (tab === 'cost' && kpi.totalCost === 0 && kpi.materialCost === 0 && kpi.laborCost === 0) {
-    return '当前无成本数据，请调整日期范围或确认数据已导入。';
+    return t('common.dashboard.analysis.quality.noCost');
   }
   if (tab === 'receivable' && kpi.totalReceivable === 0 && kpi.receivableAge30 === 0 && kpi.receivableAge90Plus === 0) {
-    return '当前无应收账款数据，请调整日期范围或确认数据已导入。';
+    return t('common.dashboard.analysis.quality.noReceivable');
   }
   if (tab === 'payable' && kpi.totalPayable === 0 && kpi.payableAge30 === 0 && kpi.payableAge90Plus === 0) {
-    return '当前无应付账款数据，请调整日期范围或确认数据已导入。';
+    return t('common.dashboard.analysis.quality.noPayable');
   }
   if (tab === 'budget' && kpi.budgetTotal === 0 && kpi.budgetUsed === 0 && kpi.budgetRemaining === 0) {
-    return '当前无预算数据，请调整日期范围或确认数据已导入。';
+    return t('common.dashboard.analysis.quality.noBudget');
   }
   return '';
 });
@@ -1940,8 +1940,8 @@ onUnmounted(() => {
     <el-alert
       v-if="noSystemData && !amountsHidden && !loading"
       type="info"
-      title="所选期间没有财务数据"
-      description="请调整日期范围或分析类型后再看。"
+      :title="t('common.dashboard.analysis.finance.emptyTitle')"
+      :description="t('common.dashboard.analysis.finance.emptyDesc')"
       show-icon
       :closable="false"
       style="margin-bottom: 16px"
@@ -2024,7 +2024,7 @@ onUnmounted(() => {
             <div class="kpi-label">毛利润</div>
             <template v-if="profitDenied">
               <div class="kpi-value" data-testid="fa-gross-profit">—</div>
-              <div class="kpi-sub" data-testid="fa-gross-profit-why">无权查看（需要财务查看权限）</div>
+              <div class="kpi-sub" data-testid="fa-gross-profit-why">{{ t('common.dashboard.analysis.profitDenied') }}</div>
             </template>
             <template v-else-if="grossProfitUnavailable">
               <div class="kpi-value" data-testid="fa-gross-profit">—</div>
@@ -2043,7 +2043,7 @@ onUnmounted(() => {
             <div class="kpi-label">净利润</div>
             <template v-if="profitDenied">
               <div class="kpi-value" data-testid="fa-net-profit">—</div>
-              <div class="kpi-sub" data-testid="fa-net-profit-why">无权查看（需要财务查看权限）</div>
+              <div class="kpi-sub" data-testid="fa-net-profit-why">{{ t('common.dashboard.analysis.profitDenied') }}</div>
             </template>
             <template v-else-if="netProfitUnavailable">
               <div class="kpi-value" data-testid="fa-net-profit">—</div>
@@ -2252,7 +2252,7 @@ onUnmounted(() => {
             <div v-if="warnings.length === 0" class="no-warning-hint">
               <template v-if="dataQualityWarning || noSystemData || profitDenied">
                 <el-icon style="font-size: 20px; color: #E6A23C;"><Warning /></el-icon>
-                <span style="color: #909399; font-size: 13px; margin-left: 6px;">数据不足，无法判断风险</span>
+                <span style="color: #909399; font-size: 13px; margin-left: 6px;">{{ t('common.dashboard.analysis.riskNoData') }}</span>
               </template>
               <template v-else>
                 <el-icon style="font-size: 20px; color: #67C23A;"><View /></el-icon>
