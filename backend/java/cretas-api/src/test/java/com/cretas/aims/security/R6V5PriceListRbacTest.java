@@ -15,12 +15,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Keeps the purchase catalog, single-price sales lookup, and write guards separate at the HTTP entry. */
+/** Keeps the catalog, single-price sales lookup, and write guards separate at the HTTP entry. */
 @DisplayName("R6 V5 — price-list endpoint permission boundaries")
 class R6V5PriceListRbacTest {
 
     @Test
-    @DisplayName("PriceListController class declares the purchase module read gate")
+    @DisplayName("PriceListController class requires purchase or sales module read")
     void priceListController_isAnnotatedClassLevel() {
         RequirePermission anno = PriceListController.class.getAnnotation(RequirePermission.class);
         assertNotNull(anno,
@@ -28,7 +28,8 @@ class R6V5PriceListRbacTest {
                         + "(docs/qa-audits/2026-05-12-r31-6-vulnerable-prod-verify.md). "
                         + "Removing the gate re-opens warehouse_mgr1 full-price-book leak.");
 
-        assertArrayEquals(new String[]{PriceSensitive.PURCHASE}, anno.value());
+        assertArrayEquals(new String[]{PriceSensitive.PURCHASE, PriceSensitive.SALES}, anno.value());
+        assertTrue(anno.configuredPriceRead());
 
         assertFalse(anno.requireAll(),
                 "requireAll should remain default (false) — only one permission is declared");
@@ -49,7 +50,8 @@ class R6V5PriceListRbacTest {
         for (Method m : readMethods) {
             RequirePermission methodAnno = m.getAnnotation(RequirePermission.class);
             if (methodAnno != null) {
-                assertArrayEquals(new String[]{PriceSensitive.PURCHASE}, methodAnno.value(), m.getName());
+                assertArrayEquals(new String[]{PriceSensitive.PURCHASE, PriceSensitive.SALES}, methodAnno.value(), m.getName());
+                assertTrue(methodAnno.configuredPriceRead(), m.getName());
             }
         }
         Method lookup = PriceListController.class.getDeclaredMethod(
@@ -59,6 +61,7 @@ class R6V5PriceListRbacTest {
         assertNotNull(lookupPermission);
         assertNotNull(lookupScope);
         assertArrayEquals(new String[]{PriceSensitive.SALES}, lookupPermission.value());
+        assertTrue(lookupPermission.configuredPriceRead());
         assertEquals(PriceSensitive.SALES, lookupScope.value());
 
         // Writes: pre-existing method-level annotation (sales:read_write OR finance:read_write)

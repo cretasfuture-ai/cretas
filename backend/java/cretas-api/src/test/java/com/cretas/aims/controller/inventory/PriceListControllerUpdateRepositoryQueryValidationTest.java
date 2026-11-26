@@ -145,9 +145,21 @@ class PriceListControllerUpdateRepositoryQueryValidationTest extends TradeJpaQue
         allowed.perform(get("/api/mobile/{factoryId}/price-lists/lookup", F).param("productTypeId", "QA-Product"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.found").value(true))
                 .andExpect(jsonPath("$.data.price").value(34.5));
+        PriceSensitiveContext.clear();
+        allowed.perform(get("/api/mobile/{factoryId}/price-lists/effective", F))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.priceType == 'SELLING_PRICE')].items[0].standardPrice")
+                        .value(org.hamcrest.Matchers.hasItem(34.5)));
 
         var purchaseOnly = priceMvc("procurement_manager", Map.of("procurement", "r", "sales", "-"));
         purchaseOnly.perform(get("/api/mobile/{factoryId}/price-lists/lookup", F).param("productTypeId", "QA-Product"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void moduleFallbackAloneDoesNotExposeCatalogMetadataToWarehouse() throws Exception {
+        var warehouse = priceMvc("warehouse_manager", Map.of());
+        warehouse.perform(get("/api/mobile/{factoryId}/price-lists/{id}", F, listId))
                 .andExpect(status().isForbidden());
     }
 

@@ -34,7 +34,7 @@ public class CustomerPriceListController {
     private final MobileService mobileService;
     private final FactoryAccessValidator factoryAccessValidator;
 
-    @RequirePermission({"sales:read", "sales:read_write"})
+    @RequirePermission(value = PriceSensitive.SALES, configuredPriceRead = true)
     @GetMapping
     @Operation(summary = "客户专属价目列表")
     public ApiResponse<List<CustomerPriceItemView>> list(@PathVariable @NotBlank String factoryId,

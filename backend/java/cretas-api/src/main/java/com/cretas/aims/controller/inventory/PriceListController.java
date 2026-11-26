@@ -43,7 +43,7 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/mobile/{factoryId}/price-lists")
 @RequiredArgsConstructor
-@RequirePermission(PriceSensitive.PURCHASE)
+@RequirePermission(value = {PriceSensitive.PURCHASE, PriceSensitive.SALES}, configuredPriceRead = true)
 @Tag(name = "价格表管理", description = "总部统一定价管理")
 public class PriceListController {
 
@@ -135,7 +135,7 @@ public class PriceListController {
      * 价格查询：选了客户+产品后自动填价
      * 优先级: 客户专属价格 → 全局价格 → null
      */
-    @RequirePermission(PriceSensitive.SALES)
+    @RequirePermission(value = PriceSensitive.SALES, configuredPriceRead = true)
     @PriceScope(PriceSensitive.SALES)
     @GetMapping("/lookup")
     @Operation(summary = "查询产品售价（客户专属→全局）")
