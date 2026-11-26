@@ -57,7 +57,8 @@ public final class ByproductCostAllocation {
                 String key = line.productTypeId() == null ? "name:" + line.name() : "id:" + line.productTypeId();
                 byproducts.merge(key, line, (first, next) -> new MeasuredByproduct(first.productTypeId(),
                         first.name() == null ? next.name() : first.name(), sum(first.weight(), next.weight())));
-                if (weightIssue == null) weightIssue = weight.reason();
+                // NONE keeps the whole cost on the main product, so a by-product weight cannot block it.
+                if (weightIssue == null && policy.mode() != Mode.NONE) weightIssue = weight.reason();
             }
         }
         if (weightIssue == null && policy.mode() == Mode.FIXED_RATIO && byproducts.isEmpty()
@@ -68,7 +69,7 @@ public final class ByproductCostAllocation {
         List<Share> shares = new ArrayList<>();
         byproducts.values().forEach(line -> shares.add(new Share(line.name(), line.weight().kg(), null)));
         Source source = weightIssue == null ? Source.CRETAS_WEIGHING : Source.MISSING;
-        BigDecimal byproductKg = weightIssue == null
+        BigDecimal byproductKg = weightIssue == null && policy.mode() != Mode.NONE
                 ? shares.stream().map(Share::weightKg).reduce(ZERO, BigDecimal::add) : null;
         BigDecimal denominator = weightIssue == null
                 ? (policy.mode() == Mode.WEIGHT ? main.kg().add(byproductKg) : main.kg()) : null;
@@ -91,6 +92,10 @@ public final class ByproductCostAllocation {
         BigDecimal cumulativeKg = ZERO;
         for (int i = 0; i < shares.size(); i++) {
             Share share = shares.get(i);
+            if (policy.mode() == Mode.NONE) {
+                shares.set(i, new Share(share.name(), share.weightKg(), ZERO));
+                continue;
+            }
             cumulativeKg = cumulativeKg.add(share.weightKg());
             BigDecimal throughThisShare = remainder.multiply(cumulativeKg)
                     .divide(byproductKg, scale, RoundingMode.HALF_UP);

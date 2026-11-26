@@ -74,6 +74,22 @@ class ByproductAllocationContractTest {
         assertThat(result.byproducts().getFirst().weightKg()).isNull();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"盒", "missing"})
+    void noneStillPricesTheMainProductWhenAByproductHasNoWeight(String unit) {
+        var cb = known();
+        Weight unmeasured = "missing".equals(unit)
+                ? Weight.measured(null, "kg", MISSING_BYPRODUCT_WEIGHT)
+                : Weight.measured(BigDecimal.TEN, unit, MISSING_BYPRODUCT_WEIGHT);
+        cb.setAnalysisInputs(new Inputs(cb.getAnalysisInputs().main(), List.of(
+                cb.getAnalysisInputs().byproducts().getFirst(), new MeasuredByproduct("Z", unmeasured))));
+        Result result = analyze(cb, Mode.NONE, false);
+        assertAmounts(result, "8", "120", "15", "0", "0");
+        assertThat(result.byproducts().get(1).weightKg()).isNull();
+        // The same input still blocks modes that need the by-product weight.
+        assertThat(analyze(cb, Mode.WEIGHT, false).unknownReason()).isNotNull();
+    }
+
     @Test
     void fixedRatioNeedsAMeasuredRecipientForTheRemainder() {
         var cb = known();
