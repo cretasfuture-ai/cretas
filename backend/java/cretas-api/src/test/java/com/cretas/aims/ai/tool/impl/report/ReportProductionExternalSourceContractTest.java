@@ -23,13 +23,13 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /** B477: 外部(黑湖)来源工厂在本系统无生产记录时, REPORT_PRODUCTION 不得回「总产量: 0 kg」。 */
-class ReportProductionExternalSourceTest {
+class ReportProductionExternalSourceContractTest {
 
     private final ReportService reportService = mock(ReportService.class);
     private final ExternalIntegrationService external = mock(ExternalIntegrationService.class);
     private final ReportProductionTool tool = new ReportProductionTool();
 
-    ReportProductionExternalSourceTest() {
+    ReportProductionExternalSourceContractTest() {
         ReflectionTestUtils.setField(tool, "reportService", reportService);
         ReflectionTestUtils.setField(tool, "externalIntegrationService", external);
         ReflectionTestUtils.setField(tool, "clock", Clock.fixed(Instant.parse("2026-11-24T16:00:00Z"), ZoneOffset.UTC));
