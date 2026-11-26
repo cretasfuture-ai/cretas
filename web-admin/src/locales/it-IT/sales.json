@@ -1,4 +1,12 @@
 {
+  "sales.finishedGoods.adjustmentHistory": "Storico delle rettifiche",
+  "sales.finishedGoods.adjustmentHistoryFailed": "Impossibile caricare lo storico delle rettifiche. Aggiorna e riprova.",
+  "sales.finishedGoods.adjustmentHistoryEmpty": "Nessuna rettifica",
+  "sales.finishedGoods.adjustedAt": "Data della rettifica",
+  "sales.finishedGoods.adjustmentQuantity": "Quantità rettificata",
+  "sales.finishedGoods.beforeAdjustment": "Quantità precedente",
+  "sales.finishedGoods.afterAdjustment": "Quantità successiva",
+  "sales.finishedGoods.adjustmentReason": "Motivo",
   "sales.orders_detail.unlabeledBatch": "Lotto non indicato",
   "sales.deliveryAllocation.batchNumber": "Numero di lotto",
   "sales.deliveryAllocation.productionDate": "Data di produzione",
