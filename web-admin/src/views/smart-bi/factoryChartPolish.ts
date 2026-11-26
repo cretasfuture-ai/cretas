@@ -4,6 +4,7 @@
  * and click-through to the source rows keep working.
  */
 import { i18n } from '@/i18n';
+import { localeNumber } from '@/i18n/format';
 
 type ChartOption = Record<string, unknown>;
 
@@ -23,11 +24,10 @@ export const BAR_TOP_N = 10;
 /** 「其他」那根条的数据项标记: 点它没有对应的单条来源明细, 画布据此不带点位打开整图明细。 */
 export const OTHER_BAR_FLAG = 'factoryOther';
 
-const barNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
 /** 千分位、最多 2 位小数 (去掉 3322.2200000000007 这类浮点尾巴)。 */
 export function formatBarValue(value: unknown): string {
   const n = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(n) ? barNumber.format(n) : '';
+  return Number.isFinite(n) ? localeNumber(n, { maximumFractionDigits: 2 }) : '';
 }
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
