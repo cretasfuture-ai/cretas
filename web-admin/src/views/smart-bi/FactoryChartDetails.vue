@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
+import { useI18n } from 'vue-i18n';
 import { getFactoryChartDetails, getFactoryChartRecommendations, type FactoryChartDetailsData, type FactoryRecommendation } from '@/api/smartbi/factory-charts';
 import { appendDetailPage, detailColumns, detailFilterPlaceholder, visibleDetailFilters, FACTORY_DETAIL_PAGE_SIZE } from './factoryChartDetails';
 import { refreshedDetailCandidate, type FactoryDetailRefreshScope } from './factoryChartDetailRefresh';
 
 const props = defineProps<{ modelValue: boolean; candidate: FactoryRecommendation | null; point?: { name: string; seriesName?: string; dataIndex?: number }; refreshScope?: FactoryDetailRefreshScope | null }>();
 const emit = defineEmits<{ 'update:modelValue': [boolean] }>();
+const { t } = useI18n();
 const loading = ref(false); const error = ref(''); const data = ref<FactoryChartDetailsData | null>(null); const rows = ref<Record<string, unknown>[]>([]); const page = ref(1); const requestVersion = ref(0); const mode = ref<'continuous' | 'paged'>('continuous');
 const activeCandidate = ref<FactoryRecommendation | null>(null);
 const columns = computed(() => detailColumns(data.value).map((column) => ({
@@ -79,7 +81,7 @@ function display(value: unknown) { return value === null || value === undefined 
 <template>
   <el-drawer :model-value="modelValue" direction="rtl" size="min(960px, 96vw)" :title="candidate ? `原始明细 · ${candidate.title}` : '原始明细'" @close="close">
     <div class="details-scope" v-if="candidate">
-      <div class="details-meta">{{ candidate.sourceDisplay || '当前数据' }} · {{ data?.period || '当前期间' }} · 共 {{ data?.total ?? 0 }} 行</div>
+      <div class="details-meta">{{ candidate.sourceDisplay || t('common.factoryChart.currentData') }} · {{ data?.period || '当前期间' }} · 共 {{ data?.total ?? 0 }} 行</div>
       <div v-if="point && activeCandidate?.detailContext?.drilldown !== false" class="point-context">当前点位：{{ point.name }}<span v-if="point.seriesName"> · {{ point.seriesName }}</span></div>
       <div v-else-if="point" class="point-context">显示当前图表的全部明细</div>
       <div class="details-controls"><el-radio-group v-model="mode" size="small"><el-radio-button label="continuous" value="continuous">连续加载</el-radio-button><el-radio-button label="paged" value="paged">分页</el-radio-button></el-radio-group><el-button v-if="data?.appliedFilters?.length" size="small" @click="clearFilters">清除筛选</el-button></div>

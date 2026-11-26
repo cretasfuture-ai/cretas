@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { Refresh, TrendCharts } from '@element-plus/icons-vue';
 import { useRoute, useRouter } from 'vue-router';
+import { useI18n } from 'vue-i18n';
 import { useAuthStore } from '@/store/modules/auth';
 import PeriodSelector, { type PeriodSelection } from '@/components/smartbi/PeriodSelector.vue';
 import { getUploadHistory, type UploadHistoryItem } from '@/api/smartbi/upload';
@@ -40,6 +41,7 @@ function queryUploadId(): number | null {
   return Number.isInteger(id) && id > 0 ? id : null;
 }
 
+const { t } = useI18n();
 const source = ref<FactoryChartSource>(queryUploadId() ? 'upload' : 'business');
 const uploadId = ref<number | null>(queryUploadId());
 const dataSources = ref<UploadHistoryItem[]>([]);
@@ -506,7 +508,7 @@ function findingsFor(item: FactoryRecommendation) {
           <template #header>
             <div class="card-header"><div><h3>{{ item.title }}</h3><span class="metric-label">{{ chartTypeLabel(item) }} · {{ item.metric }} · {{ item.unit }}</span></div><el-tag :type="item.priority === 'required' ? 'primary' : 'warning'" size="small">{{ item.priority === 'required' ? '必需' : '可选' }}</el-tag></div>
           </template>
-          <div class="rule-reason"><strong>说明</strong><span>{{ item.reason }}</span></div>
+          <div class="rule-reason"><strong>{{ t('common.factoryChart.explain') }}</strong><span>{{ item.reason }}</span></div>
           <FactoryChartCanvas :option="item.chart.echartsOption" @click="openDetails(item, $event)" />
           <el-button class="details-button" size="small" plain @click="openDetails(item)">查看原始明细</el-button>
           <p v-if="item.detailStatus">{{ item.detailStatus.message }}</p>

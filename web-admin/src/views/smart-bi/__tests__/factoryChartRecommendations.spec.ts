@@ -1,6 +1,7 @@
 import { defineComponent, nextTick } from 'vue';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import ElementPlus from 'element-plus';
+import { i18n } from '@/i18n';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
@@ -64,7 +65,7 @@ const response = (overrides: Record<string, unknown> = {}) => ({
 
 let wrapper: VueWrapper | null = null;
 async function mountPage() {
-  wrapper = mount(FactoryChartRecommendations, { global: { plugins: [ElementPlus] } });
+  wrapper = mount(FactoryChartRecommendations, { global: { plugins: [ElementPlus, i18n] } });
   await flushPromises();
   return wrapper;
 }
