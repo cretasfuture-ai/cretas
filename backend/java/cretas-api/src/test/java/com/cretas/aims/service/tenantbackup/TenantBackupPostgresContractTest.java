@@ -9,6 +9,8 @@ import com.cretas.aims.service.tenantbackup.TenantBackupRepository.Frequency;
 import com.cretas.aims.service.tenantbackup.TenantBackupRepository.KeyHolder;
 import com.cretas.aims.service.tenantbackup.TenantBackupRepository.Run;
 import com.cretas.aims.service.tenantbackup.TenantBackupRepository.RunStatus;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -107,7 +109,8 @@ class TenantBackupPostgresContractTest {
         if (main == null) return;
         PGSimpleDataSource admin = ds(url());
         exec(admin, "DROP SCHEMA IF EXISTS " + schema + " CASCADE");
-        exec(admin, "DELETE FROM factory_data_requests WHERE factory_id IN ('" + FA + "','" + FB + "','" + FOLD + "','" + FGONE + "')");
+        exec(admin, "DELETE FROM factory_data_requests WHERE factory_id IN ('" + FA + "','" + FB + "','" + FOLD + "','"
+                + FGONE + "','" + f006FixtureId() + "')");
         exec(admin, "DROP DATABASE IF EXISTS " + smartbiDb + " WITH (FORCE)");
     }
 
@@ -124,6 +127,81 @@ class TenantBackupPostgresContractTest {
     }
 
     // ------------------------------------------------------------------ cases
+
+    @Test
+    void f006BackupPreservesTypedValuesAndReportsForeignKeyDependenciesWithoutLeakingSecrets() throws Exception {
+        String factory = f006FixtureId();
+        exec(main, """
+                INSERT INTO factories(id, name) VALUES ('%1$s', 'F006 fixture');
+                INSERT INTO users (id, factory_id, username, password_hash) VALUES (4, '%1$s', 'fixture', 'fixture-user-secret');
+                INSERT INTO sales_orders (id, factory_id, created_by) VALUES (40, '%1$s', 4);
+                CREATE TABLE factory_templates(id bigint PRIMARY KEY, base_config text);
+                INSERT INTO factory_templates VALUES (101, 'shared-template-body');
+                CREATE TABLE factory_configurations(id bigint PRIMARY KEY, factory_id varchar(64) NOT NULL,
+                    template_id bigint REFERENCES factory_templates(id));
+                INSERT INTO factory_configurations VALUES (201, '%1$s', 101), (202, 'TBK_B', 101);
+                CREATE TABLE digital_crew_work_items(id bigint PRIMARY KEY, factory_id varchar(64) NOT NULL,
+                    preview_token_id bigint, refresh_token text);
+                INSERT INTO digital_crew_work_items VALUES (301, '%1$s', 9007199254740993, 'fixture-crew-secret');
+                """.formatted(factory));
+        exec(smartbi, "SET search_path = " + schema + ";" + """
+                CREATE TABLE external_benchmark_source(source_code varchar(80) PRIMARY KEY, requires_api_key boolean NOT NULL,
+                    CHECK (requires_api_key IN (true, false)));
+                INSERT INTO external_benchmark_source VALUES ('fixture-source', true);
+                CREATE TABLE external_benchmark_observation(id bigint PRIMARY KEY, factory_id varchar(64) NOT NULL,
+                    source_code varchar(80) NOT NULL REFERENCES external_benchmark_source(source_code), api_key text);
+                ALTER TABLE external_benchmark_observation ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE external_benchmark_observation FORCE ROW LEVEL SECURITY;
+                CREATE POLICY own_observation ON external_benchmark_observation
+                    USING (factory_id = current_setting('app.factory_id', true));
+                INSERT INTO external_benchmark_observation
+                    VALUES (401, '%1$s', 'fixture-source', 'fixture-source-secret');
+                """.formatted(factory));
+        enable(factory);
+        Run run = service.backup(factory, service.schedulerActor(), TenantBackupService.SCHEDULER_TRIGGER);
+        assertThat(run.status()).as("backup error: %s", run.errorMessage()).isEqualTo(RunStatus.SUCCEEDED);
+        assertThat(run.errorMessage()).contains("外键依赖数据未随包");
+        assertThat(store.objects).containsOnlyKeys(run.objectKey());
+        Map<String, String> files = unzip(XorEncryptor.decrypt(store.objects.get(run.objectKey())));
+        ObjectMapper json = new ObjectMapper();
+        assertThat(files).containsKeys("cretas/json/factory_configurations.json", "cretas/json/users.json");
+        JsonNode config = json.readTree(files.get("cretas/json/factory_configurations.json"));
+        assertThat(config).hasSize(1);
+        assertThat(config.get(0).path("id").longValue()).isEqualTo(201);
+        JsonNode user = json.readTree(files.get("cretas/json/users.json")).get(0);
+        assertThat(user.path("id").longValue()).isEqualTo(4);
+        assertThat(json.readTree(files.get("cretas/json/sales_orders.json")).get(0).path("created_by").longValue())
+                .isEqualTo(user.path("id").longValue());
+        JsonNode crew = json.readTree(files.get("cretas/json/digital_crew_work_items.json")).get(0);
+        assertThat(crew.path("preview_token_id").longValue()).isEqualTo(9007199254740993L);
+        assertThat(crew.path("refresh_token").asText()).matches("r[0-9a-f]{32}");
+        JsonNode observation = json.readTree(files.get("smartbi/json/external_benchmark_observation.json")).get(0);
+        assertThat(observation.path("api_key").asText()).matches("r[0-9a-f]{32}");
+        assertThat(files).doesNotContainKeys("cretas/json/factory_templates.json",
+                "smartbi/json/external_benchmark_source.json");
+        assertThat(String.join("\n", files.values())).doesNotContain(
+                "shared-template-body", "fixture-crew-secret", "fixture-source-secret", "fixture-user-secret", "TBK_B");
+        JsonNode manifest = json.readTree(files.get("manifest.json"));
+        assertThat(manifest.path("factoryId").asText()).isEqualTo(factory);
+        assertThat(manifest.path("databases")).hasSize(2).allSatisfy(database ->
+                assertThat(database.path("restoreStatus").asText()).isEqualTo("MISSING_FOREIGN_KEY_DEPENDENCIES"));
+        assertMissingDependency(json.readTree(files.get("cretas/metadata/schema.json")), factory, "factory_templates");
+        assertMissingDependency(json.readTree(files.get("smartbi/metadata/schema.json")), factory, "external_benchmark_source");
+    }
+
+    private String f006FixtureId() {
+        return "F006_FIXTURE_" + schema;
+    }
+
+    private static void assertMissingDependency(JsonNode schema, String factory, String parent) {
+        assertThat(schema.path("dependencyTables")).anySatisfy(table -> assertThat(table.asText()).isEqualTo(parent));
+        assertThat(schema.path("externalReferences")).singleElement().satisfies(reference -> {
+            assertThat(reference.path("referencedTable").asText()).isEqualTo(parent);
+            assertThat(reference.path("action").asText()).isEqualTo("DEPENDENCY_ROWS_NOT_INCLUDED");
+            assertThat(reference.path("factoryId").asText()).isEqualTo(factory);
+            assertThat(reference.path("referencingRows").longValue()).isEqualTo(1);
+        });
+    }
 
     @Test
     void tickEnablesOnlyNewFactoriesAndBacksUpEachEnabledOneIntoItsOwnFolderEncrypted() throws Exception {

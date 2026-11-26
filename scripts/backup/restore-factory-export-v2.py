@@ -220,6 +220,8 @@ def validate_external_reference_proofs(archive: zipfile.ZipFile, manifest: dict[
     for proof in references:
         if not isinstance(proof, dict) or set(proof) != required:
             raise fail(f"{database} 外部 FK 证明字段不完整")
+        if proof["action"] == "DEPENDENCY_ROWS_NOT_INCLUDED":
+            raise fail(f"{database} 外键依赖数据未随包: {proof['table']} -> {proof['referencedTable']}")
         if proof["action"] != "SCHEMA_ONLY_ZERO_REFERENCES":
             raise fail(f"{database} 外部 FK 证明动作不受支持")
         if proof["factoryId"] != factory_id:

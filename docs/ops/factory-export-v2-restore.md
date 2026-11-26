@@ -60,6 +60,12 @@ external FK dependency, unsupported sensitive CHECK/unique shape, or target
 system mismatch is a hard refusal. Constraints are never disabled and missing
 rows from another tenant are never copied to satisfy an FK.
 
+Tenant backups with missing external parent rows record
+`MISSING_FOREIGN_KEY_DEPENDENCIES` in the database manifest and list those FKs
+as `DEPENDENCY_ROWS_NOT_INCLUDED` in the schema metadata. The protected CLI
+refuses these artifacts before writing to a destination. Manual factory
+exports still refuse before emitting a package with such dependencies.
+
 An external FK whose selected tenant rows all contain NULL is a schema-only
 dependency, not missing reference data. The producer proves the zero count in
 the same read-only snapshot. The CLI independently requires the exact FK,
