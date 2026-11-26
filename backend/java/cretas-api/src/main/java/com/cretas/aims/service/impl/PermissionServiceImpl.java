@@ -520,6 +520,11 @@ public class PermissionServiceImpl implements PermissionService {
         return hasPermission(user, permissionCode, true);
     }
 
+    @Override
+    public boolean hasFreshPermission(User user, String permissionCode) {
+        return hasPermission(user, permissionCode, false);
+    }
+
     private boolean hasPermission(User user, String permissionCode, boolean useCache) {
         if (user == null || permissionCode == null || permissionCode.isEmpty()) {
             return false;
@@ -582,6 +587,9 @@ public class PermissionServiceImpl implements PermissionService {
         // ⚠️ 上面已经 return 掉 role == null / unactivated, 所以到这里的一定是已激活账号。
         if (SELF_WAGE_VIEW_PERMISSION.equals(permissionCode)) {
             return true;
+        }
+        if (LEAVE_SUBMIT_SELF_PERMISSION.equals(permissionCode)) {
+            return com.cretas.aims.service.intent.FrontlineAiWriteGrantService.isFrontline(role.name());
         }
 
         // 解析权限代码 (格式: module:action)

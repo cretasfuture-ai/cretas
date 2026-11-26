@@ -18,6 +18,12 @@ import java.util.Set;
  * @since 2025-12-27
  */
 public interface PermissionService {
+
+    String LEAVE_SUBMIT_SELF_PERMISSION = "hr:leave_submit_self";
+
+    default boolean hasFreshPermission(User user, String permissionCode) {
+        return hasPermission(user, permissionCode);
+    }
     /** Current financial read authority for protected ledger projections. */
     default boolean hasFreshFinanceRead(User user) {
         return false;

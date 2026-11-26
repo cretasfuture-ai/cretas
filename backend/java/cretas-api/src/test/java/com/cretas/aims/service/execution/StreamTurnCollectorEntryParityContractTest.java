@@ -1826,7 +1826,7 @@ class StreamTurnCollectorEntryParityContractTest {
          */
         void useRealDispatch() {
             ToolDispatchService real = new ToolDispatchService(toolRegistry, new ObjectMapper(),
-                    mock(DashScopeClient.class),
+                    llm,
                     mock(com.cretas.aims.service.calibration.ToolCallRedundancyService.class),
                     mock(com.cretas.aims.service.calibration.SelfCorrectionService.class),
                     mock(com.cretas.aims.service.calibration.CorrectionAgentService.class),
