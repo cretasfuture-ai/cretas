@@ -11,9 +11,9 @@ from httpx import ASGITransport, AsyncClient
 from smartbi.api import factory_production_gold
 from smartbi.services import external_production
 from smartbi.services.external_production import ExternalCost
-from . import blacklake_ask, blacklake_yield, conversation, engine
+from . import blacklake_ask, blacklake_decision, blacklake_yield, conversation, engine
 from .cost_scope import FULL, SCOPED, UNAVAILABLE, CostScope
-from .test_blacklake_production import FACTORY, PERIOD, PREFIX, _ask, _report, _QUESTIONS, blacklake_app  # noqa: F401
+from .test_blacklake_production import FACTORY, PERIOD, PREFIX, _ask, _report, _QUESTIONS, blacklake_app, blacklake_plans  # noqa: F401
 
 _HAN = re.compile(r"[一-鿿]")
 OLD_REFUSAL = "黑湖数据不含投入量，无法计算出成率。"
@@ -118,8 +118,18 @@ def _cost(*, only=None):
 
 
 @pytest.fixture
-def cost_ask(blacklake_app, monkeypatch):
+def cost_ask(blacklake_app, monkeypatch, blacklake_plans):
     app, *_ = blacklake_app
+    blacklake_plans[0].update({
+        question: blacklake_decision.Plan(metric="yield", start="2026-11-01", end="2026-11-30") for question in (
+            "11 月出成率是多少？", "出成率是多少", "11 月甲产品出成率是多少？", "11 月丙产品（大）出成率是多少？",
+            "11 月C00001出成率是多少？", "11 月乙产品出成率是多少？", "11 月产品出成率是多少？",
+            "11 月各产品出成率", "11 月产品小龙虾出成率是多少？",
+        )
+    })
+    blacklake_plans[0]["成品入库每日良品量是多少"] = blacklake_decision.Plan(metric="good", scope="finished", view="daily")
+    blacklake_plans[0]["11 月各工序出成率是多少？"] = blacklake_decision.Plan(
+        metric="stage_yield", start="2026-11-01", end="2026-11-30")
     state = SimpleNamespace(cost=_cost(), can_view=True, scope=CostScope(FULL), calls=[])
 
     async def read_cost(factory_id, start, end, *, configured_source=False):

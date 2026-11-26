@@ -3,6 +3,7 @@
 看图的两条直连(video_analyzer / vl_client)发送前都过 llm_router.require_direct_call_allowed; 启动不发预热请求。
 全部走 MockTransport, 数真正发出去的请求。
 """
+import ast
 import datetime
 import importlib.util
 import json
@@ -264,7 +265,7 @@ async def test_startup_builds_the_pool_and_sends_no_chat_request(monkeypatch):
                         lambda **kw: real(**{**kw, "transport": httpx.MockTransport(handle)}))
     monkeypatch.setattr(llm_client, "_client", None)
 
-    await llm_client.init_llm_client("https://llm.test/v1", A)
+    await llm_client.init_llm_client()
     assert llm_client._client is not None
     assert [u for u in sent if u.endswith("/chat/completions")] == []
     # 阳性对照: 同一个客户端真发一次, 数得到。
@@ -286,3 +287,66 @@ def test_synonym_script_default_model_is_allowed(monkeypatch):
 
     with pytest.raises(llm_router.DirectCallRefused):
         generate_synonyms.generate_synonyms(_Client(), "X", ["a"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key,url,grant,expected", [
+    (A, None, True, 1),
+    (C, None, True, 1),
+    (B, None, True, 0),
+    (A, "https://wrong.example.test/api/v1/services/rerank/text-rerank/text-rerank", True, 0),
+    (A, None, False, 0),
+])
+async def test_food_kb_rerank_checks_account_endpoint_and_separate_quota(monkeypatch, key, url, grant, expected):
+    from food_kb.services import reranker
+
+    if url:
+        monkeypatch.setattr(reranker, "RERANK_URL", url)
+    if grant:
+        monkeypatch.setattr(llm_router, "_DIRECT_RERANK_FREE_GRANTS", {
+            (account, reranker.DEFAULT_MODEL): datetime.date(2026, 11, 26)
+            for account in ("aliyun_a_vl", "aliyun_c_vl")
+        })
+
+    async def no_protected_names():
+        return []
+
+    monkeypatch.setattr(llm_client, "_protected_names_for_egress", no_protected_names)
+    sent = []
+
+    def handle(request):
+        sent.append(request)
+        return httpx.Response(200, json={"output": {"results": [{"index": 1, "relevance_score": 0.9}]}})
+
+    service = reranker.DashScopeReranker()
+    service.configure(api_key=key)
+    await service.close()
+    docs = [{"title": "a"}, {"title": "b"}]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as service._client:
+        result = await service.rerank("query", docs, top_n=1)
+    assert len(sent) == expected
+    assert result[0]["title"] == ("b" if expected else "a")
+
+
+def test_reviewed_aliyun_paths_use_router_guard_or_no_model_transport():
+    root = Path(__file__).resolve().parents[1]
+    reviewed = {
+        "scene_intelligence/services/scene_understanding_service.py": {"call_chain"},
+        "main_food_kb.py": {"configure_embedding"},
+        "food_kb/services/reranker.py": {"require_direct_call_allowed"},
+        "common/llm_client.py": {"_redact", "_inner"},
+        "scripts/generate_synonyms.py": {"_provider_config", "require_direct_call_allowed"},
+        "scripts/precompute_demo_dashboard_insights.py": {"AgentOrchestrator"},
+        "scripts/sweep_agent_insight_warmup.py": {"AgentOrchestrator"},
+    }
+    guarded = {"food_kb/services/reranker.py", "scripts/generate_synonyms.py"}
+    for path, required in reviewed.items():
+        tree = ast.parse((root / path).read_text(encoding="utf-8"))
+        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        names.update(node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute))
+        assert required <= names, path
+        constants = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                     and isinstance(node.value, str)}
+        assert not {"DASHSCOPE_API_KEY", "LLM_API_KEY"} & constants, path
+        if path not in guarded and path != "common/llm_client.py":
+            assert not {"AsyncClient", "OpenAI", "post", "completions"} & names, path

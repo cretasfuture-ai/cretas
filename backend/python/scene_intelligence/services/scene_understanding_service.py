@@ -8,7 +8,6 @@ LLM 动态场景理解服务
 - 自动适应建议
 """
 
-import os
 import json
 import uuid
 from datetime import datetime
@@ -80,11 +79,6 @@ class SceneUnderstandingService:
         # 内存存储（生产环境应使用数据库）
         self.scene_cache: Dict[str, SceneUnderstanding] = {}
         self.change_history: Dict[str, SceneChange] = {}
-
-        # API 配置
-        self.api_key = os.getenv("LLM_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
-        self.base_url = os.getenv("LLM_VL_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        self.model = os.getenv("VL_MODEL_DEEP_REASONING", os.getenv("LLM_VL_MODEL", "qwen4-max"))
 
     async def _call_vl_model(
         self,

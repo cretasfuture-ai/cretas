@@ -392,7 +392,7 @@ def get_llm_http_client() -> "_RedactingLLMClient":
     return _wrapper
 
 
-async def init_llm_client(base_url: str, api_key: str) -> None:
+async def init_llm_client() -> None:
     """
     Initialize the shared LLM HTTP client with connection pool.
 
@@ -400,9 +400,6 @@ async def init_llm_client(base_url: str, api_key: str) -> None:
 
     2026-11-25 Steve 定 (B467): 启动只建连接池, 不发预热请求 —— 以前会直连发一次清单外的型号。
 
-    Args:
-        base_url: DashScope API base URL (e.g. https://dashscope.aliyuncs.com/compatible-mode/v1)
-        api_key: DashScope API key
     """
     global _client
     if _client is not None:

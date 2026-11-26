@@ -370,6 +370,31 @@ def apply_state_to_process(state: Dict[str, Any]) -> None:
         LAST_RUN.set(float(state["last_run"]))
 
 
+def _state_max_age() -> float:
+    return max(120.0, 5 * _env_float("LLM_EGRESS_PROBE_INTERVAL_S", 15.0))
+
+
+def sync_active_egress() -> bool:
+    """Load the running service's last shared egress selection without probing or writing."""
+    global _active_name
+    routes = dict(configured_egresses())
+    forced = (os.getenv("LLM_EGRESS_FORCE") or "").strip()
+    if forced in routes or len(routes) == 1:
+        return True
+    if (os.getenv("LLM_EGRESS_PROBE") or "").strip() == "0":
+        _active_name = "primary"
+        return bool(routes)
+    state = _read_state(os.path.join(state_dir(), STATE_FILE))
+    try:
+        age = time.time() - float(state.get("last_run") or 0)
+    except (TypeError, ValueError):
+        return False
+    if state.get("active") not in routes or not 0 <= age <= _state_max_age():
+        return False
+    apply_state_to_process(state)
+    return True
+
+
 async def run_round(dir_: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
     """探一轮、更新共享状态、写告警。返回 (rc, state)。rc: 0 当前出口全通 / 1 有出口不通 / 2 没量到。"""
     d = dir_ or state_dir()
@@ -525,7 +550,7 @@ def check_state(dir_: Optional[str] = None, now: Optional[float] = None) -> int:
     rc=0 当前出口通 / rc=1 当前出口不通 / rc=2 状态文件不在或已陈旧 (探针没在跑), 后者写一行 STALE 告警。"""
     d = dir_ or state_dir()
     t = time.time() if now is None else now
-    limit = max(120.0, 5 * _env_float("LLM_EGRESS_PROBE_INTERVAL_S", 15.0))
+    limit = _state_max_age()
     st = _read_state(os.path.join(d, STATE_FILE))
     age = t - float(st.get("last_run") or 0)
     if not st or age > limit:

@@ -200,7 +200,15 @@ async def test_a_failed_config_read_keeps_redacting(settings, wrapper):
 @pytest.mark.asyncio
 async def test_food_kb_rerank_passes_through_only_when_the_known_factory_turned_redaction_off(settings, monkeypatch):
     from common.llm_metrics import _llm_factory
+    from datetime import date
+    from common import llm_router
     from food_kb.services.reranker import DashScopeReranker
+
+    monkeypatch.setenv("LLM_ALIYUN_A_API_KEY", "k")
+    monkeypatch.setenv("LLM_ALIYUN_A_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    monkeypatch.setattr(llm_router, "_DIRECT_RERANK_FREE_GRANTS", {
+        ("aliyun_a_vl", "qwen3-rerank"): date.max,
+    })
 
     table, _ = settings
     seen = []

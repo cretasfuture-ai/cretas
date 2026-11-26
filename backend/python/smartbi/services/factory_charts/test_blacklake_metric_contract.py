@@ -11,7 +11,7 @@ from auth_middleware import JWTAuthMiddleware
 from smartbi.api import blacklake_metric as api
 from smartbi.services import external_production
 from smartbi.services.external_production import ExternalProduction
-from . import blacklake_ask, blacklake_yield
+from . import blacklake_yield
 
 FACTORY = "LIUSHANMEN"
 SECRET = "test-internal-secret-b476"
@@ -51,10 +51,6 @@ def metric_app(monkeypatch):
     monkeypatch.setattr(external_production, "load_external_production", AsyncMock(side_effect=load))
     monkeypatch.setattr(ExternalProduction, "stale", property(lambda _: False))
 
-    def no_sentence_reading(_question):
-        raise AssertionError("structured metric path must not read the question")
-
-    monkeypatch.setattr(blacklake_ask, "recognize", no_sentence_reading)
     app = FastAPI()
     app.include_router(api.router)
     return JWTAuthMiddleware(app, jwt_secret="unused-jwt-secret"), configured

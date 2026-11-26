@@ -36,6 +36,7 @@ echo "python $*" >> "$STUB/calls.log"
 n=3; [ -f "$STUB/probed" ] && n=$(cat "$STUB/probed")
 [ -f "$STUB/noheader" ] || echo "[probe] 2026-09-06 共探 $n 个 (账号,模型)"
 [ ! -f "$STUB/missing-a" ] || echo "[probe] instrument=missing-a-key: A 账号缺少凭证"
+[ ! -f "$STUB/missing-egress" ] || echo "[probe] instrument=missing-paid-egress: openai/model"
 [ -f "$STUB/noheader" ] && echo "Traceback (most recent call last):" && echo "KeyError: 'aistore'"
 rc=0; [ -f "$STUB/rc" ] && rc=$(cat "$STUB/rc")
 exit "$rc"
@@ -120,6 +121,12 @@ reset; printf '2' > "$STUB/rc"; run_it "$SCRIPT"
 assert_alert "reason=not-measured" "[10]"
 note_rc2 not-measured
 ok "显式 rc=2 ⇒ rc=2 not-measured"
+
+reset; : > "$STUB/missing-egress"; printf '2' > "$STUB/rc"; run_it "$SCRIPT"
+[ "$RC" = 2 ] || fail "[11] 付费供应商缺出口时，期望 rc=2 实得 $RC"
+assert_alert "reason=missing-paid-egress" "[11]"
+note_rc2 missing-paid-egress
+ok "共探 3 个 + 缺付费出口 ⇒ rc=2 missing-paid-egress"
 
 n=$(printf '%s' "$RC2" | wc -w | tr -d ' ')
 echo "READING: RC2_REASONS_CONSTRUCTED=$n [${RC2# }]"

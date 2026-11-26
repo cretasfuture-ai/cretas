@@ -44,18 +44,13 @@ async def lifespan(app: FastAPI):
         encoded_pass = urllib.parse.quote(db_pass, safe="")
         db_url = f"postgresql://{db_user}:{encoded_pass}@{db_host}:{db_port}/{db_name}"
 
-        # Embedding config: local Java embedding-service over gRPC.
-        # api_key/base_url are kept for backward-compatible configure() args.
-        api_key = _env("LLM_API_KEY", _env("DASHSCOPE_API_KEY", ""))
-        base_url = _env("LLM_BASE_URL", "")
+        # Embeddings are served by the local gRPC service.
         embedding_model = _env("FOOD_KB_EMBEDDING_MODEL", "gte-base-zh")
         embedding_dims = int(_env("FOOD_KB_EMBEDDING_DIMS", "768"))
 
         # Configure embedding service
         from food_kb.services.embedding import configure as configure_embedding, get_embedding
         configure_embedding(
-            api_key=api_key,
-            base_url=base_url,
             model=embedding_model,
             dims=embedding_dims,
         )

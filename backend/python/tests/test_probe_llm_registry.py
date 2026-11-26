@@ -442,3 +442,85 @@ def test_account_probe_uses_only_the_selected_registry_entries(monkeypatch, caps
                                key={"aliyun_c_vl": "synthetic-c"}, account="aliyun_c_vl")
     assert rc == 0 and set(sent) == {"qwen4-max"}
     assert "missing-a-key" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("egress,response_code,expected", [
+    ("active", 200, 0), ("active", 503, 1), ("missing", 200, 2), ("no-state", 200, 2),
+    ("invalid-state", 200, 2), ("stale-state", 200, 2), ("health-disabled", 200, 0),
+    ("forced", 200, 0), ("single", 200, 0),
+])
+def test_probe_uses_the_service_egress_and_lunas_actual_protocol(monkeypatch, capsys, tmp_path,
+                                                               egress, response_code, expected):
+    import json
+    import time
+
+    import httpx
+
+    from common import llm_egress_health, llm_router
+    from scripts import probe_llm_registry
+
+    primary = "http://primary.example.test:8080"
+    fallback = "http://fallback.example.test:8080"
+    pair = llm_router.DECISION_CHOICE_PAIR
+    sent = []
+    proxy = {"active": fallback, "forced": fallback, "single": primary, "health-disabled": primary}.get(egress)
+
+    def handle(request, actual_proxy):
+        body = json.loads(request.content)
+        sent.append((request.url.path, actual_proxy))
+        if request.url.host == "aliyun.example.test":
+            assert actual_proxy is None
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        assert request.url.host == "relay.example.test"
+        assert actual_proxy == proxy == llm_router.egress_proxy_url()
+        assert request.headers["OpenAI-Project"] == "test-project"
+        if response_code != 200:
+            return httpx.Response(response_code)
+        if request.url.path == "/v1/decisions":
+            assert body["model"] == pair[1] and len(body["questions"]) == 1 and "messages" not in body
+            return httpx.Response(200, json={"answers": [{
+                "name": "probe", "type": "choice",
+                "probabilities": [{"value": "A", "probability": 0.9}, {"value": "B", "probability": 0.1}],
+            }]})
+        assert request.url.path == "/v1/chat/completions" and body["model"] == "gpt-4.1-mini"
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    real = httpx.AsyncClient
+    with monkeypatch.context() as env:
+        env.setattr(probe_llm_registry.httpx, "AsyncClient",
+                    lambda proxy=None: real(transport=httpx.MockTransport(lambda req: handle(req, proxy))))
+        env.setattr(llm_egress_health, "_active_name", "primary")
+        env.setattr(llm_router, "_registry_stale", lambda *a: False)
+        env.setattr(llm_router, "_SAFE_MODELS", {
+            pair: None, ("openai", "gpt-4.1-mini"): None, ("anthropic", "claude-haiku-5-5"): None,
+            ("aliyun_a_vl", "qwen4-max"): None,
+        })
+        env.setenv("LLM_EGRESS_STATE_DIR", str(tmp_path))
+        env.setenv("LLM_EGRESS_PROXY", "" if egress == "missing" else primary)
+        env.setenv("LLM_EGRESS_PROXY_FALLBACK", "" if egress in {"missing", "single"} else fallback)
+        env.delenv("LLM_EGRESS_FORCE", raising=False)
+        env.setenv("LLM_EGRESS_PROBE", "0" if egress == "health-disabled" else "1")
+        if egress == "forced":
+            env.setenv("LLM_EGRESS_FORCE", "fallback1")
+        env.setenv("LLM_OPENAI_BASE_URL", "https://relay.example.test/v1")
+        env.setenv("LLM_OPENAI_API_KEY", "synthetic-openai-key")
+        env.setenv("LLM_OPENAI_PROJECT_ID", "test-project")
+        env.setenv("LLM_ANTHROPIC_API_KEY", "")
+        env.setenv("LLM_ALIYUN_A_BASE_URL", "https://aliyun.example.test/v1")
+        state = tmp_path / llm_egress_health.STATE_FILE
+        if egress in {"active", "stale-state", "health-disabled"}:
+            stamp = time.time() if egress == "active" else 1
+            state.write_text(json.dumps({"active": "fallback1", "last_run": stamp}), encoding="utf-8")
+        elif egress == "invalid-state":
+            state.write_text('invalid json', encoding="utf-8")
+        assert probe_llm_registry.main() == expected
+
+    assert ("/compatible-mode/v1/chat/completions", None) in sent or ("/v1/chat/completions", None) in sent
+    out = capsys.readouterr().out
+    assert "anthropic/claude-haiku-5-5  (skipped not_configured)" in out
+    if proxy:
+        assert sent.count(("/v1/decisions", proxy)) == 1
+        assert ("/v1/chat/completions", proxy) in sent
+    else:
+        assert all(actual_proxy is None for _, actual_proxy in sent)
+        assert "instrument=missing-paid-egress" in out

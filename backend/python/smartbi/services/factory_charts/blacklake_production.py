@@ -90,17 +90,6 @@ def dataset_for(data, rows):
     return Dataset(frame, source)
 
 
-def report_scope(datasets, scoped_datasets):
-    """Distinguish a successful empty report from an unavailable source."""
-    prefix = SOURCE_KEY + " · "
-    if not any(dataset.source.startswith(prefix) for dataset in datasets):
-        return None
-    return {"stages": sorted({
-        stage for dataset in scoped_datasets if dataset.source.startswith(prefix)
-        for stage in dataset.frame["工序"] if stage
-    })}
-
-
 def build(dataset):
     frame = dataset.frame
     candidates = []

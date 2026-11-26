@@ -264,9 +264,9 @@ class AgentOrchestrator:
     def __init__(
         self,
         pool: asyncpg.Pool,
-        llm_base_url: str,
-        llm_api_key: str,
-        llm_model: str,
+        llm_base_url: str = "",
+        llm_api_key: str = "",
+        llm_model: str = "",
         *,
         budget_tracker: Optional[AgentBudgetTracker] = None,
         cache: Optional[NarrativeCacheService] = None,
@@ -275,17 +275,9 @@ class AgentOrchestrator:
         locale: str = DEFAULT_AI_LOCALE,
     ):
         self._pool = pool
-        # NOTE (Apr 25 2026, E2a): _llm_base_url / _llm_api_key / _llm_model /
-        # _http are retained for backward-compat with constructor callers but
-        # no longer used at runtime — LLM routing now flows through
-        # common.llm_router (SLOT.INSIGHTS chain). The provider/model is
-        # selected per-call by the chain, not by these fields.
-        self._llm_base_url = llm_base_url.rstrip("/")
-        self._llm_api_key = llm_api_key
-        self._llm_model = llm_model
+        # Legacy connection arguments are accepted for callers on the old constructor contract.
         self._budget = budget_tracker or AgentBudgetTracker(pool)
         self._cache = cache or NarrativeCacheService(pool)
-        self._http = http_client
         self._price_visible = price_visible
         self.locale = locale
 

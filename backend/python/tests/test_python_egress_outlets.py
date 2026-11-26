@@ -233,7 +233,15 @@ async def test_protected_names_lookup_errors_propagate(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_food_kb_rerank_sends_only_redacted_text(monkeypatch):
+    from datetime import date
+    from common import llm_router
     from food_kb.services.reranker import DashScopeReranker
+
+    monkeypatch.setenv("LLM_ALIYUN_A_API_KEY", "k")
+    monkeypatch.setenv("LLM_ALIYUN_A_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    monkeypatch.setattr(llm_router, "_DIRECT_RERANK_FREE_GRANTS", {
+        ("aliyun_a_vl", "qwen3-rerank"): date.max,
+    })
 
     seen = []
 
@@ -259,7 +267,15 @@ async def test_food_kb_rerank_sends_only_redacted_text(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_food_kb_rerank_does_not_send_when_redaction_fails(monkeypatch):
+    from datetime import date
+    from common import llm_router
     from food_kb.services.reranker import DashScopeReranker
+
+    monkeypatch.setenv("LLM_ALIYUN_A_API_KEY", "k")
+    monkeypatch.setenv("LLM_ALIYUN_A_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    monkeypatch.setattr(llm_router, "_DIRECT_RERANK_FREE_GRANTS", {
+        ("aliyun_a_vl", "qwen3-rerank"): date.max,
+    })
 
     seen = []
 
