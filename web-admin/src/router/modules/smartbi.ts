@@ -51,7 +51,7 @@ const smartBIRoutes: RouteRecordRaw[] = [
         name: 'SmartBIAnalysis',
         component: () => import('@/views/smart-bi/SmartBIAnalysis.vue'),
         meta: {
-          requiresAuth: true, title: '智能数据分析', icon: 'DataAnalysis', module: 'analytics',
+          requiresAuth: true, title: '数据问答', icon: 'DataAnalysis', module: 'analytics',
         },
       },
       {
@@ -59,7 +59,7 @@ const smartBIRoutes: RouteRecordRaw[] = [
         name: 'SmartBIExcelUpload',
         component: () => import('@/views/smart-bi/ExcelUpload.vue'),
         meta: {
-          requiresAuth: true, title: 'Excel上传', icon: 'Upload', module: 'analytics',
+          requiresAuth: true, title: '文件导入', icon: 'Upload', module: 'analytics',
         },
       },
       {

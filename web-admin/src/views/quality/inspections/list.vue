@@ -32,10 +32,11 @@ import {
   type InspectionStageFilter, type InspectionStandardOption,
 } from './inspectionStage';
 
+const props = defineProps<{ analysisOnly?: boolean }>();
 const authStore = useAuthStore();
 const permissionStore = usePermissionStore();
 const factoryId = computed(() => authStore.factoryId);
-const canWrite = computed(() => permissionStore.canWrite('quality'));
+const canWrite = computed(() => !props.analysisOnly && permissionStore.canWrite('quality'));
 const { goCreate } = useCreateAndReturn();
 const route = useRoute();
 const router = useRouter();
@@ -665,7 +666,7 @@ function registerDefect(row: TableRow) {
     <section class="cs-card">
       <header class="cs-card-head">
         <img :src="iconVision" alt="" class="head-icon" width="40" height="40">
-        <h2>质检记录管理</h2>
+        <h2>{{ props.analysisOnly ? '质量分析 · 检验结果' : '质检记录管理' }}</h2>
         <span class="count">当前列表共 {{ pagination.total }} 条记录</span>
         <span class="spacer" />
         <UButton v-if="canWrite" icon="i-lucide-plus" :disabled="contextLoading || !!contextError" @click="handleCreate">新建质检</UButton>
@@ -696,7 +697,7 @@ function registerDefect(row: TableRow) {
       </div>
 
       <UTable :data="tableData" :columns="columns" :loading="loading" class="cs-table">
-        <template #empty><div class="cs-empty-art"><img :src="imgVision" alt="" width="280" class="art-main"><span>暂无数据</span></div></template>
+        <template #empty><div class="cs-empty-art"><img :src="imgVision" alt="" width="280" class="art-main"><span>无数据。当前筛选条件下未返回质检记录。</span></div></template>
         <!-- 质检编号 = 后端业务编号 QI-YYYYMMDD-NNNN; 没有时显示「未编号」, ⛔ 不截内部 UUID 冒充编号 -->
         <template #id-cell="{ row }"><span :class="hasInspectionNumber(row.original) ? 'mono' : 'unnumbered'">{{ inspectionNumberLabel(row.original) }}</span></template>
         <template #stage-cell="{ row }">{{ t(`quality.inspectionStage.${row.original.inspectionStage ?? 'UNASSIGNED'}`) }}</template>

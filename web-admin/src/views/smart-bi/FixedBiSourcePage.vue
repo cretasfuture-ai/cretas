@@ -2,7 +2,7 @@
 import { computed, provide, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
-import { explicitNativeBiSource, useFixedBiSource } from '@/composables/useFixedBiSource';
+import { explicitNativeBiSource, fixedBiHasExternalSource, useFixedBiSource } from '@/composables/useFixedBiSource';
 import { resolveProductionAnalysisTab, canSeeFactoryTypeGatedTabs } from '@/views/production/productionAnalysisTab';
 import { resolveBusinessAnalysisTab } from './businessAnalysisTab';
 import BlacklakeFixedBoard from './BlacklakeFixedBoard.vue';
@@ -19,11 +19,11 @@ const { state, overview, period, reload } = useFixedBiSource(factoryId);
 const nativeSelected = ref(false);
 watch(factoryId, () => { nativeSelected.value = false; }, { flush: 'sync' });
 provide(explicitNativeBiSource, computed(() => nativeSelected.value || state.value === 'native'));
+provide(fixedBiHasExternalSource, computed(() => state.value === 'blacklake'));
 
 const businessTabs = [
   { key: 'finance', labelKey: 'common.blacklakeFixed.module.finance' }, { key: 'sales', labelKey: 'common.blacklakeFixed.module.sales' },
   { key: 'trend', labelKey: 'common.blacklakeFixed.module.trend' }, { key: 'kpi', labelKey: 'common.blacklakeFixed.tab.kpi' },
-  { key: 'factory', labelKey: 'common.blacklakeFixed.module.factory' },
 ];
 const productionTabs = [
   { key: 'data-analysis', labelKey: 'common.blacklakeFixed.module.production', module: 'production' },
@@ -39,17 +39,19 @@ const businessTab = computed(() => resolveBusinessAnalysisTab(route.query));
 const productionTab = computed(() => resolveProductionAnalysisTab(
   { tab: route.query.tab || 'data-analysis' }, auth.factoryType, true,
 ));
+const kpiSection = computed(() => route.query.section === 'factory' ? 'factory'
+  : route.query.sub === 'indicator' ? 'indicator' : 'kpi');
 const selectedModule = computed<FixedBiModule>(() => {
-  if (props.page === 'business') return businessTab.value === 'kpi' && route.query.sub === 'indicator'
-    ? 'indicator' : businessTab.value;
+  if (props.page === 'business') return businessTab.value === 'kpi' ? kpiSection.value : businessTab.value;
   if (props.page === 'productionHub') return productionTabs.find(tab => tab.key === productionTab.value)?.module ?? 'production';
   return props.page;
 });
 function selectTab(tab: string | number) {
-  void router.replace({ query: { ...route.query, tab: String(tab) } });
+  void router.replace({ query: { ...route.query, tab: String(tab), section: undefined, sub: undefined } });
 }
 function selectKpi(sub: string | number) {
-  void router.replace({ query: { ...route.query, tab: 'kpi', sub: String(sub) } });
+  void router.replace({ query: { ...route.query, tab: 'kpi',
+    sub: sub === 'indicator' ? 'indicator' : undefined, section: sub === 'factory' ? 'factory' : undefined } });
 }
 </script>
 
@@ -75,9 +77,10 @@ function selectKpi(sub: string | number) {
           <el-tab-pane v-for="tab in businessTabs" :key="tab.key" :name="tab.key" :label="t(tab.labelKey)" />
         </el-tabs>
         <el-radio-group v-if="businessTab === 'kpi'" class="bi-source-control"
-          :model-value="route.query.sub === 'indicator' ? 'indicator' : 'kpi'" :aria-label="t('common.blacklakeFixed.source.kpiGroup')" @change="selectKpi">
+          :model-value="kpiSection" :aria-label="t('common.blacklakeFixed.source.kpiGroup')" @change="selectKpi">
           <el-radio-button value="kpi">{{ t('common.blacklakeFixed.module.kpi') }}</el-radio-button>
           <el-radio-button value="indicator">{{ t('common.blacklakeFixed.module.indicator') }}</el-radio-button>
+          <el-radio-button value="factory">{{ t('common.blacklakeFixed.module.factory') }}</el-radio-button>
         </el-radio-group>
       </template>
       <el-tabs v-if="page === 'productionHub'" :model-value="productionTab" @tab-change="selectTab">

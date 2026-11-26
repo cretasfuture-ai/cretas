@@ -2,6 +2,7 @@ import type { ModuleName } from '@/store/modules/permission';
 import { digitalSpecialistTitles } from '@/components/workdesk/digitalSpecialistRoles';
 import { processChecksRoles, processChecksTitle } from '@/router/processChecks';
 import { sampleConsumptionsRoles, sampleConsumptionsTitle } from '@/router/sampleConsumptions';
+import { smartBiPaths, trialDataPaths } from '@/router/smartBiNavigation';
 // 菜单配置
 export interface MenuItem {
   path: string;
@@ -937,6 +938,70 @@ const CREW_SETTINGS_LEAF: MenuItem = {
  * 只加在原型分组侧栏；原分组 menuConfig 不动。闸里 EXPECTED_ADDITIONS 登记。
  */
 const EXTERNAL_SOFTWARE_LEAF: MenuItem = { path: '/external-software', title: '外部软件对照', icon: '', module: 'production', groupLabel: '外部数据' };
+
+const smartBiDataMenuOrder = [
+  '/smart-bi/upload', ...trialDataPaths, '/smart-bi/food-kb-feedback',
+];
+const overviewMenuPaths = ['/smart-bi/dashboard', '/analytics/overview', '/analytics/indicators', '/analytics/ai-reports', '/analytics/alert-dashboard'];
+const productionMenuPaths = ['/production/analysis-query', ...COST_ANALYSIS_PATHS, '/quality/inspections',
+  '/finance/cost-variance', '/finance/cost-deviation-cases'];
+const inventoryMenuPaths = ['/analytics/supply-chain', PRICE_TREND_PATH];
+const askMenuPaths = ['/smart-bi/analysis', '/smart-bi/query'];
+const oldSmartBiPaths = new Set([
+  ...overviewMenuPaths, ...productionMenuPaths.filter(path => path !== '/quality/inspections'), ...inventoryMenuPaths,
+  ...askMenuPaths, ...smartBiDataMenuOrder, '/smart-bi/analysis-hub',
+  '/smart-bi/revenue-report', '/smart-bi/fallback-log', '/smart-bi/calibration',
+]);
+
+/** Consolidate the already filtered leaves so every source keeps its menu policy. */
+export function projectSmartBiMenu(visible: readonly MenuItem[], trial: boolean, allowUngrouped = false): MenuItem[] {
+  const leaves = new Map<string, MenuItem>();
+  function collect(items: readonly MenuItem[]) {
+    for (const item of items) {
+      if (item.children?.length) collect(item.children);
+      else leaves.set(item.path, item);
+    }
+  }
+  collect(visible);
+  const entry = (path: string, title: string, candidates: readonly string[], icon: string): MenuItem[] => {
+    const source = candidates.map(key => leaves.get(key)).find(item => item != null);
+    if (!source) return [];
+    return [{ ...source, title, path, icon, groupLabel: undefined, section: undefined }];
+  };
+  const dataChildren = smartBiDataMenuOrder.flatMap<MenuItem>(path => {
+    if (trial && !trialDataPaths.some(allowed => allowed === path)) return [];
+    const child = leaves.get(path);
+    return child ? [{ ...child, title: path === '/smart-bi/upload' ? '文件导入' : child.title, groupLabel: undefined }] : [];
+  });
+  const entries = [
+    ...entry(smartBiPaths.overview, '总览', overviewMenuPaths, 'Monitor'),
+    ...entry(smartBiPaths.production, '生产与成本', productionMenuPaths, 'Histogram'),
+    ...entry(smartBiPaths.inventory, '进销存与物料', inventoryMenuPaths, 'Box'),
+    ...entry(smartBiPaths.business, '经营分析', [smartBiPaths.business], 'TrendCharts'),
+    ...entry(smartBiPaths.ask, '数据问答', askMenuPaths, 'DataAnalysis'),
+    ...(dataChildren.length ? [container(smartBiPaths.data, '数据管理', 'Tickets', dataChildren)] : []),
+  ];
+  if (trial) return entries;
+
+  function consolidate(items: readonly MenuItem[]): MenuItem[] {
+    return items.flatMap(item => {
+      if (item.path === '#group/analytics' || item.path === '/smart-bi') {
+        return entries.length ? [{ ...item, children: entries }] : [];
+      }
+      if (item.path === '/quality/inspections') return [{ ...item, path: '/quality/inspections?view=records' }];
+      if (oldSmartBiPaths.has(item.path)) return [];
+      if (!item.children?.length) return [item];
+      const children = consolidate(item.children);
+      return children.length ? [{ ...item, children }] : [];
+    });
+  }
+  const hasAnalyticsGroup = visible.some(item => item.path === '#group/analytics' || item.path === '/smart-bi');
+  const result = consolidate(visible);
+  if (!hasAnalyticsGroup && allowUngrouped && entries.length) {
+    result.push(container('#group/analytics', '数据与分析', 'DataAnalysis', entries, 'all'));
+  }
+  return result;
+}
 
 function insertAfter(group: MenuItem, afterPath: string, leaf: MenuItem): MenuItem {
   const children = [...(group.children ?? [])];
