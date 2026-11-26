@@ -166,7 +166,8 @@ class TenantBackupPostgresContractTest {
         Run run = service.backup(factory, service.schedulerActor(), TenantBackupService.SCHEDULER_TRIGGER);
         assertThat(run.status()).as("backup error: %s", run.errorMessage()).isEqualTo(RunStatus.SUCCEEDED);
         assertThat(run.errorMessage()).isNull();
-        assertThat(logs.getOut()).containsPattern("(?m)^[^\r\n]*\\bINFO\\b[^\r\n]*TENANT_BACKUP_SHARED_PARENT_REQUIRED")
+        assertThat(plainLogs(logs)).containsPattern("(?m)^[^\r\n]*\\bINFO\\b[^\r\n]*TENANT_BACKUP_SHARED_PARENT_REQUIRED")
+                .doesNotContainPattern("(?m)^[^\r\n]*\\bERROR\\b[^\r\n]*TENANT_BACKUP_SHARED_PARENT_REQUIRED")
                 .doesNotContain(TenantBackupService.ALERT_MARKER);
         assertThat(query("SELECT summary::text FROM public.factory_data_requests WHERE id=" + run.exportRequestId()))
                 .singleElement().satisfies(summary -> assertThat(summary).contains("MISSING_FOREIGN_KEY_DEPENDENCIES"));
@@ -217,8 +218,12 @@ class TenantBackupPostgresContractTest {
         assertThat(store.objects).isEmpty();
         assertThat(query("SELECT status FROM public.factory_data_requests WHERE id=" + run.exportRequestId()))
                 .containsExactly("FAILED");
-        assertThat(logs.getOut()).containsPattern("(?m)^[^\r\n]*\\bERROR\\b[^\r\n]*" + TenantBackupService.ALERT_MARKER)
+        assertThat(plainLogs(logs)).containsPattern("(?m)^[^\r\n]*\\bERROR\\b[^\r\n]*" + TenantBackupService.ALERT_MARKER)
                 .doesNotContain("TENANT_BACKUP_SHARED_PARENT_REQUIRED");
+    }
+
+    private static String plainLogs(CapturedOutput logs) {
+        return logs.getOut().replaceAll("\u001B\\[[0-9;]*m", "");
     }
 
     private String f006FixtureId() {
