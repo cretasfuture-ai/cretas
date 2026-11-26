@@ -1884,5 +1884,15 @@
   "common.blacklakeFixed.metric.stages": "production reporting data with a production step and unit",
   "common.blacklakeFixed.metric.cost": "work order costs with recorded amounts",
   "common.blacklakeFixed.metric.materials": "material issues with a unit of measure",
-  "common.blacklakeFixed.metric.issuePrice": "effective material issue prices"
+  "common.blacklakeFixed.metric.issuePrice": "effective material issue prices",
+  "common.dashboard.qualityUnavailable": "Not available",
+  "common.bizHub.indicator.periodRecent": "Last 30 days",
+  "common.dashboard.noSalesInPeriod": "No sales data for the selected period",
+  "common.dashboard.systemSalesSourceNote": "These KPIs use the full sales order history, excluding canceled, draft and finance-rejected orders. Sales charts and rankings need the corresponding sales reports. See",
+  "common.dashboard.templateTrend": "Peak: {peakPeriod} ({peak}). Low: {troughPeriod} ({trough}).",
+  "common.dashboard.templateRank": "{label} ranked first ({value}).",
+  "common.dashboard.templateRankShare": "{label} ranked first ({value}), accounting for {share}% of the table total of {total}.",
+  "common.fixedBi.goodTotal": "The selected period has {days} days of production reporting and a total good output of {total} {unit}.",
+  "common.fixedBi.emptyCost": "No Black Lake cost data for the selected period",
+  "common.fixedBi.emptyProduction": "No Black Lake production reporting data for the selected period"
 }

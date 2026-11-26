@@ -1884,5 +1884,15 @@
   "common.blacklakeFixed.metric.stages": "dati di registrazione della produzione con fase di produzione e unità",
   "common.blacklakeFixed.metric.cost": "costi degli ordini di produzione con importi registrati",
   "common.blacklakeFixed.metric.materials": "prelievi di materiali con unità di misura",
-  "common.blacklakeFixed.metric.issuePrice": "prezzi unitari effettivi dei prelievi"
+  "common.blacklakeFixed.metric.issuePrice": "prezzi unitari effettivi dei prelievi",
+  "common.dashboard.qualityUnavailable": "Non disponibile",
+  "common.bizHub.indicator.periodRecent": "Ultimi 30 giorni",
+  "common.dashboard.noSalesInPeriod": "Nessun dato di vendita nel periodo selezionato",
+  "common.dashboard.systemSalesSourceNote": "Questi KPI usano lo storico degli ordini di vendita, esclusi gli ordini annullati, in bozza o respinti dalla finanza. Grafici e classifiche richiedono i relativi report. Consulta",
+  "common.dashboard.templateTrend": "Picco: {peakPeriod} ({peak}). Minimo: {troughPeriod} ({trough}).",
+  "common.dashboard.templateRank": "{label} è al primo posto ({value}).",
+  "common.dashboard.templateRankShare": "{label} è al primo posto ({value}) e rappresenta il {share}% del totale della tabella pari a {total}.",
+  "common.fixedBi.goodTotal": "Il periodo selezionato conta {days} giorni con registrazione della produzione e una produzione conforme totale di {total} {unit}.",
+  "common.fixedBi.emptyCost": "Nessun dato di costo Black Lake nel periodo selezionato",
+  "common.fixedBi.emptyProduction": "Nessun dato di registrazione della produzione Black Lake nel periodo selezionato"
 }

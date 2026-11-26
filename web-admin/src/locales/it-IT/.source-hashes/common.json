@@ -1179,5 +1179,15 @@
   "common.blacklakeFixed.metric.stages": "4923c544d506cc917e0f1d375c746348a4e6574a2695f25484bc031dbfd93942",
   "common.blacklakeFixed.metric.cost": "42118e3593d83801e42fa57254c574c3efc943afa9bac04fa66079038d1d6d2f",
   "common.blacklakeFixed.metric.materials": "109308886ec48879e6d3cb4dda079fa8741e78ad500b590278033ac76017325a",
-  "common.blacklakeFixed.metric.issuePrice": "20998dfcfb353b22efb03b5afd732fcc3aec9fc131ff42c09d1a8d1699d9287b"
+  "common.blacklakeFixed.metric.issuePrice": "20998dfcfb353b22efb03b5afd732fcc3aec9fc131ff42c09d1a8d1699d9287b",
+  "common.dashboard.qualityUnavailable": "b336a174cd1fad055d036f9c66be5a70588c5fd3d6a12534497e52b3acc7a2e8",
+  "common.bizHub.indicator.periodRecent": "afcd5fc44ba7111bd559c500fa787c4e70f12312fcc15e565d8a4314bd76b198",
+  "common.dashboard.noSalesInPeriod": "151a4d1f7699e5c374cd9911da033c4741cd91765c3dfa0a42161981af8bb84a",
+  "common.dashboard.systemSalesSourceNote": "6d86f6b745450e1a0a418444a22e2af2f95fa18764240f0e8c795620e3f64824",
+  "common.dashboard.templateTrend": "5c46307877030b9870574b455fd56ef1a9af80c477e048a53c3013cece13c6e0",
+  "common.dashboard.templateRank": "8680e88acdcc8c8958361a2b9134864b1db26aa8049d3555d1482c422c74d6ec",
+  "common.dashboard.templateRankShare": "3eeacbd08ff99965d6020c9aff61ca34d29c9aec6a9ce6163b9dd263c5d37c34",
+  "common.fixedBi.goodTotal": "a0410b3a4d3e32a97adeaaa4b357e7ccfcc9f48a5913609f64dd241609001fd3",
+  "common.fixedBi.emptyCost": "55991dfe22e77c0c7acca9b2bfc3d7a6ec938dd55f3dbeb10f1c5e907d5f45b5",
+  "common.fixedBi.emptyProduction": "a41c3990ed3ffa3daeb4b43ceea4f11dc81a40df3606e1c704eb40c0bd6ad107"
 }

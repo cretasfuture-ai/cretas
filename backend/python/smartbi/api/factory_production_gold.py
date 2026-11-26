@@ -33,9 +33,9 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from common.tenant_identity import require_same_factory
 from smartbi.gold.factory_production_etl import batch_yield_rate
 from smartbi.services.external_production import (
-    has_configured_blacklake,
     external_cost_payload,
     external_production_payload,
+    has_configured_blacklake,
     load_external_cost,
     load_external_production,
     load_external_production_overview,
@@ -354,7 +354,7 @@ async def external_production(
     summaryOnly: bool = False,
     configuredSource: bool = False,
 ):
-    """Return Blacklake data when the selected period has no native production."""
+    """Return the configured Blacklake view or resolve the existing period-based source."""
     tenant = require_same_factory(request, factory_id)
     if _get_role(request) not in ANALYTICS_READ_ROLES:
         raise HTTPException(403, "当前身份没有经营分析查看权限")
@@ -362,9 +362,11 @@ async def external_production(
         raise HTTPException(422, "开始日期不能晚于结束日期")
     try:
         if configuredSource:
-            data = (await load_external_production(tenant, startDate, endDate, summary_only=summaryOnly,
-                                                  configured_source=True)
-                    if await has_configured_blacklake(tenant) else None)
+            if not await has_configured_blacklake(tenant):
+                return {"success": True, "data": None, "message": ""}
+            data = await load_external_production(
+                tenant, startDate, endDate, summary_only=summaryOnly, configured_source=True,
+            )
         else:
             data = await load_external_production(tenant, startDate, endDate, summary_only=summaryOnly)
     except ValueError as exc:
