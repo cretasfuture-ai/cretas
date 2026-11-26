@@ -174,6 +174,9 @@ class FinishedGoodsPackagingInheritancePostgresContractTest {
                 }
             } else {
                 assertThat(transfers.shipTransfer(from, transferId, OPERATOR).getStatus()).isEqualTo(TransferStatus.SHIPPED);
+                var shipped = batches.findById(second.getId()).orElseThrow();
+                assertThat(shipped.getUnit()).isEqualTo("g");
+                assertThat(shipped.getShippedQuantity()).isEqualByComparingTo("6");
                 assertThat(movements.findByTransferIdAndKindOrderByIdAsc(transferId, WarehouseTransferMovement.Kind.DISPATCH))
                         .extracting(WarehouseTransferMovement::getSourceBatchId, WarehouseTransferMovement::getUnit)
                         .containsExactly(org.assertj.core.groups.Tuple.tuple(first.getId(), "g"),

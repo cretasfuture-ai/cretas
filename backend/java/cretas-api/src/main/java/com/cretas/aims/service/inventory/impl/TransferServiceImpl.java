@@ -2061,6 +2061,12 @@ public class TransferServiceImpl implements TransferService {
                 if (remaining.compareTo(BigDecimal.ZERO) <= 0) break;
                 BigDecimal available = batch.getAvailableQuantity();
                 BigDecimal deduct = remaining.min(available);
+                String sourceUnit = batch.getUnit();
+                if (!intraFactory && deduct.signum() > 0 && !hasText(sourceUnit)) {
+                    sourceUnit = resolveLegacyFinishedGoodsUnit(batch);
+                    // Updating shippedQuantity validates the source batch as well as the movement.
+                    batch.setUnit(sourceUnit);
+                }
                 if (intraFactory) {
                     // MES↔ERP Fix #4: 同厂调拨 = 内部搬仓, 非销售. 减 producedQuantity (对齐
                     //   FinishedGoodsFeedServiceImpl / 报损 SCRAP), 绝不动 shippedQuantity → 不虚增
@@ -2074,7 +2080,7 @@ public class TransferServiceImpl implements TransferService {
                 if (batch.isDepleted()) batch.setStatus("DEPLETED");
                 finishedGoodsBatchRepository.save(batch);
                 if (sourceAllocations != null && deduct.signum() > 0) {
-                    sourceAllocations.add(new TransferSourceAllocation(batch.getId(), deduct, batch.getUnit(), null));
+                    sourceAllocations.add(new TransferSourceAllocation(batch.getId(), deduct, sourceUnit, null));
                 }
                 if (firstConsumedBatchId == null) firstConsumedBatchId = batch.getId();
                 remaining = remaining.subtract(deduct);
@@ -2567,21 +2573,17 @@ public class TransferServiceImpl implements TransferService {
             movement.setRequestKey(UUID.randomUUID().toString());
             movement.setSourceBatchId(allocation.sourceBatchId());
             movement.setQuantity(allocation.quantity());
-            movement.setUnit(resolveFinishedGoodsDispatchUnit(item, allocation));
+            movement.setUnit(allocation.unit());
             movement.setActorId(actorId);
             warehouseMovementRepository.save(movement);
         }
     }
 
-    private String resolveFinishedGoodsDispatchUnit(InternalTransferItem item, TransferSourceAllocation allocation) {
-        String unit = trimToNull(allocation.unit());
-        if (unit != null) {
-            return unit;
-        }
-        return productTypeRepository.findById(item.getProductTypeId())
+    private String resolveLegacyFinishedGoodsUnit(FinishedGoodsBatch batch) {
+        return productTypeRepository.findById(batch.getProductTypeId())
                 .map(product -> trimToNull(product.getUnit()))
                 .orElseThrow(() -> new BusinessException(409,
-                        "成品批次 " + allocation.sourceBatchId() + " 和对应产品均未设置单位，无法发运")
+                        "成品批次 " + batch.getBatchNumber() + " 和对应产品均未设置单位，无法发运")
                         .withCode("TRANSFER_FINISHED_GOODS_UNIT_MISSING")
                         .withHint("请补齐成品批次或产品的库存单位后再发运"));
     }

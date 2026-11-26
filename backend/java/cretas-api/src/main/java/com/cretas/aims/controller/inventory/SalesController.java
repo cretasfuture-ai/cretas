@@ -734,7 +734,7 @@ public class SalesController {
         SalesOrder order = salesService.cancelOrder(factoryId, orderId, reason, userId);
         String summary = salesService.lastCancelSummary();
         return ApiResponse.success((summary != null ? summary : "销售订单已取消")
-                + "；如有成品预留，系统将在后台释放", order);
+                + "。如有成品预留，系统将在后台释放", order);
     }
 
     /**
