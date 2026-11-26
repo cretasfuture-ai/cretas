@@ -238,6 +238,11 @@ class KpiMetricsHonestEmptyContractTest {
     @Test
     @DisplayName("B484 零数据工厂：单位成本/周期/交期/返工率/订单满足率/日产出全为 null —— 不是 0")
     void supplementaryMetricsAreNullNotZeroWhenNoFacts() {
+        // 真实仓库 AVG(...) 在没有符合行时返回 null; 而 Mockito 对 Double 包装类型默认返回 0.0,
+        // 不显式桩成 null 就等于喂了「平均 0 分钟 / 0 天」这个事实, 测的不是真实空工厂。
+        when(productionBatchRepository.calculateAvgCycleTimeMinutes(anyString(), any(), any())).thenReturn(null);
+        when(salesOrderRepository.calculateAvgLeadTimeDays(anyString(), any(), any())).thenReturn(null);
+
         KpiMetricsDTO kpi = service.getKpiMetricsDTO(FACTORY, DATE);
 
         assertThat(kpi.getUnitCost()).as("没有成本数据原来返 0, 页面显示「单位成本 0.00 元」").isNull();
