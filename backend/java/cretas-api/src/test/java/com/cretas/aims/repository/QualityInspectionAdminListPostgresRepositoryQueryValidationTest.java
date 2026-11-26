@@ -1,7 +1,29 @@
 package com.cretas.aims.repository;
 
 import com.cretas.aims.entity.QualityInspection;
+import com.cretas.aims.entity.MaterialBatch;
+import com.cretas.aims.entity.QualityInspection.InspectionStage;
+import com.cretas.aims.entity.config.QualityCheckItem;
+import com.cretas.aims.entity.enums.QualityCheckCategory;
+import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
+import com.cretas.aims.entity.inventory.SalesDeliveryRecord;
+import com.cretas.aims.controller.ProcessingController;
+import com.cretas.aims.dto.config.UpdateQualityCheckItemRequest;
+import com.cretas.aims.exception.GlobalExceptionHandler;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.integration.DisposablePostgresTargetGuard;
+import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
+import com.cretas.aims.repository.inventory.SalesDeliveryRecordRepository;
+import com.cretas.aims.service.impl.ProcessingServiceImpl;
+import com.cretas.aims.service.impl.QualityCheckItemServiceImpl;
+import com.cretas.aims.service.impl.QualityInspectionServiceImpl;
+import com.cretas.aims.service.quality.InspectionStageService;
+import com.cretas.aims.service.quality.QualityDispositionDecisionGuard;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.persistence.EntityManager;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.http.MediaType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -15,9 +37,13 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.math.BigDecimal;
 import java.sql.DriverManager;
@@ -26,6 +52,12 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * PostgreSQL proof for {@link QualityInspectionRepository#searchForAdminList} and
@@ -36,7 +68,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 日期区间含两端、结果多值、跨租户同批次号不串、未找到批次号。</p>
  */
 @DataJpaTest(showSql = false, properties = {
-        "spring.jpa.hibernate.ddl-auto=create", "spring.flyway.enabled=false"})
+        "spring.jpa.hibernate.ddl-auto=create", "spring.flyway.enabled=false",
+        "spring.datasource.hikari.data-source-properties.stringtype=unspecified"})
 @ActiveProfiles("test")
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @EntityScan(basePackages = "com.cretas.aims.entity")
@@ -51,6 +84,15 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
 
     @Autowired private QualityInspectionRepository repository;
     @Autowired private JdbcTemplate jdbcTemplate;
+    @Autowired private EntityManager entityManager;
+    @Autowired private ProductionBatchRepository productionBatches;
+    @Autowired private MaterialBatchRepository materialBatches;
+    @Autowired private FinishedGoodsBatchRepository finishedGoods;
+    @Autowired private SalesDeliveryRecordRepository deliveries;
+    @Autowired private QualityCheckItemRepository checkItems;
+    @Autowired private QualityCheckItemBindingRepository bindings;
+    @Autowired private ProductTypeRepository productTypes;
+    @Autowired private UserRepository users;
 
     @BeforeAll
     static void createIsolatedSchema() throws Exception {
@@ -91,7 +133,8 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
     @BeforeEach
     void seed() {
         // 只造批次与质检记录, 不造它们的外键目标: 摘掉这个一次性 schema 里 Hibernate 生成的外键
-        for (String table : List.of("quality_inspections", "production_batches")) {
+        for (String table : List.of("quality_inspections", "production_batches", "material_batches",
+                "finished_goods_batches", "sales_delivery_records")) {
             jdbcTemplate.execute("""
                     DO $$ DECLARE r record; BEGIN
                       FOR r IN SELECT conname FROM pg_constraint
@@ -179,6 +222,216 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
         assertThat(found).containsExactly("PB-QI-001");
         assertThat(batchC).isPositive();
         assertThat(batchB).isPositive();
+    }
+
+    @Test
+    void stagedListAndCountsShareTheActiveFiltersAndLegacyUnassignedRows() throws Exception {
+        installStageMigration();
+        jdbcTemplate.update("""
+                UPDATE quality_inspections SET inspection_stage = 'IN_PROCESS',
+                   inspection_object_type = 'PRODUCTION_BATCH',
+                   inspection_object_id = CAST(production_batch_id AS VARCHAR),
+                   inspection_object_number = 'PB-QI-001'
+                WHERE id = 'QI000002-BBBB'
+                """);
+        insertStandalone("OUT-A", FACTORY, InspectionStage.OUTBOUND, "SALES_DELIVERY");
+        insertStandalone("OUT-B", OTHER_FACTORY, InspectionStage.OUTBOUND, "SALES_DELIVERY");
+        insertStandalone("WH-A", FACTORY, InspectionStage.WAREHOUSE_IN, "FINISHED_GOODS_BATCH");
+        jdbcTemplate.update("UPDATE quality_inspections SET deleted_at = NOW() WHERE id = 'WH-A'");
+        entityManager.clear();
+
+        MockMvc mvc = stageMvc();
+        String list = "/api/mobile/" + FACTORY + "/processing/quality/inspections";
+        mvc.perform(get(list).param("result", "FAIL").param("size", "1").param("includeStageCounts", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(2))
+                .andExpect(jsonPath("$.data.content.length()").value(1))
+                .andExpect(jsonPath("$.data.stageCounts.IN_PROCESS").value(1))
+                .andExpect(jsonPath("$.data.stageCounts.OUTBOUND").value(1))
+                .andExpect(jsonPath("$.data.stageCounts.WAREHOUSE_IN").value(0))
+                .andExpect(jsonPath("$.data.stageCounts.UNASSIGNED").value(0));
+        mvc.perform(get(list).param("stage", "OUTBOUND").param("keyword", "OUT-").param("includeStageCounts", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.stageCounts.OUTBOUND").value(1))
+                .andExpect(jsonPath("$.data.content[0].id").value("OUT-A"));
+        mvc.perform(get(list).param("stage", "UNASSIGNED").param("includeStageCounts", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(2))
+                .andExpect(jsonPath("$.data.stageCounts.UNASSIGNED").value(2))
+                .andExpect(jsonPath("$.data.content[0].inspectionStage").doesNotExist());
+        // Existing disposition callers still receive the production observation.
+        mvc.perform(get(list).param("result", "FAIL"))
+                .andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.content[0].id").value("QI000002-BBBB"));
+    }
+
+    @Test
+    void submittedStandardsAreFrozenAndCrossFactoryObjectCannotWrite() throws Exception {
+        installStageMigration();
+        String standard = "STAGE-QCI";
+        seedStandard();
+        MockMvc mvc = stageMvc();
+        String list = "/api/mobile/" + FACTORY + "/processing/quality/inspections";
+        mvc.perform(get("/api/mobile/" + FACTORY + "/processing/quality/inspection-object")
+                        .param("type", "PRODUCTION_BATCH").param("number", "PB-QI-001"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.id").value(Long.toString(batchA)));
+
+        submitOther(mvc, list, batchA, 1).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.inspection.inspectorId").value(1))
+                .andExpect(jsonPath("$.data.inspection.standardSnapshot.itemVersion").value(1));
+        QualityCheckItemServiceImpl standardService = new QualityCheckItemServiceImpl(checkItems, bindings, productTypes);
+        UpdateQualityCheckItemRequest edit = new UpdateQualityCheckItemRequest();
+        edit.setStandardValue("5");
+        assertThat(standardService.updateQualityCheckItem(FACTORY, standard, edit).getVersion()).isEqualTo(2);
+        checkItems.flush();
+        try (var locale = RequestLocaleContext.bind("it-IT")) {
+            submitOther(mvc, list, batchA, 1).andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.errorCode").value("QUALITY_STANDARD_STALE"))
+                    .andExpect(jsonPath("$.actionHint").value("Ricarica e verifica lo standard prima di inviare."));
+            long foreignBatch = productionBatches.findByFactoryIdAndBatchNumber(OTHER_FACTORY, "PB-QI-OTHER").orElseThrow().getId();
+            submitOther(mvc, list, foreignBatch, 2).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"))
+                    .andExpect(jsonPath("$.actionHint").value("Verifica il tipo di oggetto e il numero di lotto o del documento, poi riprova."));
+        }
+        submitOther(mvc, list, batchA, 2).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.inspection.standardSnapshot.itemVersion").value(2));
+        repository.flush();
+        entityManager.clear();
+        var filters = QualityInspectionRepository.AdminFilters.of(FACTORY, null, null, null, null, null, null, true);
+        var rows = repository.searchForAdminListBound(filters, true, false, InspectionStage.OTHER, PAGE).getContent();
+        assertThat(rows).hasSize(2).allSatisfy(row -> {
+            assertThat(row.getProductionBatchId()).isNull();
+            assertThat(row.getInspectionObjectNumber()).isEqualTo("PB-QI-001");
+        });
+        assertThat(rows.stream().map(row -> row.getStandardSnapshot().get("standardValue")))
+                .containsExactlyInAnyOrder("4", "5");
+        var disposition = new QualityDispositionDecisionGuard(productionBatches, repository, null, entityManager, new ObjectMapper());
+        assertThatThrownBy(() -> disposition.lockInspection(FACTORY, rows.get(0)))
+                .isInstanceOfSatisfying(com.cretas.aims.exception.BusinessException.class,
+                        error -> assertThat(error.getErrorCode()).isEqualTo("QUALITY_INSPECTION_PRODUCTION_ONLY"));
+    }
+
+    @Test
+    void allNewStagesResolveCanonicalBusinessObjectsBeforeRecording() throws Exception {
+        installStageMigration();
+        seedStandard();
+        MaterialBatch material = new MaterialBatch();
+        material.setId("M-QI-ID");
+        material.setFactoryId(FACTORY);
+        material.setBatchNumber("M-QI-NO");
+        material.setReceiptDate(LocalDate.now());
+        material.setWarehouseId("WH-1");
+        material.setReceiptQuantity(BigDecimal.TEN);
+        material.setQuantityUnit("kg");
+        material.setCreatedBy(1L);
+        materialBatches.saveAndFlush(material);
+        FinishedGoodsBatch finished = new FinishedGoodsBatch();
+        finished.setId("FG-QI-ID");
+        finished.setFactoryId(FACTORY);
+        finished.setBatchNumber("FG-QI-NO");
+        finished.setProductTypeId("PT-QI-PG");
+        finished.setProducedQuantity(BigDecimal.TEN);
+        finished.setUnit("box");
+        finished.setWarehouseId("WH-1");
+        finished.setCreatedBy(1L);
+        finishedGoods.saveAndFlush(finished);
+        SalesDeliveryRecord delivery = new SalesDeliveryRecord();
+        delivery.setId("DO-QI-ID");
+        delivery.setFactoryId(FACTORY);
+        delivery.setDeliveryNumber("DO-QI-NO");
+        delivery.setDeliveryDate(LocalDate.now());
+        delivery.setCustomerId("C-QI");
+        delivery.setShippedBy(1L);
+        deliveries.saveAndFlush(delivery);
+
+        MockMvc mvc = stageMvc();
+        String list = "/api/mobile/" + FACTORY + "/processing/quality/inspections";
+        submitStaged(mvc, list, InspectionStage.INCOMING, "MATERIAL_BATCH", material.getId(), 1, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("M-QI-NO"));
+        submitStaged(mvc, list, InspectionStage.IN_PROCESS, "PRODUCTION_BATCH", Long.toString(batchA), 1, batchA)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("PB-QI-001"));
+        submitStaged(mvc, list, InspectionStage.WAREHOUSE_IN, "FINISHED_GOODS_BATCH", finished.getId(), 1, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("FG-QI-NO"));
+        submitStaged(mvc, list, InspectionStage.OUTBOUND, "SALES_DELIVERY", delivery.getId(), 1, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("DO-QI-NO"));
+        submitOther(mvc, list, batchB, 1)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("PB-QI-0010"));
+        submitStaged(mvc, list, InspectionStage.INCOMING, "SALES_DELIVERY", delivery.getId(), 1, null)
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"));
+        submitStaged(mvc, list, InspectionStage.IN_PROCESS, "PRODUCTION_BATCH", Long.toString(batchB), 1, batchA)
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"));
+        mvc.perform(get(list).param("includeStageCounts", "true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.stageCounts.UNASSIGNED").value(3))
+                .andExpect(jsonPath("$.data.stageCounts.INCOMING").value(1))
+                .andExpect(jsonPath("$.data.stageCounts.IN_PROCESS").value(1))
+                .andExpect(jsonPath("$.data.stageCounts.WAREHOUSE_IN").value(1))
+                .andExpect(jsonPath("$.data.stageCounts.OUTBOUND").value(1))
+                .andExpect(jsonPath("$.data.stageCounts.OTHER").value(1));
+    }
+
+    private void seedStandard() {
+        checkItems.saveAndFlush(QualityCheckItem.builder().id("STAGE-QCI").factoryId(FACTORY)
+                .itemCode("TEMPERATURE").itemName("Temperature").category(QualityCheckCategory.PHYSICAL)
+                .standardValue("4").enabled(true).version(1).build());
+    }
+
+    private org.springframework.test.web.servlet.ResultActions submitOther(MockMvc mvc, String list,
+                                                                             long batchId, int version) throws Exception {
+        return submitStaged(mvc, list, InspectionStage.OTHER, "PRODUCTION_BATCH", Long.toString(batchId), version, null);
+    }
+
+    private org.springframework.test.web.servlet.ResultActions submitStaged(MockMvc mvc, String list,
+            InspectionStage stage, String objectType, String objectId, int version, Long batchId) throws Exception {
+        var request = post(list).contentType(MediaType.APPLICATION_JSON).requestAttr("userId", 1L)
+                .content("""
+                        {"inspectionStage":"%s","inspectionObjectType":"%s",
+                         "inspectionObjectId":"%s","standardItemId":"STAGE-QCI","standardItemVersion":%d,
+                         "inspectorId":999,"sampleSize":5,"passCount":5,"failCount":0,"result":"PASS"}
+                        """.formatted(stage.name(), objectType, objectId, version));
+        if (batchId != null) request.param("batchId", batchId.toString());
+        return mvc.perform(request);
+    }
+
+    private void installStageMigration() {
+        jdbcTemplate.execute("""
+                ALTER TABLE quality_inspections
+                    ALTER COLUMN production_batch_id SET NOT NULL,
+                    DROP COLUMN inspection_stage,
+                    DROP COLUMN inspection_object_type,
+                    DROP COLUMN inspection_object_id,
+                    DROP COLUMN inspection_object_number,
+                    DROP COLUMN standard_snapshot
+                """);
+        jdbcTemplate.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+            new ResourceDatabasePopulator(new ClassPathResource(
+                    "db/flyway/V20261127_11__quality_inspection_stage_and_standard.sql")).populate(connection);
+            return null;
+        });
+    }
+
+    private void insertStandalone(String id, String factory, InspectionStage stage, String type) {
+        jdbcTemplate.update("""
+                INSERT INTO quality_inspections (id, factory_id, inspection_stage, inspection_object_type,
+                    inspection_object_id, inspection_object_number, inspector_id, inspection_date, result,
+                    sample_size, pass_count, fail_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, '2026-11-12', 'FAIL', 1, 0, 1, NOW(), NOW())
+                """, id, factory, stage.name(), type, id, id);
+    }
+
+    private MockMvc stageMvc() {
+        ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
+        var inspections = new QualityInspectionServiceImpl(repository, null, events);
+        ReflectionTestUtils.setField(inspections, "productionBatchRepository", productionBatches);
+        var service = new ProcessingServiceImpl(productionBatches, materialBatches, null, repository,
+                null, null, null, null, null, null, null, users, null, productTypes,
+                null, null, null, events, inspections, null, null, null, null);
+        ReflectionTestUtils.setField(service, "inspectionStages",
+                new InspectionStageService(productionBatches, materialBatches, finishedGoods, deliveries, checkItems));
+        ReflectionTestUtils.setField(service, "qualityCheckItemBindingRepository", bindings);
+        return MockMvcBuilders.standaloneSetup(new ProcessingController(service, null, null, null, null, null, null, null))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
     }
 
     private long batch(String factoryId, String batchNumber) {
