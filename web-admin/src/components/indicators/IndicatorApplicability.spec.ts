@@ -12,6 +12,7 @@ const report = (factoryId: string, reason = '配置口径满足质量指标换�
 });
 const stubs = {
   'el-card': { template: '<section><slot name="header"/><slot/></section>' },
+  'el-button': { template: '<button @click="$emit('click')"><slot/></button>' },
   'el-tag': { props: ['type'], template: '<span class="tag"><slot/></span>' },
   'el-table': { template: '<div><slot/></div>' }, 'el-table-column': { template: '<span />' },
   'el-skeleton': { template: '<div class="skeleton" />' }, 'el-alert': { props: ['title'], template: '<div class="alert">{{ title }}</div>' },
@@ -25,6 +26,23 @@ describe('IndicatorApplicability', () => {
     await flushPromises();
     expect(api).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain('确认投入单位');
+  });
+
+  it('B484 默认只显示汇总, 不逐产品刷屏; 点开才看明细', async () => {
+    const many = report('F1', '配置口径满足质量指标换算条件');
+    many.products = Array.from({ length: 16 }, (_, i) => ({
+      ...many.products[0], productId: `p${i}`, productName: `产品${i}`,
+      metrics: [{ code: 'C', name: '实际出成率', status: 'APPLICABLE' as never, reason: '配置口径满足质量指标换算条件', requiredFacts: ['已完成批次与结算数据'] }],
+    }));
+    many.metrics = [{ ...many.metrics[0], status: 'APPLICABLE' as never }];
+    const wrapper = mount(IndicatorApplicability, { props: { factoryId: 'F1', providedReport: many }, global: { stubs } });
+    await flushPromises();
+    expect(wrapper.text()).toContain('16 个产品均已配置齐全');
+    expect(wrapper.text()).not.toContain('配置口径满足质量指标换算条件');
+    expect(wrapper.text()).not.toContain('产品7');
+    expect(wrapper.find('[data-testid="applicability-detail"]').exists()).toBe(false);
+    await wrapper.find('[data-testid="applicability-toggle"]').trigger('click');
+    expect(wrapper.text()).toContain('产品7');
   });
 
   it('drops stale response after identity switch', async () => {
