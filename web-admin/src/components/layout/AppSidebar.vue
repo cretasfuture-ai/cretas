@@ -21,7 +21,7 @@ import {
   Histogram, StarFilled
 } from '@element-plus/icons-vue';
 import { factoryMenuForType, wholesaleWorkdeskTitles, platformMenuConfig, financeManagerMenu, projectSmartBiMenu, MENU_SECTION_TITLES, type MenuItem, type MenuSection } from './menuConfig';
-import { isSmartBiTrial } from '@/router/smartBiNavigation';
+import { isSmartBiTrial, smartBiPaths } from '@/router/smartBiNavigation';
 import { resolveWorkspaceFactoryType, resolveWorkspaceFactoryTypeFromUser } from '@/config/workspaces';
 import SidebarMenuNode from './SidebarMenuNode.vue';
 import MenuSearch from './MenuSearch.vue';
@@ -559,7 +559,7 @@ const defaultOpeneds = computed(() => {
 
 function handleSelect(index: string) {
   const path = index.startsWith(PINNED_INDEX_PREFIX) ? index.slice(PINNED_INDEX_PREFIX.length) : index;
-  const target = router.resolve(path);
+  const target = router.resolve(path === smartBiPaths.ask ? { path, query: { tab: 'query' } } : path);
   void router.push(workspace.menuRoute({
     path: target.path,
     fullPath: target.fullPath,

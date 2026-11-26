@@ -255,6 +255,17 @@ describe('B504 六膳门体验侧栏', () => {
     expect(titles).not.toContain('外部软件对照');
     expect(titles).not.toContain('知识库反馈');
   });
+
+  it('从侧栏数据问答进入问答页签', async () => {
+    identity('factory_super_admin', undefined, 'FACTORY', 'LIUSHANMEN', 'lsm_trial');
+    const wrapper = await mountSidebar();
+    const ask = wrapper.findAll('.el-menu-item').find(item => item.text() === '数据问答');
+    expect(ask).toBeDefined();
+    await ask!.trigger('click');
+    await flushPromises();
+    expect(wrapper.vm.$router.currentRoute.value.fullPath).toBe('/smart-bi/analysis?tab=query');
+    wrapper.unmount();
+  });
 });
 
 describe('P2b「数据与分析」对工厂默认显示、按厂可关（真挂载）', () => {
