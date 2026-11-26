@@ -24,6 +24,7 @@ import com.cretas.aims.exception.ResourceNotFoundException;
 import com.cretas.aims.repository.MaterialBatchRepository;
 import com.cretas.aims.entity.MaterialConsumption;
 import com.cretas.aims.repository.MaterialConsumptionRepository;
+import com.cretas.aims.repository.ProductTypeRepository;
 import com.cretas.aims.repository.RawMaterialTypeRepository;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.repository.material.MaterialPackagingSpecRepository;
@@ -79,6 +80,8 @@ public class TransferServiceImpl implements TransferService {
     private final RawMaterialTypeRepository rawMaterialTypeRepository;
     @Autowired
     private WarehouseTransferMovementRepository warehouseMovementRepository;
+    @Autowired
+    private ProductTypeRepository productTypeRepository;
     @Autowired(required = false)
     private com.cretas.aims.repository.factory.FactoryWarehouseRepository factoryWarehouseRepository;
     @PersistenceContext
@@ -2564,10 +2567,23 @@ public class TransferServiceImpl implements TransferService {
             movement.setRequestKey(UUID.randomUUID().toString());
             movement.setSourceBatchId(allocation.sourceBatchId());
             movement.setQuantity(allocation.quantity());
-            movement.setUnit(allocation.unit());
+            movement.setUnit(resolveFinishedGoodsDispatchUnit(item, allocation));
             movement.setActorId(actorId);
             warehouseMovementRepository.save(movement);
         }
+    }
+
+    private String resolveFinishedGoodsDispatchUnit(InternalTransferItem item, TransferSourceAllocation allocation) {
+        String unit = trimToNull(allocation.unit());
+        if (unit != null) {
+            return unit;
+        }
+        return productTypeRepository.findById(item.getProductTypeId())
+                .map(product -> trimToNull(product.getUnit()))
+                .orElseThrow(() -> new BusinessException(409,
+                        "成品批次 " + allocation.sourceBatchId() + " 和对应产品均未设置单位，无法发运")
+                        .withCode("TRANSFER_FINISHED_GOODS_UNIT_MISSING")
+                        .withHint("请补齐成品批次或产品的库存单位后再发运"));
     }
 
     private void recordMaterialTransferEdges(InternalTransfer transfer, InternalTransferItem item,
