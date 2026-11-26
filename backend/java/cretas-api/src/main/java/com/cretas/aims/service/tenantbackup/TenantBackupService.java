@@ -193,11 +193,10 @@ public class TenantBackupService {
             if (remoteSize != localSize) {
                 throw new IOException("上传后大小不一致: 本地 " + localSize + " 字节, OSS " + remoteSize + " 字节");
             }
-            String restoreWarning = missingDependencies[0]
-                    ? "外键依赖数据未随包，恢复前须在目标库核对共享父行。详见包内 schema.json。" : null;
-            repo.finishRun(runId, RunStatus.SUCCEEDED, exportId, key, plainBytes[0], localSize, sha, restoreWarning);
-            if (restoreWarning != null) {
-                log.warn("{} factoryId={} trigger={} runId={} {}", ALERT_MARKER, factoryId, trigger, runId, restoreWarning);
+            repo.finishRun(runId, RunStatus.SUCCEEDED, exportId, key, plainBytes[0], localSize, sha, null);
+            if (missingDependencies[0]) {
+                log.info("TENANT_BACKUP_SHARED_PARENT_REQUIRED factoryId={} trigger={} runId={} exportRequestId={}",
+                        factoryId, trigger, runId, exportId);
             }
             log.info("tenant-backup OK factoryId={} trigger={} key={} plain={} encrypted={}", factoryId, trigger, key,
                     plainBytes[0], localSize);

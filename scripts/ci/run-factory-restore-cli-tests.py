@@ -26,6 +26,7 @@ METHODS = (
     "sharedParentsPresentAllowRestoreWithVerifiedCounts",
     "missingSharedParentRefusesBeforeEitherTargetIsWritten",
     "packagedParentRestoresIntoEmptyTarget",
+    "exportAndRestoreShareTheSameParentKeyAllowlist",
 )
 
 

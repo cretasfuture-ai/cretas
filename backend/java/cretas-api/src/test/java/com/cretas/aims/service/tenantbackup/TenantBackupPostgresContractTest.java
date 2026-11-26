@@ -15,8 +15,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.postgresql.ds.PGSimpleDataSource;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
@@ -129,7 +132,9 @@ class TenantBackupPostgresContractTest {
     // ------------------------------------------------------------------ cases
 
     @Test
-    void f006BackupPreservesTypedValuesAndReportsForeignKeyDependenciesWithoutLeakingSecrets() throws Exception {
+    @ExtendWith(OutputCaptureExtension.class)
+    void f006BackupPreservesTypedValuesAndReportsForeignKeyDependenciesWithoutLeakingSecrets(CapturedOutput logs)
+            throws Exception {
         String factory = f006FixtureId();
         exec(main, """
                 INSERT INTO factories(id, name) VALUES ('%1$s', 'F006 fixture');
@@ -160,7 +165,11 @@ class TenantBackupPostgresContractTest {
         enable(factory);
         Run run = service.backup(factory, service.schedulerActor(), TenantBackupService.SCHEDULER_TRIGGER);
         assertThat(run.status()).as("backup error: %s", run.errorMessage()).isEqualTo(RunStatus.SUCCEEDED);
-        assertThat(run.errorMessage()).contains("外键依赖数据未随包");
+        assertThat(run.errorMessage()).isNull();
+        assertThat(logs.getOut()).containsPattern("(?m)^[^\r\n]*\\bINFO\\b[^\r\n]*TENANT_BACKUP_SHARED_PARENT_REQUIRED")
+                .doesNotContain(TenantBackupService.ALERT_MARKER);
+        assertThat(query("SELECT summary::text FROM public.factory_data_requests WHERE id=" + run.exportRequestId()))
+                .singleElement().satisfies(summary -> assertThat(summary).contains("MISSING_FOREIGN_KEY_DEPENDENCIES"));
         assertThat(store.objects).containsOnlyKeys(run.objectKey());
         Map<String, String> files = unzip(XorEncryptor.decrypt(store.objects.get(run.objectKey())));
         ObjectMapper json = new ObjectMapper();
@@ -187,6 +196,29 @@ class TenantBackupPostgresContractTest {
                 assertThat(database.path("restoreStatus").asText()).isEqualTo("MISSING_FOREIGN_KEY_DEPENDENCIES"));
         assertMissingDependency(json.readTree(files.get("cretas/metadata/schema.json")), factory, "factory_templates");
         assertMissingDependency(json.readTree(files.get("smartbi/metadata/schema.json")), factory, "external_benchmark_source");
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void unregisteredExternalForeignKeyFailsBackupBeforeUpload(CapturedOutput logs) throws Exception {
+        exec(main, """
+                CREATE TABLE unregistered_backup_parent(id bigint PRIMARY KEY);
+                INSERT INTO unregistered_backup_parent VALUES (17);
+                ALTER TABLE sales_orders ADD COLUMN global_parent_id bigint REFERENCES unregistered_backup_parent(id);
+                UPDATE sales_orders SET global_parent_id=17 WHERE id=10;
+                """);
+        enable(FA);
+
+        Run run = service.backup(FA, service.schedulerActor(), TenantBackupService.SCHEDULER_TRIGGER);
+
+        assertThat(run.status()).isEqualTo(RunStatus.FAILED);
+        assertThat(run.errorMessage()).contains("unregistered_backup_parent", "REQUIRES_COMPATIBLE_DESTINATION_BASELINE");
+        assertThat(run.objectKey()).isNull();
+        assertThat(store.objects).isEmpty();
+        assertThat(query("SELECT status FROM public.factory_data_requests WHERE id=" + run.exportRequestId()))
+                .containsExactly("FAILED");
+        assertThat(logs.getOut()).containsPattern("(?m)^[^\r\n]*\\bERROR\\b[^\r\n]*" + TenantBackupService.ALERT_MARKER)
+                .doesNotContain("TENANT_BACKUP_SHARED_PARENT_REQUIRED");
     }
 
     private String f006FixtureId() {

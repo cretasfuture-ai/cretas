@@ -23,6 +23,11 @@ import java.util.stream.Collectors;
 /** Captures source-time PostgreSQL structure for an export package. */
 public final class FactoryDataSchemaMetadata {
     static final String MISSING_DEPENDENCIES = "MISSING_FOREIGN_KEY_DEPENDENCIES";
+    record SharedParentKey(Database database, String table, String column, String dataType) {}
+    // The restore CLI contract test checks this set against its SHARED_PARENT_KEYS.
+    static final Set<SharedParentKey> SHARED_PARENT_KEYS = Set.of(
+            new SharedParentKey(Database.CRETAS, "factory_templates", "id", "bigint"),
+            new SharedParentKey(Database.SMARTBI, "external_benchmark_source", "source_code", "character varying"));
 
     private FactoryDataSchemaMetadata() {}
     private static final ObjectMapper JSON = new ObjectMapper()
@@ -85,7 +90,7 @@ public final class FactoryDataSchemaMetadata {
         structure.put("columns", columnMetadata);
         structure.put("constraints", constraintMetadata);
         List<Map<String, Object>> externalReferences = externalReferences(queries, schema,
-                constraintMetadata, exportedTables, factoryId, recordMissingDependencies);
+                constraintMetadata, exportedTables, factoryId, recordMissingDependencies, database, columnMetadata);
         if (externalReferences.stream().anyMatch(row ->
                 "REQUIRES_COMPATIBLE_DESTINATION_BASELINE".equals(row.get("action")))) {
             throw new IllegalStateException("导出表存在未随包提供的外部外键，拒绝生成可恢复包: " + externalReferences);
@@ -707,7 +712,8 @@ public final class FactoryDataSchemaMetadata {
 
     private static List<Map<String, Object>> externalReferences(FactoryDataPreflightQueries queries, String schema,
             List<Map<String, Object>> constraints, Map<String, TableScope> exportedTables,
-            String factoryId, boolean recordMissingDependencies) throws SQLException {
+            String factoryId, boolean recordMissingDependencies, Database database,
+            List<Map<String, Object>> columns) throws SQLException {
         List<Map<String, Object>> out = new ArrayList<>();
         Map<InternalForeignKey, Long> foreignKeyWidths = constraints.stream()
                 .filter(c -> "FOREIGN KEY".equals(c.get("type")))
@@ -741,13 +747,22 @@ public final class FactoryDataSchemaMetadata {
                 if (referencingRows == 0) row.put("action", "SCHEMA_ONLY_ZERO_REFERENCES");
                 // Non-NULL on one component does not prove that a composite FK
                 // references a row. Keep refusing ambiguous composite dependencies.
-                else if (recordMissingDependencies && foreignKeyWidths.get(foreignKey(c)) == 1L) {
+                else if (recordMissingDependencies && foreignKeyWidths.get(foreignKey(c)) == 1L
+                        && isRegisteredSharedParent(database, referenced, c.get("referencedColumn"), columns)) {
                     row.put("action", "DEPENDENCY_ROWS_NOT_INCLUDED");
                 }
             }
             out.add(row);
         }
         return out;
+    }
+
+    private static boolean isRegisteredSharedParent(Database database, String table, Object column,
+                                                     List<Map<String, Object>> columns) {
+        if (!(column instanceof String columnName)) return false;
+        return columns.stream().filter(item -> table.equals(item.get("table")) && columnName.equals(item.get("column")))
+                .anyMatch(item -> SHARED_PARENT_KEYS.contains(new SharedParentKey(database, table,
+                        columnName, (String) item.get("dataType"))));
     }
 
     private static InternalForeignKey foreignKey(Map<String, Object> constraint) {

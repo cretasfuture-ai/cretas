@@ -1038,6 +1038,29 @@ class FactoryDataPackageRestorePostgresContractTest {
         verifyProtectedCli(CliScenario.PACKAGED_PARENT);
     }
 
+    @Test
+    void exportAndRestoreShareTheSameParentKeyAllowlist() throws Exception {
+        assumeTrue("true".equalsIgnoreCase(System.getenv("CRETAS_WORKFLOW_CLI_VERIFY")));
+        String python = System.getenv().getOrDefault("CRETAS_WORKFLOW_PYTHON", "python");
+        Path defaultScript = Path.of("..", "..", "..", "scripts", "backup", "restore-factory-export-v2.py");
+        String script = System.getenv().getOrDefault("CRETAS_WORKFLOW_RESTORE_SCRIPT", defaultScript.toString());
+        Process process = new ProcessBuilder(python, "-c", """
+                import json, runpy, sys
+                registry = runpy.run_path(sys.argv[1])['SHARED_PARENT_KEYS']
+                print(json.dumps([(db, table, column, dtype) for db, keys in registry.items()
+                                  for (table, column), dtype in keys.items()]))
+                """, script).redirectErrorStream(true).start();
+        String output;
+        try (InputStream in = process.getInputStream()) {
+            output = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        assertThat(process.waitFor()).as(output).isZero();
+        List<JsonNode> javaKeys = FactoryDataSchemaMetadata.SHARED_PARENT_KEYS.stream()
+                .map(key -> json.<JsonNode>valueToTree(List.of(key.database().name(), key.table(), key.column(), key.dataType())))
+                .toList();
+        assertThat(json.readTree(output)).containsExactlyInAnyOrderElementsOf(javaKeys);
+    }
+
     private void verifyProtectedCli(CliScenario scenario) throws Exception {
         assumeTrue("true".equalsIgnoreCase(System.getenv("CRETAS_WORKFLOW_CLI_VERIFY")));
         String pgBin = System.getenv("CRETAS_WORKFLOW_PG_BIN");
