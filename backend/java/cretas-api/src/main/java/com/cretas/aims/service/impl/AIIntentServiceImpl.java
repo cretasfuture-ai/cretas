@@ -443,7 +443,7 @@ public class AIIntentServiceImpl implements AIIntentService {
             // B355-S1A: 服务端已验证的上传源随这一次识别请求走; 带上传源的请求不读不写按原话缓存 (缓存键不含上传源)
             Long verifiedUploadId = com.cretas.aims.service.execution.UploadRecognitionScope.current();
             boolean bypassLegacyCache = contextual || levelResolutionRequired || hasPhraseCandidates
-                    || verifiedUploadId != null;
+                    || verifiedUploadId != null || "READ".equalsIgnoreCase(mode);
             boolean legacyLevelAllowed = false;
                 // 1) Cache check — short-circuits both Python and legacy
                 //    带上下文的轮次跳过: 缓存键不含上下文, 读到的是别人上一次说同一句话的结果。
@@ -565,6 +565,9 @@ public class AIIntentServiceImpl implements AIIntentService {
                     pyResult.setConversationMessage(redacted.restore(pyResult.getConversationMessage()));
                     pyResult.setTargetEntity(redacted.restore(pyResult.getTargetEntity()));
                     pyResult = enforcePythonPurposeReadOnly(pyResult);
+                }
+                if (pyResult != null && pyResult.getReadOnlyWriteRequest() != null && "READ".equalsIgnoreCase(mode)) {
+                    return pyResult;
                 }
                 if (pyResult != null && Long.valueOf(1L).equals(
                         pyResult.getTimingMs() == null ? null : pyResult.getTimingMs().get("purposeConfirmationOnly"))) {
