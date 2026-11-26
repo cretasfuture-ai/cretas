@@ -251,6 +251,7 @@ public class ClarificationChoiceReplyEntryContractTest {
         for (String[] option : new String[][]{{first, "订单列表"}, {HISTORY, "客户购买历史"}}) {
             var config = AIIntentConfig.builder().intentCode(option[0]).intentName(option[1])
                     .intentCategory("QUERY").businessType("COMMON").sensitivityLevel("LOW")
+                    .toolName(first.equals(option[0]) ? "order_list" : null)
                     .requiredPermission("any:read").build();
             config.setIsActive(true);
             when(h.configService.getIntentByCode(FACTORY, option[0])).thenReturn(Optional.of(config));
@@ -260,6 +261,12 @@ public class ClarificationChoiceReplyEntryContractTest {
                     c -> c != null && option[0].equals(c.getIntentCode())), eq(USER), eq(ROLE)))
                     .thenReturn(IntentPermissionGate.PermissionCheck.allowed());
         }
+        var orderList = mock(ToolExecutor.class);
+        when(orderList.getToolName()).thenReturn("order_list");
+        when(orderList.getAccessMode()).thenReturn(ToolExecutor.AccessMode.READ);
+        when(h.toolRegistry.getExecutor("order_list")).thenReturn(Optional.of(orderList));
+        when(h.toolDispatch.executeWithTool(eq(orderList), eq(FACTORY), any(), any(), eq(USER), eq(ROLE), any()))
+                .thenReturn(IntentExecuteResponse.builder().intentRecognized(true).intentCode(first).status("SUCCESS").build());
 
         var rest = new RestTemplate();
         var python = new PythonAiMatcherClient(rest, "http://python.fixture", "fixture-secret");
@@ -277,8 +284,9 @@ public class ClarificationChoiceReplyEntryContractTest {
                           "requestPurposeUnresolved":1,"purposeUnresolvedButtons":1},
                         "decisionTrace":{"decisionAttempts":[{"choice":"__NONE__","selectedIntent":null}]}}}
                         """, MediaType.APPLICATION_JSON));
+        // OrdinaryEntryPipeline delegates a request with no previous turns to the 8-argument fixture.
         when(h.recognizer.recognizeIntentWithConfidence(anyString(), anyString(), anyInt(), any(), any(), any(),
-                any(), any(), any())).thenAnswer(call -> python.match(
+                any(), any())).thenAnswer(call -> python.match(
                         PythonIntentMatchRequest.builder().factoryId(FACTORY).query(call.getArgument(0)).build()));
 
         var orchestrator = h.ordinary();
@@ -310,7 +318,9 @@ public class ClarificationChoiceReplyEntryContractTest {
                     .containsExactly(first, HISTORY);
             clearInvocations(h.recognizer);
 
-            assertThat(sendHttp(mvc, entry, "1", session).path("intentCode").asText()).isEqualTo(first);
+            JsonNode picked = sendHttp(mvc, entry, "1", session);
+            assertThat(picked.path("intentCode").asText()).as(picked.toString()).isEqualTo(first);
+            assertThat(picked.path("status").asText()).as(picked.toString()).isEqualTo("SUCCESS");
             assertThat(h.sessions.get(session).getStatus()).isEqualTo(ConversationSession.SessionStatus.COMPLETED);
             assertThat(recognitionCalls(h)).isEmpty();
             stub.verify();
