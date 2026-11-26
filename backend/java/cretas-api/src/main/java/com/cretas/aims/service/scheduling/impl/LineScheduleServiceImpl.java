@@ -118,11 +118,13 @@ public class LineScheduleServiceImpl implements LineScheduleService {
         }
         if (LineSchedule.ScheduleStatus.completed.name().equals(current)) {
             throw new BusinessException(409, ErrorMessages.text("lineSchedule.alreadyCompleted"))
-                    .withCode("LINE_SCHEDULE_ALREADY_COMPLETED");
+                    .withCode("LINE_SCHEDULE_ALREADY_COMPLETED")
+                    .withHint(ErrorMessages.text("lineSchedule.alreadyActiveHint"));
         }
         if (LineSchedule.ScheduleStatus.in_progress.name().equals(current) || locked.getStarted()) {
             throw new BusinessException(409, ErrorMessages.text("lineSchedule.alreadyStarted"))
-                    .withCode("LINE_SCHEDULE_ALREADY_STARTED");
+                    .withCode("LINE_SCHEDULE_ALREADY_STARTED")
+                    .withHint(ErrorMessages.text("lineSchedule.alreadyActiveHint"));
         }
         if (SchedulingPlan.PlanStatus.cancelled.name().equals(dayPlanStatus)) {
             throw new BusinessException(409, "所属调度计划已取消，不能开工")
