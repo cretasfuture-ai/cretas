@@ -7,14 +7,19 @@ import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolRegistry;
 import com.cretas.aims.ai.tool.WriteGuardService;
+import com.cretas.aims.client.PythonAiMatcherClient;
 import com.cretas.aims.client.PythonSmartBIClient;
+import com.cretas.aims.client.PythonServiceCircuitBreaker;
 import com.cretas.aims.config.DashScopeConfig;
 import com.cretas.aims.config.IntentKnowledgeBase;
 import com.cretas.aims.config.IntentSlotConfiguration;
+import com.cretas.aims.config.smartbi.PythonSmartBIConfig;
+import com.cretas.aims.controller.AIIntentConfigController;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.ai.IntentExecuteResponse;
 import com.cretas.aims.dto.cache.SemanticCacheHit;
 import com.cretas.aims.dto.intent.IntentMatchResult;
+import com.cretas.aims.dto.intent.PythonIntentMatchRequest;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.entity.conversation.ConversationSession;
@@ -35,20 +40,39 @@ import com.cretas.aims.service.SemanticCacheService;
 import com.cretas.aims.service.canvas.ThresholdKeys;
 import com.cretas.aims.service.canvas.ThresholdResolverService;
 import com.cretas.aims.service.impl.ConversationServiceImpl;
+import com.cretas.aims.service.impl.IntentExecutorServiceImpl;
 import com.cretas.aims.service.impl.SlotFillingServiceImpl;
+import com.cretas.aims.service.intent.AiLevelIntentCachePolicy;
 import com.cretas.aims.service.intent.IntentAccessModeFilter;
 import com.cretas.aims.service.intent.IntentConfigManagementService;
+import com.cretas.aims.utils.JwtUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.TextNode;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.Filter;
+import jakarta.servlet.ServletOutputStream;
+import jakarta.servlet.WriteListener;
+import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpServletResponseWrapper;
+import okhttp3.OkHttpClient;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.SocketPolicy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.mock.web.MockAsyncContext;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.client.RestTemplate;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -56,6 +80,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -72,6 +100,10 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * B355-S1A: 上传表单一入口, 跑在 App / Web 实际走的流式入口 {@code executeStreamAsync} 上 (不是只测入口服务)。
@@ -92,11 +124,173 @@ class UploadAnalysisEntryStreamContractTest {
     private static final String ROLE = "operator";
     private static final long UPLOAD_ID = 77L;
     private static final String QUESTION = "各产品的销售额占比";
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();
 
     private static IntentExecuteRequest.IntentExecuteRequestBuilder newContract(String input) {
         return IntentExecuteRequest.builder().userInput(input)
                 .contractVersion(1).uploadId(UPLOAD_ID).sourceScope("current_upload");
+    }
+
+    @Test
+    void uploadTransportCancelsAQuietUpstreamOnTimeoutAndDisconnect() throws Exception {
+        for (String signal : List.of("timeout", "error", "heartbeat")) {
+            try (var upstream = new MockWebServer()) {
+                var h = new Harness(false);
+                var breaker = h.useHttpUpstream(upstream);
+                upstream.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE));
+                h.recognizes(h.pickUpload(false));
+                var executor = mock(ExecutorService.class);
+                ReflectionTestUtils.setField(h.service, "sseExecutor", executor);
+                try {
+                    var brokenPipe = new AtomicBoolean();
+                    var writeFailed = new AtomicBoolean();
+                    MvcResult initial = submit(h.mvc(breakableSocket(brokenPipe, writeFailed)),
+                            newContract(QUESTION).build());
+                    var captured = ArgumentCaptor.forClass(Runnable.class);
+                    verify(executor).execute(captured.capture());
+                    var worker = new FutureTask<Void>(captured.getValue(), null);
+                    Thread.ofVirtual().start(worker);
+                    try {
+                        assertThat(upstream.takeRequest(5, TimeUnit.SECONDS)).isNotNull();
+                        // Control: a quiet but connected downstream leaves the HTTP read active.
+                        assertThat(worker.isDone()).isFalse();
+                        if ("heartbeat".equals(signal)) {
+                            brokenPipe.set(true);
+                        } else {
+                            var context = (MockAsyncContext) initial.getRequest().getAsyncContext();
+                            for (var listener : context.getListeners()) {
+                                if ("timeout".equals(signal)) listener.onTimeout(new AsyncEvent(context));
+                                else listener.onError(new AsyncEvent(context, new IOException("client disconnected")));
+                            }
+                        }
+                        worker.get("heartbeat".equals(signal) ? 8 : 2, TimeUnit.SECONDS);
+                        assertThat(writeFailed.get()).isEqualTo("heartbeat".equals(signal));
+                        assertThat(breaker.getMetrics()).containsEntry("totalFailures", 0L);
+                        String wire = initial.getResponse().getContentAsString(StandardCharsets.UTF_8);
+                        if ("timeout".equals(signal)) {
+                            assertThat(wire).containsOnlyOnce("event:result").containsOnlyOnce("event:complete")
+                                    .contains("超时");
+                        } else {
+                            assertThat(wire).doesNotContain("event:result", "event:complete");
+                        }
+                    } finally {
+                        worker.cancel(true);
+                    }
+                } finally {
+                    h.service.destroy();
+                }
+            }
+        }
+    }
+
+    private static Filter breakableSocket(AtomicBoolean disconnected, AtomicBoolean observedWriteFailure) {
+        return (request, response, chain) -> chain.doFilter(request,
+                new HttpServletResponseWrapper((HttpServletResponse) response) {
+                    @Override
+                    public ServletOutputStream getOutputStream() throws IOException {
+                        var out = super.getOutputStream();
+                        return new ServletOutputStream() {
+                            @Override public boolean isReady() { return out.isReady(); }
+                            @Override public void setWriteListener(WriteListener listener) { out.setWriteListener(listener); }
+                            @Override public void write(int value) throws IOException {
+                                if (disconnected.get()) {
+                                    observedWriteFailure.set(true);
+                                    throw new IOException("broken pipe");
+                                }
+                                out.write(value);
+                            }
+                        };
+                    }
+                });
+    }
+
+    @Test
+    void forwardsOnlyTheUpstreamRetryTicketWhenItIsPresent() throws Exception {
+        String ticket = "01234567-89ab-cdef-0123-456789abcdef." + "a".repeat(64);
+        try (var upstream = new MockWebServer()) {
+            var h = new Harness(false);
+            h.useHttpUpstream(upstream);
+            var policy = mock(AiLevelIntentCachePolicy.class);
+            when(policy.bypassLegacyCache(F)).thenReturn(true);
+            ReflectionTestUtils.setField(h.service, "levelPolicy", policy);
+            var matcher = new PythonAiMatcherClient(new RestTemplate(), upstream.url("/").toString().replaceFirst("/$", ""),
+                    "test-only");
+            when(h.aiIntentService.recognizeIntentWithConfidence(
+                    anyString(), eq(F), eq(3), any(), eq(ROLE), any(), any(), any(), any()))
+                    .thenAnswer(inv -> matcher.match(PythonIntentMatchRequest.builder()
+                            .query(inv.getArgument(0)).factoryId(F).build()));
+            try {
+                String dataSource = "event: data_source\ndata: {\"uploadId\":77}\n\n";
+                String done = "event: done\ndata: {\"success\":true,\"answer\":\"来自已选表\"}\n\n";
+                var mvc = h.mvc();
+                for (boolean issued : List.of(false, true)) {
+                    upstream.enqueue(new MockResponse().setHeader("Content-Type", "application/json")
+                            .setHeader("X-AI-Turn-Id", ticket)
+                            .setBody(JSON.writeValueAsString(Map.of("success", true, "data", h.pickUpload(false)))));
+                    String aiTurn = "event: ai_turn\ndata: {\"turnId\":\"" + ticket + "\"}\n\n";
+                    upstream.enqueue(new MockResponse().setHeader("Content-Type", "text/event-stream")
+                            .setBody((issued ? aiTurn : "") + dataSource + done));
+                    String wire = completedWire(mvc, newContract(QUESTION).build());
+                    assertThat(wire).containsOnlyOnce("event:result").containsOnlyOnce("event:complete")
+                            .contains("event:data_source", "来自已选表");
+                    if (issued) {
+                        assertThat(wire).containsOnlyOnce("event:ai_turn").containsOnlyOnce(ticket);
+                        assertThat(wire.indexOf("event:ai_turn")).isLessThan(wire.indexOf("event:result"));
+                    } else {
+                        assertThat(wire).doesNotContain("event:ai_turn", ticket);
+                    }
+                }
+                assertThat(upstream.getRequestCount()).isEqualTo(4);
+            } finally {
+                h.service.destroy();
+            }
+        }
+    }
+
+    @Test
+    void serverForceFlagStillHonorsClarificationForWriteAndFactoryReadDecision() throws Exception {
+        var h = new Harness(false);
+        // JSON cannot set this internal flag. Exercise the same flag set by internal callers.
+        doAnswer(inv -> {
+            inv.<IntentExecuteRequest>getArgument(1).setForceExecute(true);
+            return inv.callRealMethod();
+        }).when(h.service).executeStream(eq(F), any(), eq(USER), eq(ROLE));
+        try {
+            var mvc = h.mvc();
+            var input = IntentExecuteRequest.builder().userInput(QUESTION).build();
+            h.recognizes(h.pickSystem().toBuilder().bestMatch(h.complete).requiresConfirmation(true).build());
+            assertThat(completedWire(mvc, input)).contains("\"status\":\"NEED_CLARIFICATION\"");
+            verify(h.toolDispatchService, never()).executeWithTool(eq(h.completeTool), anyString(), any(),
+                    eq(h.complete), eq(USER), eq(ROLE), any());
+
+            h.recognizes(h.pickSystem().toBuilder().requiresConfirmation(true).build());
+            assertThat(completedWire(mvc, input)).contains("\"status\":\"NEED_CLARIFICATION\"");
+            verify(h.toolDispatchService, never()).executeWithTool(eq(h.queryTool), anyString(), any(),
+                    eq(h.query), eq(USER), eq(ROLE), any());
+
+            h.recognizes(h.pickSystem());
+            assertThat(completedWire(mvc, input)).contains("\"status\":\"COMPLETED\"");
+            verify(h.toolDispatchService).executeWithTool(eq(h.queryTool), eq(F), any(),
+                    eq(h.query), eq(USER), eq(ROLE), any());
+        } finally {
+            h.service.destroy();
+        }
+    }
+
+    private static MvcResult submit(MockMvc mvc, IntentExecuteRequest input) throws Exception {
+        return mvc.perform(post("/api/mobile/" + F + "/ai-intents/execute/stream")
+                        .header("Authorization", "Bearer test-token")
+                        .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE,
+                                new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, USER, F, ROLE))
+                        .contentType("application/json").content(JSON.writeValueAsString(input)))
+                .andExpect(request().asyncStarted()).andReturn();
+    }
+
+    private static String completedWire(MockMvc mvc, IntentExecuteRequest input) throws Exception {
+        var initial = submit(mvc, input);
+        initial.getAsyncResult(5_000);
+        return mvc.perform(asyncDispatch(initial)).andExpect(status().isOk()).andReturn().getResponse()
+                .getContentAsString(StandardCharsets.UTF_8);
     }
 
     // ---------------------------------------------------------------- ② 选上传 / 选系统
@@ -352,6 +546,32 @@ class UploadAnalysisEntryStreamContractTest {
         verify(h.uploads, never()).findById(5L);
     }
 
+    @Test
+    void validUploadButtonClosesPriorSlotsButStaleChoiceLeavesThemOpen() throws Exception {
+        Harness h = new Harness();
+        h.upstreamOk();
+        h.enableTaskState();
+        String slot = h.openWorkChoice();
+        h.recognizes(QUESTION, h.askBetween());
+        String choice = h.execute(newContract(QUESTION).sessionId(slot).build()).getSessionId();
+        assertThat(choice).isNotEqualTo(slot);
+        assertThat(h.sessions.get(slot).getStatus()).isEqualTo(ConversationSession.SessionStatus.SUSPENDED);
+        String unrelated = h.openWorkChoice();
+
+        var expired = h.execute(newContract(QUESTION).sessionId(choice).intentCode("UPLOAD_ANALYSIS:77")
+                .uploadId(78L).build());
+        assertThat(expired.getMetadata()).containsEntry("reasonCode", "UPLOAD_CHOICE_EXPIRED");
+        assertThat(h.sessions.get(slot).getStatus()).isEqualTo(ConversationSession.SessionStatus.SUSPENDED);
+        assertThat(h.sessions.get(unrelated).getStatus()).isEqualTo(ConversationSession.SessionStatus.ACTIVE);
+        verify(h.smartBi, never()).streamGeneralAnalysis(anyString(), anyString(), anyString(), any(), any());
+
+        var picked = h.execute(newContract(QUESTION).sessionId(choice).intentCode("UPLOAD_ANALYSIS:77").build());
+        assertThat(picked.getStatus()).isEqualTo("COMPLETED");
+        assertThat(h.sessions.get(slot).getStatus()).isEqualTo(ConversationSession.SessionStatus.CANCELLED);
+        assertThat(h.sessions.get(unrelated).getStatus()).isEqualTo(ConversationSession.SessionStatus.ACTIVE);
+        assertThat(h.sessions.get(choice).getStatus()).isEqualTo(ConversationSession.SessionStatus.COMPLETED);
+    }
+
     // ---------------------------------------------------------------- B473 等待选择期间切了表
 
     @Test
@@ -526,6 +746,10 @@ class UploadAnalysisEntryStreamContractTest {
         final AIIntentConfig query = intent("PROCESS_TASK_QUERY", "工序任务查询", queryTool);
 
         Harness() throws Exception {
+            this(true);
+        }
+
+        Harness(boolean captureEvents) throws Exception {
             FactoryRepository factoryRepository = mock(FactoryRepository.class);
             Factory factory = new Factory();
             factory.setId(F);
@@ -549,7 +773,7 @@ class UploadAnalysisEntryStreamContractTest {
 
             service = spy(new SseStreamingService(
                     aiIntentService, semanticCache, mock(IntentKnowledgeBase.class),
-                    mock(AnalysisRouterService.class), new ObjectMapper(), toolRegistry, toolDispatchService,
+                    mock(AnalysisRouterService.class), JSON, toolRegistry, toolDispatchService,
                     mock(DynamicToolSelectionService.class), mock(DashScopeClient.class),
                     mock(DashScopeConfig.class)));
             ReflectionTestUtils.setField(service, "factoryCapabilityPackRoutingPolicy",
@@ -571,6 +795,7 @@ class UploadAnalysisEntryStreamContractTest {
             AIIntentConfig systemOption = AIIntentConfig.builder().intentCode("PROCESS_TASK_QUERY").intentName("工序任务查询")
                     .intentCategory("PRODUCTION").businessType("FACTORY").sensitivityLevel("LOW").isActive(true).build();
             when(clarificationConfig.getIntentByCode(F, "PROCESS_TASK_QUERY")).thenReturn(Optional.of(systemOption));
+            when(clarificationConfig.getIntentByCode(F, complete.getIntentCode())).thenReturn(Optional.of(complete));
             when(clarificationConfig.hasPermission(F, "PROCESS_TASK_QUERY", ROLE)).thenReturn(true);
             when(clarificationConfig.resolveBusinessDomain(F)).thenReturn("FACTORY");
             IntentAccessModeFilter optionFilter = mock(IntentAccessModeFilter.class);
@@ -591,11 +816,13 @@ class UploadAnalysisEntryStreamContractTest {
                     new UploadAnalysisEntryService(thresholds, provider, smartBi));
             uploadOwnedBy(F, UploadStatus.COMPLETED);
 
-            doAnswer(inv -> {
-                events.add(inv.getArgument(1));
-                payloads.add(inv.getArgument(2));
-                return null;
-            }).when(service).sendSseEvent(any(), anyString(), any());
+            if (captureEvents) {
+                doAnswer(inv -> {
+                    events.add(inv.getArgument(1));
+                    payloads.add(inv.getArgument(2));
+                    return null;
+                }).when(service).sendSseEvent(any(), anyString(), any());
+            }
 
             for (AIIntentConfig intent : List.of(complete, query)) {
                 when(aiIntentService.getIntentByCode(F, intent.getIntentCode())).thenReturn(Optional.of(intent));
@@ -604,6 +831,30 @@ class UploadAnalysisEntryStreamContractTest {
             stubDispatch(completeTool, complete, "WRITE_CONFIRM_REQUIRED");
             stubDispatch(queryTool, query, "COMPLETED");
             FactoryAnalysisTestMetadata.bindNamedFactories(service);
+        }
+
+        MockMvc mvc(Filter... filters) {
+            var jwt = mock(JwtUtil.class);
+            when(jwt.getUserIdFromToken("test-token")).thenReturn(USER);
+            when(jwt.getRoleFromToken("test-token")).thenReturn(ROLE);
+            var facade = new IntentExecutorServiceImpl(null, service, null, null);
+            return MockMvcBuilders.standaloneSetup(
+                    new AIIntentConfigController(aiIntentService, facade, null, null, null, jwt, null))
+                    .addFilters(filters).build();
+        }
+
+        PythonServiceCircuitBreaker useHttpUpstream(MockWebServer upstream) {
+            var config = new PythonSmartBIConfig();
+            config.setUrl(upstream.url("/").toString());
+            config.setTimeout(30_000);
+            var breaker = new PythonServiceCircuitBreaker();
+            var client = new PythonSmartBIClient(config, new OkHttpClient(), JSON, breaker, "test-only");
+            @SuppressWarnings("unchecked")
+            ObjectProvider<SmartBiPgExcelUploadRepository> provider = mock(ObjectProvider.class);
+            when(provider.getIfAvailable()).thenReturn(uploads);
+            ReflectionTestUtils.setField(service, "uploadAnalysisEntry",
+                    new UploadAnalysisEntryService(thresholds, provider, client));
+            return breaker;
         }
 
         /** 清掉事件记录、识别 / 上传流的调用记录 (保留会话与桩), 用于「第 2 轮」的计数。 */

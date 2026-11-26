@@ -47,6 +47,30 @@ class PythonServiceCircuitBreakerTest {
         assertThat(breaker.isCallPermitted()).isTrue();
     }
 
+    @Test
+    void cancellationReleasesOnlyItsOwnHalfOpenGeneration() throws Exception {
+        setField("openDurationMs", 0L);
+        setField("halfOpenMaxCalls", 1);
+        var admittedWhileClosed = breaker.acquireStreamPermit();
+        for (int i = 0; i < 5; i++) breaker.recordFailure();
+
+        var firstProbe = breaker.acquireStreamPermit();
+        assertThat(firstProbe).isNotNull();
+        assertThat(breaker.acquireStreamPermit()).isNull();
+        breaker.releaseCancelledProbe(admittedWhileClosed);
+        assertThat(breaker.acquireStreamPermit()).isNull();
+
+        breaker.recordFailure();
+        var currentProbe = breaker.acquireStreamPermit();
+        assertThat(currentProbe).isNotNull();
+        breaker.releaseCancelledProbe(firstProbe);
+        assertThat(breaker.acquireStreamPermit()).isNull();
+
+        breaker.releaseCancelledProbe(currentProbe);
+        assertThat(breaker.acquireStreamPermit()).isNotNull();
+        assertThat(breaker.getMetrics()).containsEntry("totalFailures", 6L).containsEntry("totalRequests", 6L);
+    }
+
     // ── CLOSED -> OPEN transition ───────────────────────────────
 
     @Test

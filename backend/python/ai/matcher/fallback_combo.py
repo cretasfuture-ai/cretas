@@ -171,10 +171,9 @@ async def aliyun_intent(matcher, query: str, role: Optional[str], options: List[
     choices = [(str(r['intent_code']), intent_text(r)[:80]) for r in real]
     choices += [(NONE_KEY, SPECIAL_OPTIONS[0]['intent_name'] + '：' + SPECIAL_OPTIONS[0]['description']),
                 (CLARIFY_KEY, SPECIAL_OPTIONS[1]['intent_name'] + '：' + SPECIAL_OPTIONS[1]['description'])]
-    # 正文里的候选清单按原顺序 (与离线重放同形), 选项字典按固定打乱后的顺序
-    listed = options[:len(real)]
+    # 正文与选项字典共用决策层按原话固定打乱后的顺序。
     with llm_caller_context("ai_decision"), utterance_egress():
-        return await call_aliyun_decision_choice(_state_text(query, role, history, listed, notes), choices,
+        return await call_aliyun_decision_choice(_state_text(query, role, history, real, notes), choices,
                                                  name='intent', timeout=timeout)
 
 
