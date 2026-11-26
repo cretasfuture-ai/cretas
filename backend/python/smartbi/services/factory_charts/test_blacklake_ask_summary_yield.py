@@ -271,3 +271,36 @@ async def test_yield_by_stage_says_only_whole_work_orders_have_a_yield(cost_ask,
                         AsyncMock(return_value=external_production.ExternalProduction(SNAPSHOT, [])))
     data = await _yield_ask(app, "11 月各工序出成率是多少？")
     assert "没有按工序拆分" in data["answer"] and "%" not in data["answer"].split("来源")[0]
+
+
+# -- B476: bare 不良 must not collapse to the all-zero finished-goods line --
+
+def _lsm_week_rows():
+    """Real shape of the 11-26 retest: 523 KG defects at one stage, finished-goods receipt has none."""
+    return [
+        _report("2026-11-16", "P1", "嫩滑牛肉片", "成品入库", "KG", 6357.33, 0),
+        _report("2026-11-17", "P1", "嫩滑牛肉片", "成品入库", "KG", 3116.40, 0),
+        _report("2026-11-16", "P1", "嫩滑牛肉片", "砍排修油", "KG", 800, 363),
+        _report("2026-11-17", "P1", "嫩滑牛肉片", "砍排修油", "KG", 400, 160),
+        _report("2026-11-16", "P1", "嫩滑牛肉片", "切配", "KG", 900, 0),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question", ("不良有哪些", "各工序不良数量是多少"))
+async def test_unscoped_defect_question_lists_nonzero_stage_not_zero_finished_line(blacklake_app, question):
+    app, rows, _, _ = blacklake_app
+    rows[:] = _lsm_week_rows()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        data = await _ask(client, question, **PERIOD)
+    answer = data["answer"]
+    assert "砍排修油" in answer and "523.00 KG" in answer, answer
+    assert "切配" not in answer and "成品入库" not in answer, answer
+    assert "趋势" not in answer and "0%" not in answer, answer
+    assert data["status"] == "answered"
+
+
+def test_defect_scope_is_unchanged_when_stated():
+    assert blacklake_ask.recognize("成品入库每日不良数量").kind == "finished"
+    assert blacklake_ask.recognize("每日不良数量") is None
+    assert blacklake_ask.recognize("不良率") is None

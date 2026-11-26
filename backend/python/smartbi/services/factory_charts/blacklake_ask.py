@@ -82,6 +82,8 @@ class ReportQuestion:
             if row["familyId"] == family and (not self.unit or _unit(_source_unit(row)) == self.unit)
         ]
 
+_DAILY_WORDS = r"每日|每天|逐日|哪天|趋势"
+
 
 def recognize(question):
     unit_match = _UNIT_SCOPE.search(question)
@@ -104,11 +106,16 @@ def recognize(question):
         return ReportQuestion("compare", metric, unit)
     if stages and not finished:
         return ReportQuestion("process", metric, unit)
+    if not finished and not stages and metric == "defects" and not re.search(_DAILY_WORDS, question):
+        # "不良" names a metric but no scope: the default reading is every stage, listing only
+        # non-zero entries. Falling through would let the generic chart pick answer from the
+        # finished-goods receipt line alone (all zeros) and hide defects recorded at other stages.
+        return ReportQuestion("process", metric, unit)
     if not finished or stages:
         return None
     if metric == "good" and re.search(r"最多的产品|产品排行|产品排名", question):
         return ReportQuestion("finished", "ranking", unit)
-    if re.search(r"每日|每天|逐日|哪天|趋势", question) or (
+    if re.search(_DAILY_WORDS, question) or (
         metric == "defect_rate" and re.search(r"累计|整月|总不良率", question)
     ):
         return ReportQuestion("finished", metric, unit)
