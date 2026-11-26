@@ -18,7 +18,7 @@ import static org.mockito.Mockito.verify;
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
-class TrendDaysFromPeriodTest {
+class TrendDaysFromPeriodContractTest {
 
     @Mock ProcessingService processingService;
     @InjectMocks ProductionReportServiceImpl service;
