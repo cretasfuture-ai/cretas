@@ -12,7 +12,7 @@ const report = (factoryId: string, reason = '配置口径满足质量指标换�
 });
 const stubs = {
   'el-card': { template: '<section><slot name="header"/><slot/></section>' },
-  'el-button': { template: '<button @click="$emit('click')"><slot/></button>' },
+  'el-button': { template: '<button><slot/></button>' },
   'el-tag': { props: ['type'], template: '<span class="tag"><slot/></span>' },
   'el-table': { template: '<div><slot/></div>' }, 'el-table-column': { template: '<span />' },
   'el-skeleton': { template: '<div class="skeleton" />' }, 'el-alert': { props: ['title'], template: '<div class="alert">{{ title }}</div>' },
@@ -53,6 +53,7 @@ describe('IndicatorApplicability', () => {
     await wrapper.setProps({ factoryId: 'F2', actorKey: 'u2' });
     await flushPromises();
     resolveOld(report('F1', '旧身份配置')); await flushPromises();
+    await wrapper.find('[data-testid="applicability-toggle"]').trigger('click');
     expect(wrapper.text()).toContain('新身份配置');
     expect(wrapper.text()).not.toContain('旧身份配置');
   });

@@ -100,7 +100,6 @@ class ChartInsightRequest(BaseModel):
         return [float(value) if value is not None else None for value in parsed]
 
 
-_DISPLAY_UNIT_RE = re.compile(r"^[A-Za-z%一-鿿]{1,8}$")
 _DISPLAY_METRIC_RE = re.compile(r"^[0-9A-Za-z_一-鿿()（）%/· -]{1,40}$")
 
 
@@ -109,11 +108,6 @@ def _display_metric(raw: str) -> str:
     只收短的、无换行/标点注入的名字; 不合格就当没给 (回落「指标」)。"""
     text = (raw or "").strip()
     return text if _DISPLAY_METRIC_RE.fullmatch(text) else ""
-
-
-def _display_unit(raw: str) -> str:
-    text = (raw or "").strip()
-    return text if _DISPLAY_UNIT_RE.fullmatch(text) else ""
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +258,7 @@ async def chart_insight(request: Request, body: ChartInsightRequest) -> Dict[str
         factory_id=jwt_factory_id,  # Use JWT factoryId, NOT body.factory_id
         series_values=verified_values,
         series_labels=body.series_labels,
-        series_unit=measure.unit if measure else _display_unit(body.series_unit),
+        series_unit=measure.unit if measure else "",
         series_metric="" if measure else _display_metric(body.series_metric),
         data_version=f"{body.dataset_id or body.business_query_id or ''}:{body.data_version}",
         locale=locale,

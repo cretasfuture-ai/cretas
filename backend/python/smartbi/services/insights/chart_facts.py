@@ -116,10 +116,11 @@ def build_facts(ctx: ChartInsightContext) -> list[ChartFact]:
         return []
 
     known = ctx.source_class != "unknown"
-    # B484: 来源未核实的图 (known=False) 里, 客户端给的指标名/单位只作显示 (api 层已按白名单清洗),
-    # 不再一律叫「指标」、不带单位; 聚合口径仍是 unknown, 不据此推断合计/平均。
-    unit = (ctx.series_unit or {"pct": "%", "rate": "%"}.get(ctx.y_metric, "")) if known else ctx.series_unit
+    unit = (ctx.series_unit or {"pct": "%", "rate": "%"}.get(ctx.y_metric, "")) if known else ""
     time = known and ctx.x_dim == "time"
+    # B484: 来源未核实的图 (known=False): 数值单位仍不采信 (test_chart_source_contract), 但客户端给的指标
+    # 显示名 (api 层已按白名单清洗, 单位写在名字里如「日产量（kg）」) 只作显示, 不再一律叫「指标」;
+    # 聚合口径仍是 unknown, 不据此推断合计/平均。
     metric = (ctx.series_metric or ctx.y_metric) if known else (ctx.series_metric or "other")
     aggregation = ctx.aggregation if known else "unknown"
     facts: list[ChartFact] = []
