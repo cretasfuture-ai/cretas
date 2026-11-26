@@ -194,7 +194,7 @@ public class TenantBackupService {
                 throw new IOException("上传后大小不一致: 本地 " + localSize + " 字节, OSS " + remoteSize + " 字节");
             }
             String restoreWarning = missingDependencies[0]
-                    ? "外键依赖数据未随包，当前恢复工具拒绝导入。详见包内 schema.json。" : null;
+                    ? "外键依赖数据未随包，恢复前须在目标库核对共享父行。详见包内 schema.json。" : null;
             repo.finishRun(runId, RunStatus.SUCCEEDED, exportId, key, plainBytes[0], localSize, sha, restoreWarning);
             if (restoreWarning != null) {
                 log.warn("{} factoryId={} trigger={} runId={} {}", ALERT_MARKER, factoryId, trigger, runId, restoreWarning);

@@ -23,6 +23,9 @@ METHODS = (
     "legacyMainExportWithOnlyPrimaryUniqueAndCheckConstraintsRestores",
     "alteredLegacyExportFingerprintRefusesOfflinePreflight",
     "currentExportDisguisedAsLegacyRefusesOfflinePreflight",
+    "sharedParentsPresentAllowRestoreWithVerifiedCounts",
+    "missingSharedParentRefusesBeforeEitherTargetIsWritten",
+    "packagedParentRestoresIntoEmptyTarget",
 )
 
 
