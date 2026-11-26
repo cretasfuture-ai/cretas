@@ -544,7 +544,7 @@ public class SseStreamingService {
                 }
                 if (uploadPick != null) {
                     UploadAnalysisEntryService.Verification pickVerification =
-                            uploadAnalysisEntry.verifyPick(factoryId, uploadPick.uploadId());
+                            uploadAnalysisEntry.verifyPick(factoryId, uploadPick, request);
                     if (!pickVerification.ok()) {
                         streamTerminalResponse(emitter, pickVerification.denial(), startTime);
                         return;

@@ -217,7 +217,7 @@ describe('AIQuery 问数据统一入口 (B355-S1B)', () => {
 
   it.each([
     ['上传分析失败', '表格分析中断了，没有得到完整结果，请重新提问。'],
-    ['选项失效', '选项已失效，请重新提问。'],
+    ['选项失效', '上一轮的选择已失效，请重新提问。'],
     ['无权/找不到表', '找不到这张表，或当前账号无权使用它。请重新选择表格。'],
   ])('%s: 服务端原话显示, 不静默改投直连上传问答', async (_name, message) => {
     stubSse([ev('chunk', '半截'), ev('result', { status: 'FAILED', intentRecognized: false, message }), ev('complete', {})]);
@@ -332,7 +332,7 @@ describe('AIQuery 问数据统一入口 (B355-S1B)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(chatAnalysisStreamMock).not.toHaveBeenCalled();
     expect(executeIntentMock).not.toHaveBeenCalled();
-    expect(lastAssistant(wrapper).content).toBe('选项已失效，请重新提问。');
+    expect(lastAssistant(wrapper).content).toBe('上一轮的选择已失效，请重新提问。');
     wrapper.unmount();
   });
 
@@ -397,6 +397,143 @@ describe('AIQuery 问数据统一入口 (B355-S1B)', () => {
     await ask(wrapper, QUESTION);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(chatAnalysisStreamMock).toHaveBeenCalledOnce();
+    wrapper.unmount();
+  });
+
+  // ── B473: 等待选择 / 补参只有一个 pendingTurn, 按钮与打字只经一个消费函数 ──
+  const EXPIRED = '上一轮的选择已失效，请重新提问。';
+  type TabVm = Vm & { activeAiTab: string };
+  const usersOf = (wrapper: VueWrapper) => (wrapper.vm as unknown as Vm).chatHistory.filter(m => m.role === 'user');
+  const expectExpiredNoResend = (wrapper: VueWrapper, fetchMock: ReturnType<typeof stubSse>, reply: string) => {
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(chatAnalysisStreamMock).not.toHaveBeenCalled();
+    expect(chatAnalysisMock).not.toHaveBeenCalled();
+    expect(executeIntentMock).not.toHaveBeenCalled();
+    expect(lastAssistant(wrapper).content).toBe(EXPIRED);
+    expect(usersOf(wrapper).at(-1)!.content).toBe(reply);
+  };
+
+  it('B473 P1 切表后打字「1」: 不发请求、不改投, 明确告知上一轮选择已失效; 之后新问题回到聊天会话并带新表', async () => {
+    const fetchMock = stubSse(
+      [ev('result', clarify()), ev('complete', {})],
+      [ev('result', okResult), ev('complete', {})],
+    );
+    const wrapper = await mountAs();
+    const vm = wrapper.vm as unknown as Vm;
+    vm.selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    vm.selectedUploadId = 88;
+    await ask(wrapper, '1');
+    expectExpiredNoResend(wrapper, fetchMock, '1');
+    expect(lastAssistant(wrapper).clarifyActions).toBeUndefined();
+    // 旧气泡的按钮已收起
+    expect(vm.chatHistory.some(m => m.clarifyActions?.length)).toBe(false);
+
+    await ask(wrapper, '新表的销售额');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const chat = bodyOf(fetchMock, 0).sessionId;
+    expect(bodyOf(fetchMock, 1)).toMatchObject({ sessionId: chat, uploadId: 88, userInput: '新表的销售额' });
+    wrapper.unmount();
+  });
+
+  it('B473 缺参追问后切表: 下一句不被当成上一轮的参数, 失效并告知', async () => {
+    const fetchMock = stubSse(
+      [ev('result', { status: 'NEED_MORE_INFO', intentRecognized: true, message: '哪一道工序？', sessionId: 'task-1' }), ev('complete', {})],
+    );
+    const wrapper = await mountAs();
+    const vm = wrapper.vm as unknown as Vm;
+    vm.selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    vm.selectedUploadId = 88;
+    await ask(wrapper, '切块');
+    expectExpiredNoResend(wrapper, fetchMock, '切块');
+    wrapper.unmount();
+  });
+
+  it.each([
+    ['点系统选项按钮', 'button'],
+    ['打字「1」', 'text'],
+  ])('B473 P2 咨询页先问后切到操作页再%s: 不由所选表作答、不走直连上传问答, 失效并告知', async (_name, via) => {
+    const fetchMock = stubSse([ev('result', clarify()), ev('complete', {})]);
+    const wrapper = await mountAs();
+    const vm = wrapper.vm as unknown as TabVm;
+    vm.selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    vm.activeAiTab = 'operate';
+    await flushPromises();
+    if (via === 'button') {
+      await wrapper.find('[data-testid="suggested-action-1"]').trigger('click');
+      await settle();
+      expectExpiredNoResend(wrapper, fetchMock, '销售排行');
+    } else {
+      await ask(wrapper, '1');
+      expectExpiredNoResend(wrapper, fetchMock, '1');
+    }
+    wrapper.unmount();
+  });
+
+  it.each([
+    ['button'],
+    ['text'],
+  ])('B473 按钮与打字同一消费: %s 在有效时都发到选项会话 + 原表; 切表后都同一句失效且 0 请求', async (via) => {
+    const send = async (wrapper: VueWrapper) => {
+      if (via === 'button') {
+        await wrapper.find('[data-testid="suggested-action-0"]').trigger('click');
+        await settle();
+      } else {
+        await ask(wrapper, '1');
+      }
+    };
+    // 有效
+    const okFetch = stubSse([ev('result', clarify()), ev('complete', {})], [ev('result', okResult), ev('complete', {})]);
+    const okWrapper = await mountAs();
+    (okWrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(okWrapper, QUESTION);
+    await send(okWrapper);
+    expect(okFetch).toHaveBeenCalledTimes(2);
+    expect(bodyOf(okFetch, 1)).toMatchObject({ sessionId: 'choice-1', uploadId: 77, contractVersion: 1 });
+    expect(lastAssistant(okWrapper).content).toContain('各产品销售额占比如下');
+    okWrapper.unmount();
+    vi.unstubAllGlobals();
+    // 切表后
+    const staleFetch = stubSse([ev('result', clarify()), ev('complete', {})]);
+    const staleWrapper = await mountAs();
+    const vm = staleWrapper.vm as unknown as Vm;
+    vm.selectedUploadId = 77;
+    await ask(staleWrapper, QUESTION);
+    vm.selectedUploadId = 88;
+    await flushPromises();
+    await send(staleWrapper);
+    expectExpiredNoResend(staleWrapper, staleFetch, via === 'button' ? '分析已选的表' : '1');
+    staleWrapper.unmount();
+  });
+
+  it('B473 C⑤ 选着表而通用知识 / 闲聊作答 (无意图码): 不加「这是系统数据」; 有系统意图码才加', async () => {
+    stubSse(
+      [ev('result', { status: 'COMPLETED', intentRecognized: false, message: '毛利率是毛利除以收入' }), ev('complete', {})],
+      [ev('result', { status: 'COMPLETED', intentRecognized: true, intentCode: 'SALES_RANK', message: '黄油上月销量 12' }), ev('complete', {})],
+    );
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(wrapper, '毛利率是什么意思');
+    expect(lastAssistant(wrapper).content).toBe('毛利率是毛利除以收入');
+    await ask(wrapper, '上个月黄油卖了多少');
+    expect(lastAssistant(wrapper).content).toContain('这是系统数据，不是所选表');
+    wrapper.unmount();
+  });
+
+  it.each([
+    ['UPLOAD_CHOICE_EXPIRED', 'The previous choice is no longer valid. Please ask again.'],
+    ['UPLOAD_SOURCE_DENIED', "This table can't be found, or your account can't use it. Please choose a table again."],
+    ['UPLOAD_STREAM_FAILED', 'The table analysis was interrupted and no complete result was produced. Please ask again.'],
+  ])('B473 英文界面: 服务端原因码 %s 显示英文词条, 不露中文原话', async (reasonCode, english) => {
+    setExplicitLocale('en-US');
+    stubSse([ev('result', { status: 'FAILED', intentRecognized: false, message: '中文原话', metadata: { reasonCode } }), ev('complete', {})]);
+    const wrapper = await mountAs();
+    (wrapper.vm as unknown as Vm).selectedUploadId = 77;
+    await ask(wrapper, QUESTION);
+    expect(lastAssistant(wrapper).content).toContain(english);
+    expect(lastAssistant(wrapper).content).not.toContain('中文原话');
     wrapper.unmount();
   });
 });

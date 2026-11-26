@@ -284,9 +284,18 @@ public class UploadAnalysisEntryService {
         }
     }
 
-    /** 点选时重验: 开关仍开 + 归属 + 状态; 不过 = 同一句拒绝。 */
-    public Verification verifyPick(String factoryId, Long uploadId) {
-        return enabledFor(factoryId) ? verify(factoryId, uploadId) : new Verification(null, denied());
+    /**
+     * 点选时重验: 先比对请求带的 uploadId 与选项会话里存的 uploadId —— 请求带了且不一致 (用户在等待选择期间切了表)
+     * = 选择失效终态 {@link #expiredChoice()}, 绝不流出会话里那张旧表的分析 (按钮与文字回复同一处堵住, B473)。
+     * 请求没带 uploadId (旧契约客户端) 不比对。之后: 开关仍开 + 归属 + 状态; 不过 = 同一句拒绝。
+     */
+    public Verification verifyPick(String factoryId, Pick pick, IntentExecuteRequest request) {
+        if (pick == null) return new Verification(null, expiredChoice());
+        Long requested = request == null ? null : request.getUploadId();
+        if (requested != null && !requested.equals(pick.uploadId())) {
+            return new Verification(null, expiredChoice());
+        }
+        return enabledFor(factoryId) ? verify(factoryId, pick.uploadId()) : new Verification(null, denied());
     }
 
     /** 澄清选项里「分析已选的表」: 按钮文案 / intentCode 带 uploadId, 点选时服务端按会话里存的码重验。 */
@@ -302,7 +311,7 @@ public class UploadAnalysisEntryService {
 
     /** 按钮对应的选项会话已用掉 / 过期 / 作废: 一个终态, 不落识别、不续办、不开流。 */
     public static IntentExecuteResponse expiredChoice() {
-        return failure("UPLOAD_CHOICE_EXPIRED", "选项已失效，请重新提问。");
+        return failure("UPLOAD_CHOICE_EXPIRED", "上一轮的选择已失效，请重新提问。");
     }
 
     private SmartBiPgExcelUpload ownedUsable(String factoryId, Long uploadId) {

@@ -116,7 +116,7 @@ describe('streamUploadEntry', () => {
 
   it.each([
     ['上传分析失败', { status: 'FAILED', message: '表格分析中断了，没有得到完整结果，请重新提问。' }],
-    ['选项失效', { status: 'FAILED', message: '选项已失效，请重新提问。' }],
+    ['选项失效', { status: 'FAILED', message: '上一轮的选择已失效，请重新提问。' }],
     ['无权/找不到表', { status: 'FAILED', message: '找不到这张表，或当前账号无权使用它。请重新选择表格。' }],
   ])('%s: 一个 other 终态, 服务端原话不改', async (_n, res) => {
     const log = await run([ev('chunk', '半截'), ev('result', res), ev('complete', {})]);
