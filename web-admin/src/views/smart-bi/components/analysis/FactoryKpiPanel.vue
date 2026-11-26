@@ -4,6 +4,8 @@ import { ElMessage } from 'element-plus'
 import { get } from '@/api/request'
 import { useAuthStore } from '@/store/modules/auth'
 import { fmtCycleMinutes } from './factoryOverviewBullets'
+import { i18n } from '@/i18n'
+const tx = (key: string): string => i18n.global.t(key)
 
 interface KpiMetricsResponse {
   oee?: number | null; outputCompletionRate?: number | null; avgCycleTime?: number | null; throughput?: number | null
@@ -53,21 +55,21 @@ const showEmpty = computed(() => !loading.value && !loadError.value && !hasData.
       <el-card class="kpi-card"><template #header><div class="card-header">生产效率</div></template>
         <div class="kpi-item"><div class="kpi-label">设备综合效率 (OEE)</div><el-progress :percentage="barPct(metrics.production.oee)" :show-text="metrics.production.oee !== null" :status="progressStatus(metrics.production.oee == null ? null : metrics.production.oee * 100, targets.oee)" /><div class="kpi-meta"><span>当前: {{ formatPercent(metrics.production.oee) }}</span><span class="target">目标: {{ targets.oee }}%</span></div></div>
         <div class="kpi-item"><div class="kpi-label">良品率</div><el-progress :percentage="barPct(metrics.production.yield)" :show-text="metrics.production.yield !== null" :status="progressStatus(metrics.production.yield == null ? null : metrics.production.yield * 100, targets.yield)" /><div class="kpi-meta"><span>当前: {{ formatPercent(metrics.production.yield) }}</span><span class="target">目标: {{ targets.yield }}%</span></div></div>
-        <div class="kpi-stats"><div class="stat"><div class="stat-value">{{ formatMeasure(metrics.production.throughput, ' kg') }}</div><div class="stat-label">日均产出（近 30 天）</div></div><div class="stat"><div class="stat-value">{{ formatCycle(metrics.production.cycleTime) }}</div><div class="stat-label">平均生产周期</div></div></div>
-        <div v-if="metrics.production.yield === null" class="kpi-note">良品率：近期没有可核算的生产计划/良品记录，暂无读数</div>
+        <div class="kpi-stats"><div class="stat"><div class="stat-value">{{ formatMeasure(metrics.production.throughput, ' kg') }}</div><div class="stat-label">{{ tx('common.bizHub.kpi.throughput') }}</div></div><div class="stat"><div class="stat-value">{{ formatCycle(metrics.production.cycleTime) }}</div><div class="stat-label">{{ tx('common.bizHub.kpi.cycle') }}</div></div></div>
+        <div v-if="metrics.production.yield === null" class="kpi-note">{{ tx('common.bizHub.kpi.noYield') }}</div>
       </el-card>
       <el-card class="kpi-card"><template #header><div class="card-header">质量指标</div></template>
         <div class="kpi-item"><div class="kpi-label">一次合格率 (FPY)</div><el-progress :percentage="barPct(metrics.quality.fpy)" :show-text="metrics.quality.fpy !== null" :status="progressStatus(metrics.quality.fpy == null ? null : metrics.quality.fpy * 100, targets.fpy)" /><div class="kpi-meta"><span>当前: {{ formatPercent(metrics.quality.fpy) }}</span><span class="target">目标: {{ targets.fpy }}%</span></div></div>
         <div class="kpi-stats"><div class="stat danger"><div class="stat-value">{{ formatPercent(metrics.quality.defectRate) }}</div><div class="stat-label">缺陷率</div></div><div class="stat warning"><div class="stat-value">{{ formatPercent(metrics.quality.reworkRate) }}</div><div class="stat-label">返工率</div></div><div class="stat"><div class="stat-value">{{ formatPercent(metrics.quality.scrapRate) }}</div><div class="stat-label">报废率</div></div></div>
-        <div v-if="metrics.quality.reworkRate === null" class="kpi-note">返工率：近 30 天没有完成批次，暂无数据</div>
+        <div v-if="metrics.quality.reworkRate === null" class="kpi-note">{{ tx('common.bizHub.kpi.noRework') }}</div>
       </el-card>
       <el-card class="kpi-card"><template #header><div class="card-header">交付指标</div></template>
         <div class="kpi-item"><div class="kpi-label">准时交付率</div><el-progress :percentage="barPct(metrics.delivery.onTimeRate)" :show-text="metrics.delivery.onTimeRate !== null" :status="progressStatus(metrics.delivery.onTimeRate == null ? null : metrics.delivery.onTimeRate * 100, targets.onTimeRate)" /><div class="kpi-meta"><span>当前: {{ formatPercent(metrics.delivery.onTimeRate) }}</span><span class="target">目标: {{ targets.onTimeRate }}%</span></div></div>
         <div class="kpi-stats"><div class="stat"><div class="stat-value">{{ formatMeasure(metrics.delivery.leadTime, '天') }}</div><div class="stat-label">平均交期</div></div><div class="stat"><div class="stat-value">{{ formatPercent(metrics.delivery.fillRate) }}</div><div class="stat-label">订单满足率</div></div></div>
-        <div v-if="metrics.delivery.leadTime === null || metrics.delivery.fillRate === null" class="kpi-note">平均交期、订单满足率：近 30 天没有销售订单，暂无订单数据</div>
+        <div v-if="metrics.delivery.leadTime === null || metrics.delivery.fillRate === null" class="kpi-note">{{ tx('common.bizHub.kpi.noOrders') }}</div>
       </el-card>
       <el-card class="kpi-card"><template #header><div class="card-header">成本结构</div></template>
-        <div class="cost-item"><span>单位成本</span><strong>{{ metrics.cost.unitCost == null ? '—' : `¥${metrics.cost.unitCost.toFixed(2)}` }}</strong></div><div v-if="metrics.cost.unitCost === null" class="kpi-note">暂无成本数据（报工未填写成本，或没有查看权限）</div><el-divider />
+        <div class="cost-item"><span>单位成本</span><strong>{{ metrics.cost.unitCost == null ? '—' : `¥${metrics.cost.unitCost.toFixed(2)}` }}</strong></div><div v-if="metrics.cost.unitCost === null" class="kpi-note">{{ tx('common.bizHub.kpi.noCost') }}</div><el-divider />
         <div class="cost-line"><div class="cost-bar"><span :style="{ width: barPct(metrics.cost.materialCost) + '%' }"></span></div><span>原料 {{ formatPercent(metrics.cost.materialCost) }}</span></div><div class="cost-line"><div class="cost-bar"><span :style="{ width: barPct(metrics.cost.laborCost) + '%' }"></span></div><span>人工 {{ formatPercent(metrics.cost.laborCost) }}</span></div><div class="cost-line"><div class="cost-bar"><span :style="{ width: barPct(metrics.cost.overheadCost) + '%' }"></span></div><span>间接 {{ formatPercent(metrics.cost.overheadCost) }}</span></div>
       </el-card>
     </div>

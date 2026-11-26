@@ -14,17 +14,17 @@
       </el-table>
       <!-- B484: 原来对每个产品重复列出每项指标的配置口径文字, 几十个产品刷满屏。默认只给汇总, 逐产品明细点开才看。 -->
       <p class="summary" data-testid="applicability-summary">{{ summary }}</p>
-      <p v-if="missingFacts.length" class="summary">还需要补充：{{ missingFacts.join('、') }}</p>
+      <p v-if="missingFacts.length" class="summary">{{ tx('common.bizHub.appl.needMore', { items: missingFacts.join('、') }) }}</p>
       <template v-if="report.products.length">
         <el-button link type="primary" size="small" data-testid="applicability-toggle" @click="showDetail = !showDetail">
-          {{ showDetail ? '收起每个产品的明细' : `查看每个产品的明细（${report.products.length} 个）` }}
+          {{ showDetail ? tx('common.bizHub.appl.toggleClose') : tx('common.bizHub.appl.toggleOpen', { count: report.products.length }) }}
         </el-button>
         <div v-if="showDetail" class="product-notes" data-testid="applicability-detail">
           <div v-for="product in report.products" :key="product.productId" class="product-note">
             <span>{{ product.productName || product.productId }}</span>
             <span v-for="metric in product.metrics" :key="metric.code" class="metric-note">
               {{ metric.name }}：{{ statusLabel(metric.status) }}<template v-if="metric.status !== 'APPLICABLE' && metric.reason">（{{ metric.reason }}）</template>
-              <template v-if="metric.requiredFacts?.length">，还需补充：{{ metric.requiredFacts.join('、') }}</template>
+              <template v-if="metric.requiredFacts?.length">{{ tx('common.bizHub.appl.rowNeed', { items: metric.requiredFacts.join('、') }) }}</template>
             </span>
           </div>
         </div>
@@ -35,6 +35,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { i18n } from '@/i18n';
 import { getIndicatorApplicability, type IndicatorApplicabilityReport, type ApplicabilityStatus } from '@/api/indicator';
 
 const props = defineProps<{ factoryId: string; providedReport?: IndicatorApplicabilityReport | null; actorKey?: string }>();
@@ -45,18 +46,19 @@ let sequence = 0;
 const usableProvided = () => props.providedReport?.factoryId === props.factoryId ? props.providedReport : null;
 const overallLabel = computed(() => report.value?.overallStatus === 'COMPLETE' ? '配置完整' : report.value?.overallStatus === 'BLOCKED' ? '存在阻断' : '部分待确认');
 const overallTag = computed(() => report.value?.overallStatus === 'COMPLETE' ? 'success' : report.value?.overallStatus === 'BLOCKED' ? 'danger' : 'warning');
+const tx = (key: string, named: Record<string, unknown> = {}): string => i18n.global.t(key, named);
 const showDetail = ref(false);
 const productReady = (p: IndicatorApplicabilityReport['products'][number]) => p.metrics.every(m => m.status === 'APPLICABLE');
 const summary = computed(() => {
   const r = report.value;
-  if (!r || !r.products.length) return '暂无产品配置';
+  if (!r || !r.products.length) return tx('common.bizHub.appl.noProducts');
   const total = r.products.length;
   const ready = r.products.filter(productReady).length;
   const usable = r.metrics.filter(m => m.status === 'APPLICABLE').map(m => m.name);
   if (ready === total) {
-    return `${total} 个产品均已配置齐全${usable.length ? `，可计算${usable.join('、')}` : ''}；有实际报工完成的批次后才会出数。`;
+    return tx('common.bizHub.appl.allReady', { total, compute: usable.length ? tx('common.bizHub.appl.canCompute', { names: usable.join('、') }) : '' });
   }
-  return `${total} 个产品中，${ready} 个已配置齐全，${total - ready} 个还有指标不能计算。`;
+  return tx('common.bizHub.appl.partial', { total, ready, pending: total - ready });
 });
 const missingFacts = computed(() => {
   const set = new Set<string>();

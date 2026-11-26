@@ -31,7 +31,7 @@
       <div class="period-toolbar">
         <span class="period-label">实际流统计期间</span>
         <el-radio-group v-model="periodPreset" size="small">
-          <el-radio-button label="all">全部历史</el-radio-button>
+          <el-radio-button label="all">{{ i18n.global.t('common.bizHub.indicator.periodAll') }}</el-radio-button>
           <el-radio-button label="today">今天</el-radio-button>
           <el-radio-button label="month">本月</el-radio-button>
           <el-radio-button label="custom">自定义</el-radio-button>
@@ -261,6 +261,7 @@ import FinishedBatchEvidence from './FinishedBatchEvidence.vue';
 import ProductProductionResults from './ProductProductionResults.vue';
 import IndicatorApplicability from '@/components/indicators/IndicatorApplicability.vue';
 import { isValidPeriod } from './actualFlowPeriod';
+import { i18n } from '@/i18n';
 
 const authStore = useAuthStore();
 const route = useRoute();
@@ -331,7 +332,7 @@ const selectedPeriod = computed<DateRange | null>(() => {
   }
   return isValidPeriod(customPeriodRange.value) ? customPeriodRange.value : null;
 });
-const periodLabel = computed(() => periodPreset.value === 'all' ? `全部历史（截至 ${calendarToday.value}）` : selectedPeriod.value ? selectedPeriod.value.join(' 至 ') : '请选择完整日期');
+const periodLabel = computed(() => periodPreset.value === 'all' ? i18n.global.t('common.bizHub.indicator.periodAllLabel', { date: calendarToday.value }) : selectedPeriod.value ? selectedPeriod.value.join(' 至 ') : '请选择完整日期');
 const treeRef = ref<InstanceType<typeof IndicatorTreeViewer> | null>(null);
 const mounted = ref(false);
 let requestSeq = 0;

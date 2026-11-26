@@ -873,7 +873,7 @@ onUnmounted(() => {
       <el-row :gutter="16">
         <el-col :span="24">
           <el-card class="chart-card">
-            <el-empty v-if="productionEmpty" :image-size="80" description="暂无产量记录" />
+            <el-empty v-if="productionEmpty" :image-size="80" :description="i18n.global.t('common.bizHub.trend.emptyProduction')" />
             <div v-show="!productionEmpty" id="production-chart" class="chart"></div>
             <ChartInsight :insight="productionInsight" :loading="productionInsightLoading" depth="concise" />
           </el-card>
@@ -883,14 +883,14 @@ onUnmounted(() => {
       <el-row :gutter="16">
         <el-col :span="canViewPrice ? 12 : 24">
           <el-card class="chart-card">
-            <el-empty v-if="qualityEmpty" :image-size="80" description="暂无合格率数据（没有已完成的批次）" />
+            <el-empty v-if="qualityEmpty" :image-size="80" :description="i18n.global.t('common.bizHub.trend.emptyQuality')" />
             <div v-show="!qualityEmpty" id="quality-chart" class="chart"></div>
             <ChartInsight :insight="qualityInsight" :loading="qualityInsightLoading" depth="concise" />
           </el-card>
         </el-col>
         <el-col v-if="canViewPrice" :span="12">
           <el-card class="chart-card">
-            <el-empty v-if="costEmpty" :image-size="80" description="暂无成本数据（报工未填写成本）" />
+            <el-empty v-if="costEmpty" :image-size="80" :description="i18n.global.t('common.bizHub.trend.emptyCost')" />
             <div v-show="!costEmpty" id="cost-chart" class="chart"></div>
             <ChartInsight :insight="costInsight" :loading="costInsightLoading" depth="concise" />
           </el-card>

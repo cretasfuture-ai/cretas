@@ -63,6 +63,9 @@ import { sortChartRows, tableSortBy, TABLE_SORT_ORDERS, type ChartSortMode } fro
 import type { ProductCostItem } from '@/api/smartbi/factoryGold';
 import { useExternalCost } from '@/composables/useProductionGold';
 import BlacklakeCostAnalysis from './BlacklakeCostAnalysis.vue';
+import { i18n } from '@/i18n';
+
+const tx = (key: string): string => i18n.global.t(key);
 
 // ── Stores ────────────────────────────────────────────────────────────────────
 
@@ -83,7 +86,7 @@ const dateRange = ref<[string, string]>([
 ]);
 
 const shortcuts = [
-  { text: '近一年', value: () => [new Date(Date.now() - 364 * 86400000), new Date()] as [Date, Date] },
+  { text: tx('common.bizHub.cost.lastYear'), value: () => [new Date(Date.now() - 364 * 86400000), new Date()] as [Date, Date] },
   { text: '近7天',  value: () => [new Date(Date.now() - 6 * 86400000),  new Date()] as [Date, Date] },
   { text: '近30天', value: () => [new Date(Date.now() - 29 * 86400000), new Date()] as [Date, Date] },
   { text: '近90天', value: () => [new Date(Date.now() - 89 * 86400000), new Date()] as [Date, Date] },
@@ -549,7 +552,7 @@ const summaryKpis = computed<Kpi[]>(() => {
   const y = summaryYield(s);
   kpis.push({
     key: 'yield',
-    label: '平均良品率',
+    label: tx('common.bizHub.cost.avgYield'),
     value: fmtPercent(y),
     hint: summaryYieldMissing(s)
       ? '缺批次数，后端未更新'
@@ -560,7 +563,7 @@ const summaryKpis = computed<Kpi[]>(() => {
       key: 'cost',
       label: '总成本',
       value: s.totalCost == null ? '—' : `¥${fmtMoney(s.totalCost)}`,
-      hint: s.totalCost == null ? '报工未填写成本，暂无成本数据' : undefined,
+      hint: s.totalCost == null ? tx('common.bizHub.cost.noCost') : undefined,
     });
   }
   return kpis;
@@ -742,11 +745,11 @@ onBeforeUnmount(() => {
 
       <!-- ── 良品率趋势 (无 RBAC, 所有角色可见) ────────────── -->
       <div class="fca-section">
-        <div class="fca-section-title">良品率趋势</div>
+        <div class="fca-section-title">{{ tx('common.bizHub.cost.yieldTrend') }}</div>
         <div class="fca-chart-card fca-chart-full">
           <div class="fca-chart-title">
-            良品率趋势（日度）
-            <span class="fca-chart-note">良品率 = 良品数 ÷ 实际产出</span>
+            {{ tx('common.bizHub.cost.yieldTrendDaily') }}
+            <span class="fca-chart-note">{{ tx('common.bizHub.cost.yieldFormula') }}</span>
           </div>
           <div v-show="hasYieldTrend" ref="yieldTrendRef" class="fca-chart-body" />
           <el-empty
@@ -755,7 +758,7 @@ onBeforeUnmount(() => {
             class="fca-chart-empty"
           >
             <template #description>
-              <span>该时间范围暂无良品率数据<br/>（需有 ≥ 2 天的报工记录且记录了实际产出量）</span>
+              <span>{{ tx('common.bizHub.cost.yieldNoData') }}<br/>（需有 ≥ 2 天的报工记录且记录了实际产出量）</span>
             </template>
           </el-empty>
           <ChartInsightProvider
@@ -772,12 +775,12 @@ onBeforeUnmount(() => {
       <!-- ── 产品成本对比 ───────────────────────────────────── -->
       <div class="fca-section">
         <div class="fca-section-title">
-          {{ canViewPrice ? '产品成本对比' : '产品良品率对比' }}
+          {{ canViewPrice ? '产品成本对比' : tx('common.bizHub.cost.productYield') }}
         </div>
         <div class="fca-chart-card fca-chart-full">
           <div class="fca-chart-title fca-chart-title--with-tools">
             <span>
-              {{ canViewPrice ? '各产品单位成本 (Top 10)' : '各产品良品率 (Top 10)' }}
+              {{ canViewPrice ? '各产品单位成本 (Top 10)' : tx('common.bizHub.cost.topYield') }}
               <span v-if="canViewPrice" class="fca-chart-note">同单位的产品排在一起，盒和袋的单价不直接比大小</span>
             </span>
             <ChartSortControl v-if="hasProducts" v-model="productSortMode" />
@@ -803,7 +806,7 @@ onBeforeUnmount(() => {
       <!-- ── 产品明细表格 (canViewPrice 或 仅良品率) ─────────── -->
       <div class="fca-section fca-detail-section" v-if="hasProducts">
         <div class="fca-section-title">产品明细</div>
-        <p v-if="canViewPrice && noCostReadings" class="fca-no-cost-note" data-testid="fca-no-cost-note">报工未填写成本，暂无成本数据</p>
+        <p v-if="canViewPrice && noCostReadings" class="fca-no-cost-note" data-testid="fca-no-cost-note">{{ tx('common.bizHub.cost.noCost') }}</p>
         <!-- 手机宽度：卡片（产品 + 单位成本 + 总成本为主），老板最该看的列不藏在横向滚动里 -->
         <div v-if="isNarrow" class="fca-product-cards">
           <div v-for="row in productData!.products" :key="`${row.productTypeId}-${row.unit}`" class="fca-product-card">
@@ -824,7 +827,7 @@ onBeforeUnmount(() => {
             <div class="fca-product-card-meta">
               <span>{{ row.batchCount }} 批</span>
               <span>产出 {{ fmtQty(row.totalActualQty) }} {{ productUnit(row) }}</span>
-              <span>良品率 {{ fmtPercent(row.avgYieldRate) }}</span>
+              <span>{{ tx('common.bizHub.cost.yield') }} {{ fmtPercent(row.avgYieldRate) }}</span>
             </div>
             <div v-if="showCostColumns" class="fca-product-card-meta">
               <span>材料 ¥{{ fmtMoney(row.totalMaterialCost) }}</span>
@@ -849,7 +852,7 @@ onBeforeUnmount(() => {
               {{ fmtQty(row.totalActualQty) }}
             </template>
           </el-table-column>
-          <el-table-column label="良品率" width="102" align="center" sortable :sort-orders="TABLE_SORT_ORDERS" :sort-method="tableSortBy((r: ProductCostItem) => r.avgYieldRate)">
+          <el-table-column :label="tx('common.bizHub.cost.yield')" width="102" align="center" sortable :sort-orders="TABLE_SORT_ORDERS" :sort-method="tableSortBy((r: ProductCostItem) => r.avgYieldRate)">
             <template #default="{ row }">
               {{ fmtPercent(row.avgYieldRate) }}
             </template>
