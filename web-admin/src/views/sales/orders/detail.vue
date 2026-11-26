@@ -1211,7 +1211,7 @@ async function handleAction(action: string) {
     const res = await post(a.url);
     if (res.success) {
       ElMessage.success(action === 'cancel'
-        ? res.message || '订单已取消。如有成品预留，系统将在后台释放'
+        ? t('sales.orders_detail.cancelledWithBackgroundRelease')
         : actionSuccessMessage(action, a.label, res));
       await Promise.all([loadOrder(), loadApprovalProgress()]);
     }
