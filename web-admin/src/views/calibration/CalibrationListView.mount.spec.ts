@@ -2,6 +2,7 @@ import { flushPromises, shallowMount } from '@vue/test-utils';
 import ElementPlus from 'element-plus';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getCalibrationAverageScore, getCalibrationSessions } from '@/api/calibration';
+import { setExplicitLocale } from '@/i18n/preferences';
 import type { CalibrationAverageScore } from '@/types/calibration';
 import CalibrationListView from './CalibrationListView.vue';
 
@@ -18,7 +19,10 @@ vi.mock('@/store/modules/auth', () => ({
 }));
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  setExplicitLocale();
+  vi.useRealTimers();
+});
 
 const scoreRange = {
   factoryId: 'TEST-A',
@@ -32,6 +36,7 @@ it.each<{ name: string; data: CalibrationAverageScore; value: string; reason?: s
   { name: 'missing field', data: scoreRange, value: '—', reason: '接口未返回平均综合得分' },
   { name: 'null score', data: { ...scoreRange, averageCompositeScore: null }, value: '—', reason: '近30天暂无评分记录' },
 ])('renders the calibration statistics for $name', async ({ data, value, reason }) => {
+  setExplicitLocale('zh-CN');
   vi.setSystemTime(new Date(2026, 10, 26, 12));
   vi.mocked(getCalibrationAverageScore).mockResolvedValue({ success: true, data, message: '操作成功' });
   vi.mocked(getCalibrationSessions).mockRejectedValue(Object.assign(new Error('Not Found'), { status: 404 }));

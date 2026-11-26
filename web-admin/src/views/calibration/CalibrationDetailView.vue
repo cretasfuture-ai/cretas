@@ -4,7 +4,7 @@ import { CS_TOKENS } from '@/styles/csTokens'
  * 行为校准管理 - 详情页
  * 展示校准会话详情、结果、历史记录等
  */
-import { ref, onMounted, computed, onUnmounted } from 'vue';
+import { ref, onMounted, computed, onUnmounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import {
@@ -36,10 +36,12 @@ import echarts from '@/utils/echarts';
 import ChartInsight from '@/views/smart-bi/components/ChartInsight.vue';
 import { useChartInsight } from '@/composables/useChartInsight';
 import type { ChartWithMeta } from '@/views/smart-bi/components/chartInsight';
+import { useT } from '@/i18n-pilot/useT';
 
 const route = useRoute();
 const router = useRouter();
 const authStore = useAuthStore();
+const { t } = useT();
 
 const sessionId = computed(() => route.params.id as string);
 
@@ -48,12 +50,17 @@ const sessionId = computed(() => route.params.id as string);
 const loading = ref(false);
 const session = ref<CalibrationSession | null>(null);
 const historyItems = ref<CalibrationHistoryItem[]>([]);
-const sessionUnavailableReason = ref('');
-const historyUnavailableReason = ref('');
+type LoadResult = PromiseSettledResult<{ success: boolean; message: string }>;
+const unavailableSession = ref<LoadResult | null>(null);
+const unavailableHistory = ref<LoadResult | null>(null);
+const sessionUnavailableReason = computed(() => unavailableSession.value
+  ? unavailableReason(unavailableSession.value, t('common.calibrationDetail.sessionDetails')) : '');
+const historyUnavailableReason = computed(() => unavailableHistory.value
+  ? unavailableReason(unavailableHistory.value, t('common.calibrationDetail.sessionHistory')) : '');
 const scoreDetails = computed(() => [
-  { label: '简洁性', score: session.value?.results?.concisenessScore },
-  { label: '成功率', score: session.value?.results?.successRateScore },
-  { label: '效率', score: session.value?.results?.efficiencyScore },
+  { key: 'conciseness', label: t('common.calibrationDetail.conciseness'), score: session.value?.results?.concisenessScore },
+  { key: 'successRate', label: t('common.calibrationDetail.successRate'), score: session.value?.results?.successRateScore },
+  { key: 'efficiency', label: t('common.calibrationDetail.efficiency'), score: session.value?.results?.efficiencyScore },
 ]);
 
 // 图表
@@ -61,6 +68,8 @@ const radarChart = ref<echarts.ECharts | null>(null);
 const radarContainer = ref<HTMLElement | null>(null);
 const trendChart = ref<echarts.ECharts | null>(null);
 const trendContainer = ref<HTMLElement | null>(null);
+const missingRadarScores = computed(() => t('common.calibrationDetail.missingRadarScores'));
+watch(missingRadarScores, updateRadarChart);
 
 // chart-insight: LINE trend → TREND (RADAR = exotic radar → SKIP)
 // Data source updated by updateTrendChart when real data arrives.
@@ -122,27 +131,29 @@ async function loadData(silent = false) {
 
   const sessionResponse = sessionResult.status === 'fulfilled' ? sessionResult.value : null;
   session.value = sessionResponse?.success ? sessionResponse.data ?? null : null;
-  sessionUnavailableReason.value = session.value ? '' : unavailableReason(sessionResult, '校准会话详情');
+  unavailableSession.value = session.value ? null : sessionResult;
 
   const historyResponse = historyResult.status === 'fulfilled' ? historyResult.value : null;
   const history = historyResponse?.success ? historyResponse.data?.content : undefined;
   historyItems.value = history ?? [];
-  historyUnavailableReason.value = history ? '' : unavailableReason(historyResult, '校准操作历史');
+  unavailableHistory.value = history ? null : historyResult;
 
   loading.value = false;
   updateRadarChart();
   updateTrendChart();
 }
 
-function unavailableReason(result: PromiseSettledResult<{ success: boolean; message: string }>, label: string) {
+function unavailableReason(result: LoadResult, label: string) {
   if (result.status === 'fulfilled') {
-    return result.value.success ? `接口未返回${label}` : result.value.message || `${label}加载失败`;
+    return result.value.success
+      ? t('common.calibrationDetail.missingData', { label })
+      : result.value.message || t('common.calibrationDetail.loadFailed', { label });
   }
   const error: unknown = result.reason;
   if (error instanceof Error && 'status' in error && error.status === 404) {
-    return `后端尚未提供${label}接口`;
+    return t('common.calibrationDetail.endpointUnavailable', { label });
   }
-  return error instanceof Error && error.message ? error.message : `${label}加载失败`;
+  return error instanceof Error && error.message ? error.message : t('common.calibrationDetail.loadFailed', { label });
 }
 
 // ==================== 图表初始化 ====================
@@ -185,7 +196,7 @@ function updateRadarChart() {
   const scores = [...scoreDetails.value.map(({ score }) => score), session.value?.results?.overallScore];
   if (scores.some(score => score == null)) {
     radarChart.value.setOption({
-      title: { text: '— 接口未返回完整评分', left: 'center', top: 'center' },
+      title: { text: missingRadarScores.value, left: 'center', top: 'center' },
     }, true);
     return;
   }
@@ -517,7 +528,7 @@ function getSeverityText(severity: string) {
       </div>
     </div>
 
-    <el-empty v-if="sessionUnavailableReason" :description="`— ${sessionUnavailableReason}`" />
+    <el-empty v-if="sessionUnavailableReason" :description="t('common.calibrationDetail.unavailableValue', { reason: sessionUnavailableReason })" />
 
     <!-- 基本信息 -->
     <div class="info-section" v-if="session">
@@ -534,9 +545,9 @@ function getSeverityText(severity: string) {
             <el-tag size="small" type="info">{{ getSessionTypeText(session.sessionType) }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="工厂">{{ session.factoryName || session.factoryId }}</el-descriptions-item>
-          <el-descriptions-item label="创建人"><span :title="session.createdByName ? undefined : '接口未返回创建人姓名'">{{ session.createdByName || '—' }}</span></el-descriptions-item>
-          <el-descriptions-item label="创建时间"><span :title="session.createdAt ? undefined : '接口未返回创建时间'">{{ formatDate(session.createdAt) }}</span></el-descriptions-item>
-          <el-descriptions-item label="耗时"><span :title="session.duration == null ? '接口未返回耗时' : undefined">{{ formatDuration(session.duration) }}</span></el-descriptions-item>
+          <el-descriptions-item label="创建人"><span :title="session.createdByName ? undefined : t('common.calibration.missingCreatorName')">{{ session.createdByName || '—' }}</span></el-descriptions-item>
+          <el-descriptions-item label="创建时间"><span :title="session.createdAt ? undefined : t('common.calibration.missingCreatedAt')">{{ formatDate(session.createdAt) }}</span></el-descriptions-item>
+          <el-descriptions-item label="耗时"><span :title="session.duration == null ? t('common.calibration.missingDuration') : undefined">{{ formatDuration(session.duration) }}</span></el-descriptions-item>
           <el-descriptions-item label="目标指标" :span="3">
             <el-tag
               v-for="metric in session.targetMetrics"
@@ -546,10 +557,10 @@ function getSeverityText(severity: string) {
             >
               {{ metric === 'conciseness' ? '简洁性' : metric === 'successRate' ? '成功率' : metric === 'efficiency' ? '效率' : metric }}
             </el-tag>
-            <span v-if="!session.targetMetrics?.length" title="接口未返回目标指标">—</span>
+            <span v-if="!session.targetMetrics?.length" :title="t('common.calibrationDetail.missingTargetMetrics')">—</span>
           </el-descriptions-item>
           <el-descriptions-item label="描述" :span="3">
-            <span :title="session.description ? undefined : '接口未返回描述'">{{ session.description || '—' }}</span>
+            <span :title="session.description ? undefined : t('common.calibrationDetail.missingDescription')">{{ session.description || '—' }}</span>
           </el-descriptions-item>
         </el-descriptions>
       </el-card>
@@ -571,10 +582,10 @@ function getSeverityText(severity: string) {
           :text-inside="true"
           status="primary"
         />
-        <span v-else>— 接口未返回进度</span>
+        <span v-else>{{ t('common.calibrationDetail.unavailableValue', { reason: t('common.calibration.missingProgress') }) }}</span>
         <div class="progress-info">
           <span>正在执行校准评估...</span>
-          <span :title="session.duration == null ? '接口未返回耗时' : undefined">已运行: {{ formatDuration(session.duration) }}</span>
+          <span :title="session.duration == null ? t('common.calibration.missingDuration') : undefined">已运行: {{ formatDuration(session.duration) }}</span>
         </div>
       </div>
     </el-card>
@@ -596,7 +607,7 @@ function getSeverityText(severity: string) {
                 {{ session.results.overallScore?.toFixed(1) ?? '—' }}
               </div>
               <div class="score-label">综合得分</div>
-              <div v-if="session.results.overallScore == null" class="score-label">接口未返回综合得分</div>
+              <div v-if="session.results.overallScore == null" class="score-label">{{ t('common.calibration.missingOverallScore') }}</div>
               <div
                 v-if="session.results.improvement != null"
                 class="improvement"
@@ -605,10 +616,10 @@ function getSeverityText(severity: string) {
                 {{ session.results.improvement >= 0 ? '+' : '' }}{{ session.results.improvement.toFixed(1) }}%
                 <span class="improvement-label">较上次</span>
               </div>
-              <div v-else class="score-label">— 接口未返回改进幅度</div>
+              <div v-else class="score-label">{{ t('common.calibrationDetail.unavailableValue', { reason: t('common.calibration.missingImprovement') }) }}</div>
             </div>
             <div class="score-details">
-              <div v-for="{ label, score } in scoreDetails" :key="label" class="score-item">
+              <div v-for="{ key, label, score } in scoreDetails" :key="key" class="score-item">
                 <span class="score-name">{{ label }}</span>
                 <el-progress
                   v-if="score != null"
@@ -616,7 +627,7 @@ function getSeverityText(severity: string) {
                   :stroke-width="10"
                   :color="getScoreColor(score)"
                 />
-                <span v-else :title="`接口未返回${label}得分`">—</span>
+                <span v-else :title="t('common.calibrationDetail.missingMetricScore', { label })">—</span>
               </div>
             </div>
           </el-card>
@@ -651,7 +662,7 @@ function getSeverityText(severity: string) {
         </el-col>
       </el-row>
     </div>
-    <el-empty v-else-if="session" description="— 接口未返回评估结果" />
+    <el-empty v-else-if="session" :description="t('common.calibrationDetail.missingEvaluationResults')" />
 
     <!-- 发现的问题 -->
     <el-card v-if="session?.results?.issues?.length" class="issues-card">
@@ -686,12 +697,12 @@ function getSeverityText(severity: string) {
             >
               {{ tool }}
             </el-tag>
-            <span v-if="!row.affectedTools?.length" title="接口未返回受影响的工具">—</span>
+            <span v-if="!row.affectedTools?.length" :title="t('common.calibrationDetail.missingAffectedTools')">—</span>
           </template>
         </el-table-column>
         <el-table-column prop="suggestedAction" label="建议措施" min-width="200">
           <template #default="{ row }">
-            <span :title="row.suggestedAction ? undefined : '接口未返回建议措施'">{{ row.suggestedAction || '—' }}</span>
+            <span :title="row.suggestedAction ? undefined : t('common.calibrationDetail.missingSuggestedAction')">{{ row.suggestedAction || '—' }}</span>
           </template>
         </el-table-column>
       </el-table>
@@ -741,7 +752,7 @@ function getSeverityText(severity: string) {
           </div>
         </el-timeline-item>
       </el-timeline>
-      <el-empty v-if="historyUnavailableReason" :description="`— ${historyUnavailableReason}`" />
+      <el-empty v-if="historyUnavailableReason" :description="t('common.calibrationDetail.unavailableValue', { reason: historyUnavailableReason })" />
       <el-empty v-else-if="!loading && !historyItems.length" description="暂无操作历史" />
     </el-card>
   </div>

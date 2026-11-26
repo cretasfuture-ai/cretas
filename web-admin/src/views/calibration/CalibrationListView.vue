@@ -70,12 +70,19 @@ const selectedFactoryId = ref<string>('');
 // 统计数据
 const averageCompositeScore = ref<number | null>(null);
 const sessionCount = ref<number | null>(null);
-const scoreUnavailableReason = ref('正在加载平均综合得分');
-const sessionLoadError = ref('');
+type LoadMessage = { key: string } | { text: string };
+const scoreMessage = ref<LoadMessage>({ key: 'common.calibrationList.loadingAverageScore' });
+const sessionError = ref<LoadMessage | null>(null);
+const scoreUnavailableReason = computed(() => renderLoadMessage(scoreMessage.value));
+const sessionLoadError = computed(() => sessionError.value ? renderLoadMessage(sessionError.value) : '');
 const sessionCountReason = computed(() => sessionLoadError.value ||
-  (loading.value ? '正在加载校准会话' : '接口未返回会话总数'));
+  (loading.value ? t('common.calibrationList.loadingSessions') : t('common.calibrationList.missingSessionCount')));
 let scoreRequest = 0;
 let sessionRequest = 0;
+
+function renderLoadMessage(message: LoadMessage) {
+  return 'text' in message ? message.text : t(message.key);
+}
 
 // 创建会话对话框
 const createDialogVisible = ref(false);
@@ -121,10 +128,10 @@ async function loadStatistics() {
   averageCompositeScore.value = null;
   const factoryId = currentFactoryId.value;
   if (!factoryId) {
-    scoreUnavailableReason.value = '请先选择工厂';
+    scoreMessage.value = { key: 'common.calibrationList.selectFactoryFirst' };
     return;
   }
-  scoreUnavailableReason.value = '正在加载平均综合得分';
+  scoreMessage.value = { key: 'common.calibrationList.loadingAverageScore' };
   const end = new Date();
   const start = new Date(end);
   start.setDate(end.getDate() - 29);
@@ -136,10 +143,12 @@ async function loadStatistics() {
     if (!response.success) throw new Error(response.message);
     const score = response.data?.averageCompositeScore;
     averageCompositeScore.value = score ?? null;
-    scoreUnavailableReason.value = score === null ? '近30天暂无评分记录' : '接口未返回平均综合得分';
+    scoreMessage.value = { key: score === null ? 'common.calibrationList.noRecentScores' : 'common.calibrationList.missingAverageScore' };
   } catch (e) {
     if (request === scoreRequest) {
-      scoreUnavailableReason.value = e instanceof Error && e.message ? e.message : '平均综合得分加载失败';
+      scoreMessage.value = e instanceof Error && e.message
+        ? { text: e.message }
+        : { key: 'common.calibrationList.averageScoreLoadFailed' };
     }
   }
 }
@@ -148,7 +157,7 @@ async function loadData() {
   const request = ++sessionRequest;
   loading.value = true;
   sessionCount.value = null;
-  sessionLoadError.value = '';
+  sessionError.value = null;
   try {
     const response = await getCalibrationSessions({
       page: pagination.value.page - 1,
@@ -169,9 +178,9 @@ async function loadData() {
     if (request !== sessionRequest) return;
     tableData.value = [];
     pagination.value.total = 0;
-    sessionLoadError.value = e instanceof Error && 'status' in e && e.status === 404
-      ? '后端尚未提供校准会话列表接口'
-      : e instanceof Error && e.message ? e.message : '校准会话列表加载失败';
+    sessionError.value = e instanceof Error && 'status' in e && e.status === 404
+      ? { key: 'common.calibrationList.sessionsEndpointUnavailable' }
+      : e instanceof Error && e.message ? { text: e.message } : { key: 'common.calibrationList.sessionsLoadFailed' };
   } finally {
     if (request === sessionRequest) loading.value = false;
   }
@@ -461,7 +470,7 @@ function getScoreColor(score?: number) {
           <div class="stat-info">
             <div class="stat-value">—</div>
             <div class="stat-label">平均改进</div>
-            <div class="stat-label">后端未提供平均改进数据</div>
+            <div class="stat-label">{{ t('common.calibrationList.missingAverageImprovement') }}</div>
           </div>
         </div>
       </el-card>
@@ -472,7 +481,7 @@ function getScoreColor(score?: number) {
         <div class="card-header">
           <div class="header-left">
             <span class="page-title">行为校准管理</span>
-            <span class="data-count">{{ sessionCount === null ? '记录数 —' : `共 ${sessionCount} 条记录` }}</span>
+            <span class="data-count">{{ sessionCount === null ? t('common.calibrationList.unknownRecordCount') : t('common.calibrationList.recordCount', { count: sessionCount }) }}</span>
           </div>
           <div class="header-right">
             <!-- 工厂选择器（平台管理员） -->
@@ -564,7 +573,7 @@ function getScoreColor(score?: number) {
               :stroke-width="8"
               :show-text="true"
             />
-            <span v-else :title="row.status === 'in_progress' ? '接口未返回进度' : '当前状态不显示进度'">—</span>
+            <span v-else :title="row.status === 'in_progress' ? t('common.calibration.missingProgress') : t('common.calibrationList.progressHidden')">—</span>
           </template>
         </el-table-column>
         <el-table-column label="得分" width="100" align="center">
@@ -575,7 +584,7 @@ function getScoreColor(score?: number) {
             >
               {{ row.results.overallScore }}
             </span>
-            <span v-else title="接口未返回综合得分">—</span>
+            <span v-else :title="t('common.calibration.missingOverallScore')">—</span>
           </template>
         </el-table-column>
         <el-table-column label="改进" width="90" align="center">
@@ -586,22 +595,22 @@ function getScoreColor(score?: number) {
             >
               {{ row.results.improvement >= 0 ? '+' : '' }}{{ row.results.improvement.toFixed(1) }}%
             </span>
-            <span v-else title="接口未返回改进幅度">—</span>
+            <span v-else :title="t('common.calibration.missingImprovement')">—</span>
           </template>
         </el-table-column>
         <el-table-column prop="duration" label="耗时" width="100" align="center">
           <template #default="{ row }">
-            <span :title="row.duration == null ? '接口未返回耗时' : undefined">{{ formatDuration(row.duration) }}</span>
+            <span :title="row.duration == null ? t('common.calibration.missingDuration') : undefined">{{ formatDuration(row.duration) }}</span>
           </template>
         </el-table-column>
         <el-table-column prop="createdByName" label="创建人" width="100" align="center">
           <template #default="{ row }">
-            <span :title="row.createdByName ? undefined : '接口未返回创建人姓名'">{{ row.createdByName || '—' }}</span>
+            <span :title="row.createdByName ? undefined : t('common.calibration.missingCreatorName')">{{ row.createdByName || '—' }}</span>
           </template>
         </el-table-column>
         <el-table-column prop="createdAt" label="创建时间" width="160">
           <template #default="{ row }">
-            <span :title="row.createdAt ? undefined : '接口未返回创建时间'">{{ formatDate(row.createdAt) }}</span>
+            <span :title="row.createdAt ? undefined : t('common.calibration.missingCreatedAt')">{{ formatDate(row.createdAt) }}</span>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="200" fixed="right" align="center">
