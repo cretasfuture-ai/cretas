@@ -19,6 +19,8 @@ const getMock = vi.fn(async (_url: string) => ({
 vi.mock('@/api/request', () => ({ get: (...a: unknown[]) => getMock(...(a as [string])) }));
 
 const salesSummaryMock = vi.fn();
+const uploadHistoryMock = vi.fn();
+vi.mock('@/api/smartbi/upload', () => ({ getUploadHistory: (...args: unknown[]) => uploadHistoryMock(...args) }));
 const { auth, overviewMock, externalCostMock, authorizationsMock } = vi.hoisted(() => ({
   auth: { factoryId: 'F006', factoryType: 'FACTORY', currentRole: 'factory_super_admin' },
   overviewMock: vi.fn(),
@@ -129,6 +131,7 @@ import Home from '@/views/dashboard/index.vue';
 
 // Element Plus stubs — keep slots rendering, expose v-model where it matters.
 const globalStubs = {
+  TemplateGrid: { template: '<div class="template-grid-stub" />' },
   UCard: { template: '<section><slot name="header" /><slot /></section>' },
   UButton: { props: ['to'], template: '<a :href="to"><slot /></a>' },
   PendingApprovalsWidget: true,
@@ -182,6 +185,7 @@ describe('Dashboard KPI — 无上传数据时回退系统销售订单', () => {
     auth.factoryId = 'LSMDEMO';
     salesSummaryMock.mockReset();
     getMock.mockClear();
+    uploadHistoryMock.mockReset().mockResolvedValue({ success: true, data: [] });
     overviewMock.mockReset().mockResolvedValue({ success: true, data: null });
   });
 
@@ -214,6 +218,32 @@ describe('Dashboard KPI — 无上传数据时回退系统销售订单', () => {
     expect(wrapper.find('.empty-state-stub[data-type="no-data"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="system-sales-source-note"]').exists()).toBe(false);
   });
+
+  it('recognizes a usable production upload on a later page without hiding template analysis', async () => {
+    salesSummaryMock.mockResolvedValue(null);
+    uploadHistoryMock.mockResolvedValueOnce({
+      success: true, data: Array.from({ length: 200 }, () => ({ status: 'FAILED', rowCount: 7 })),
+    }).mockResolvedValueOnce({
+      success: true, data: [{ status: 'COMPLETED', rowCount: 0 }, { status: 'COMPLETED', rowCount: 9, tableType: 'PRODUCTION' }],
+    });
+    const wrapper = await mountDashboard();
+    expect(uploadHistoryMock).toHaveBeenLastCalledWith({ page: 1, size: 200 });
+    expect(wrapper.get('[data-testid="dashboard-sales-empty"]').text()).toBe('所选期间没有销售类数据');
+    expect(wrapper.find('.empty-state-stub[data-type="no-data"]').exists()).toBe(false);
+    expect(wrapper.find('.ranking-section').exists()).toBe(false);
+    expect(wrapper.find('.insight-section').exists()).toBe(false);
+    expect(wrapper.find('.template-grid-stub').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('does not ask for uploads when upload history is unreadable', async () => {
+    salesSummaryMock.mockResolvedValue(null);
+    uploadHistoryMock.mockResolvedValue({ success: false, data: [] });
+    const wrapper = await mountDashboard();
+    expect(wrapper.find('[data-testid="dashboard-sales-empty"]').exists()).toBe(true);
+    expect(wrapper.find('.empty-state-stub[data-type="no-data"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
 });
 
 describe('首页与驾驶舱的黑湖生产来源', () => {
@@ -228,6 +258,7 @@ describe('首页与驾驶舱的黑湖生产来源', () => {
 
   beforeEach(() => {
     salesSummaryMock.mockResolvedValue(emptySales);
+    uploadHistoryMock.mockReset().mockResolvedValue({ success: true, data: [] });
     overviewMock.mockReset();
     externalCostMock.mockReset();
     authorizationsMock.mockReset();
