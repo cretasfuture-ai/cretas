@@ -407,7 +407,12 @@
   </div>
     </el-tab-pane>
     <el-tab-pane :label="i18n.global.t('common.ask.queryTab')" name="query">
-      <AIQuery />
+      <div v-if="fixedSource.state.value === 'pending'" role="status">正在核实本厂问数来源…</div>
+      <el-alert v-else-if="fixedSource.state.value === 'failed'" title="暂时无法核实本厂问数来源" type="error" :closable="false">
+        <el-button size="small" @click="fixedSource.reload">重试</el-button>
+      </el-alert>
+      <FactoryAnalysisChat v-else-if="fixedSource.state.value === 'blacklake'" blacklake />
+      <AIQuery v-else />
     </el-tab-pane>
   </el-tabs>
 
@@ -500,6 +505,8 @@ import DOMPurify from 'dompurify';
 import { defineAsyncComponent } from 'vue';
 import KPICard from '@/components/smartbi/KPICard.vue';
 import AIQuery from './AIQuery.vue';
+import FactoryAnalysisChat from './FactoryAnalysisChat.vue';
+import { useFixedBiSource } from '@/composables/useFixedBiSource';
 import { resolveTopTab } from './smartBIAnalysisTab';
 import ShareDialog from './analysis/ShareDialog.vue';
 import DataPreviewDialog from './analysis/DataPreviewDialog.vue';
@@ -577,10 +584,18 @@ const goldMode = computed(() => false);
 
 // P3: AI 探索顶层 tab (传 Excel 分析 / 问数据 AI)。与 sheet 级 activeTab 互不相干。
 const route = useRoute();
-const topTab = ref(resolveTopTab(route.query));
-watch(() => route.query, () => { topTab.value = resolveTopTab(route.query); });
+const fixedSource = useFixedBiSource(computed(() => authStore.isFactoryViewReadOnly ? '' : factoryId.value || ''));
+function requestedTopTab() {
+  if (fixedSource.state.value === 'blacklake' && route.query.tab == null && route.query.mode !== 'upload' && route.query.mode !== 'analysis') {
+    return 'query';
+  }
+  return resolveTopTab(route.query);
+}
+const topTab = ref(requestedTopTab());
+watch([() => route.query, fixedSource.state], () => { topTab.value = requestedTopTab(); });
 // Workspace scheduling follows the requested view. AIQuery owns the tenant-specific child and its access checks.
-const isFactoryQueryMode = computed(() => topTab.value === 'query' && route.query.mode === 'factory');
+const isFactoryQueryMode = computed(() => topTab.value === 'query'
+  && (route.query.mode === 'factory' || fixedSource.state.value !== 'native'));
 let enrichmentEpoch = 0;
 let enrichmentWorkspaceActive = true;
 let historyLoadDeferred = false;

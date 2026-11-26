@@ -137,6 +137,7 @@ const identityKey = computed(() => JSON.stringify([
   authStore.currentRole,
 ]));
 
+const props = defineProps<{ blacklake?: boolean }>();
 const source = ref<FactoryChartSource>(initialScope.source);
 const uploadId = ref<number | null>(initialScope.uploadId);
 const jointMode = ref(initialScope.jointRequested);
@@ -148,7 +149,7 @@ const uploadError = ref('');
 const period = ref<PeriodSelection>(initialScope.period);
 const analysisSubject = ref<string | null>(initialScope.analysisSubject);
 const subjectOptions = ref<Array<{ id: string; label: string }>>([]);
-const question = ref('');
+const question = ref(props.blacklake && typeof route.query.q === 'string' ? route.query.q.slice(0, 1000) : '');
 const pending = ref(false);
 const notice = ref('');
 const error = ref('');
@@ -182,7 +183,8 @@ const filteredCatalog = computed(() => {
 function catalogChartTypeLabel(chartType: string): string {
   return chartTypeNames[chartType] || '图表类型未提供';
 }
-const sourceLabel = computed(() => source.value === 'business' ? '业务系统' : '上传报表');
+const businessSourceLabel = computed(() => props.blacklake ? '黑湖同步数据' : '业务系统');
+const sourceLabel = computed(() => source.value === 'business' ? businessSourceLabel.value : '上传报表');
 const selectedJointUploads = computed<FactoryJointUploads | null>(() => {
   const value = { inspectionUploadId: inspectionUploadId.value, costUploadId: costUploadId.value };
   return source.value === 'upload' && jointMode.value && validJointUploads(value, uploadId.value) ? value : null;
@@ -683,7 +685,7 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
       <div class="scope-row">
         <label>数据源</label>
         <el-select :model-value="source" data-testid="factory-analysis-source" @update:model-value="onSourceChange">
-          <el-option label="业务系统" value="business" />
+          <el-option :label="businessSourceLabel" value="business" />
           <el-option label="上传报表" value="upload" />
         </el-select>
         <template v-if="source === 'upload'">
@@ -695,6 +697,7 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
           <span v-if="uploadError" class="scope-error">{{ uploadError }}</span>
         </template>
       </div>
+      <p v-if="blacklake && source === 'business'">默认按黑湖报工与已授权工单成本问数。上传报表需单独选择。</p>
       <div v-if="source === 'upload' && jointMode" class="scope-row" data-testid="factory-analysis-joint-selection">
         <label>质检报表</label>
         <el-select v-model="inspectionUploadId" filterable clearable :loading="uploadsLoading" placeholder="选择质检明细" data-testid="factory-analysis-inspection-upload">
