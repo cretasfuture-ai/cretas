@@ -23,7 +23,7 @@
   "quality.ccpHistory.tab": "Tutto lo storico",
   "quality.ccpHistory.time": "Ora del controllo",
   "quality.ccpHistory.batch": "Numero di lotto",
-  "quality.ccpHistory.process": "ID fase",
+  "quality.ccpHistory.process": "ID fase di produzione",
   "quality.ccpHistory.checkpoint": "Punto di controllo",
   "quality.ccpHistory.measured": "Valore misurato",
   "quality.ccpHistory.limits": "Limiti",

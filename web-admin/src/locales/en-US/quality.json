@@ -23,7 +23,7 @@
   "quality.ccpHistory.tab": "All history",
   "quality.ccpHistory.time": "Monitoring time",
   "quality.ccpHistory.batch": "Batch number",
-  "quality.ccpHistory.process": "Process ID",
+  "quality.ccpHistory.process": "Production step ID",
   "quality.ccpHistory.checkpoint": "Control point",
   "quality.ccpHistory.measured": "Measured value",
   "quality.ccpHistory.limits": "Limits",
