@@ -143,6 +143,9 @@ class ProcessingQualityBatchLookupContractTest {
                 .andExpect(status().isForbidden());
         mvc.perform(get(path).requestAttr("userId", 51L).param("includeStageCounts", "true"))
                 .andExpect(status().isForbidden());
+        mvc.perform(get("/api/mobile/F006/processing/quality/inspection-material-batches")
+                        .requestAttr("userId", 51L).param("number", "RAW-1"))
+                .andExpect(status().isForbidden());
         verifyNoInteractions(service);
 
         when(permissionService.hasAnyPermission(user, "quality:read_write")).thenReturn(true);

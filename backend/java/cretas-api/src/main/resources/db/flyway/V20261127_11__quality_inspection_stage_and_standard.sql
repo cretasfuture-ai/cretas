@@ -18,7 +18,7 @@ ALTER TABLE quality_inspections
                 WHEN 'WAREHOUSE_IN' THEN inspection_object_type = 'FINISHED_GOODS_BATCH' AND production_batch_id IS NULL
                 WHEN 'OUTBOUND' THEN inspection_object_type = 'SALES_DELIVERY' AND production_batch_id IS NULL
                 WHEN 'OTHER' THEN inspection_object_type IN (
-                    'MATERIAL_BATCH', 'PRODUCTION_BATCH', 'FINISHED_GOODS_BATCH', 'SALES_DELIVERY'
+                    'MATERIAL_BATCH', 'FINISHED_GOODS_BATCH', 'SALES_DELIVERY'
                 ) AND production_batch_id IS NULL
                 ELSE FALSE
             END

@@ -1,4 +1,5 @@
 {
+  "quality.inspectionStage.selectMatchingMaterialBatch": "Multiple batches share this number. Select one from the list.",
   "quality.inspectionStage.conditionalResult": "Conditionally accepted",
   "quality.inspectionStage.samplingPrompt": "Record the actual sampling results against the selected standard.",
   "quality.inspectionStage.ALL": "All",

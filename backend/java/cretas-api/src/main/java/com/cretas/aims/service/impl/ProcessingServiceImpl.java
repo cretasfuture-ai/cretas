@@ -1466,11 +1466,21 @@ public class ProcessingServiceImpl implements ProcessingService {
     }
 
     @Override
+    public List<InspectionStageService.InspectionObject> findInspectionMaterialBatches(String factoryId, String number) {
+        return inspectionStages.findMaterialBatchesByNumber(factoryId, number);
+    }
+
+    @Override
     @Transactional
     public Map<String, Object> submitInspection(String factoryId, String batchId, Map<String, Object> inspection) {
         log.info("提交质检记录: factoryId={}, batchId={}", factoryId, batchId);
         Object rawStage = inspection.get("inspectionStage");
         InspectionStage stage = rawStage == null ? null : InspectionStageService.parseStage(rawStage);
+        if (stage == InspectionStage.OTHER && (batchId != null ||
+                QualityInspection.InspectionObjectType.PRODUCTION_BATCH.name()
+                        .equals(Objects.toString(inspection.get("inspectionObjectType"), "").trim()))) {
+            throw InspectionStageService.productionBatchRequiresProductionStage();
+        }
         boolean production = stage == null || stage == InspectionStage.IN_PROCESS;
         if (production != (batchId != null) || stage == null &&
                 (inspection.get("inspectionObjectType") != null || inspection.get("inspectionObjectId") != null)) {

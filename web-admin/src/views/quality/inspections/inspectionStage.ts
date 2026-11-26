@@ -30,7 +30,7 @@ export const objectsByStage: Record<InspectionStage, readonly InspectionObjectTy
   IN_PROCESS: ['PRODUCTION_BATCH'],
   WAREHOUSE_IN: ['FINISHED_GOODS_BATCH'],
   OUTBOUND: ['SALES_DELIVERY'],
-  OTHER: inspectionObjectTypes,
+  OTHER: ['MATERIAL_BATCH', 'FINISHED_GOODS_BATCH', 'SALES_DELIVERY'],
 };
 
 export function readStandardVersions(snapshot?: InspectionStandardSnapshot | null): string[] {

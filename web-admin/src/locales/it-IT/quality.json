@@ -1,4 +1,5 @@
 {
+  "quality.inspectionStage.selectMatchingMaterialBatch": "Più lotti hanno lo stesso numero. Selezionane uno dall’elenco.",
   "quality.inspectionStage.conditionalResult": "Conforme con riserva",
   "quality.inspectionStage.samplingPrompt": "Registra i risultati effettivi del campionamento in base allo standard selezionato.",
   "quality.inspectionStage.ALL": "Tutte",

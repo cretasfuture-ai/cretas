@@ -165,6 +165,7 @@ const objectTypes = computed(() => objectsByStage[entryStage.value]);
 const objectType = ref<InspectionObjectType>('PRODUCTION_BATCH');
 const objectNumber = ref('');
 const selectedObject = ref<InspectionObject | null>(null);
+const materialMatches = ref<InspectionObject[]>([]);
 const lookingUpObject = ref(false);
 const selectedStandardId = ref('');
 const standardOptions = ref<InspectionStandardOption[]>([]);
@@ -183,7 +184,12 @@ let standardRequest = 0;
 function invalidateObject() {
   objectRequest++;
   selectedObject.value = null;
+  materialMatches.value = [];
   lookingUpObject.value = false;
+}
+
+function selectMaterialBatch(id: string) {
+  selectedObject.value = materialMatches.value.find(batch => batch.id === id) ?? null;
 }
 
 async function lookUpObject() {
@@ -193,7 +199,20 @@ async function lookUpObject() {
   const type = objectType.value;
   lookingUpObject.value = true;
   selectedObject.value = null;
+  materialMatches.value = [];
   try {
+    if (type === 'MATERIAL_BATCH') {
+      const result = await get<InspectionObject[]>(`/${factoryId.value}/processing/quality/inspection-material-batches`, {
+        params: { number },
+      });
+      if (request !== objectRequest) return;
+      if (!result.success || !result.data?.length) {
+        throw new Error(result.message || t('quality.inspectionStage.objectRequired'));
+      }
+      materialMatches.value = result.data;
+      if (result.data.length === 1) selectMaterialBatch(result.data[0].id);
+      return;
+    }
     const result = await get<InspectionObject>(`/${factoryId.value}/processing/quality/inspection-object`, {
       params: { type, number },
     });
@@ -741,7 +760,7 @@ function registerDefect(row: TableRow) {
         </el-form-item>
         <template v-else>
           <el-form-item :label="t('quality.inspectionStage.objectType')" required>
-            <el-select v-if="objectTypes.length > 1" v-model="objectType" :disabled="submitting" style="width: 100%">
+            <el-select v-if="objectTypes.length > 1" v-model="objectType" :disabled="submitting" style="width: 100%" data-testid="inspection-object-type">
               <el-option v-for="type in objectTypes" :key="type" :value="type" :label="t(`quality.inspectionStage.${type}`)" />
             </el-select>
             <span v-else>{{ t(`quality.inspectionStage.${objectType}`) }}</span>
@@ -754,7 +773,13 @@ function registerDefect(row: TableRow) {
                   data-testid="inspection-object-lookup" @click="lookUpObject">{{ t('quality.inspectionStage.lookup') }}</el-button>
               </template>
             </el-input>
-            <el-tag v-if="selectedObject" type="success" class="mt-2" data-testid="inspection-object-selected">
+            <el-select v-if="materialMatches.length > 1" :model-value="selectedObject?.id" :disabled="submitting"
+              :placeholder="t('quality.inspectionStage.selectMatchingMaterialBatch')" class="mt-2" style="width: 100%"
+              data-testid="inspection-material-match" @update:model-value="selectMaterialBatch">
+              <el-option v-for="batch in materialMatches" :key="batch.id" :value="batch.id"
+                :label="`${batch.number} · ${batch.id}`" />
+            </el-select>
+            <el-tag v-else-if="selectedObject" type="success" class="mt-2" data-testid="inspection-object-selected">
               {{ selectedObject.number }}
             </el-tag>
           </el-form-item>
@@ -847,7 +872,8 @@ function registerDefect(row: TableRow) {
       </el-form>
       <template v-if="!dynamicDialogMode" #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="submitCreateForm">确定</el-button>
+        <el-button type="primary" :loading="submitting" :disabled="!entryIsProduction && !selectedObject"
+          @click="submitCreateForm">确定</el-button>
       </template>
     </el-dialog>
 

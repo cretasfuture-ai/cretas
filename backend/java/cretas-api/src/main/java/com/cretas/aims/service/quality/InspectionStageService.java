@@ -50,8 +50,13 @@ public class InspectionStageService {
         Optional<InspectionObject> found = switch (type) {
             case PRODUCTION_BATCH -> productionBatches.findByFactoryIdAndBatchNumber(factoryId, number)
                     .map(InspectionStageService::productionObject);
-            case MATERIAL_BATCH -> materialBatches.findByFactoryIdAndBatchNumber(factoryId, number)
-                    .map(row -> new InspectionObject(type, row.getId(), row.getBatchNumber()));
+            case MATERIAL_BATCH -> {
+                var matches = findMaterialBatchesByNumber(factoryId, number);
+                if (matches.size() > 1) {
+                    throw invalid("duplicateMaterialBatch", "QUALITY_INSPECTION_DUPLICATE_MATERIAL_BATCH");
+                }
+                yield Optional.of(matches.get(0));
+            }
             case FINISHED_GOODS_BATCH -> finishedGoods.findByFactoryIdAndBatchNumber(factoryId, number)
                     .map(row -> new InspectionObject(type, row.getId(), row.getBatchNumber()));
             case SALES_DELIVERY -> deliveries.findByFactoryIdAndDeliveryNumber(factoryId, number)
@@ -59,6 +64,16 @@ public class InspectionStageService {
         };
         return found.filter(row -> row.number() != null && !row.number().isBlank())
                 .orElseThrow(() -> invalid("object"));
+    }
+
+    public List<InspectionObject> findMaterialBatchesByNumber(String factoryId, String rawNumber) {
+        String number = value(rawNumber);
+        if (number.isEmpty()) throw invalid("object");
+        var matches = materialBatches.findAllByFactoryIdAndBatchNumberOrderById(factoryId, number);
+        if (matches.isEmpty()) throw invalid("object");
+        return matches.stream()
+                .map(row -> new InspectionObject(InspectionObjectType.MATERIAL_BATCH, row.getId(), row.getBatchNumber()))
+                .toList();
     }
 
     public InspectionObject resolve(String factoryId, InspectionStage stage, Object rawType, Object rawId) {
@@ -108,7 +123,7 @@ public class InspectionStageService {
             case IN_PROCESS -> type == InspectionObjectType.PRODUCTION_BATCH;
             case WAREHOUSE_IN -> type == InspectionObjectType.FINISHED_GOODS_BATCH;
             case OUTBOUND -> type == InspectionObjectType.SALES_DELIVERY;
-            case OTHER -> true;
+            case OTHER -> type != InspectionObjectType.PRODUCTION_BATCH;
         };
     }
 
@@ -144,9 +159,17 @@ public class InspectionStageService {
     }
 
     public static BusinessException invalid(String field) {
+        return invalid(field, "QUALITY_INSPECTION_" + field.toUpperCase(java.util.Locale.ROOT) + "_INVALID");
+    }
+
+    public static BusinessException productionBatchRequiresProductionStage() {
+        return invalid("productionBatchStage", "QUALITY_INSPECTION_PRODUCTION_BATCH_STAGE_REQUIRED");
+    }
+
+    private static BusinessException invalid(String field, String code) {
         String key = "inspectionStage." + field;
         return new BusinessException(400, ErrorMessages.text(key))
-                .withCode("QUALITY_INSPECTION_" + field.toUpperCase(java.util.Locale.ROOT) + "_INVALID")
+                .withCode(code)
                 .withHint(ErrorMessages.text(key + "Hint"));
     }
 

@@ -458,6 +458,13 @@ public class ProcessingController {
     }
 
     @RequirePermission({"quality:read_write"})
+    @GetMapping("/quality/inspection-material-batches")
+    public ApiResponse<List<InspectionStageService.InspectionObject>> findInspectionMaterialBatches(
+            @PathVariable String factoryId, @RequestParam String number) {
+        return ApiResponse.success(processingService.findInspectionMaterialBatches(factoryId, number));
+    }
+
+    @RequirePermission({"quality:read_write"})
     @PostMapping("/batches/{batchId}/quality-inspections")
     public ApiResponse<Map<String, Object>> submitDynamicInspection(
             @PathVariable String factoryId, @PathVariable String batchId,

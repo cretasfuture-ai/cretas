@@ -1,4 +1,5 @@
 {
+  "quality.inspectionStage.selectMatchingMaterialBatch": "本厂有多个同号批次，请从列表选择",
   "quality.inspectionStage.conditionalResult": "条件合格",
   "quality.inspectionStage.samplingPrompt": "请按所选标准登记实际抽样结果。",
   "quality.inspectionStage.ALL": "全部",

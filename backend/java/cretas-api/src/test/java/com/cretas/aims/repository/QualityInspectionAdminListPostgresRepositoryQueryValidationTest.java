@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.MediaType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -278,7 +279,8 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.id").value(Long.toString(batchA)));
 
-        submitOther(mvc, list, batchA, 1).andExpect(status().isOk())
+        var material = materialBatch(FACTORY, "M-QI-ID", "M-QI-NO");
+        submitOther(mvc, list, material.getId(), 1).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.inspection.inspectorId").value(1))
                 .andExpect(jsonPath("$.data.inspection.standardSnapshot.itemVersion").value(1));
         QualityCheckItemServiceImpl standardService = new QualityCheckItemServiceImpl(checkItems, bindings, productTypes);
@@ -287,15 +289,16 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
         assertThat(standardService.updateQualityCheckItem(FACTORY, standard, edit).getVersion()).isEqualTo(2);
         checkItems.flush();
         try (var locale = RequestLocaleContext.bind("it-IT")) {
-            submitOther(mvc, list, batchA, 1).andExpect(status().isConflict())
+            submitOther(mvc, list, material.getId(), 1).andExpect(status().isConflict())
                     .andExpect(jsonPath("$.errorCode").value("QUALITY_STANDARD_STALE"))
                     .andExpect(jsonPath("$.actionHint").value("Ricarica e verifica lo standard prima di inviare."));
             long foreignBatch = productionBatches.findByFactoryIdAndBatchNumber(OTHER_FACTORY, "PB-QI-OTHER").orElseThrow().getId();
-            submitOther(mvc, list, foreignBatch, 2).andExpect(status().isBadRequest())
+            submitStaged(mvc, list, InspectionStage.IN_PROCESS, "PRODUCTION_BATCH", Long.toString(foreignBatch), 2, foreignBatch)
+                    .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"))
                     .andExpect(jsonPath("$.actionHint").value("Verifica il tipo di oggetto e il numero di lotto o del documento, poi riprova."));
         }
-        submitOther(mvc, list, batchA, 2).andExpect(status().isOk())
+        submitOther(mvc, list, material.getId(), 2).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.inspection.standardSnapshot.itemVersion").value(2));
         repository.flush();
         entityManager.clear();
@@ -303,7 +306,7 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
         var rows = repository.searchForAdminListBound(filters, true, false, InspectionStage.OTHER, PAGE).getContent();
         assertThat(rows).hasSize(2).allSatisfy(row -> {
             assertThat(row.getProductionBatchId()).isNull();
-            assertThat(row.getInspectionObjectNumber()).isEqualTo("PB-QI-001");
+            assertThat(row.getInspectionObjectNumber()).isEqualTo("M-QI-NO");
         });
         assertThat(rows.stream().map(row -> row.getStandardSnapshot().get("standardValue")))
                 .containsExactlyInAnyOrder("4", "5");
@@ -317,34 +320,9 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
     void allNewStagesResolveCanonicalBusinessObjectsBeforeRecording() throws Exception {
         installStageMigration();
         seedStandard();
-        MaterialBatch material = new MaterialBatch();
-        material.setId("M-QI-ID");
-        material.setFactoryId(FACTORY);
-        material.setBatchNumber("M-QI-NO");
-        material.setReceiptDate(LocalDate.now());
-        material.setWarehouseId("WH-1");
-        material.setReceiptQuantity(BigDecimal.TEN);
-        material.setQuantityUnit("kg");
-        material.setCreatedBy(1L);
-        materialBatches.saveAndFlush(material);
-        FinishedGoodsBatch finished = new FinishedGoodsBatch();
-        finished.setId("FG-QI-ID");
-        finished.setFactoryId(FACTORY);
-        finished.setBatchNumber("FG-QI-NO");
-        finished.setProductTypeId("PT-QI-PG");
-        finished.setProducedQuantity(BigDecimal.TEN);
-        finished.setUnit("box");
-        finished.setWarehouseId("WH-1");
-        finished.setCreatedBy(1L);
-        finishedGoods.saveAndFlush(finished);
-        SalesDeliveryRecord delivery = new SalesDeliveryRecord();
-        delivery.setId("DO-QI-ID");
-        delivery.setFactoryId(FACTORY);
-        delivery.setDeliveryNumber("DO-QI-NO");
-        delivery.setDeliveryDate(LocalDate.now());
-        delivery.setCustomerId("C-QI");
-        delivery.setShippedBy(1L);
-        deliveries.saveAndFlush(delivery);
+        var material = materialBatch(FACTORY, "M-QI-ID", "M-QI-NO");
+        var finished = finishedBatch(FACTORY);
+        var delivery = delivery(FACTORY);
 
         MockMvc mvc = stageMvc();
         String list = "/api/mobile/" + FACTORY + "/processing/quality/inspections";
@@ -356,8 +334,8 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("FG-QI-NO"));
         submitStaged(mvc, list, InspectionStage.OUTBOUND, "SALES_DELIVERY", delivery.getId(), 1, null)
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("DO-QI-NO"));
-        submitOther(mvc, list, batchB, 1)
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("PB-QI-0010"));
+        submitOther(mvc, list, material.getId(), 1)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectNumber").value("M-QI-NO"));
         submitStaged(mvc, list, InspectionStage.INCOMING, "SALES_DELIVERY", delivery.getId(), 1, null)
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"));
         submitStaged(mvc, list, InspectionStage.IN_PROCESS, "PRODUCTION_BATCH", Long.toString(batchB), 1, batchA)
@@ -371,6 +349,148 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
                 .andExpect(jsonPath("$.data.stageCounts.OTHER").value(1));
     }
 
+    @Test
+    void otherCannotRecordProductionBatchAndProductionFailureStillHoldsIt() throws Exception {
+        installStageMigration();
+        seedStandard();
+        MockMvc mvc = stageMvc();
+        String list = "/api/mobile/" + FACTORY + "/processing/quality/inspections";
+        String id = Long.toString(batchC);
+        long before = repository.count();
+        for (String locale : List.of("zh-CN", "en-US", "it-IT")) {
+            try (var ignored = RequestLocaleContext.bind(locale)) {
+                submitStaged(mvc, list, InspectionStage.OTHER, "PRODUCTION_BATCH", id, 1, null, true)
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_PRODUCTION_BATCH_STAGE_REQUIRED"))
+                        .andExpect(jsonPath("$.actionHint").value(switch (locale) {
+                            case "zh-CN" -> "生产批的检验请选「生产」阶段，否则不合格不会扣留批次。";
+                            case "en-US" -> "Select the Production stage for production batches so a failed inspection puts the batch on hold.";
+                            default -> "Seleziona la fase Produzione per i lotti di produzione, così un esito negativo bloccherà il lotto.";
+                        }));
+            }
+        }
+        submitStaged(mvc, list, InspectionStage.OTHER, "PRODUCTION_BATCH", id, 1, batchC, true)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_PRODUCTION_BATCH_STAGE_REQUIRED"));
+        assertThat(repository.count()).isEqualTo(before);
+        assertThat(productionBatches.findById(batchC).orElseThrow().getQualityStatus()).isNull();
+
+        submitStaged(mvc, list, InspectionStage.IN_PROCESS, "PRODUCTION_BATCH", id, 1, batchC, true)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.batchQualityStatus").value("FAILED"));
+        repository.flush();
+        entityManager.clear();
+        assertThat(productionBatches.findById(batchC).orElseThrow().getQualityStatus().isDispositionLocked()).isTrue();
+        assertThat(repository.count()).isEqualTo(before + 1);
+    }
+
+    @Test
+    void migratedCheckRejectsOtherProductionObjectWithoutProductionForeignKey() {
+        installStageMigration();
+        assertThatThrownBy(() -> insertStandalone(Long.toString(batchA), FACTORY, InspectionStage.OTHER, "PRODUCTION_BATCH"))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("ck_quality_inspection_stage_object");
+    }
+
+    @Test
+    void duplicateMaterialBatchNumberRequiresExplicitIdSelection() throws Exception {
+        installStageMigration();
+        seedStandard();
+        // Reproduce legacy duplicate numbers even when the Hibernate-generated test schema is stricter.
+        jdbcTemplate.execute("""
+                DO $$ DECLARE r record; BEGIN
+                  FOR r IN SELECT conname FROM pg_constraint
+                           WHERE conrelid = 'material_batches'::regclass AND contype = 'u'
+                             AND pg_get_constraintdef(oid) = 'UNIQUE (batch_number)' LOOP
+                    EXECUTE 'ALTER TABLE material_batches DROP CONSTRAINT ' || quote_ident(r.conname);
+                  END LOOP;
+                END $$
+                """);
+        materialBatch(FACTORY, "MAT-DUP-1", "M-DUP");
+        materialBatch(OTHER_FACTORY, "MAT-DUP-3", "M-DUP");
+        MockMvc mvc = stageMvc();
+        String quality = "/api/mobile/" + FACTORY + "/processing/quality/";
+        var lookup = get(quality + "inspection-object").param("type", "MATERIAL_BATCH").param("number", "M-DUP");
+        mvc.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.data.id").value("MAT-DUP-1"));
+
+        materialBatch(FACTORY, "MAT-DUP-2", "M-DUP");
+        for (String locale : List.of("zh-CN", "en-US", "it-IT")) {
+            try (var ignored = RequestLocaleContext.bind(locale)) {
+                mvc.perform(lookup).andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_DUPLICATE_MATERIAL_BATCH"))
+                        .andExpect(jsonPath("$.actionHint").value(switch (locale) {
+                            case "zh-CN" -> "本厂有多个同号批次，请从列表选择。";
+                            case "en-US" -> "Multiple batches in this factory share that number. Select one from the list.";
+                            default -> "Più lotti dello stabilimento hanno lo stesso numero. Selezionane uno dall’elenco.";
+                        }));
+            }
+        }
+        mvc.perform(get(quality + "inspection-object").param("type", "MATERIAL_BATCH").param("number", "M-MISSING"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"));
+        mvc.perform(get(quality + "inspection-material-batches").param("number", "M-DUP"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(2))
+                .andExpect(jsonPath("$.data[0].id").value("MAT-DUP-1"))
+                .andExpect(jsonPath("$.data[1].id").value("MAT-DUP-2"));
+        submitStaged(mvc, quality + "inspections", InspectionStage.INCOMING, "MATERIAL_BATCH", "MAT-DUP-2", 1, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.inspection.inspectionObjectId").value("MAT-DUP-2"));
+    }
+
+    @Test
+    void foreignMaterialFinishedGoodsAndDeliveryIdsCannotWrite() throws Exception {
+        installStageMigration();
+        seedStandard();
+        var material = materialBatch(OTHER_FACTORY, "M-QI-ID", "M-QI-NO");
+        var finished = finishedBatch(OTHER_FACTORY);
+        var delivery = delivery(OTHER_FACTORY);
+        MockMvc mvc = stageMvc();
+        String list = "/api/mobile/" + FACTORY + "/processing/quality/inspections";
+        long before = repository.count();
+        submitStaged(mvc, list, InspectionStage.INCOMING, "MATERIAL_BATCH", material.getId(), 1, null)
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"));
+        submitStaged(mvc, list, InspectionStage.WAREHOUSE_IN, "FINISHED_GOODS_BATCH", finished.getId(), 1, null)
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"));
+        submitStaged(mvc, list, InspectionStage.OUTBOUND, "SALES_DELIVERY", delivery.getId(), 1, null)
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.errorCode").value("QUALITY_INSPECTION_OBJECT_INVALID"));
+        assertThat(repository.count()).isEqualTo(before);
+    }
+
+    private MaterialBatch materialBatch(String factory, String id, String number) {
+        MaterialBatch material = new MaterialBatch();
+        material.setId(id);
+        material.setFactoryId(factory);
+        material.setBatchNumber(number);
+        material.setReceiptDate(LocalDate.now());
+        material.setWarehouseId("WH-1");
+        material.setReceiptQuantity(BigDecimal.TEN);
+        material.setQuantityUnit("kg");
+        material.setCreatedBy(1L);
+        return materialBatches.saveAndFlush(material);
+    }
+
+    private FinishedGoodsBatch finishedBatch(String factory) {
+        FinishedGoodsBatch finished = new FinishedGoodsBatch();
+        finished.setId("FG-QI-ID");
+        finished.setFactoryId(factory);
+        finished.setBatchNumber("FG-QI-NO");
+        finished.setProductTypeId("PT-QI-PG");
+        finished.setProducedQuantity(BigDecimal.TEN);
+        finished.setUnit("box");
+        finished.setWarehouseId("WH-1");
+        finished.setCreatedBy(1L);
+        return finishedGoods.saveAndFlush(finished);
+    }
+
+    private SalesDeliveryRecord delivery(String factory) {
+        SalesDeliveryRecord delivery = new SalesDeliveryRecord();
+        delivery.setId("DO-QI-ID");
+        delivery.setFactoryId(factory);
+        delivery.setDeliveryNumber("DO-QI-NO");
+        delivery.setDeliveryDate(LocalDate.now());
+        delivery.setCustomerId("C-QI");
+        delivery.setShippedBy(1L);
+        return deliveries.saveAndFlush(delivery);
+    }
+
     private void seedStandard() {
         checkItems.saveAndFlush(QualityCheckItem.builder().id("STAGE-QCI").factoryId(FACTORY)
                 .itemCode("TEMPERATURE").itemName("Temperature").category(QualityCheckCategory.PHYSICAL)
@@ -378,18 +498,23 @@ class QualityInspectionAdminListPostgresRepositoryQueryValidationTest {
     }
 
     private org.springframework.test.web.servlet.ResultActions submitOther(MockMvc mvc, String list,
-                                                                             long batchId, int version) throws Exception {
-        return submitStaged(mvc, list, InspectionStage.OTHER, "PRODUCTION_BATCH", Long.toString(batchId), version, null);
+                                                                             String objectId, int version) throws Exception {
+        return submitStaged(mvc, list, InspectionStage.OTHER, "MATERIAL_BATCH", objectId, version, null);
     }
 
     private org.springframework.test.web.servlet.ResultActions submitStaged(MockMvc mvc, String list,
             InspectionStage stage, String objectType, String objectId, int version, Long batchId) throws Exception {
+        return submitStaged(mvc, list, stage, objectType, objectId, version, batchId, false);
+    }
+
+    private org.springframework.test.web.servlet.ResultActions submitStaged(MockMvc mvc, String list,
+            InspectionStage stage, String objectType, String objectId, int version, Long batchId, boolean fail) throws Exception {
         var request = post(list).contentType(MediaType.APPLICATION_JSON).requestAttr("userId", 1L)
                 .content("""
                         {"inspectionStage":"%s","inspectionObjectType":"%s",
                          "inspectionObjectId":"%s","standardItemId":"STAGE-QCI","standardItemVersion":%d,
-                         "inspectorId":999,"sampleSize":5,"passCount":5,"failCount":0,"result":"PASS"}
-                        """.formatted(stage.name(), objectType, objectId, version));
+                         "inspectorId":999,"sampleSize":5,"passCount":%d,"failCount":%d,"result":"%s"}
+                        """.formatted(stage.name(), objectType, objectId, version, fail ? 0 : 5, fail ? 5 : 0, fail ? "FAIL" : "PASS"));
         if (batchId != null) request.param("batchId", batchId.toString());
         return mvc.perform(request);
     }

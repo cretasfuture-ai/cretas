@@ -154,6 +154,8 @@ public interface ProcessingService {
     Map<String, Object> getDynamicQualityForm(String factoryId, String batchId, boolean allowUnconfigured);
     com.cretas.aims.service.quality.InspectionStageService.InspectionObject findInspectionObject(
             String factoryId, String type, String number);
+    List<com.cretas.aims.service.quality.InspectionStageService.InspectionObject> findInspectionMaterialBatches(
+            String factoryId, String number);
     Map<String, Object> submitDynamicInspection(String factoryId, String batchId,
                                                  com.cretas.aims.dto.quality.DynamicQualityInspectionRequest request,
                                                  Long inspectorId);
