@@ -339,7 +339,14 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
     @Transactional
     void previewExcludesTransfersBeforeTheLotExistedAndReportsBothKindsOfDocument() throws Exception {
         var batch = production("QA-B305");
+        batch.setProductionPlanId("QA-B305-PLAN");
         var source = stock("qa-b305-source", batch.getBatchNumber(), FACTORY, "QA-B305-WH", "8", "0");
+        source.setProductionPlanId("QA-B305-PLAN");
+        edge(FACTORY, batch, source.getId());
+        var emptyCandidate = stock("qa-b305-empty", "QA-B305-EMPTY", FACTORY, "QA-B305-OTHER-WH", "0", "0");
+        emptyCandidate.setProductionPlanId("QA-B305-PLAN");
+        var otherWarehouse = stock("qa-b305-other", "QA-B305-OTHER", FACTORY, "QA-B305-OTHER-WH", "9", "0");
+        transfer("QA-B305-UNRELATED", "QA-B305-OTHER-WH", otherWarehouse, null, FACTORY, "1", TransferStatus.SHIPPED);
         var historical = stock("qa-b305-historical", "QA-B305-HISTORICAL", FACTORY, "QA-B305-WH", "9", "0");
         var old = transfer("QA-B305-OLD", "QA-B305-WH", historical, null, FACTORY, "1", TransferStatus.SHIPPED);
         var shippedAt = java.time.LocalDateTime.of(2026, 11, 23, 12, 0);

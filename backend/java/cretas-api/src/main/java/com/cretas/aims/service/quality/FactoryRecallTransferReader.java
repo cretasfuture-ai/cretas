@@ -138,7 +138,7 @@ class FactoryRecallTransferReader {
                 && item.getReceivedQuantity() != null && item.getQuantity().compareTo(item.getReceivedQuantity()) == 0
                 && items.countRecallTransferSources(factoryId, target.getId(), MOVED) == 1
                 && !batches.recallTransferHasPossiblePeer(factoryId, source.getProductTypeId(),
-                        source.getId(), target.getId(), shippedAt);
+                        source.getId(), target.getId(), item.getTransfer().getSourceWarehouseId(), shippedAt);
     }
 
     private void checkPossibleDocuments(String factoryId, Collection<FinishedGoodsBatch> roots,
