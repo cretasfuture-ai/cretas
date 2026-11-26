@@ -56,9 +56,13 @@ const list = computed(() => S.issues
     && (tab.value === 'all' ? !separateIds.has(i.category) : i.category === tab.value))
   .sort((a, b) => Number(status(a) === 'closed') - Number(status(b) === 'closed')));
 /** 本页签涉及的来源里读失败 / 不适用的，逐条写原因（G-2）。 */
-const srcNotes = computed(() => SRC_IDS.map((id) => S.src[id])
-  .filter((s) => (tab.value === 'all' ? !s.categories.every((c) => separateIds.has(c)) : s.categories.includes(tab.value))
-    && (s.state === 'error' || s.state === 'na' || (s.id === 'dataSuspect' && tab.value === 'suspect' && /只查了/.test(s.note)))));
+const srcNotes = computed(() => {
+  const selected = tab.value;
+  if (selected === 'importRecon') return [];
+  return SRC_IDS.map((id) => S.src[id])
+    .filter((s) => (selected === 'all' ? !s.categories.every((c) => separateIds.has(c)) : s.categories.includes(selected))
+      && (s.state === 'error' || s.state === 'na' || (s.id === 'dataSuspect' && selected === 'suspect' && /只查了/.test(s.note))));
+});
 
 const ref0 = (i: Issue): IssueRef => {
   if (i.sourceType === 'DATA_SUSPECT') throw new Error('数据疑点不能在这里关闭或转待办');
