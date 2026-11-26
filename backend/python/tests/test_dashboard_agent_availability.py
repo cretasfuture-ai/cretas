@@ -19,12 +19,16 @@ async def test_dashboard_custom_agent_switch(monkeypatch, suffix):
     path = "/api/smartbi/insights/custom" + suffix
     dates = {"start_date": "2026-11-03", "end_date": "2026-11-01"}
     async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
-        monkeypatch.setenv("SMARTBI_AGENT_LAYER_ENABLED", "false")
-        disabled = await client.get(path, params=dates, headers=headers)
-        assert disabled.status_code == 503
-        assert disabled.json()["message"] == "Dashboard insights are disabled"
+        valid_dates = {**dates, "end_date": "2026-11-03"}
+        monkeypatch.delenv("SMARTBI_AGENT_LAYER_ENABLED", raising=False)
+        for disabled_flag in (None, "false", "yes", "1", " true "):
+            if disabled_flag is not None:
+                monkeypatch.setenv("SMARTBI_AGENT_LAYER_ENABLED", disabled_flag)
+            disabled = await client.get(path, params=valid_dates, headers=headers)
+            assert disabled.status_code == 503, disabled_flag
+            assert disabled.json()["message"] == "Dashboard insights are disabled"
 
-        monkeypatch.setenv("SMARTBI_AGENT_LAYER_ENABLED", "true")
+        monkeypatch.setenv("SMARTBI_AGENT_LAYER_ENABLED", "TRUE")
         enabled = await client.get(path, params=dates, headers=headers)
         assert enabled.status_code == 400
         assert enabled.json()["message"] == "start_date > end_date"

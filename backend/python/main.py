@@ -443,7 +443,7 @@ async def lifespan(app: FastAPI):
     # Agent layer narrative_cache TTL pruner — hourly background task.
     # Gated on SMARTBI_AGENT_LAYER_ENABLED so disabled tenants don't touch the table.
     _narrative_pruner_task = None
-    if agent_layer_enabled():
+    if os.getenv("SMARTBI_AGENT_LAYER_ENABLED", "").lower() in ("1", "true", "yes"):
         try:
             import asyncio as _asyncio
             from smartbi.agent.narrative_cache import NarrativeCacheService
@@ -1008,7 +1008,7 @@ app.include_router(agent_ops_router, tags=["Agent Operations"])
 from smartbi.api.blacklake_metric import router as blacklake_metric_router
 app.include_router(blacklake_metric_router, tags=["Blacklake Metric (internal)"])
 
-from smartbi.agent.api import agent_layer_enabled, require_agent_layer, router as agent_router
+from smartbi.agent.api import require_agent_layer, router as agent_router
 
 app.include_router(agent_router, prefix="/api/smartbi", dependencies=[Depends(require_agent_layer)])
 

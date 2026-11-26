@@ -44,12 +44,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/insights", tags=["Agent Insights"])
 
 
-def agent_layer_enabled() -> bool:
-    return os.getenv("SMARTBI_AGENT_LAYER_ENABLED", "").strip().lower() in ("1", "true", "yes")
-
-
 def require_agent_layer() -> None:
-    if not agent_layer_enabled():
+    # Match the former route-registration condition. Pruner-only values do not enable requests.
+    if os.getenv("SMARTBI_AGENT_LAYER_ENABLED", "false").lower() != "true":
         raise HTTPException(status_code=503, detail="Dashboard insights are disabled")
 
 DEFAULT_QUESTION = "给我这段时间的经营分析建议，重点关注营业额、门店表现和折扣结构。"
