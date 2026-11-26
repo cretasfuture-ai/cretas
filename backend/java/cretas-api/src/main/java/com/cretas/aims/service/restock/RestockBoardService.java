@@ -410,7 +410,9 @@ public class RestockBoardService {
         for (FinishedGoodsBatch batch : finishedGoodsBatchRepository.findAvailableBatchesFefoAllWarehousesExcluding(
                 factoryId, productTypeId, WarehouseCodes.WH_RD)) {
             BigDecimal nativeAvailable = batch.getAvailableQuantity();
-            BigDecimal boxes = BOX_UNIT.equals(batch.getUnit()) ? nativeAvailable
+            // 先走单位契约直换（同一单位/同义单位原样返回，不需要规格）；换不了再按包装与克重规格换算。
+            BigDecimal direct = FgQuantityUnitConverter.convert(nativeAvailable, batch.getUnit(), BOX_UNIT, null);
+            BigDecimal boxes = direct != null ? direct
                     : FgQuantityUnitConverter.convertWithPackaging(
                             nativeAvailable, batch.getUnit(), BOX_UNIT, gramsPerUnit,
                             batch.getPackagingUnit(), batch.getPackagingBaseUnit(), batch.getPackagingFactor(),
