@@ -11,13 +11,11 @@ import {
   getCalibrationSession,
   updateCalibrationSessionStatus,
   executeCalibrationEvaluation,
-  getCalibrationHistory,
-  getToolReliabilityRanking
+  getCalibrationHistory
 } from '@/api/calibration';
 import type {
   CalibrationSession,
-  CalibrationHistoryItem,
-  ToolReliabilityItem
+  CalibrationHistoryItem
 } from '@/types/calibration';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
@@ -50,7 +48,13 @@ const sessionId = computed(() => route.params.id as string);
 const loading = ref(false);
 const session = ref<CalibrationSession | null>(null);
 const historyItems = ref<CalibrationHistoryItem[]>([]);
-const toolReliability = ref<ToolReliabilityItem[]>([]);
+const sessionUnavailableReason = ref('');
+const historyUnavailableReason = ref('');
+const scoreDetails = computed(() => [
+  { label: '简洁性', score: session.value?.results?.concisenessScore },
+  { label: '成功率', score: session.value?.results?.successRateScore },
+  { label: '效率', score: session.value?.results?.efficiencyScore },
+]);
 
 // 图表
 const radarChart = ref<echarts.ECharts | null>(null);
@@ -111,137 +115,34 @@ async function loadData(silent = false) {
     loading.value = true;
   }
 
-  try {
-    const [sessionRes, historyRes, reliabilityRes] = await Promise.all([
-      getCalibrationSession(sessionId.value),
-      getCalibrationHistory({ sessionId: sessionId.value, page: 0, size: 20 }),
-      getToolReliabilityRanking(authStore.factoryId, 10)
-    ]);
+  const [sessionResult, historyResult] = await Promise.allSettled([
+    getCalibrationSession(sessionId.value),
+    getCalibrationHistory({ sessionId: sessionId.value, page: 0, size: 20 }),
+  ]);
 
-    // Apr 21 2026: drop generateMock fallback. Users saw fake calibration
-    // sessions and treated them as real. Prefer empty state.
-    if (sessionRes.success && sessionRes.data) {
-      session.value = sessionRes.data;
-    } else {
-      session.value = null as never;
-    }
+  const sessionResponse = sessionResult.status === 'fulfilled' ? sessionResult.value : null;
+  session.value = sessionResponse?.success ? sessionResponse.data ?? null : null;
+  sessionUnavailableReason.value = session.value ? '' : unavailableReason(sessionResult, '校准会话详情');
 
-    if (historyRes.success && historyRes.data) {
-      historyItems.value = historyRes.data.content || [];
-    } else {
-      historyItems.value = [];
-    }
+  const historyResponse = historyResult.status === 'fulfilled' ? historyResult.value : null;
+  const history = historyResponse?.success ? historyResponse.data?.content : undefined;
+  historyItems.value = history ?? [];
+  historyUnavailableReason.value = history ? '' : unavailableReason(historyResult, '校准操作历史');
 
-    if (reliabilityRes.success && reliabilityRes.data) {
-      toolReliability.value = reliabilityRes.data;
-    }
+  loading.value = false;
+  updateRadarChart();
+  updateTrendChart();
+}
 
-    // 更新图表
-    updateRadarChart();
-    updateTrendChart();
-  } catch (error) {
-    console.error('加载数据失败:', error);
-    if (!silent) {
-      ElMessage.error('加载数据失败');
-    }
-    session.value = null as never;
-    historyItems.value = [];
-  } finally {
-    loading.value = false;
+function unavailableReason(result: PromiseSettledResult<{ success: boolean; message: string }>, label: string) {
+  if (result.status === 'fulfilled') {
+    return result.value.success ? `接口未返回${label}` : result.value.message || `${label}加载失败`;
   }
-}
-
-function generateMockSession(): CalibrationSession {
-  return {
-    id: sessionId.value,
-    sessionName: '行为校准会话 #1',
-    sessionType: 'manual',
-    status: 'completed',
-    factoryId: authStore.factoryId,
-    factoryName: authStore.factoryId || '未知工厂',
-    description: '针对 ET-Agent 的行为校准，优化工具调用效率和准确性',
-    targetMetrics: ['conciseness', 'successRate', 'efficiency'],
-    startTime: new Date(Date.now() - 7200000).toISOString(),
-    endTime: new Date(Date.now() - 3600000).toISOString(),
-    duration: 3600,
-    progress: 100,
-    results: {
-      overallScore: 87.5,
-      concisenessScore: 92.3,
-      successRateScore: 97.1,
-      efficiencyScore: 85.6,
-      improvement: 8.5,
-      issues: [
-        {
-          type: 'efficiency',
-          severity: 'medium',
-          description: '部分工具调用存在冗余',
-          affectedTools: ['inventory_query', 'material_batch_query'],
-          suggestedAction: '优化调用链路，减少不必要的中间查询'
-        },
-        {
-          type: 'conciseness',
-          severity: 'low',
-          description: '输出内容偶尔包含不必要的解释',
-          suggestedAction: '精简输出模板，提供更直接的答案'
-        }
-      ],
-      recommendations: [
-        '建议每周进行一次行为校准',
-        '关注效率指标的持续改进',
-        '增加对异常情况的处理能力训练'
-      ]
-    },
-    createdBy: '1',
-    createdByName: '张三',
-    createdAt: new Date(Date.now() - 86400000).toISOString(),
-    updatedAt: new Date(Date.now() - 3600000).toISOString()
-  };
-}
-
-function generateMockHistory(): CalibrationHistoryItem[] {
-  return [
-    {
-      id: '1',
-      sessionId: sessionId.value,
-      sessionName: '行为校准会话 #1',
-      action: '会话完成',
-      details: '校准会话已完成，综合得分 87.5',
-      performedBy: '1',
-      performedByName: '系统',
-      performedAt: new Date(Date.now() - 3600000).toISOString()
-    },
-    {
-      id: '2',
-      sessionId: sessionId.value,
-      sessionName: '行为校准会话 #1',
-      action: '执行评估',
-      details: '开始执行行为评估...',
-      performedBy: '1',
-      performedByName: '张三',
-      performedAt: new Date(Date.now() - 5400000).toISOString()
-    },
-    {
-      id: '3',
-      sessionId: sessionId.value,
-      sessionName: '行为校准会话 #1',
-      action: '会话开始',
-      details: '校准会话已开始',
-      performedBy: '1',
-      performedByName: '张三',
-      performedAt: new Date(Date.now() - 7200000).toISOString()
-    },
-    {
-      id: '4',
-      sessionId: sessionId.value,
-      sessionName: '行为校准会话 #1',
-      action: '会话创建',
-      details: '创建了新的校准会话',
-      performedBy: '1',
-      performedByName: '张三',
-      performedAt: new Date(Date.now() - 86400000).toISOString()
-    }
-  ];
+  const error: unknown = result.reason;
+  if (error instanceof Error && 'status' in error && error.status === 404) {
+    return `后端尚未提供${label}接口`;
+  }
+  return error instanceof Error && error.message ? error.message : `${label}加载失败`;
 }
 
 // ==================== 图表初始化 ====================
@@ -279,9 +180,16 @@ function handleResize() {
 }
 
 function updateRadarChart() {
-  if (!radarChart.value || !session.value?.results) return;
+  if (!radarChart.value) return;
 
-  const results = session.value.results;
+  const scores = [...scoreDetails.value.map(({ score }) => score), session.value?.results?.overallScore];
+  if (scores.some(score => score == null)) {
+    radarChart.value.setOption({
+      title: { text: '— 接口未返回完整评分', left: 'center', top: 'center' },
+    }, true);
+    return;
+  }
+
   const option: echarts.EChartsOption = {
     tooltip: {
       trigger: 'item',
@@ -309,12 +217,7 @@ function updateRadarChart() {
     series: [{
       type: 'radar',
       data: [{
-        value: [
-          results.concisenessScore,
-          results.successRateScore,
-          results.efficiencyScore,
-          results.overallScore
-        ],
+        value: scores,
         name: '当前得分',
         areaStyle: {
           color: 'rgba(64, 158, 255, 0.3)'
@@ -330,7 +233,7 @@ function updateRadarChart() {
     }]
   };
 
-  radarChart.value.setOption(option);
+  radarChart.value.setOption(option, true);
 }
 
 function updateTrendChart() {
@@ -515,7 +418,7 @@ function getSessionTypeText(type: string) {
 }
 
 function formatDuration(seconds?: number) {
-  if (!seconds) return '-';
+  if (seconds == null) return '—';
   const minutes = Math.floor(seconds / 60);
   const secs = seconds % 60;
   if (minutes < 60) {
@@ -527,7 +430,7 @@ function formatDuration(seconds?: number) {
 }
 
 function formatDate(dateStr?: string) {
-  if (!dateStr) return '-';
+  if (!dateStr) return '—';
   return new Date(dateStr).toLocaleString('zh-CN', {
     year: 'numeric',
     month: '2-digit',
@@ -614,6 +517,8 @@ function getSeverityText(severity: string) {
       </div>
     </div>
 
+    <el-empty v-if="sessionUnavailableReason" :description="`— ${sessionUnavailableReason}`" />
+
     <!-- 基本信息 -->
     <div class="info-section" v-if="session">
       <el-card class="info-card">
@@ -629,9 +534,9 @@ function getSeverityText(severity: string) {
             <el-tag size="small" type="info">{{ getSessionTypeText(session.sessionType) }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="工厂">{{ session.factoryName || session.factoryId }}</el-descriptions-item>
-          <el-descriptions-item label="创建人">{{ session.createdByName || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="创建时间">{{ formatDate(session.createdAt) }}</el-descriptions-item>
-          <el-descriptions-item label="耗时">{{ formatDuration(session.duration) }}</el-descriptions-item>
+          <el-descriptions-item label="创建人"><span :title="session.createdByName ? undefined : '接口未返回创建人姓名'">{{ session.createdByName || '—' }}</span></el-descriptions-item>
+          <el-descriptions-item label="创建时间"><span :title="session.createdAt ? undefined : '接口未返回创建时间'">{{ formatDate(session.createdAt) }}</span></el-descriptions-item>
+          <el-descriptions-item label="耗时"><span :title="session.duration == null ? '接口未返回耗时' : undefined">{{ formatDuration(session.duration) }}</span></el-descriptions-item>
           <el-descriptions-item label="目标指标" :span="3">
             <el-tag
               v-for="metric in session.targetMetrics"
@@ -641,10 +546,10 @@ function getSeverityText(severity: string) {
             >
               {{ metric === 'conciseness' ? '简洁性' : metric === 'successRate' ? '成功率' : metric === 'efficiency' ? '效率' : metric }}
             </el-tag>
-            <span v-if="!session.targetMetrics?.length">-</span>
+            <span v-if="!session.targetMetrics?.length" title="接口未返回目标指标">—</span>
           </el-descriptions-item>
           <el-descriptions-item label="描述" :span="3">
-            {{ session.description || '-' }}
+            <span :title="session.description ? undefined : '接口未返回描述'">{{ session.description || '—' }}</span>
           </el-descriptions-item>
         </el-descriptions>
       </el-card>
@@ -660,14 +565,16 @@ function getSeverityText(severity: string) {
       </template>
       <div class="progress-content">
         <el-progress
-          :percentage="session.progress || 0"
+          v-if="session.progress != null"
+          :percentage="session.progress"
           :stroke-width="20"
           :text-inside="true"
           status="primary"
         />
+        <span v-else>— 接口未返回进度</span>
         <div class="progress-info">
           <span>正在执行校准评估...</span>
-          <span>已运行: {{ formatDuration(session.duration) }}</span>
+          <span :title="session.duration == null ? '接口未返回耗时' : undefined">已运行: {{ formatDuration(session.duration) }}</span>
         </div>
       </div>
     </el-card>
@@ -686,41 +593,30 @@ function getSeverityText(severity: string) {
             </template>
             <div class="score-overview">
               <div class="overall-score" :style="{ color: getScoreColor(session.results.overallScore) }">
-                {{ session.results.overallScore.toFixed(1) }}
+                {{ session.results.overallScore?.toFixed(1) ?? '—' }}
               </div>
               <div class="score-label">综合得分</div>
+              <div v-if="session.results.overallScore == null" class="score-label">接口未返回综合得分</div>
               <div
+                v-if="session.results.improvement != null"
                 class="improvement"
                 :style="{ color: session.results.improvement >= 0 ? '#67C23A' : '#F56C6C' }"
               >
                 {{ session.results.improvement >= 0 ? '+' : '' }}{{ session.results.improvement.toFixed(1) }}%
                 <span class="improvement-label">较上次</span>
               </div>
+              <div v-else class="score-label">— 接口未返回改进幅度</div>
             </div>
             <div class="score-details">
-              <div class="score-item">
-                <span class="score-name">简洁性</span>
+              <div v-for="{ label, score } in scoreDetails" :key="label" class="score-item">
+                <span class="score-name">{{ label }}</span>
                 <el-progress
-                  :percentage="session.results.concisenessScore"
+                  v-if="score != null"
+                  :percentage="score"
                   :stroke-width="10"
-                  :color="getScoreColor(session.results.concisenessScore)"
+                  :color="getScoreColor(score)"
                 />
-              </div>
-              <div class="score-item">
-                <span class="score-name">成功率</span>
-                <el-progress
-                  :percentage="session.results.successRateScore"
-                  :stroke-width="10"
-                  :color="getScoreColor(session.results.successRateScore)"
-                />
-              </div>
-              <div class="score-item">
-                <span class="score-name">效率</span>
-                <el-progress
-                  :percentage="session.results.efficiencyScore"
-                  :stroke-width="10"
-                  :color="getScoreColor(session.results.efficiencyScore)"
-                />
+                <span v-else :title="`接口未返回${label}得分`">—</span>
               </div>
             </div>
           </el-card>
@@ -755,6 +651,7 @@ function getSeverityText(severity: string) {
         </el-col>
       </el-row>
     </div>
+    <el-empty v-else-if="session" description="— 接口未返回评估结果" />
 
     <!-- 发现的问题 -->
     <el-card v-if="session?.results?.issues?.length" class="issues-card">
@@ -789,12 +686,12 @@ function getSeverityText(severity: string) {
             >
               {{ tool }}
             </el-tag>
-            <span v-if="!row.affectedTools?.length">-</span>
+            <span v-if="!row.affectedTools?.length" title="接口未返回受影响的工具">—</span>
           </template>
         </el-table-column>
         <el-table-column prop="suggestedAction" label="建议措施" min-width="200">
           <template #default="{ row }">
-            {{ row.suggestedAction || '-' }}
+            <span :title="row.suggestedAction ? undefined : '接口未返回建议措施'">{{ row.suggestedAction || '—' }}</span>
           </template>
         </el-table-column>
       </el-table>
@@ -844,7 +741,8 @@ function getSeverityText(severity: string) {
           </div>
         </el-timeline-item>
       </el-timeline>
-      <el-empty v-if="!historyItems.length" description="暂无操作历史" />
+      <el-empty v-if="historyUnavailableReason" :description="`— ${historyUnavailableReason}`" />
+      <el-empty v-else-if="!loading && !historyItems.length" description="暂无操作历史" />
     </el-card>
   </div>
 </template>

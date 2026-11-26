@@ -70,7 +70,12 @@ const selectedFactoryId = ref<string>('');
 // 统计数据
 const averageCompositeScore = ref<number | null>(null);
 const sessionCount = ref<number | null>(null);
+const scoreUnavailableReason = ref('正在加载平均综合得分');
+const sessionLoadError = ref('');
+const sessionCountReason = computed(() => sessionLoadError.value ||
+  (loading.value ? '正在加载校准会话' : '接口未返回会话总数'));
 let scoreRequest = 0;
+let sessionRequest = 0;
 
 // 创建会话对话框
 const createDialogVisible = ref(false);
@@ -96,13 +101,7 @@ const createFormRules = {
 
 // ==================== 数据加载 ====================
 
-onMounted(async () => {
-  await Promise.all([
-    loadFactoryOptions(),
-    loadStatistics()
-  ]);
-  loadData();
-});
+onMounted(() => Promise.all([loadFactoryOptions(), loadStatistics(), loadData()]));
 
 async function loadFactoryOptions() {
   if (!isPlatformAdmin.value) return;
@@ -121,7 +120,11 @@ async function loadStatistics() {
   const request = ++scoreRequest;
   averageCompositeScore.value = null;
   const factoryId = currentFactoryId.value;
-  if (!factoryId) return;
+  if (!factoryId) {
+    scoreUnavailableReason.value = '请先选择工厂';
+    return;
+  }
+  scoreUnavailableReason.value = '正在加载平均综合得分';
   const end = new Date();
   const start = new Date(end);
   start.setDate(end.getDate() - 29);
@@ -129,21 +132,23 @@ async function loadStatistics() {
     const response = await getCalibrationAverageScore(
       toDateString(start), toDateString(end), factoryId,
     );
-    if (request === scoreRequest && response.success) {
-      averageCompositeScore.value = response.data?.averageCompositeScore ?? null;
-    }
+    if (request !== scoreRequest) return;
+    if (!response.success) throw new Error(response.message);
+    const score = response.data?.averageCompositeScore;
+    averageCompositeScore.value = score ?? null;
+    scoreUnavailableReason.value = score === null ? '近30天暂无评分记录' : '接口未返回平均综合得分';
   } catch (e) {
-    // Interceptor shows specific toast; dedupe fallback
-    console.error('[失败]', e);
+    if (request === scoreRequest) {
+      scoreUnavailableReason.value = e instanceof Error && e.message ? e.message : '平均综合得分加载失败';
+    }
   }
 }
 
-// Apr 24 2026: 后端 /sessions 端点未实现, 避免误报 toast
-const featureNotImplemented = ref(false);
-
 async function loadData() {
+  const request = ++sessionRequest;
   loading.value = true;
   sessionCount.value = null;
+  sessionLoadError.value = '';
   try {
     const response = await getCalibrationSessions({
       page: pagination.value.page - 1,
@@ -155,23 +160,20 @@ async function loadData() {
       factoryId: currentFactoryId.value
     });
 
-    if (response.success && response.data) {
-      tableData.value = response.data.content || [];
-      pagination.value.total = response.data.totalElements || 0;
-      sessionCount.value = response.data.totalElements ?? null;
-    }
+    if (request !== sessionRequest) return;
+    if (!response.success || !response.data) throw new Error(response.message);
+    tableData.value = response.data.content ?? [];
+    sessionCount.value = response.data.totalElements ?? null;
+    pagination.value.total = sessionCount.value ?? 0;
   } catch (e) {
-    // Apr 24: 404 (endpoint 未实现) 时走友好 empty state, 不弹 toast
-    const err = e as { status?: number; code?: string; message?: string };
-    if (err?.status === 404 || err?.code === 'NOT_FOUND' || /资源不存在|not.*found/i.test(err?.message || '')) {
-      featureNotImplemented.value = true;
-      tableData.value = [];
-      pagination.value.total = 0;
-    } else {
-      console.error('[加载校准数据失败]', e);
-    }
+    if (request !== sessionRequest) return;
+    tableData.value = [];
+    pagination.value.total = 0;
+    sessionLoadError.value = e instanceof Error && 'status' in e && e.status === 404
+      ? '后端尚未提供校准会话列表接口'
+      : e instanceof Error && e.message ? e.message : '校准会话列表加载失败';
   } finally {
-    loading.value = false;
+    if (request === sessionRequest) loading.value = false;
   }
 }
 
@@ -392,7 +394,7 @@ function getSessionTypeIcon(type: string) {
 }
 
 function formatDuration(seconds?: number) {
-  if (!seconds) return '-';
+  if (seconds == null) return '—';
   const minutes = Math.floor(seconds / 60);
   const secs = seconds % 60;
   if (minutes < 60) {
@@ -404,7 +406,7 @@ function formatDuration(seconds?: number) {
 }
 
 function formatDate(dateStr?: string) {
-  if (!dateStr) return '-';
+  if (!dateStr) return '—';
   return new Date(dateStr).toLocaleString('zh-CN', {
     year: 'numeric',
     month: '2-digit',
@@ -433,8 +435,9 @@ function getScoreColor(score?: number) {
             <el-icon><Histogram /></el-icon>
           </div>
           <div class="stat-info">
-            <div class="stat-value">{{ sessionCount ?? '-' }}</div>
+            <div class="stat-value">{{ sessionCount ?? '—' }}</div>
             <div class="stat-label">{{ t('common.calibrationList.sessionCount') }}</div>
+            <div v-if="sessionCount === null" class="stat-label">{{ sessionCountReason }}</div>
           </div>
         </div>
       </el-card>
@@ -444,8 +447,9 @@ function getScoreColor(score?: number) {
             <el-icon><TrendCharts /></el-icon>
           </div>
           <div class="stat-info">
-            <div class="stat-value">{{ averageCompositeScore?.toFixed(1) ?? '-' }}</div>
+            <div class="stat-value">{{ averageCompositeScore?.toFixed(1) ?? '—' }}</div>
             <div class="stat-label">{{ t('common.calibrationList.averageCompositeScore30Days') }}</div>
+            <div v-if="averageCompositeScore === null" class="stat-label">{{ scoreUnavailableReason }}</div>
           </div>
         </div>
       </el-card>
@@ -455,8 +459,9 @@ function getScoreColor(score?: number) {
             <el-icon><Timer /></el-icon>
           </div>
           <div class="stat-info">
-            <div class="stat-value">-</div>
+            <div class="stat-value">—</div>
             <div class="stat-label">平均改进</div>
+            <div class="stat-label">后端未提供平均改进数据</div>
           </div>
         </div>
       </el-card>
@@ -467,7 +472,7 @@ function getScoreColor(score?: number) {
         <div class="card-header">
           <div class="header-left">
             <span class="page-title">行为校准管理</span>
-            <span class="data-count">共 {{ pagination.total }} 条记录</span>
+            <span class="data-count">{{ sessionCount === null ? '记录数 —' : `共 ${sessionCount} 条记录` }}</span>
           </div>
           <div class="header-right">
             <!-- 工厂选择器（平台管理员） -->
@@ -525,19 +530,10 @@ function getScoreColor(score?: number) {
         <el-button :icon="Refresh" @click="handleReset">重置</el-button>
       </div>
 
-      <!-- Apr 24 2026: 后端 /sessions 未实现的 friendly empty state -->
-      <el-alert v-if="featureNotImplemented" type="info" :closable="false" show-icon style="margin-bottom: 16px">
-        <template #title>
-          <strong>行为校准功能尚未上线</strong>
-        </template>
-        <template #default>
-          后端 API 正在开发中。本页是前端占位, 数据接口上线后自动生效。
-          如有紧急需求, 请联系平台管理员。
-        </template>
-      </el-alert>
+      <el-alert v-if="sessionLoadError" :title="sessionLoadError" type="info" :closable="false" show-icon style="margin-bottom: 16px" />
 
       <!-- 数据表格 -->
-      <el-table v-if="!featureNotImplemented" :data="tableData" v-loading="loading" empty-text="暂无数据" stripe border style="width: 100%">
+      <el-table v-else :data="tableData" v-loading="loading" empty-text="暂无数据" stripe border style="width: 100%">
         <el-table-column prop="sessionName" label="会话名称" min-width="180">
           <template #default="{ row }">
             <div class="session-name-cell">
@@ -563,49 +559,49 @@ function getScoreColor(score?: number) {
         <el-table-column prop="progress" label="进度" width="120" align="center">
           <template #default="{ row }">
             <el-progress
-              v-if="row.status === 'in_progress'"
-              :percentage="row.progress || 0"
+              v-if="row.status === 'in_progress' && row.progress != null"
+              :percentage="row.progress"
               :stroke-width="8"
               :show-text="true"
             />
-            <span v-else>-</span>
+            <span v-else :title="row.status === 'in_progress' ? '接口未返回进度' : '当前状态不显示进度'">—</span>
           </template>
         </el-table-column>
         <el-table-column label="得分" width="100" align="center">
           <template #default="{ row }">
             <span
-              v-if="row.results?.overallScore"
+              v-if="row.results?.overallScore != null"
               :style="{ color: getScoreColor(row.results.overallScore), fontWeight: 600 }"
             >
               {{ row.results.overallScore }}
             </span>
-            <span v-else>-</span>
+            <span v-else title="接口未返回综合得分">—</span>
           </template>
         </el-table-column>
         <el-table-column label="改进" width="90" align="center">
           <template #default="{ row }">
             <span
-              v-if="row.results?.improvement !== undefined"
+              v-if="row.results?.improvement != null"
               :style="{ color: row.results.improvement >= 0 ? '#67C23A' : '#F56C6C', fontWeight: 500 }"
             >
               {{ row.results.improvement >= 0 ? '+' : '' }}{{ row.results.improvement.toFixed(1) }}%
             </span>
-            <span v-else>-</span>
+            <span v-else title="接口未返回改进幅度">—</span>
           </template>
         </el-table-column>
         <el-table-column prop="duration" label="耗时" width="100" align="center">
           <template #default="{ row }">
-            {{ formatDuration(row.duration) }}
+            <span :title="row.duration == null ? '接口未返回耗时' : undefined">{{ formatDuration(row.duration) }}</span>
           </template>
         </el-table-column>
         <el-table-column prop="createdByName" label="创建人" width="100" align="center">
           <template #default="{ row }">
-            {{ row.createdByName || '-' }}
+            <span :title="row.createdByName ? undefined : '接口未返回创建人姓名'">{{ row.createdByName || '—' }}</span>
           </template>
         </el-table-column>
         <el-table-column prop="createdAt" label="创建时间" width="160">
           <template #default="{ row }">
-            {{ formatDate(row.createdAt) }}
+            <span :title="row.createdAt ? undefined : '接口未返回创建时间'">{{ formatDate(row.createdAt) }}</span>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="200" fixed="right" align="center">
@@ -658,7 +654,7 @@ function getScoreColor(score?: number) {
       </el-table>
 
       <!-- 分页 -->
-      <div class="pagination-wrapper">
+      <div v-if="sessionCount !== null" class="pagination-wrapper">
         <el-pagination
           v-model:current-page="pagination.page"
           v-model:page-size="pagination.size"
