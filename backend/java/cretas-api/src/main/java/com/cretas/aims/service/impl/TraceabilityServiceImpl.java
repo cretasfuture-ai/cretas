@@ -255,6 +255,7 @@ public class TraceabilityServiceImpl implements TraceabilityService {
 
     private static BusinessException unresolvedFinishedBatchProducer() {
         return new BusinessException(409, "成品批次无法确认唯一的生产批次")
+                .withHint("如已知对应的生产批号，请用该批号查询。否则请联系管理员核实成品批次的生产来源。")
                 .withCode("TRACE_FINISHED_BATCH_PRODUCER_UNRESOLVED");
     }
 
