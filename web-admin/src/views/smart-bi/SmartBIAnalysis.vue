@@ -407,9 +407,9 @@
   </div>
     </el-tab-pane>
     <el-tab-pane :label="i18n.global.t('common.ask.queryTab')" name="query">
-      <div v-if="fixedSource.state.value === 'pending'" role="status">正在核实本厂问数来源…</div>
-      <el-alert v-else-if="fixedSource.state.value === 'failed'" title="暂时无法核实本厂问数来源" type="error" :closable="false">
-        <el-button size="small" @click="fixedSource.reload">重试</el-button>
+      <div v-if="fixedSource.state.value === 'pending'" role="status">{{ t('common.blacklakeFixed.ask.checking') }}</div>
+      <el-alert v-else-if="fixedSource.state.value === 'failed'" :title="t('common.blacklakeFixed.ask.failed')" type="error" :closable="false">
+        <el-button size="small" @click="fixedSource.reload">{{ t('common.blacklakeFixed.source.retry') }}</el-button>
       </el-alert>
       <FactoryAnalysisChat v-else-if="fixedSource.state.value === 'blacklake'" blacklake />
       <AIQuery v-else />
@@ -507,6 +507,7 @@ import KPICard from '@/components/smartbi/KPICard.vue';
 import AIQuery from './AIQuery.vue';
 import FactoryAnalysisChat from './FactoryAnalysisChat.vue';
 import { useFixedBiSource } from '@/composables/useFixedBiSource';
+import { useT } from '@/i18n-pilot/useT';
 import { resolveTopTab } from './smartBIAnalysisTab';
 import ShareDialog from './analysis/ShareDialog.vue';
 import DataPreviewDialog from './analysis/DataPreviewDialog.vue';
@@ -572,6 +573,7 @@ import ChartInsightProvider from './components/ChartInsightProvider.vue';
 import { toDateString } from '@/utils/dateFormat';
 
 const authStore = useAuthStore();
+const { t } = useT();
 const factoryId = computed(() => authStore.factoryId);
 const appStore = useAppStore();
 

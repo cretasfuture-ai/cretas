@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { ExternalCostData, ExternalCostMetrics, ExternalProductionRow } from '@/api/smartbi/factoryGold';
 import { snapshotPeriod } from '@/composables/useFixedBiSource';
+import { whenLocaleReady } from '@/i18n';
+import { setExplicitLocale } from '@/i18n/preferences';
 import { BLACKLAKE_MODULES, fixedBiSnapshot, type FixedBiModule, type Snapshot } from '../blacklakeFixedBi';
 
 const row = (reportDate: string, goodQty: number, defectQty: number, unit = 'KG', processName = '成品入库'): ExternalProductionRow => ({
@@ -31,6 +33,24 @@ const production = {
 const before: Snapshot = { production: { ...production, rows: [row('2026-10-19', 80, 8)] }, cost: null };
 
 describe('fixed Blacklake metrics match their original measures', () => {
+  it.each([
+    ['en-US', 'Conforming finished product receipts'],
+    ['it-IT', 'Prodotti finiti conformi a magazzino'],
+  ])('localizes chart copy in %s without changing the finished-goods filter', async (locale, title) => {
+    try {
+      setExplicitLocale(locale);
+      await whenLocaleReady();
+      const finished = fixedBiSnapshot('dashboard', { production, cost }, before).charts.find(chart => chart.key === 'finished-KG');
+      expect(finished?.title).toBe(title);
+      expect(finished?.finding).toContain(title);
+      expect(finished?.total).toBe(100);
+      expect(finished?.previous).toBe(80);
+    } finally {
+      setExplicitLocale();
+      await whenLocaleReady();
+    }
+  });
+
   it('anchors the shared inclusive 30 day range to the last synchronized activity date', () => {
     expect(snapshotPeriod('2026-11-24')).toEqual(['2026-10-26', '2026-11-24']);
     expect(snapshotPeriod('2026-03-01')).toEqual(['2026-01-31', '2026-03-01']);

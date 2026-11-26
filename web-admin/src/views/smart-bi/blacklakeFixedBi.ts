@@ -1,34 +1,42 @@
 import type { ExternalCostData, ExternalMaterialIssue, ExternalProductionData, ExternalProductionRow } from '@/api/smartbi/factoryGold';
 
+import { localeNumber } from '@/i18n/format';
+import { defaultLocale } from '@/i18n/localeRegistry';
+import { useT } from '@/i18n-pilot/useT';
+
+const { t, zh } = useT();
+const bi = (key: string, values?: Record<string, string | number>) => t(`common.blacklakeFixed.${key}`, values);
+const finishedStage = zh('common.blacklakeFixed.chart.finishedStage');
+
 type Metric = 'finished' | 'products' | 'quality' | 'stages' | 'cost' | 'materials' | 'issuePrice';
 interface Module {
-  title: string;
+  titleKey: string;
   metrics: readonly Metric[];
-  missing?: string;
+  missingKey?: string;
 }
 
 export const BLACKLAKE_MODULES = {
-  dashboard: { title: '经营驾驶舱', metrics: ['finished', 'products', 'cost', 'quality'] },
-  overview: { title: '分析概览', metrics: ['finished', 'quality', 'cost', 'materials'] },
-  report: { title: 'AI 经营报告', metrics: ['finished', 'products', 'quality', 'cost', 'materials'] },
-  finance: { title: '财务', metrics: ['cost'], missing: '黑湖快照未提供收入、利润和应收应付；工单成本仅涵盖生产成本。' },
-  sales: { title: '销售', metrics: [], missing: '黑湖快照未提供销售订单、出货、成交金额或客户。成品入库不能作为销量。' },
-  trend: { title: '趋势', metrics: ['finished', 'cost'] },
-  kpi: { title: 'KPI 看板', metrics: ['finished', 'quality', 'stages'], missing: '黑湖未同步 KPI 目标、合格率目标或达标阈值。' },
-  indicator: { title: '指标中心', metrics: ['finished', 'quality', 'stages'], missing: '黑湖未同步计划量、标准工时或 KPI 目标。' },
-  factory: { title: '工厂图表', metrics: ['finished', 'products', 'quality', 'stages', 'cost', 'materials'] },
-  production: { title: '生产数据分析', metrics: ['finished', 'products', 'stages', 'quality'], missing: '黑湖报工快照不含投入量。出成率以成本页中具有同单位领料与产出的可比工单为准。' },
-  workshop: { title: '车间生产报表', metrics: ['stages'], missing: '黑湖同步频率以快照时间为准，无法显示实时工位状态。' },
-  bom: { title: 'BOM 用量对比', metrics: ['materials'], missing: '黑湖领料有实领数量，未同步 BOM 标准投入，无法计算标准差。' },
-  process: { title: '工序投入产出', metrics: ['stages'], missing: '黑湖报工未提供工序投入，无法核算工序投入产出比。' },
-  labor: { title: '人效分析', metrics: [], missing: '黑湖快照未提供实做工时、人员工时或人效分母。' },
-  quality: { title: '质量分析', metrics: ['quality'], missing: '仅统计报工不良，黑湖快照未提供质检单及抽检结果。' },
-  alerts: { title: '异常预警', metrics: ['quality', 'cost'], missing: '黑湖未同步预警阈值。仅显示快照过期、缺数、报工不良和有凭据的计价异常。' },
-  cost: { title: '成本分析', metrics: ['cost', 'materials'] },
-  costVariance: { title: '成本差异', metrics: ['cost'], missing: '黑湖未同步标准成本，图表只比较两段实绩。' },
-  costExceptions: { title: '成本损耗异常', metrics: ['cost', 'materials'], missing: '黑湖未同步损耗阈值。请结合缺价、冲销及已登记的异常核对工单和领料。' },
-  supply: { title: '进销存总览', metrics: ['materials'], missing: '黑湖同步仅涵盖生产领料，未提供采购入库、销售出库或期末库存。' },
-  price: { title: '物料均价趋势', metrics: ['issuePrice', 'materials'], missing: '按黑湖领料的有效单价计算；库存收发存的历史均价缺少源数据。' },
+  dashboard: { titleKey: 'common.blacklakeFixed.module.dashboard', metrics: ['finished', 'products', 'cost', 'quality'] },
+  overview: { titleKey: 'common.blacklakeFixed.module.overview', metrics: ['finished', 'quality', 'cost', 'materials'] },
+  report: { titleKey: 'common.blacklakeFixed.module.report', metrics: ['finished', 'products', 'quality', 'cost', 'materials'] },
+  finance: { titleKey: 'common.blacklakeFixed.module.finance', metrics: ['cost'], missingKey: 'gap.finance' },
+  sales: { titleKey: 'common.blacklakeFixed.module.sales', metrics: [], missingKey: 'gap.sales' },
+  trend: { titleKey: 'common.blacklakeFixed.module.trend', metrics: ['finished', 'cost'] },
+  kpi: { titleKey: 'common.blacklakeFixed.module.kpi', metrics: ['finished', 'quality', 'stages'], missingKey: 'gap.kpi' },
+  indicator: { titleKey: 'common.blacklakeFixed.module.indicator', metrics: ['finished', 'quality', 'stages'], missingKey: 'gap.indicator' },
+  factory: { titleKey: 'common.blacklakeFixed.module.factory', metrics: ['finished', 'products', 'quality', 'stages', 'cost', 'materials'] },
+  production: { titleKey: 'common.blacklakeFixed.module.production', metrics: ['finished', 'products', 'stages', 'quality'], missingKey: 'gap.production' },
+  workshop: { titleKey: 'common.blacklakeFixed.module.workshop', metrics: ['stages'], missingKey: 'gap.workshop' },
+  bom: { titleKey: 'common.blacklakeFixed.module.bom', metrics: ['materials'], missingKey: 'gap.bom' },
+  process: { titleKey: 'common.blacklakeFixed.module.process', metrics: ['stages'], missingKey: 'gap.process' },
+  labor: { titleKey: 'common.blacklakeFixed.module.labor', metrics: [], missingKey: 'gap.labor' },
+  quality: { titleKey: 'common.blacklakeFixed.module.quality', metrics: ['quality'], missingKey: 'gap.quality' },
+  alerts: { titleKey: 'common.blacklakeFixed.module.alerts', metrics: ['quality', 'cost'], missingKey: 'gap.alerts' },
+  cost: { titleKey: 'common.blacklakeFixed.module.cost', metrics: ['cost', 'materials'] },
+  costVariance: { titleKey: 'common.blacklakeFixed.module.costVariance', metrics: ['cost'], missingKey: 'gap.costVariance' },
+  costExceptions: { titleKey: 'common.blacklakeFixed.module.costExceptions', metrics: ['cost', 'materials'], missingKey: 'gap.costExceptions' },
+  supply: { titleKey: 'common.blacklakeFixed.module.supply', metrics: ['materials'], missingKey: 'gap.supply' },
+  price: { titleKey: 'common.blacklakeFixed.module.price', metrics: ['issuePrice', 'materials'], missingKey: 'gap.price' },
 } as const satisfies Record<string, Module>;
 
 export type FixedBiModule = keyof typeof BLACKLAKE_MODULES;
@@ -48,9 +56,8 @@ export interface FixedChart {
   finding: string;
 }
 
-const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 });
-export const formatBiValue = (value: number, unit: string) => `${number.format(value)} ${unit}`;
-const productLabel = (name: string | null, code: string) => name && name !== code ? `${name} · ${code}` : name || code || '未登记产品';
+export const formatBiValue = (value: number, unit: string) => `${localeNumber(value, { maximumFractionDigits: 6 })} ${unit}`;
+const productLabel = (name: string | null, code: string) => name && name !== code ? `${name} · ${code}` : name || code || bi('chart.unknownProduct');
 const total = (points: Point[]) => points.reduce((sum, point) => sum + point.value, 0);
 
 function grouped<Row>(rows: Row[], key: (row: Row) => string, value: (row: Row) => number): Point[] {
@@ -67,18 +74,21 @@ function chart(input: ChartInput, prior: Point[], totals?: { current: number; pr
   if (!input.points.length) return [];
   const points = [...input.points].sort(input.kind === 'line'
     ? (a, b) => a.label.localeCompare(b.label)
-    : (a, b) => b.value - a.value || a.label.localeCompare(b.label, 'zh-CN'));
+    : (a, b) => b.value - a.value || a.label.localeCompare(b.label, defaultLocale));
   const highest = points.reduce((high, point) => point.value > high.value ? point : high);
   const current = totals?.current ?? total(points);
   const previous = totals ? totals.previous : (prior.length ? total(prior) : null);
-  const changeUnit = input.unit === '%' ? '个百分点' : input.unit;
-  const comparison = previous === null ? '前一等长期间缺少可比记录'
-    : `前一等长期间为 ${formatBiValue(previous, input.unit)}，变化 ${formatBiValue(current - previous, changeUnit)}`;
+  const changeUnit = input.unit === '%' ? bi('chart.points') : input.unit;
+  const comparison = previous === null ? bi('chart.noComparison')
+    : bi('chart.comparison', { previous: formatBiValue(previous, input.unit), change: formatBiValue(current - previous, changeUnit) });
   return [{ ...input, points, total: current, previous,
-    finding: `${input.title}为 ${formatBiValue(current, input.unit)}。${highest.label}最高，为 ${formatBiValue(highest.value, input.unit)}。${comparison}。` }];
+    finding: bi('chart.finding', {
+      title: input.title, current: formatBiValue(current, input.unit), peak: highest.label,
+      highest: formatBiValue(highest.value, input.unit), comparison,
+    }) }];
 }
 
-const finished = (rows: ExternalProductionRow[], unit: string) => rows.filter(row => row.processName === '成品入库' && row.unit === unit);
+const finished = (rows: ExternalProductionRow[], unit: string) => rows.filter(row => row.processName === finishedStage && row.unit === unit);
 function costPoints(data: ExternalCostData | null): Point[] {
   if (data?.permissionMessage) return [];
   // The cost page's plotted values are the daily total returned by this endpoint.
@@ -143,7 +153,7 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
   const rows = current.production?.rows ?? [];
   const prior = previous.production?.rows ?? [];
   const units = [...new Set(rows.map(row => row.unit).filter(Boolean))].sort();
-  const notices = module.missing ? [module.missing] : [];
+  const notices = module.missingKey ? [bi(module.missingKey)] : [];
   const charts: FixedChart[] = [];
 
   for (const metric of module.metrics) {
@@ -154,9 +164,9 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
         const byDate = metric === 'finished';
         const key = byDate ? (row: ExternalProductionRow) => row.reportDate
           : (row: ExternalProductionRow) => productLabel(row.productName, row.productCode);
-        const basis = '黑湖报工 · 成品入库工序 · 按同一单位汇总良品，其他工序与单位分别统计。';
+        const basis = bi('chart.finishedBasis');
         for (const unit of units) {
-          charts.push(...chart({ key: `${metric}-${unit}`, title: byDate ? '成品入库良品' : '成品良品排行',
+          charts.push(...chart({ key: `${metric}-${unit}`, title: bi(byDate ? 'chart.finished' : 'chart.products'),
             unit, basis, kind: byDate ? 'line' : 'bar', points: grouped(finished(rows, unit), key, row => row.goodQty) },
           grouped(finished(prior, unit), key, row => row.goodQty)));
         }
@@ -173,11 +183,14 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
           if (currentRate === null) continue;
           const defects = selected.filter(row => row.defectQty > 0);
           const top = defects.reduce<ExternalProductionRow | null>((max, row) => !max || row.defectQty > max.defectQty ? row : max, null);
-          const title = `${processName}报工不良率（${unit}）`;
+          const title = bi('chart.quality', { process: processName, unit });
           charts.push(...chart({ key: `quality-${key}`, title, unit: '%', kind: 'line', points: dailyRates(selected),
-            basis: '同一工序、同一计量单位的不良量 ÷（良品量 + 不良量）。无分母日期留空。' },
+            basis: bi('chart.qualityBasis') },
           dailyRates(previousRows), { current: currentRate, previous: rate(previousRows) }));
-          if (top) notices.push(`需核实 · ${top.reportDate} ${productLabel(top.productName, top.productCode)}，${processName}报工不良 ${formatBiValue(top.defectQty, unit)}，为该工序和单位内最高单个产品日记录。`);
+          if (top) notices.push(bi('chart.qualityNotice', {
+            date: top.reportDate, product: productLabel(top.productName, top.productCode),
+            process: processName, value: formatBiValue(top.defectQty, unit),
+          }));
         }
         break;
       }
@@ -191,23 +204,23 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
             const process = point.label;
             const trend = (data: ExternalProductionRow[]) => grouped(
               data.filter(row => row.unit === unit && row.processName === process), row => row.reportDate, row => row.goodQty);
-            charts.push(...chart({ key: `stage-${JSON.stringify([process, unit])}`, title: `${process}良品`, unit, kind: 'line',
-              points: trend(rows), basis: '按工序和单位独立统计，同一批次可跨工序，工序间不可相加。' },
+            charts.push(...chart({ key: `stage-${JSON.stringify([process, unit])}`, title: bi('chart.stage', { process }), unit, kind: 'line',
+              points: trend(rows), basis: bi('chart.stageBasis') },
             trend(prior), { current: point.value, previous: before.get(process) ?? null }));
           }
         }
         break;
       case 'cost': {
         const cost = current.cost;
-        charts.push(...chart({ key: 'cost-daily', title: '每日工单总成本', unit: '元', kind: 'line',
-          points: costPoints(cost), basis: '按工单成本日，取同期间成本页的黑湖总成本。工单成本不含制费。' }, costPoints(previous.cost)));
-        charts.push(...chart({ key: 'cost-product', title: '产品工单总成本', unit: '元', kind: 'bar',
-          points: productCosts(cost), basis: '按黑湖产品编码与工单成本日汇总，含已记录的冲销。' }, productCosts(previous.cost)));
+        charts.push(...chart({ key: 'cost-daily', title: bi('chart.costDaily'), unit: bi('chart.yuan'), kind: 'line',
+          points: costPoints(cost), basis: bi('chart.costDailyBasis') }, costPoints(previous.cost)));
+        charts.push(...chart({ key: 'cost-product', title: bi('chart.costProduct'), unit: bi('chart.yuan'), kind: 'bar',
+          points: productCosts(cost), basis: bi('chart.costProductBasis') }, productCosts(previous.cost)));
         const summary = cost?.summary;
-        if (summary?.costMissingOrders) notices.push(`需核实 · ${summary.costMissingOrders} 张工单缺总成本。`);
-        if (summary?.overheadMissingCount) notices.push(`缺数 · ${summary.overheadMissingCount} 张工单未提供制费。`);
+        if (summary?.costMissingOrders) notices.push(bi('chart.missingCost', { count: summary.costMissingOrders }));
+        if (summary?.overheadMissingCount) notices.push(bi('chart.missingOverhead', { count: summary.overheadMissingCount }));
         for (const day of cost?.daily.filter(row => row.hasMaterialCredit) ?? []) {
-          notices.push(`需核实 · ${day.costDate} 含材料冲销或退料。`);
+          notices.push(bi('chart.materialCredit', { date: day.costDate }));
         }
         break;
       }
@@ -219,13 +232,16 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
           if (!unit) continue;
           const points = (data: typeof issues) => grouped(data.filter(row => row.unit === unit),
             row => productLabel(row.materialName, row.materialCode), row => row.quantity);
-          charts.push(...chart({ key: `issues-${unit}`, title: '物料领料净量', unit, kind: 'bar', points: points(issues),
-            basis: '黑湖领料及退料，含本期工单关联的跨期领料。按同单位加总。' }, points(before)));
+          charts.push(...chart({ key: `issues-${unit}`, title: bi('chart.materials'), unit, kind: 'bar', points: points(issues),
+            basis: bi('chart.materialsBasis') }, points(before)));
         }
         const missing = issues.filter(row => row.priceSource === 'price_missing' || row.priceSource === 'invalid_valuation');
         if (missing.length) {
           const sample = missing[0];
-          notices.push(`需核实 · ${missing.length} 条领料缺价或计价待核，例如 ${sample.issueDate} ${productLabel(sample.materialName, sample.materialCode)}（工单 ${sample.workOrderCode || '未登记'}）。`);
+          notices.push(bi('chart.missingPrice', {
+            count: missing.length, date: sample.issueDate, material: productLabel(sample.materialName, sample.materialCode),
+            order: sample.workOrderCode || bi('chart.unknownOrder'),
+          }));
         }
         break;
       }
@@ -237,7 +253,7 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
           && (row.priceSource === 'reported' || row.priceSource === 'moving_avg'));
         const byMaterial = new Map(eligible.map(row => [key(row), row]));
         const ranked = grouped(eligible, key, () => 1).sort((a, b) => b.value - a.value || a.label.localeCompare(b.label));
-        if (ranked.length > 3) notices.push('按有效计价行数显示前三个物料与单位组合，完整领料仍可在成本分析核对。');
+        if (ranked.length > 3) notices.push(bi('chart.priceLimit'));
         for (const { label } of ranked.slice(0, 3)) {
           const example = byMaterial.get(label);
           if (!example?.unit) continue;
@@ -245,20 +261,16 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
           const previousPrice = weightedPrices(earlier.filter(row => key(row) === label));
           if (currentPrice.average === null) continue;
           charts.push(...chart({
-            key: `issue-price-${label}`, title: `${productLabel(example.materialName, example.materialCode)}领料加权均价`,
-            unit: `元/${example.unit}`, kind: 'line', points: currentPrice.points,
-            basis: '同物料、同单位的正数领料，按领用量加权有效单价。退料和缺价或待核行不参与。',
+            key: `issue-price-${label}`, title: bi('chart.price', { material: productLabel(example.materialName, example.materialCode) }),
+            unit: bi('chart.yuanPerUnit', { unit: example.unit }), kind: 'line', points: currentPrice.points,
+            basis: bi('chart.priceBasis'),
           }, previousPrice.points, { current: currentPrice.average, previous: previousPrice.average }));
         }
         break;
       }
     }
     if (charts.length === start) {
-      const missing: Record<Metric, string> = {
-        finished: '成品入库良品', products: '产品良品排行', quality: '可计算分母的报工不良率',
-        stages: '带工序与单位的报工', cost: '有金额的工单成本', materials: '带计量单位的领料', issuePrice: '有效领料单价',
-      };
-      notices.push(`缺数 · 所选期间没有可展示的${missing[metric]}。`);
+      notices.push(bi('chart.missingMetric', { metric: bi(`metric.${metric}`) }));
     }
   }
   if (module.metrics.some(metric => metric === 'cost' || metric === 'materials') && current.cost?.permissionMessage) {

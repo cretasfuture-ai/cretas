@@ -7,8 +7,10 @@ import { resolveProductionAnalysisTab, canSeeFactoryTypeGatedTabs } from '@/view
 import { resolveBusinessAnalysisTab } from './businessAnalysisTab';
 import BlacklakeFixedBoard from './BlacklakeFixedBoard.vue';
 import type { FixedBiModule } from './blacklakeFixedBi';
+import { useT } from '@/i18n-pilot/useT';
 
 const props = defineProps<{ page: FixedBiModule | 'business' | 'productionHub' }>();
+const { t } = useT();
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
@@ -19,17 +21,17 @@ watch(factoryId, () => { nativeSelected.value = false; }, { flush: 'sync' });
 provide(explicitNativeBiSource, computed(() => nativeSelected.value || state.value === 'native'));
 
 const businessTabs = [
-  { key: 'finance', label: '财务' }, { key: 'sales', label: '销售' },
-  { key: 'trend', label: '趋势' }, { key: 'kpi', label: 'KPI·指标' },
-  { key: 'factory', label: '工厂图表' },
+  { key: 'finance', labelKey: 'common.blacklakeFixed.module.finance' }, { key: 'sales', labelKey: 'common.blacklakeFixed.module.sales' },
+  { key: 'trend', labelKey: 'common.blacklakeFixed.module.trend' }, { key: 'kpi', labelKey: 'common.blacklakeFixed.tab.kpi' },
+  { key: 'factory', labelKey: 'common.blacklakeFixed.module.factory' },
 ];
 const productionTabs = [
-  { key: 'data-analysis', label: '生产数据分析', module: 'production' },
-  { key: 'bom-achievement', label: 'BOM 用量对比', module: 'bom' },
-  { key: 'process-io', label: '工序投入产出', module: 'process' },
-  { key: 'labor-efficiency', label: '人效分析', module: 'labor' },
-  { key: 'workshop-report', label: '车间生产报表', module: 'workshop' },
-  { key: 'yield-cost', label: '成品出厂核算', module: 'cost' },
+  { key: 'data-analysis', labelKey: 'common.blacklakeFixed.module.production', module: 'production' },
+  { key: 'bom-achievement', labelKey: 'common.blacklakeFixed.module.bom', module: 'bom' },
+  { key: 'process-io', labelKey: 'common.blacklakeFixed.module.process', module: 'process' },
+  { key: 'labor-efficiency', labelKey: 'common.blacklakeFixed.module.labor', module: 'labor' },
+  { key: 'workshop-report', labelKey: 'common.blacklakeFixed.module.workshop', module: 'workshop' },
+  { key: 'yield-cost', labelKey: 'common.blacklakeFixed.tab.yieldCost', module: 'cost' },
 ] as const;
 const visibleProductionTabs = computed(() => canSeeFactoryTypeGatedTabs(auth.factoryType)
   ? productionTabs : productionTabs.slice(0, 4));
@@ -52,33 +54,33 @@ function selectKpi(sub: string | number) {
 </script>
 
 <template>
-  <div v-if="state === 'pending'" role="status">正在核实本厂数据来源…</div>
+  <div v-if="state === 'pending'" role="status">{{ t('common.blacklakeFixed.source.checking') }}</div>
   <el-alert v-else-if="state === 'failed'" type="error" :closable="false" show-icon>
-    <template #title>暂时无法核实本厂分析数据来源</template>
-    <el-button size="small" @click="reload">重试</el-button>
+    <template #title>{{ t('common.blacklakeFixed.source.failed') }}</template>
+    <el-button size="small" @click="reload">{{ t('common.blacklakeFixed.source.retry') }}</el-button>
   </el-alert>
   <template v-else>
     <div v-if="state === 'blacklake'" class="bi-source-control" data-testid="fixed-bi-source">
-      <el-radio-group v-model="nativeSelected" aria-label="分析数据来源">
-        <el-radio-button :value="false">黑湖</el-radio-button>
-        <el-radio-button :value="true">本系统</el-radio-button>
+      <el-radio-group v-model="nativeSelected" :aria-label="t('common.blacklakeFixed.source.label')">
+        <el-radio-button :value="false">{{ t('common.blacklakeFixed.source.blacklake') }}</el-radio-button>
+        <el-radio-button :value="true">{{ t('common.blacklakeFixed.source.native') }}</el-radio-button>
       </el-radio-group>
-      <span v-if="nativeSelected">当前仅使用 Cretas 本系统数据。上传报表另见「AI 问答 / 数据分析」。</span>
-      <span v-else>当前仅使用黑湖同步数据。</span>
+      <span v-if="nativeSelected">{{ t('common.blacklakeFixed.source.nativeHelp') }}</span>
+      <span v-else>{{ t('common.blacklakeFixed.source.blacklakeHelp') }}</span>
     </div>
     <template v-if="state === 'blacklake' && !nativeSelected">
       <template v-if="page === 'business'">
         <el-tabs :model-value="businessTab" @tab-change="selectTab">
-          <el-tab-pane v-for="tab in businessTabs" :key="tab.key" :name="tab.key" :label="tab.label" />
+          <el-tab-pane v-for="tab in businessTabs" :key="tab.key" :name="tab.key" :label="t(tab.labelKey)" />
         </el-tabs>
         <el-radio-group v-if="businessTab === 'kpi'" class="bi-source-control"
-          :model-value="route.query.sub === 'indicator' ? 'indicator' : 'kpi'" aria-label="KPI 和指标中心" @change="selectKpi">
-          <el-radio-button value="kpi">KPI 看板</el-radio-button>
-          <el-radio-button value="indicator">指标中心</el-radio-button>
+          :model-value="route.query.sub === 'indicator' ? 'indicator' : 'kpi'" :aria-label="t('common.blacklakeFixed.source.kpiGroup')" @change="selectKpi">
+          <el-radio-button value="kpi">{{ t('common.blacklakeFixed.module.kpi') }}</el-radio-button>
+          <el-radio-button value="indicator">{{ t('common.blacklakeFixed.module.indicator') }}</el-radio-button>
         </el-radio-group>
       </template>
       <el-tabs v-if="page === 'productionHub'" :model-value="productionTab" @tab-change="selectTab">
-        <el-tab-pane v-for="tab in visibleProductionTabs" :key="tab.key" :name="tab.key" :label="tab.label" />
+        <el-tab-pane v-for="tab in visibleProductionTabs" :key="tab.key" :name="tab.key" :label="t(tab.labelKey)" />
       </el-tabs>
       <BlacklakeFixedBoard :factory-id="factoryId" :module="selectedModule" :default-period="period" :overview="overview" />
     </template>

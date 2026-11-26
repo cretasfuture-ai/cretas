@@ -3,8 +3,10 @@ import { computed } from 'vue';
 import VChart from 'vue-echarts';
 import '@/utils/echarts';
 import { formatBiValue, type FixedChart } from './blacklakeFixedBi';
+import { useT } from '@/i18n-pilot/useT';
 
 const props = defineProps<{ chart: FixedChart }>();
+const { t } = useT();
 const option = computed(() => {
   const { title, kind, points, unit } = props.chart;
   return {
@@ -22,16 +24,16 @@ const option = computed(() => {
 <template>
   <article class="blacklake-fixed-chart" data-testid="blacklake-fixed-chart">
     <h3>{{ chart.title }} <span>· {{ chart.unit }}</span></h3>
-    <VChart :option="option" class="plot" autoresize :aria-label="`${chart.title}，单位 ${chart.unit}`" role="img" />
-    <section class="chart-analysis" data-testid="blacklake-chart-analysis" aria-label="图下分析">
-      <strong>图下分析</strong>
+    <VChart :option="option" class="plot" autoresize :aria-label="t('common.blacklakeFixed.chart.aria', { title: chart.title, unit: chart.unit })" role="img" />
+    <section class="chart-analysis" data-testid="blacklake-chart-analysis" :aria-label="t('common.blacklakeFixed.chart.analysis')">
+      <strong>{{ t('common.blacklakeFixed.chart.analysis') }}</strong>
       <p>{{ chart.finding }}</p>
       <p class="basis">{{ chart.basis }}</p>
     </section>
     <details>
-      <summary>核对图表数据（{{ chart.points.length }} 项）</summary>
+      <summary>{{ t('common.blacklakeFixed.chart.verify', { count: chart.points.length }) }}</summary>
       <table>
-        <thead><tr><th scope="col">日期或项目</th><th scope="col">读数</th></tr></thead>
+        <thead><tr><th scope="col">{{ t('common.blacklakeFixed.chart.item') }}</th><th scope="col">{{ t('common.blacklakeFixed.chart.value') }}</th></tr></thead>
         <tbody><tr v-for="point in chart.points" :key="point.label">
           <td>{{ point.label }}</td><td>{{ formatBiValue(point.value, chart.unit) }}</td>
         </tr></tbody>

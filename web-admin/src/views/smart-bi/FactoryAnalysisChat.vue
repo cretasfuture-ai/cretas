@@ -6,6 +6,7 @@ import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import { ApiError } from '@/types/api';
 import { toDateString } from '@/utils/dateFormat';
+import { useT } from '@/i18n-pilot/useT';
 import PeriodSelector, { type PeriodSelection } from '@/components/smartbi/PeriodSelector.vue';
 import { getUploadHistory, type UploadHistoryItem } from '@/api/smartbi/upload';
 import { markAnalysisUnhelpful } from '@/api/smartbi/analysis-feedback';
@@ -138,6 +139,7 @@ const identityKey = computed(() => JSON.stringify([
 ]));
 
 const props = defineProps<{ blacklake?: boolean }>();
+const { t } = useT();
 const source = ref<FactoryChartSource>(initialScope.source);
 const uploadId = ref<number | null>(initialScope.uploadId);
 const jointMode = ref(initialScope.jointRequested);
@@ -183,7 +185,7 @@ const filteredCatalog = computed(() => {
 function catalogChartTypeLabel(chartType: string): string {
   return chartTypeNames[chartType] || '图表类型未提供';
 }
-const businessSourceLabel = computed(() => props.blacklake ? '黑湖同步数据' : '业务系统');
+const businessSourceLabel = computed(() => props.blacklake ? t('common.blacklakeFixed.ask.source') : '业务系统');
 const sourceLabel = computed(() => source.value === 'business' ? businessSourceLabel.value : '上传报表');
 const selectedJointUploads = computed<FactoryJointUploads | null>(() => {
   const value = { inspectionUploadId: inspectionUploadId.value, costUploadId: costUploadId.value };
@@ -697,7 +699,7 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
           <span v-if="uploadError" class="scope-error">{{ uploadError }}</span>
         </template>
       </div>
-      <p v-if="blacklake && source === 'business'">默认按黑湖报工与已授权工单成本问数。上传报表需单独选择。</p>
+      <p v-if="blacklake && source === 'business'">{{ t('common.blacklakeFixed.ask.help') }}</p>
       <div v-if="source === 'upload' && jointMode" class="scope-row" data-testid="factory-analysis-joint-selection">
         <label>质检报表</label>
         <el-select v-model="inspectionUploadId" filterable clearable :loading="uploadsLoading" placeholder="选择质检明细" data-testid="factory-analysis-inspection-upload">
