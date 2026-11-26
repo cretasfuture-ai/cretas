@@ -1,8 +1,14 @@
 package com.cretas.aims.service.inventory.impl;
 
+import com.cretas.aims.repository.product.ProductPackagingSpecRepository;
+import com.cretas.aims.support.FinishedGoodsPackagingFixture;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
 import com.cretas.aims.entity.enums.TransferItemType;
 import com.cretas.aims.entity.enums.TransferStatus;
 import com.cretas.aims.entity.enums.TransferType;
+import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
 import com.cretas.aims.entity.inventory.InternalTransfer;
 import com.cretas.aims.entity.inventory.InternalTransferItem;
 import com.cretas.aims.exception.BusinessException;
@@ -68,6 +74,44 @@ class TransferReceiveActualQuantityTest {
                 applicationEventPublisher,
                 materialBatchService,
                 rawMaterialTypeRepository);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void finishedGoodsReceiptUsesTargetFactoryCartonSpec(boolean configured) {
+        InternalTransfer transfer = buildShippedTransfer(71L, new BigDecimal("10"));
+        transfer.setStatus(TransferStatus.RECEIVED);
+        transfer.setTargetWarehouseId("TARGET-WAREHOUSE");
+        InternalTransferItem item = transfer.getItems().get(0);
+        item.setItemType(TransferItemType.FINISHED_GOODS);
+        item.setMaterialTypeId(null);
+        item.setProductTypeId("PT-001");
+        item.setItemName("成品");
+        item.setUnit("g");
+
+        var spec = FinishedGoodsPackagingFixture.carton("F006", "PT-001", "kg");
+        spec.setId("target-case-spec");
+        var specs = org.mockito.Mockito.mock(ProductPackagingSpecRepository.class);
+        if (configured) {
+            when(specs.findByFactoryIdAndProductTypeIdAndActiveTrueOrderBySortOrderAscCreatedAtAsc("F006", "PT-001"))
+                    .thenReturn(List.of(spec));
+        }
+        ReflectionTestUtils.setField(service, "productPackagingSpecRepository", specs);
+        when(transferRepository.findByIdAndEitherFactoryId("TRF-001", "F006"))
+                .thenReturn(Optional.of(transfer));
+        when(transferRepository.save(any(InternalTransfer.class))).thenAnswer(i -> i.getArgument(0));
+
+        service.confirmTransfer("F006", "TRF-001", 1L);
+
+        ArgumentCaptor<FinishedGoodsBatch> cap = ArgumentCaptor.forClass(FinishedGoodsBatch.class);
+        verify(finishedGoodsBatchRepository).save(cap.capture());
+        assertThat(cap.getValue().getFactoryId()).isEqualTo("F006");
+        assertThat(cap.getValue().getUnit()).isEqualTo("g");
+        if (configured) {
+            FinishedGoodsPackagingFixture.assertSnapshot(cap.getValue(), spec);
+        } else {
+            FinishedGoodsPackagingFixture.assertNoSnapshot(cap.getValue());
+        }
     }
 
     private InternalTransfer buildShippedTransfer(Long itemId, BigDecimal shippedQty) {

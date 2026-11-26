@@ -1,5 +1,8 @@
 package com.cretas.aims.service.inventory.impl;
 
+import com.cretas.aims.repository.product.ProductPackagingSpecRepository;
+import com.cretas.aims.service.inventory.FinishedGoodsPackagingSnapshot;
+
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.inventory.CreateTransferRequest;
 import com.cretas.aims.dto.inventory.WarehouseTransferDeliveryDTO;
@@ -71,6 +74,9 @@ public class TransferServiceImpl implements TransferService {
     private final InternalTransferItemRepository transferItemRepository;
     private final MaterialBatchRepository materialBatchRepository;
     private final FinishedGoodsBatchRepository finishedGoodsBatchRepository;
+
+    @Autowired(required = false)
+    private ProductPackagingSpecRepository productPackagingSpecRepository;
     private final ApplicationEventPublisher applicationEventPublisher;
     private final MaterialBatchService materialBatchService;
     private final RawMaterialTypeRepository rawMaterialTypeRepository;
@@ -2493,6 +2499,7 @@ public class TransferServiceImpl implements TransferService {
             batch.setProductName(item.getItemName());
             batch.setProducedQuantity(qty);
             batch.setUnit(item.getUnit());
+            FinishedGoodsPackagingSnapshot.freeze(batch, productPackagingSpecRepository);
             batch.setUnitPrice(item.getUnitPrice());
             // MES↔ERP Fix #4: 保成本血缘 — 调入方成品批次继承调出方源批次的 unitCost (库存成本),
             //   否则 unitCost=null → 下游成本口径把内部搬库的成品当零成本 (honest-null → 0)。
