@@ -1847,7 +1847,7 @@ onBeforeUnmount(() => {
         :disabled="!canReview || submitting || hasUnavailablePhoto"
         @click="submitReview()"
       >
-        <Check /> {{ t('quality.labelChecks.title') }} <kbd v-if="!submitting">Space / Enter</kbd>
+        <Check /> {{ submitting ? t('quality.label_qc_review_workbench.text_18931020ad52') : t('quality.labelChecks.title') }} <kbd v-if="!submitting">Space / Enter</kbd>
       </button>
     </footer>
   </section>
