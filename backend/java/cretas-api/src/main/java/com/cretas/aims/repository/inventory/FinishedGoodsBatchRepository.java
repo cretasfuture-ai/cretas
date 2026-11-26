@@ -78,8 +78,7 @@ public interface FinishedGoodsBatchRepository extends JpaRepository<FinishedGood
                     (warehouse_id IS NOT NULL AND warehouse_id <> '' AND
                         COALESCE(:sourceWarehouse, '') <> '' AND warehouse_id <> :sourceWarehouse)
                     OR (produced_quantity IS NOT NULL AND produced_quantity
-                        <= COALESCE(shipped_quantity, 0) + COALESCE(sample_consumed_quantity, 0)
-                           + COALESCE(reserved_quantity, 0)))))
+                        <= COALESCE(shipped_quantity, 0) + COALESCE(sample_consumed_quantity, 0)))))
             """, nativeQuery = true)
     boolean recallTransferHasPossiblePeer(@Param("factoryId") String factoryId,
                                           @Param("productId") String productId,

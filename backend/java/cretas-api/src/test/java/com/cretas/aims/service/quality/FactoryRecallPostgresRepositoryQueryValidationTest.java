@@ -346,14 +346,18 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
         var emptyCandidate = stock("qa-b305-empty", "QA-B305-EMPTY", FACTORY, "QA-B305-OTHER-WH", "0", "0");
         emptyCandidate.setProductionPlanId("QA-B305-PLAN");
         var otherWarehouse = stock("qa-b305-other", "QA-B305-OTHER", FACTORY, "QA-B305-OTHER-WH", "9", "0");
-        transfer("QA-B305-UNRELATED", "QA-B305-OTHER-WH", otherWarehouse, null, FACTORY, "1", TransferStatus.SHIPPED);
+        var unrelated = transfer("QA-B305-UNRELATED", "QA-B305-OTHER-WH", otherWarehouse,
+                null, FACTORY, "1", TransferStatus.SHIPPED);
         var historical = stock("qa-b305-historical", "QA-B305-HISTORICAL", FACTORY, "QA-B305-WH", "9", "0");
         var old = transfer("QA-B305-OLD", "QA-B305-WH", historical, null, FACTORY, "1", TransferStatus.SHIPPED);
         var shippedAt = java.time.LocalDateTime.of(2026, 11, 23, 12, 0);
         old.setShippedAt(shippedAt);
+        unrelated.setShippedAt(shippedAt);
         em.flush();
         jdbc.update("UPDATE finished_goods_batches SET created_at = ? WHERE factory_id = ? AND id = ?",
                 shippedAt.plusDays(1), FACTORY, source.getId());
+        jdbc.update("UPDATE finished_goods_batches SET created_at = ?, updated_at = ? WHERE factory_id = ? AND id = ?",
+                shippedAt.minusDays(1), shippedAt.minusDays(1), FACTORY, emptyCandidate.getId());
         em.clear();
 
         var mvc = MockMvcBuilders.standaloneSetup(controller).build();
@@ -375,6 +379,15 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
                 .andExpect(jsonPath("$.data.traceWarning").value(org.hamcrest.Matchers.allOf(
                         org.hamcrest.Matchers.containsString("1 单同厂成品调拨已冲销"),
                         org.hamcrest.Matchers.containsString("1 单已记录的同厂成品调拨"))));
+
+        jdbc.update("UPDATE finished_goods_batches SET updated_at = ? WHERE factory_id = ? AND id = ?",
+                shippedAt, FACTORY, emptyCandidate.getId());
+        em.clear();
+        mvc.perform(get(url, FACTORY).param("batchId", batch.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.transfer.possibleDocuments").value(1))
+                .andExpect(jsonPath("$.data.trace.finishedBatches[?(@.id == 'qa-b305-empty')].basis").value(
+                        org.hamcrest.Matchers.contains("CANDIDATE")));
     }
 
     @Test

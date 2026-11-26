@@ -9,6 +9,7 @@ import com.cretas.aims.repository.inventory.InternalTransferItemRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -115,7 +116,8 @@ class FactoryRecallTransferReader {
             frontier = next;
         }
 
-        checkPossibleDocuments(factoryId, roots.values(), children.values(), affected, documents, reads);
+        checkPossibleDocuments(factoryId, roots.values(), emptyCandidates.values(), children.values(),
+                affected, documents, reads);
         documents.possible.removeAll(documents.linked);
         documents.possible.removeAll(documents.reversed);
         TransferTrace summary = new TransferTrace(documents.linked.size(), documents.possible.size(), documents.shipped.size(),
@@ -142,10 +144,11 @@ class FactoryRecallTransferReader {
     }
 
     private void checkPossibleDocuments(String factoryId, Collection<FinishedGoodsBatch> roots,
-                                        Collection<Child> children,
+                                        Collection<FinishedGoodsBatch> emptyCandidates, Collection<Child> children,
                                         Set<String> affected, Documents documents, ReadCache reads) {
         Map<String, List<FinishedGoodsBatch>> byProduct = new LinkedHashMap<>();
         roots.forEach(batch -> addByProduct(byProduct, batch));
+        emptyCandidates.forEach(batch -> addByProduct(byProduct, batch));
         children.forEach(child -> addByProduct(byProduct, child.batch()));
         if (byProduct.isEmpty()) return;
         for (var item : reads.possible.computeIfAbsent(Set.copyOf(byProduct.keySet()),
@@ -155,8 +158,7 @@ class FactoryRecallTransferReader {
                 // leaves this lot a candidate when the SKU and warehouse could agree.
                 if (!batch.getId().equals(item.getSourceBatchId())
                         && !batch.getId().equals(item.getTargetBatchId())
-                        && (batch.getCreatedAt() == null || item.getShippedAt() == null
-                            || !batch.getCreatedAt().isAfter(item.getShippedAt()))
+                        && couldHaveStockAt(batch, item.getShippedAt())
                         && (!hasText(batch.getWarehouseId()) || !hasText(item.getWarehouseId())
                             || Objects.equals(batch.getWarehouseId(), item.getWarehouseId()))) {
                     if (TransferStatus.REVERSED == item.getStatus()) {
@@ -168,6 +170,14 @@ class FactoryRecallTransferReader {
                 }
             }
         }
+    }
+
+    private static boolean couldHaveStockAt(FinishedGoodsBatch batch, LocalDateTime shippedAt) {
+        if (shippedAt == null) return true;
+        if (batch.getCreatedAt() != null && batch.getCreatedAt().isAfter(shippedAt)) return false;
+        // A quantity reduced at or after dispatch can be the unrecorded second source.
+        return batch.getUpdatedAt() == null || !batch.getUpdatedAt().isBefore(shippedAt)
+                || batch.getProducedQuantity() == null || batch.physicalBalance().signum() > 0;
     }
 
     private static void addByProduct(Map<String, List<FinishedGoodsBatch>> byProduct, FinishedGoodsBatch batch) {
