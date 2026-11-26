@@ -337,6 +337,41 @@ class FactoryRecallPostgresRepositoryQueryValidationTest {
 
     @Test
     @Transactional
+    void previewExcludesTransfersBeforeTheLotExistedAndReportsBothKindsOfDocument() throws Exception {
+        var batch = production("QA-B305");
+        var source = stock("qa-b305-source", batch.getBatchNumber(), FACTORY, "QA-B305-WH", "8", "0");
+        var historical = stock("qa-b305-historical", "QA-B305-HISTORICAL", FACTORY, "QA-B305-WH", "9", "0");
+        var old = transfer("QA-B305-OLD", "QA-B305-WH", historical, null, FACTORY, "1", TransferStatus.SHIPPED);
+        var shippedAt = java.time.LocalDateTime.of(2026, 11, 23, 12, 0);
+        old.setShippedAt(shippedAt);
+        em.flush();
+        jdbc.update("UPDATE finished_goods_batches SET created_at = ? WHERE factory_id = ? AND id = ?",
+                shippedAt.plusDays(1), FACTORY, source.getId());
+        em.clear();
+
+        var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        String url = "/api/mobile/{factoryId}/quality-recalls/preview";
+        mvc.perform(get(url, FACTORY).param("batchId", batch.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.status").value("MATCHED"))
+                .andExpect(jsonPath("$.data.trace.transfer").doesNotExist());
+
+        transfer("QA-B305-LINKED", "QA-B305-WH", source, null, FACTORY, "1", TransferStatus.SHIPPED);
+        transfer("QA-B305-REVERSED", "QA-B305-WH", source, null, FACTORY, "1", TransferStatus.REVERSED);
+        em.flush();
+        em.clear();
+        mvc.perform(get(url, FACTORY).param("batchId", batch.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.trace.transfer.possibleDocuments").value(0))
+                .andExpect(jsonPath("$.data.trace.transfer.linkedDocuments").value(1))
+                .andExpect(jsonPath("$.data.trace.transfer.reversedDocuments").value(1))
+                .andExpect(jsonPath("$.data.traceWarning").value(org.hamcrest.Matchers.allOf(
+                        org.hamcrest.Matchers.containsString("1 单同厂成品调拨已冲销"),
+                        org.hamcrest.Matchers.containsString("1 单已记录的同厂成品调拨"))));
+    }
+
+    @Test
+    @Transactional
     void reversedTransferDocumentKeepsLiveSiblingAndZeroedChildEvidence() throws Exception {
         var x = production("PB-X");
         var y = production("PB-Y");

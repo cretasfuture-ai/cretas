@@ -218,11 +218,15 @@ public class FactoryRecallService {
     private String traceWarning(String factoryId, ProductionBatch batch, FactoryRecallDTO.TraceMatch trace,
                                 List<FactoryRecallDTO.ShipmentView> workflowShipments) {
         if (trace.transfer() != null && trace.transfer().affectsCoverage()) {
-            if (trace.transfer().reversedDocuments() > 0) {
-                return "发现 " + trace.transfer().reversedDocuments() + " 单同厂成品调拨已冲销，实物去向需核实，召回追溯范围不全";
+            var transfer = trace.transfer();
+            String linked = transfer.linkedDocuments() + " 单已记录的同厂成品调拨、"
+                    + transfer.possibleDocuments() + " 单可能关联的调拨";
+            if (transfer.reversedDocuments() > 0) {
+                String other = transfer.linkedDocuments() > 0 || transfer.possibleDocuments() > 0 ? "，另有 " + linked : "";
+                return "发现 " + transfer.reversedDocuments() + " 单同厂成品调拨已冲销，实物去向需核实"
+                        + other + "，召回追溯范围不全";
             }
-            return "发现 " + trace.transfer().linkedDocuments() + " 单已记录的同厂成品调拨、"
-                    + trace.transfer().possibleDocuments() + " 单可能关联的调拨，召回追溯范围不全";
+            return "发现 " + linked + "，召回追溯范围不全";
         }
         if (trace.status() != FactoryRecallDTO.MatchStatus.MATCHED) {
             return "成品追溯范围仍需核对。召回操作以现有流程的库存和出货证据为准";
