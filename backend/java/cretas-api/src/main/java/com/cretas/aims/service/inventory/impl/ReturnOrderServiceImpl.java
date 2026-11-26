@@ -1,6 +1,5 @@
 package com.cretas.aims.service.inventory.impl;
 
-import com.cretas.aims.repository.product.ProductPackagingSpecRepository;
 import com.cretas.aims.service.inventory.FinishedGoodsPackagingSnapshot;
 
 import com.cretas.aims.i18n.NotificationText;
@@ -106,9 +105,6 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
     // available in some test contexts.
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private FinishedGoodsBatchRepository finishedGoodsBatchRepository;
-
-    @Autowired(required = false)
-    private ProductPackagingSpecRepository productPackagingSpecRepository;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private WarehouseResolver warehouseResolver;
@@ -1624,7 +1620,7 @@ public class ReturnOrderServiceImpl implements ReturnOrderService {
                         batch.setShippedQuantity(BigDecimal.ZERO);
                         batch.setReservedQuantity(BigDecimal.ZERO);
                         batch.setUnit(resolved.sourceUnit());
-                        FinishedGoodsPackagingSnapshot.freeze(batch, productPackagingSpecRepository);
+                        FinishedGoodsPackagingSnapshot.copyFrom(resolved.source(), batch);
                         batch.setUnitPrice(item.getUnitPrice());
                         // Preserve the source batch's native inventory cost.  The
                         // return line price is a selling price and must not become

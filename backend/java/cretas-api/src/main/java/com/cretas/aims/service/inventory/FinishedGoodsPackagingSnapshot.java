@@ -41,6 +41,28 @@ public final class FinishedGoodsPackagingSnapshot {
                 });
     }
 
+    public static void copyFrom(FinishedGoodsBatch source, FinishedGoodsBatch target) {
+        target.setPackagingSpecId(source.getPackagingSpecId());
+        target.setPackagingSpecName(source.getPackagingSpecName());
+        target.setPackagingUnit(source.getPackagingUnit());
+        target.setPackagingBaseUnit(source.getPackagingBaseUnit());
+        target.setPackagingFactor(source.getPackagingFactor());
+    }
+
+    public static boolean matches(FinishedGoodsBatch first, FinishedGoodsBatch other) {
+        return Snapshot.from(first).equals(Snapshot.from(other));
+    }
+
+    /** Compare all five persisted values together, ignoring numeric scale in the factor. */
+    private record Snapshot(String specId, String name, String packageUnit, String baseUnit, BigDecimal factor) {
+        private static Snapshot from(FinishedGoodsBatch batch) {
+            BigDecimal factor = batch.getPackagingFactor();
+            return new Snapshot(batch.getPackagingSpecId(), batch.getPackagingSpecName(),
+                    batch.getPackagingUnit(), batch.getPackagingBaseUnit(),
+                    factor == null ? null : factor.stripTrailingZeros());
+        }
+    }
+
     private static boolean isCartonUnit(String unit) {
         return "箱".equals(UnitContractServiceImpl.crossLanguageCode(unit));
     }
