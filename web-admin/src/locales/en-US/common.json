@@ -497,7 +497,7 @@
   "common.dashboard.analysis.riskNoData": "Not enough data to judge risk",
   "common.dashboard.analysis.quality.profitAbnormal": "System finance data may be incomplete; the profit shown is abnormally large. Please check the finance data.",
   "common.dashboard.analysis.quality.noCost": "No cost data right now. Adjust the date range or confirm the data has been imported.",
-  "common.dashboard.analysis.quality.noReceivable": "No receivables data right now. Adjust the date range or confirm the data has been imported.",
+  "common.dashboard.analysis.quality.noReceivable": "No accounts receivable data right now. Adjust the date range or confirm the data has been imported.",
   "common.dashboard.analysis.quality.noPayable": "No payables data right now. Adjust the date range or confirm the data has been imported.",
   "common.dashboard.analysis.quality.noBudget": "No budget data right now. Adjust the date range or confirm the data has been imported.",
   "common.dashboard.analysis.pbi.emptyTitle": "No finance dashboard data to show",

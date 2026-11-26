@@ -497,7 +497,7 @@
   "common.dashboard.analysis.riskNoData": "Dati insufficienti per valutare il rischio",
   "common.dashboard.analysis.quality.profitAbnormal": "I dati finanziari di sistema potrebbero essere incompleti; l'utile mostrato è anormalmente alto. Controlla i dati finanziari.",
   "common.dashboard.analysis.quality.noCost": "Nessun dato sui costi al momento. Modifica l'intervallo di date o verifica che i dati siano stati importati.",
-  "common.dashboard.analysis.quality.noReceivable": "Nessun dato sui crediti al momento. Modifica l'intervallo di date o verifica che i dati siano stati importati.",
+  "common.dashboard.analysis.quality.noReceivable": "Nessun dato sui crediti verso clienti al momento. Modifica l'intervallo di date o verifica che i dati siano stati importati.",
   "common.dashboard.analysis.quality.noPayable": "Nessun dato sui debiti al momento. Modifica l'intervallo di date o verifica che i dati siano stati importati.",
   "common.dashboard.analysis.quality.noBudget": "Nessun dato di budget al momento. Modifica l'intervallo di date o verifica che i dati siano stati importati.",
   "common.dashboard.analysis.pbi.emptyTitle": "Nessun dato del cruscotto finanziario da mostrare",
