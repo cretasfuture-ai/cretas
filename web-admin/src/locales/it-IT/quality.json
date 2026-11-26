@@ -13,7 +13,7 @@
   "quality.inspectionStage.stage": "Fase di controllo",
   "quality.inspectionStage.object": "Oggetto collegato",
   "quality.inspectionStage.version": "Versione dello standard",
-  "quality.inspectionStage.firstArticle": "Controllo del primo articolo",
+  "quality.inspectionStage.firstArticle": "Controllo del primo articolo della fase di produzione",
   "quality.inspectionStage.MATERIAL_BATCH": "Lotto di materie prime",
   "quality.inspectionStage.PRODUCTION_BATCH": "Lotto di produzione",
   "quality.inspectionStage.FINISHED_GOODS_BATCH": "Lotto di prodotti finiti",
