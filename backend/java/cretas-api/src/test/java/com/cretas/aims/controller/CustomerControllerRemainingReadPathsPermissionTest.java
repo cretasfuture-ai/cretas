@@ -292,7 +292,14 @@ class CustomerControllerRemainingReadPathsPermissionTest {
                 .andExpect(jsonPath("$.meta.requiredPermissions[3].module").value("finance"))
                 .andExpect(jsonPath("$.meta.requiredPermissions[3].action").value("read"))
                 .andExpect(jsonPath("$.actionHint").value(
-                        org.hamcrest.Matchers.containsString("模块权限")));
+                        org.hamcrest.Matchers.allOf(
+                                org.hamcrest.Matchers.containsString("请联系工厂管理员"),
+                                org.hamcrest.Matchers.containsString("销售管理"),
+                                org.hamcrest.Matchers.containsString("财务管理"),
+                                org.hamcrest.Matchers.containsString("读写"),
+                                org.hamcrest.Matchers.containsString("读取"),
+                                org.hamcrest.Matchers.containsString("任一即可"),
+                                org.hamcrest.Matchers.containsString("切换到有权限的账号"))));
 
         // 「403」还不够 —— 必须证明 service 一次都没被叫到 (⛔ 不许算出名单再扔掉)。
         verifyNoInteractions(customerService);
