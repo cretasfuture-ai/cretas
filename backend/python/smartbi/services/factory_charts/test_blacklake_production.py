@@ -63,6 +63,9 @@ def blacklake_app(monkeypatch, blacklake_plans):
     ]
     source_calls = []
     cretas_pool = FakePool([
+        ("external_cost_integration", "factory_external_integrations", [
+            {"factory_id": FACTORY, "external_system": "blacklake", "status": "ACTIVE"},
+        ]),
         ("external_snapshot_metadata", "external_source_snapshots", [{"factory_id": FACTORY, "status": "ACTIVE"}]),
         ("sales", "sales_orders so", []),
         ("purchase", "purchase_receive_records pr", []),
@@ -87,7 +90,6 @@ def blacklake_app(monkeypatch, blacklake_plans):
 
     read = AsyncMock(side_effect=read_period)
     monkeypatch.setattr(blacklake_production, "load_external_production", read)
-    monkeypatch.setattr(external_production, "has_configured_blacklake", AsyncMock(return_value=True))
 
     async def read_configured(factory_id, start, end, *, configured_source):
         assert configured_source
@@ -265,15 +267,14 @@ async def test_blacklake_decimal_quantities_through_both_routes(blacklake_app, m
     assert observed_dtypes and all(is_numeric_dtype(dtype) for pair in observed_dtypes for dtype in pair), observed_dtypes
     assert read.await_count >= 2
     assert all(call.args == (FACTORY, date(2026, 11, 1), date(2026, 11, 30)) for call in read.await_args_list)
-    assert [call[3] for call in source_calls if call[:2] == ("fetchval", "external_snapshot_metadata")] == (
-        [(FACTORY,)] * read.await_count
-    )
+    assert not any(call[:2] == ("fetchval", "external_snapshot_metadata") for call in source_calls)
     assert [call[3] for call in source_calls if call[:2] == ("fetchval", "external_cost_integration")] == [(FACTORY,)] * 2
 
 
 @pytest.mark.asyncio
 async def test_factory_recommendations_isolates_a_source_build_failure(blacklake_app, monkeypatch, caplog):
-    app, _, _, _ = blacklake_app
+    app, _, _, source_calls = blacklake_app
+    monkeypatch.setattr(external_production, "has_configured_blacklake", AsyncMock(return_value=False))
 
     def fail_blacklake(_dataset):
         raise RuntimeError("fixture source build failure")
@@ -286,6 +287,7 @@ async def test_factory_recommendations_isolates_a_source_build_failure(blacklake
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     assert any(item["id"].startswith("production.") for item in data["recommendations"])
+    assert [call[3] for call in source_calls if call[:2] == ("fetchval", "external_snapshot_metadata")] == [(FACTORY,)]
     assert all(not item["id"].startswith("blacklake-production.") for item in data["recommendations"])
     gap, = [item for item in data["unavailable"] if item["id"].startswith("blacklake-production.dataset-build:")]
     assert gap["error"] is True and "图表生成失败" in gap["missing"][0]
