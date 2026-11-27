@@ -35,6 +35,7 @@ export function getOrCreateScopedChatSessionId(
  * 连接 Python SmartBI 服务获取真实分析结果
  */
 import { ref, computed, onMounted, onUnmounted, onBeforeUnmount, nextTick, watch } from 'vue';
+import { displayWeimeiMaterialAnswer } from '@/utils/weimeiMaterialDisplay';
 import { useChartResize } from '@/composables/useChartResize';
 import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
@@ -3116,7 +3117,7 @@ function handleKeydown(event: KeyboardEvent) {
                 />
                 <!-- 非餐饮租户加载中: 状态文字已在骨架屏下面那一行, 不再把同一句话当正文渲染第二遍 -->
                 <template v-else-if="message.role === 'assistant' && message.loading && !false"></template>
-                <div v-else-if="message.role === 'assistant' && message.streaming" class="message-text streaming-text">{{ customerSafeAnswer(message.content) }}</div>
+                <div v-else-if="message.role === 'assistant' && message.streaming" class="message-text streaming-text">{{ displayWeimeiMaterialAnswer(customerSafeAnswer(message.content), factoryId) }}</div>
                 <AnswerBlocksView
                   v-else-if="message.role === 'assistant' && message.blocks"
                   :blocks="message.blocks"
@@ -3145,7 +3146,7 @@ function handleKeydown(event: KeyboardEvent) {
                     </div>
                   </template>
                 </AnswerBlocksView>
-                <div v-else-if="message.role === 'assistant'" class="message-text markdown-body ai-answer-markdown" v-html="renderAiMarkdown(customerSafeAnswer(message.content))"></div>
+                <div v-else-if="message.role === 'assistant'" class="message-text markdown-body ai-answer-markdown" v-html="renderAiMarkdown(displayWeimeiMaterialAnswer(customerSafeAnswer(message.content), factoryId))"></div>
                 <div v-else class="message-text">{{ message.content }}</div>
                 <!-- 「全部数据」问答的来源元数据 -->
                 <div
