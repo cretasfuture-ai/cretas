@@ -1,5 +1,6 @@
 package com.cretas.aims.service.smartbi.impl;
 
+import com.cretas.aims.controller.SmartBIAnalysisController;
 import com.cretas.aims.dto.smartbi.DateRange;
 import com.cretas.aims.dto.smartbi.ExcelParseResponse;
 import com.cretas.aims.dto.smartbi.IntentResult;
@@ -17,11 +18,13 @@ import com.cretas.aims.repository.smartbi.SmartBiFinanceDataRepository;
 import com.cretas.aims.repository.smartbi.SmartBiQueryHistoryRepository;
 import com.cretas.aims.repository.smartbi.SmartBiSalesDataRepository;
 import com.cretas.aims.repository.smartbi.SmartBiUsageRecordRepository;
+import com.cretas.aims.security.InsightPriceAccess;
 import com.cretas.aims.service.smartbi.ExcelDataPersistenceService.DataType;
 import com.cretas.aims.service.smartbi.SmartBIIntentService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -74,6 +77,69 @@ class FinanceProfitAvailabilityContractTest {
                 sales, new ObjectMapper().findAndRegisterModules());
         assertThat(smartBi.processQuery(FACTORY, 1L, NLQueryRequest.builder().query(question).build()).getResponseText())
                 .isEqualTo(ChatReadMessages.text("finance.profitUnavailable"));
+    }
+
+    @Test
+    void costOnlyMonthMarksMatchedGrossProfitAndRoiYellow() {
+        stubOctoberRevenueAndOctoberNovemberCosts();
+
+        var metrics = analysis.getProfitMetrics(FACTORY, OCT, END);
+        assertThat(metric(metrics, "GROSS_PROFIT")).isEqualByComparingTo("80");
+        assertThat(metric(metrics, "ROI")).isEqualByComparingTo("66.67");
+        assertThat(metrics.stream().filter(m -> List.of("GROSS_PROFIT", "GROSS_MARGIN", "ROI").contains(m.getMetricCode())))
+                .hasSize(3).allSatisfy(m -> {
+                    assertThat(m.getAlertLevel()).isEqualTo("YELLOW");
+                    assertThat(m.getCostOnlyPeriods()).containsExactly("2026-11");
+                });
+
+        var october = analysis.getProfitMetrics(FACTORY, OCT, NOV.minusDays(1));
+        assertThat(october.stream().filter(m -> "GROSS_PROFIT".equals(m.getMetricCode())).findFirst().orElseThrow()
+                .getAlertLevel()).isEqualTo("GREEN");
+    }
+
+    @Test
+    void bothQueryPathsNameTheExcludedCostOnlyMonth() {
+        stubOctoberRevenueAndOctoberNovemberCosts();
+        var intent = mock(SmartBIIntentService.class);
+        var usage = mock(SmartBiUsageRecordRepository.class);
+        when(usage.countTodayUsage(eq(FACTORY), any())).thenReturn(0L);
+        String question = "What was the gross profit?";
+        var range = DateRange.builder().startDate(OCT).endDate(END).build();
+        var recognized = IntentResult.builder().intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS).timeRange(range).build();
+        when(intent.recognizeIntent(question)).thenReturn(recognized);
+        when(intent.recognizeIntent(question, null)).thenReturn(recognized);
+        when(intent.parseTimeRange(question)).thenReturn(range);
+        var smartBi = new SmartBIServiceImpl(null, null, null, analysis, intent, null, null, null, usage,
+                mock(SmartBiBillingConfigRepository.class), mock(SmartBiQueryHistoryRepository.class),
+                sales, new ObjectMapper().findAndRegisterModules());
+        var controller = new SmartBIAnalysisController(null, null, null, analysis, intent, null, null, null);
+        var prices = mock(InsightPriceAccess.class);
+        when(prices.current(FACTORY)).thenReturn(true);
+        ReflectionTestUtils.setField(controller, "insightPrices", prices);
+
+        var query = NLQueryRequest.builder().query(question).build();
+        String warning = ChatReadMessages.text("finance.costOnlyPeriods", "2026-11");
+        assertThat(smartBi.processQuery(FACTORY, 1L, query).getResponseText())
+                .contains(warning, "80.00");
+        assertThat(controller.query(FACTORY, query).getBody().getData().getResponseText())
+                .contains(warning, "80.00");
+    }
+
+    private void stubOctoberRevenueAndOctoberNovemberCosts() {
+        var octoberRevenue = SmartBiFinanceData.builder().recordType(RecordType.REVENUE).recordDate(OCT)
+                .category("营业收入").actualAmount(new BigDecimal("200")).uploadId(1L).build();
+        var octoberCost = SmartBiFinanceData.builder().recordType(RecordType.COST).recordDate(OCT)
+                .totalCost(new BigDecimal("120")).uploadId(2L).build();
+        var novemberCost = SmartBiFinanceData.builder().recordType(RecordType.COST).recordDate(NOV)
+                .totalCost(new BigDecimal("50")).uploadId(2L).build();
+        when(finance.findByFactoryIdAndRecordTypeAndRecordDateBetween(FACTORY, RecordType.REVENUE, OCT, END))
+                .thenReturn(List.of(octoberRevenue));
+        when(finance.findByFactoryIdAndRecordTypeAndRecordDateBetween(FACTORY, RecordType.COST, OCT, END))
+                .thenReturn(List.of(octoberCost, novemberCost));
+        when(finance.findByFactoryIdAndRecordTypeAndRecordDateBetween(FACTORY, RecordType.REVENUE, OCT, NOV.minusDays(1)))
+                .thenReturn(List.of(octoberRevenue));
+        when(finance.findByFactoryIdAndRecordTypeAndRecordDateBetween(FACTORY, RecordType.COST, OCT, NOV.minusDays(1)))
+                .thenReturn(List.of(octoberCost));
     }
 
     @Test

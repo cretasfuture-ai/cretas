@@ -33,6 +33,7 @@ const financeStats = ref<Record<'totalRevenue' | 'totalCost' | 'grossProfit' | '
 });
 /** 后端按价格权限去掉了金额: 显示说明, 不显示 0 */
 const amountsHidden = ref(false);
+const costOnlyPeriods = ref<string[]>([]);
 /** 后端明确给 null 是「不知道」, 不当 0 */
 const inWan = (value?: number): number | null => value == null ? null : value / 10000;
 
@@ -88,6 +89,7 @@ async function loadFinanceData() {
   loading.value = true;
   loadError.value = '';
   amountsHidden.value = false;
+  costOnlyPeriods.value = [];
   try {
     // Default date range: first day of current month to today
     const now = new Date();
@@ -102,6 +104,7 @@ async function loadFinanceData() {
       const data = response.data;
       amountsHidden.value = data.amountsHidden === true;
       const summary = summarizeProfitAnalysis(data);
+      costOnlyPeriods.value = summary.revenueMissingPeriods;
       financeStats.value = {
         totalRevenue: inWan(summary.totalRevenue),
         totalCost: inWan(summary.totalCost),
@@ -162,6 +165,16 @@ function navigateTo(route: string) {
       style="margin-bottom: 16px"
       data-testid="amounts-hidden-note"
       :title="t('common.dashboard.amountsHidden')"
+    />
+
+    <el-alert
+      v-if="costOnlyPeriods.length"
+      type="warning"
+      :closable="false"
+      show-icon
+      style="margin-bottom: 16px"
+      data-testid="cost-only-periods-note"
+      :title="t('common.dashboard.costOnlyPeriods', { periods: costOnlyPeriods.join(', ') })"
     />
 
     <!-- 统计卡片 -->

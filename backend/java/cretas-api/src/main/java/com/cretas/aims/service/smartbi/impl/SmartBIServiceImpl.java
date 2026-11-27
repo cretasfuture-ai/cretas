@@ -481,13 +481,15 @@ public class SmartBIServiceImpl implements SmartBIService {
 
         // 6. 生成响应文本
         // FIX BUG #5 (Apr 15 2026): try LLM-summarized analysis first; fall back to template only if LLM fails
-        boolean profitUnavailable = intentResult.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS
-                && data instanceof List<?> metrics
-                && metrics.stream().anyMatch(item -> item instanceof MetricResult metric
-                    && MetricCalculatorService.GROSS_PROFIT.equals(metric.getMetricCode()) && metric.getValue() == null);
-        String responseText = profitUnavailable
-                ? ChatReadMessages.text("finance.profitUnavailable")
-                : generateLLMResponseText(factoryId, request.getEffectiveQuery(), intentResult, data);
+        String responseText = null;
+        if (intentResult.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS && data instanceof List<?> metrics) {
+            responseText = metrics.stream().filter(MetricResult.class::isInstance).map(MetricResult.class::cast)
+                    .filter(metric -> MetricCalculatorService.GROSS_PROFIT.equals(metric.getMetricCode()))
+                    .findFirst().map(ChatReadMessages::profitCoverageNotice).orElse(null);
+        }
+        if (responseText == null) {
+            responseText = generateLLMResponseText(factoryId, request.getEffectiveQuery(), intentResult, data);
+        }
         if (responseText == null || responseText.isBlank()) {
             responseText = generateResponseText(intentResult, data);
         }

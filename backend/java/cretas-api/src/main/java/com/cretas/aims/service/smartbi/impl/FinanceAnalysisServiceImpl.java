@@ -392,7 +392,12 @@ public class FinanceAnalysisServiceImpl implements FinanceAnalysisService {
     public List<MetricResult> getProfitMetrics(String factoryId, LocalDate startDate, LocalDate endDate) {
         log.info("获取利润指标: factoryId={}, startDate={}, endDate={}", factoryId, startDate, endDate);
 
-        Collection<ProfitPeriod> periods = profitPeriods(factoryId, startDate, endDate, PERIOD_MONTH).values();
+        Map<String, ProfitPeriod> monthlyProfit = profitPeriods(factoryId, startDate, endDate, PERIOD_MONTH);
+        Collection<ProfitPeriod> periods = monthlyProfit.values();
+        List<String> costOnlyPeriods = monthlyProfit.entrySet().stream()
+                .filter(entry -> entry.getValue().revenue() == null && entry.getValue().cost() != null)
+                .map(Map.Entry::getKey)
+                .toList();
         List<ProfitPeriod> matched = periods.stream().filter(ProfitPeriod::complete).toList();
         boolean incomplete = (!periods.isEmpty() && matched.isEmpty())
                 || periods.stream().anyMatch(p -> p.revenue() != null && p.cost() == null);
@@ -407,6 +412,7 @@ public class FinanceAnalysisServiceImpl implements FinanceAnalysisService {
 
         BigDecimal grossProfit = incomplete ? null : totalRevenue.subtract(totalCost);
         BigDecimal grossMargin = grossMargin(grossProfit, totalRevenue);
+        boolean warnAboutCoverage = incomplete || !costOnlyPeriods.isEmpty();
 
         // 毛利额
         metrics.add(MetricResult.builder()
@@ -415,14 +421,14 @@ public class FinanceAnalysisServiceImpl implements FinanceAnalysisService {
                 .value(displayAmount(grossProfit))
                 .formattedValue(grossProfit == null ? "N/A" : formatCurrency(grossProfit))
                 .unit("元")
-                .alertLevel(incomplete ? MetricResult.AlertLevel.YELLOW.name() : MetricResult.AlertLevel.GREEN.name())
+                .alertLevel(warnAboutCoverage ? MetricResult.AlertLevel.YELLOW.name() : MetricResult.AlertLevel.GREEN.name())
                 .description("销售收入减去销售成本")
+                .costOnlyPeriods(costOnlyPeriods)
                 .build());
 
         // 毛利率
-        String marginAlertLevel = grossMargin != null
-                ? determineGrossMarginAlertLevel(grossMargin)
-                : incomplete ? MetricResult.AlertLevel.YELLOW.name() : MetricResult.AlertLevel.RED.name();
+        String marginAlertLevel = warnAboutCoverage ? MetricResult.AlertLevel.YELLOW.name()
+                : grossMargin != null ? determineGrossMarginAlertLevel(grossMargin) : MetricResult.AlertLevel.RED.name();
         metrics.add(MetricResult.builder()
                 .metricCode(MetricCalculatorService.GROSS_MARGIN)
                 .metricName("毛利率")
@@ -431,6 +437,7 @@ public class FinanceAnalysisServiceImpl implements FinanceAnalysisService {
                 .unit("%")
                 .alertLevel(marginAlertLevel)
                 .description("毛利额占销售收入的比例")
+                .costOnlyPeriods(costOnlyPeriods)
                 .build());
 
         // 净利润
@@ -481,8 +488,9 @@ public class FinanceAnalysisServiceImpl implements FinanceAnalysisService {
                 .value(displayAmount(roi))
                 .formattedValue(roi == null ? "N/A" : displayAmount(roi) + "%")
                 .unit("%")
-                .alertLevel(roi == null ? MetricResult.AlertLevel.YELLOW.name() : determineRoiAlertLevel(roi))
+                .alertLevel(warnAboutCoverage ? MetricResult.AlertLevel.YELLOW.name() : determineRoiAlertLevel(roi))
                 .description("毛利额与成本的比率")
+                .costOnlyPeriods(costOnlyPeriods)
                 .build());
 
         return metrics;

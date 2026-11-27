@@ -32,5 +32,30 @@ it.each([
     params: expect.objectContaining({ analysisType: 'profit' }),
   }));
   expect(wrapper.findAll('.stat-value').map(value => value.text().replace(/\s+/g, ' '))).toEqual(expected);
+  expect(wrapper.find('[data-testid="cost-only-periods-note"]').exists()).toBe(false);
+  wrapper.unmount();
+});
+
+it.each([false, true])('shows the excluded month only when amounts are visible (hidden=%s)', async (hidden) => {
+  vi.mocked(get).mockResolvedValueOnce({
+    success: true,
+    data: {
+      amountsHidden: hidden,
+      trendChart: { data: [
+        { period: '2026-10', revenue: 30000, cost: 20000 },
+        { period: '2026-11', revenue: null, cost: 5000 },
+      ] },
+      metrics: [{ metricCode: 'GROSS_PROFIT', value: 10000 }],
+    },
+  });
+  const wrapper = mount(DashboardFinance, { global: { plugins: [ElementPlus] } });
+  await flushPromises();
+  const note = wrapper.find('[data-testid="cost-only-periods-note"]');
+  expect(note.exists()).toBe(!hidden);
+  if (!hidden) {
+    expect(note.text()).toContain('2026-11');
+    expect(note.text()).not.toContain('2026-10');
+    expect(wrapper.findAll('.stat-value')[2].text().replace(/\s+/g, ' ')).toBe('1.0 万元');
+  }
   wrapper.unmount();
 });
