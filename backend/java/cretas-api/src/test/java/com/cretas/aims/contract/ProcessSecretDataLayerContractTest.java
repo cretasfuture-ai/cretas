@@ -173,8 +173,11 @@ class ProcessSecretDataLayerContractTest {
                     "产量 / 良品 / 次品 / 工时汇总 (不是配方); aggregateYieldByProcess 在服务层排除无权的保密产品及其计划锚点并有路由闸; "
                             + "半成品加权出成由路由闸按半成品判, 并排除牵涉无权保密产品的计划; "
                             + "findYieldStandardSamples 只给标准出成自动计算 (内部); "
-                            + "findParamCheckReports 只取报工的工艺参数判定快照 (偏离汇总), 服务层排除无权的保密产品及其计划, 路由带 ProcessSecretGuard"),
+                            + "findParamCheckReports 只取报工的工艺参数判定快照 (偏离汇总), 服务层排除无权的保密产品及其计划, 路由带 ProcessSecretGuard; "
+                            + "findForLaborReview 关联 WorkProcess, 按产品及计划排除保密报工, 只读工序 ID 和名称"),
             Map.entry("repository/ProductionBatchRepository.java", "计数 / 生产周期 / 完工批次总量 (单批总量, 本单档允许)"),
+            Map.entry("repository/ProductionReportDefectItemRepository.java",
+                    "按 factory_id 限定报工与不良项明细，按工序任务的工序 ID 汇总不良分布，不读取或返回配方内容"),
             Map.entry("scheduler/AnomalyDetectionScheduler.java", "厂级跨产品混合均值 (异常检测), 不按产品输出"),
             Map.entry("service/impl/AnomalyDetectionServiceImpl.java", "同上: 厂级跨产品混合均值"),
             Map.entry("service/finance/ProductionCostConsistency.java", "只取完工日期做成本一致性核对"),

@@ -1,5 +1,7 @@
 package com.cretas.aims.service.quality;
 
+import com.cretas.aims.i18n.RequestLocaleContext;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.cretas.aims.dto.inventory.CreateReturnOrderRequest;
 import com.cretas.aims.dto.traceability.TraceabilityDTO;
@@ -590,6 +592,18 @@ class FactoryRecallServiceContractTest {
         assertEquals("RETURNED", lot.shipments().get(0).status());
         assertEquals(FactoryRecallDTO.ShipmentCoverage.INCOMPLETE, lot.shipmentCoverage());
         assertTrue(lot.shipmentReason().contains("不一致"));
+        try (var ignored = RequestLocaleContext.bind("en-US")) {
+            var localized = service.preview(FACTORY, BATCH_ID);
+            assertTrue(localized.getTrace().finishedBatches().get(0).shipmentReason()
+                    .contains("Shipment records are missing"));
+            assertFalse(localized.getTraceWarning().matches(".*\\p{IsHan}.*"));
+        }
+        try (var ignored = RequestLocaleContext.bind("it-IT")) {
+            var localized = service.preview(FACTORY, BATCH_ID);
+            assertTrue(localized.getTrace().finishedBatches().get(0).shipmentReason()
+                    .contains("Mancano dati sulle spedizioni"));
+            assertFalse(localized.getTraceWarning().matches(".*\\p{IsHan}.*"));
+        }
         source.setShippedQuantity(new BigDecimal("3"));
         assertEquals(FactoryRecallDTO.ShipmentCoverage.COMPLETE,
                 service.preview(FACTORY, BATCH_ID).getTrace().finishedBatches().get(0).shipmentCoverage());
@@ -1138,6 +1152,10 @@ class FactoryRecallServiceContractTest {
 
     private void assertCreateAllowed(FactoryRecallDTO.RecallView preview) {
         assertNull(preview.getOperationBlockedReason());
+        if (batch.getProductionPlanId() != null) {
+            when(productionBatchRepository.lockAllIdsInPlan(FACTORY, batch.getProductionPlanId()))
+                    .thenReturn(List.of(BATCH_ID));
+        }
         when(recallEventRepository.saveAndFlush(any(RecallEvent.class))).thenAnswer(invocation -> {
             RecallEvent saved = invocation.getArgument(0);
             saved.setId(901L);

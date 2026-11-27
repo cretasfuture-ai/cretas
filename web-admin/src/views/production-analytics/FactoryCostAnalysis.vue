@@ -62,11 +62,15 @@ import type { UserPermissions } from '@/views/smart-bi/components/chartInsight';
 import ChartSortControl from '@/components/common/ChartSortControl.vue';
 import { sortChartRows, tableSortBy, TABLE_SORT_ORDERS, type ChartSortMode } from '@/utils/chartSort';
 import type { ProductCostItem } from '@/api/smartbi/factoryGold';
-import { useExternalCost } from '@/composables/useProductionGold';
+import { useExternalCost, useProductionDateScope } from '@/composables/useProductionGold';
 import BlacklakeCostAnalysis from './BlacklakeCostAnalysis.vue';
+import CostLaborReview from './CostLaborReview.vue';
+import CostLaborRateRules from './CostLaborRateRules.vue';
 import { i18n } from '@/i18n';
+import { useT } from '@/i18n-pilot/useT';
 
 const tx = (key: string): string => i18n.global.t(key);
+const { t: costTabLabel } = useT();
 
 // ── Stores ────────────────────────────────────────────────────────────────────
 
@@ -75,16 +79,14 @@ const permissionStore = usePermissionStore();
 const factoryId = computed(() => authStore.factoryId);
 const external = useExternalCost(factoryId);
 const externalDateRange = ref('');
+const costTab = ref<'summary' | 'labor' | 'rules'>('summary');
 const canViewPrice = computed(() => permissionStore.canViewPrice);
 
 // ── Date range ────────────────────────────────────────────────────────────────
 
 // value-format="YYYY-MM-DD" 的 el-date-picker 要字符串；传 Date 会显示成空框。
 // B484: 默认近一年 (原来近 30 天: 味美数据在 10 月整月, 11-26 打开只覆盖 11 批)。
-const dateRange = ref<[string, string]>([
-  toDateString(new Date(Date.now() - 364 * 86400000)),
-  toDateString(new Date()),
-]);
+const { dateRange, configuredSource, initialize: initializeDateScope } = useProductionDateScope(365);
 
 const shortcuts = [
   { text: tx('common.bizHub.cost.lastYear'), value: () => [new Date(Date.now() - 364 * 86400000), new Date()] as [Date, Date] },
@@ -453,10 +455,11 @@ async function loadData() {
   }
   loading.value = true;
   loadError.value = '';
-  const { startDate, endDate } = getQueryDates();
-
   try {
-    const source = await external.load({ startDate, endDate });
+    await initializeDateScope(fid, current);
+    if (!current()) return;
+    const { startDate, endDate } = getQueryDates();
+    const source = await external.load({ startDate, endDate }, configuredSource.value);
     if (!current() || source === 'obsolete') return;
     if (source === 'external') {
       externalDateRange.value = `${startDate}/${endDate}`;
@@ -467,6 +470,7 @@ async function loadData() {
       costPieChart = costTrendChart = yieldTrendChart = productBarChart = null;
       return;
     }
+    if (configuredSource.value) return;
     const prev = previousRange(startDate, endDate);
     // 上期只用于一图一分析的环比：失败就当没有上期（不写环比），不影响本期展示。
     const prevQuery = { factoryId: fid, ...prev };
@@ -624,7 +628,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="fca-root" v-loading="loading">
+  <div class="fca-root">
+    <el-tabs v-model="costTab">
+      <el-tab-pane name="summary" :label="costTabLabel('production.costLaborReview.summaryTab')" />
+      <el-tab-pane name="labor" :label="costTabLabel('production.costLaborReview.title')" />
+      <el-tab-pane name="rules" :label="costTabLabel('production.costLaborRules.title')" />
+    </el-tabs>
+    <template v-if="costTab === 'labor' && factoryId">
+      <BlacklakeCostAnalysis v-if="external.data.value" :data="external.data.value" :factory-id="factoryId"
+        :can-view-price="canViewPrice" :labor-review-dates="dateRange" />
+      <CostLaborReview v-else :factory-id="factoryId" :dates="dateRange" />
+    </template>
+    <CostLaborRateRules v-if="costTab === 'rules' && factoryId" :key="factoryId" :factory-id="factoryId" />
+    <div v-show="costTab === 'summary'" v-loading="loading">
     <!-- ── 顶部工具栏 ─────────────────────────────────────── -->
     <div class="fca-toolbar">
       <h2 class="fca-title">生产成本分析</h2>
@@ -658,6 +674,8 @@ onBeforeUnmount(() => {
       :can-view-price="canViewPrice" :date-range="externalDateRange" />
 
     <!-- ── 全局空状态: 无任何 gold 数据 ────────────────────── -->
+    <el-empty v-else-if="configuredSource" v-loading="loading"
+      :description="!loading && !external.error.value ? tx('common.blacklakeCost.periodEmpty') : ''" />
     <template v-else-if="!loading && !loadError && !hasAnyData">
       <div class="fca-empty-state">
         <el-icon class="fca-empty-icon"><i class="fca-empty-icon-char">📊</i></el-icon>
@@ -905,6 +923,7 @@ onBeforeUnmount(() => {
         </el-table>
       </div>
     </template>
+    </div>
   </div>
 </template>
 
