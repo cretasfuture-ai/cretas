@@ -81,7 +81,8 @@ const factoryId = computed(() => authStore.factoryId);
 const canViewPrice = computed(() => permissionStore.canViewPrice);
 const canWriteFinance = computed(() => permissionStore.canWrite('finance'));
 const canReadPendingPosting = computed(() => {
-  const level = permissionStore.getPermissionLevel?.('finance');
+  // 与 ArPostingPendingController 一致：财务读权限和应收模块准入分别检查。
+  const level = permissionStore.getPermissionLevel('finance');
   return (level === 'r' || level === 'rw') && permissionStore.canAccess('finance_ar');
 });
 const pendingPosting = ref<InstanceType<typeof PendingPosting>>();
