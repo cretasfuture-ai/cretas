@@ -161,7 +161,7 @@ def shard_summary_problems(name, jobs):
     cases += [(green | {worker: result}, 1) for worker in worker_env
               for result in ("failure", "cancelled", "skipped")]
     for env, expected in cases:
-        result = subprocess.run(["bash", "-e", "-c", step.get("run", "")],
+        result = subprocess.run([shutil.which("bash"), "-e", "-c", step.get("run", "")],
                                 env=os.environ | env, capture_output=True)
         if result.returncode != expected:
             return [f"{name}/{summary}: 汇总退出码 {result.returncode}, 期望 {expected}, 输入 {env}"]
