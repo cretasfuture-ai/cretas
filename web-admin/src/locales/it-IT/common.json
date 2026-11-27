@@ -1977,7 +1977,7 @@
   "common.blacklakeFixed.synthesis.collapse": "Riduci",
   "common.blacklakeFixed.synthesis.missingDays": "Nessun rapporto per {count} giorni; i più recenti: {dates}",
   "common.blacklakeFixed.synthesis.gapUnavailable": "Dati mancanti: snapshot non disponibile",
-  "common.blacklakeFixed.synthesis.historyUnavailable": "Storico delle segnalazioni non disponibile; attivita ridotta non valutabile interamente",
+  "common.blacklakeFixed.synthesis.historyUnavailable": "Storico della registrazione della produzione non disponibile; attivita ridotta non valutabile interamente",
   "common.blacklakeFixed.synthesis.gapMissing": "Dati mancanti: nessun rapporto il {dates}; dati assenti non indicano produzione zero",
   "common.blacklakeFixed.synthesis.gapLow": "Pochi rapporti il {dates}; totali potenzialmente inferiori",
   "common.blacklakeFixed.synthesis.notProvided": "Dato non fornito da Blacklake",

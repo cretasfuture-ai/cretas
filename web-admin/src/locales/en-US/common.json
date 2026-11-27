@@ -1977,7 +1977,7 @@
   "common.blacklakeFixed.synthesis.collapse": "Show less",
   "common.blacklakeFixed.synthesis.missingDays": "No production reports on {count} days; most recent: {dates}",
   "common.blacklakeFixed.synthesis.gapUnavailable": "Data gap: snapshot unavailable",
-  "common.blacklakeFixed.synthesis.historyUnavailable": "Report history could not be loaded; low activity may be incomplete",
+  "common.blacklakeFixed.synthesis.historyUnavailable": "Production reporting history could not be loaded; low activity may be incomplete",
   "common.blacklakeFixed.synthesis.gapMissing": "Data gap: no reports on {dates}; missing source data is not zero output",
   "common.blacklakeFixed.synthesis.gapLow": "Few reports on {dates}; totals may be understated",
   "common.blacklakeFixed.synthesis.notProvided": "Missing: not supplied by Blacklake",
