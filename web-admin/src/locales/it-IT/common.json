@@ -1928,5 +1928,6 @@
   "common.blacklakeFixed.metric.stages": "dati di registrazione della produzione con fase di produzione e unità",
   "common.blacklakeFixed.metric.cost": "costi degli ordini di produzione con importi registrati",
   "common.blacklakeFixed.metric.materials": "prelievi di materiali con unità di misura",
-  "common.blacklakeFixed.metric.issuePrice": "prezzi unitari effettivi dei prelievi"
+  "common.blacklakeFixed.metric.issuePrice": "prezzi unitari effettivi dei prelievi",
+  "common.emptyTable": "Nessun dato"
 }

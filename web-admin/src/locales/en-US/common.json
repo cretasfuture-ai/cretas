@@ -1928,5 +1928,6 @@
   "common.blacklakeFixed.metric.stages": "production reporting data with a production step and unit",
   "common.blacklakeFixed.metric.cost": "work order costs with recorded amounts",
   "common.blacklakeFixed.metric.materials": "material issues with a unit of measure",
-  "common.blacklakeFixed.metric.issuePrice": "effective material issue prices"
+  "common.blacklakeFixed.metric.issuePrice": "effective material issue prices",
+  "common.emptyTable": "No data"
 }
