@@ -4,6 +4,7 @@ import argparse
 import json
 import subprocess
 from collections import Counter
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from statistics import median
@@ -62,6 +63,27 @@ def summarize_month(directory, month, accepted, actor):
             "inventory_mismatches": mismatches, "etl": before["etl"]}
 
 
+def final_finance(db, cohort):
+    fields = ("sale", "purchase", "receipt", "child", "finished", "settlement")
+    rows = [{**{name: item[name] for name in ("key", "day", "ar", "ap", "packs")},
+             **{name: item["source_ids"][name] for name in fields}} for item in cohort]
+    signal = json.dumps(rows, separators=(",", ":")).encode("utf-8").hex()
+    result, = db.rows((HERE / "p2r3-final-finance.sql").read_text(encoding="utf-8"), {"scope": signal})
+    require(result["chains"] == len(rows), "Final finance readback omitted cohort rows")
+    return result
+
+
+def outside_scope_differences(before, after):
+    def scoped(rows):
+        return {row["module"]: (row["non_target_rows_by_factory"], row["unowned_rows"])
+                for row in rows if row["kind"] == "module"}
+
+    expected, actual = scoped(before), scoped(after)
+    require(len(expected) == len(actual) == 31 and expected.keys() == actual.keys(), "Inconsistent tenant scope coverage")
+    return {module: {"before": expected[module], "after": actual[module]}
+            for module in expected if expected[module] != actual[module]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -70,11 +92,17 @@ def main():
     root = args.directory
     day = EXPAND["LAST_DAY"]
     EXPAND["expansion_gate"](root)
+    baseline = read_json(root / "p2r2-pilot-before.json")
+    started = int(datetime.fromisoformat(baseline[0]["captured_at"]).timestamp())
     schedule = list(EXPAND["lots"](EXPAND["FIRST_DAY"], day))
     pilot = read_json(root / "p2r3-pilot-acceptance.json")
+    pilot_posted = read_json(root / "p2r2-chain-posted.json")
+    pilot_ids = {name: next(row["id"] for row in pilot_posted if row["kind"] == name)
+                 for name in ("sale", "purchase", "receipt", "finished", "settlement")}
+    pilot_ids["child"] = pilot["transactions"]["AR_INVOICE"]["source_id"]
     entries = [{"key": "LSM-20260602-01", "day": "2026-06-02", "packs": 93, "product_yield_percentage": "100",
                 "ar": pilot["transactions"]["AR_INVOICE"]["amount"], "ap": pilot["transactions"]["AP_INVOICE"]["amount"],
-                "vouchers": pilot["vouchers"]}]
+                "vouchers": pilot["vouchers"], "source_ids": pilot_ids}]
     for date, ordinal in schedule:
         key = f"LSM-{date:%Y%m%d}-{ordinal:02d}"
         if key == "LSM-20260602-01":
@@ -92,24 +120,28 @@ def main():
         full_etl = actor.chain.get("final-full-etl")
     main_db = run_psql("cretas_prod_db", "p2-preflight.sql")
     smartbi = run_psql("smartbi_prod_db", "p2-preflight.sql")
-    llm = run_psql("smartbi_prod_db", "p2r2-side-effects.sql", actor.started)
+    llm = run_psql("smartbi_prod_db", "p2r2-side-effects.sql", started)
     require(len(llm) == 1 and llm[0]["count"] == 0, "LLM usage is nonzero or unverified")
     effects = PILOT["sql_rows"]("""BEGIN READ ONLY;
         SELECT jsonb_build_object('notification_rows', (SELECT count(*) FROM public.notify_logs
             WHERE factory_id = 'LSMDEMO' AND sent_at >= to_timestamp(:'started'::bigint)),
             'new_audit_rows', (SELECT count(*) FROM public.operation_logs
             WHERE factory_id = 'LSMDEMO' AND created_at >= to_timestamp(:'started'::bigint)));
-        ROLLBACK;""", {"started": actor.started})[0]
+        ROLLBACK;""", {"started": started})[0]
     require(effects["notification_rows"] == 0 and effects["new_audit_rows"] > 0, "Notification or audit control failed")
     report = {"chain_count": len(entries), "shipped_boxes": sum(row["packs"] for row in entries),
               "monthly": [summarize_month(root, month, entries, actor) for month in range(6, 12)],
               "main_db": main_db, "smartbi": smartbi, "llm": llm, "effects": effects, "final_etl": full_etl,
+              "audit_started": baseline[0]["captured_at"],
+              "out_of_scope_count_differences": outside_scope_differences(baseline, main_db),
               "visible_business_names": run_psql("cretas_prod_db", "p2r3-cleanup-readback.sql"),
               "legacy_accounting": run_psql("cretas_prod_db", "p2r3-legacy-accounting-readback.sql")}
     read_month_facts = runpy.run_path(str(HERE / "p2r3-month-facts.py"))["read_month"]
     with EXPAND["ScopedDatabase"](PILOT["DB_HOST"]) as db:
         for month, summary in zip(range(6, 12), report["monthly"]):
             summary["facts"] = read_month_facts(root, month, db)
+            summary["live_finance_and_finished_stock"] = final_finance(
+                db, [row for row in entries if row["day"][:7] == summary["month"]])
     observed = [Decimal(row.get("product_yield_percentage", "100")) for row in entries]
     report["yield"] = {"min": min(observed), "median": median(observed), "max": max(observed),
                        "exact_80": observed.count(80), "exact_100": observed.count(100),
@@ -117,6 +149,8 @@ def main():
     save(root / "p2r3-final-readback.json", json.loads(json.dumps(report, default=str)))
     print(json.dumps({"chain_count": report["chain_count"], "yield": report["yield"], "monthly": report["monthly"]},
                      ensure_ascii=True, default=str))
+    require(all(not month["live_finance_and_finished_stock"]["mismatches"] for month in report["monthly"]),
+            "A new cohort no longer reconciles to current production stock, shipping, receiving, or posted finance")
 
 
 if __name__ == "__main__":
