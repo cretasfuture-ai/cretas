@@ -88,9 +88,10 @@ export async function postFactoryAnalysis(
   payload: FactoryAnalysisRequest,
   signal?: AbortSignal,
 ): Promise<FactoryAnalysisResponse> {
+  const config = { timeout: 120_000, signal, _handledErrorCodes: [SANDBOX_ANALYSIS_UNAVAILABLE] };
   return await request.post<FactoryAnalysisData>(
     `/${encodeURIComponent(factoryId)}/smart-bi/factory-analysis`,
     payload,
-    { timeout: 120_000, signal, _handledErrorCodes: [SANDBOX_ANALYSIS_UNAVAILABLE] },
+    config,
   );
 }
