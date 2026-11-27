@@ -394,7 +394,8 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
                 : null;
 
         // === 期末 ===
-        BigDecimal totalOut = nvl(outboundProductionQty).add(nvl(outboundSalesQty)).add(nvl(transferOutQty));
+        BigDecimal nonTransferOut = nvl(outboundProductionQty).add(nvl(outboundSalesQty));
+        BigDecimal totalOut = nonTransferOut.add(nvl(transferOutQty));
         BigDecimal closingBeforeSample = nvl(openingQty)
                 .add(nvl(inboundQty))
                 .subtract(totalOut)
@@ -422,7 +423,7 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
                     : null;
 
             if (avgPrice != null) {
-                BigDecimal outAmt = totalOut.multiply(avgPrice).setScale(AMOUNT_SCALE, RoundingMode.HALF_UP);
+                BigDecimal outAmt = nonTransferOut.multiply(avgPrice).setScale(AMOUNT_SCALE, RoundingMode.HALF_UP);
                 BigDecimal transferInAmt = nvl(transferInQty).multiply(avgPrice).setScale(AMOUNT_SCALE, RoundingMode.HALF_UP);
                 BigDecimal transferOutAmt = nvl(transferOutQty).multiply(avgPrice).setScale(AMOUNT_SCALE, RoundingMode.HALF_UP);
                 closingAmount = openAmt.add(inAmount).subtract(outAmt)
@@ -497,8 +498,8 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
                 throw new IllegalStateException("Strict inventory ledger read requires a period-close opening snapshot for material "
                         + materialTypeId);
             }
-            // 兜底: 从 MaterialBatch 全量聚合 startDate 之前的净入库数量 (无快照时唯一数据源,
-            // 已经是 as-of-start 的诚实聚合, 不需要额外滚算)
+            // 无快照时用旧批次余额估算期初。旧批次的 usedQuantity 已包含本期出库调拨，
+            // 先加回这些扣减；调入批次按入库日期自然排除在期初之外。
             return new OpeningBalance(aggregateBatchQtyBefore(factoryId, materialTypeId, start), null);
         }
 
@@ -564,7 +565,8 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
         BigDecimal profitAmount = aggregateStocktakeProfitAmount(factoryId, materialTypeId, gapStart, gapEnd, readMode);
         BigDecimal lossAmount = aggregateStocktakeLossAmount(factoryId, materialTypeId, gapStart, gapEnd, readMode);
 
-        BigDecimal totalOut = nvl(outProdQty).add(nvl(outSalesQty)).add(nvl(transferOutQty));
+        BigDecimal nonTransferOut = nvl(outProdQty).add(nvl(outSalesQty));
+        BigDecimal totalOut = nonTransferOut.add(nvl(transferOutQty));
         BigDecimal adjustQty = nvl(profitQty).subtract(nvl(lossQty));
         BigDecimal newQty = nvl(baseQty).add(nvl(inboundQty)).subtract(totalOut)
                 .add(nvl(transferInQty)).add(adjustQty)
@@ -585,7 +587,7 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
                     .divide(nvl(baseQty).add(nvl(inboundQty)), PRICE_SCALE, RoundingMode.HALF_UP)
                     : null;
             if (avgPrice != null) {
-                BigDecimal outAmt = totalOut.multiply(avgPrice).setScale(AMOUNT_SCALE, RoundingMode.HALF_UP);
+                BigDecimal outAmt = nonTransferOut.multiply(avgPrice).setScale(AMOUNT_SCALE, RoundingMode.HALF_UP);
                 BigDecimal transferInAmt = nvl(transferInQty).multiply(avgPrice).setScale(AMOUNT_SCALE, RoundingMode.HALF_UP);
                 BigDecimal transferOutAmt = nvl(transferOutQty).multiply(avgPrice).setScale(AMOUNT_SCALE, RoundingMode.HALF_UP);
                 newAmount = baseAmt.add(inAmt).subtract(outAmt)
@@ -601,14 +603,20 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
 
     @SuppressWarnings("unchecked")
     private BigDecimal aggregateBatchQtyBefore(String factoryId, String materialTypeId, LocalDate before) {
-        List<Object> result = em.createQuery(
-                "SELECT COALESCE(SUM(b.receiptQuantity - b.usedQuantity - b.reservedQuantity), 0) " +
-                "FROM MaterialBatch b " +
-                "WHERE b.factoryId = :fid AND b.materialTypeId = :mid " +
-                "  AND b.receiptDate < :before AND b.deletedAt IS NULL")
+        List<Object> result = em.createQuery("""
+                SELECT COALESCE(SUM(b.receiptQuantity - b.usedQuantity - b.reservedQuantity + COALESCE((
+                    SELECT SUM(c.quantity) FROM MaterialConsumption c
+                    WHERE c.factoryId = b.factoryId AND c.batchId = b.id AND c.sourceType = 'TRANSFER_OUT'
+                      AND c.consumedAt >= :beforeTime AND c.deletedAt IS NULL
+                ), 0)), 0)
+                FROM MaterialBatch b
+                WHERE b.factoryId = :fid AND b.materialTypeId = :mid
+                  AND b.receiptDate < :before AND b.deletedAt IS NULL
+                """)
                 .setParameter("fid", factoryId)
                 .setParameter("mid", materialTypeId)
                 .setParameter("before", before)
+                .setParameter("beforeTime", before.atStartOfDay())
                 .getResultList();
         return result.isEmpty() ? ZERO : toBD(result.get(0));
     }
@@ -685,12 +693,13 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
     private BigDecimal aggregateProductionOutQty(String factoryId, String materialTypeId,
                                                   LocalDate start, LocalDate end,
                                                   InventoryLedgerService.LedgerReadMode readMode) {
-        // MaterialConsumption 记录领料消耗; 兜底用 MaterialBatch.usedQuantity 变化
+        // 调拨按调拨单明细汇总，排除重复留痕的调拨流水。历史领料允许 sourceType 为空。
         try {
             List<Object> result = em.createQuery(
                     "SELECT COALESCE(SUM(c.quantity), 0) " +
                     "FROM MaterialConsumption c " +
                     "WHERE c.factoryId = :fid AND c.materialTypeId = :mid " +
+                    "  AND (c.sourceType IS NULL OR c.sourceType NOT IN ('TRANSFER_OUT', 'TRANSFER_IN')) " +
                     "  AND c.consumedAt >= :start AND c.consumedAt <= :end " +
                     "  AND c.deletedAt IS NULL")
                     .setParameter("fid", factoryId)
@@ -773,7 +782,7 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
                     "SELECT COALESCE(SUM(a.adjustmentQuantity), 0) " +
                     "FROM MaterialBatchAdjustment a JOIN a.batch b " +
                     "WHERE b.factoryId = :fid AND b.materialTypeId = :mid " +
-                    "  AND a.adjustmentType NOT IN ('loss','damage') " +
+                    "  AND LOWER(a.adjustmentType) NOT IN ('loss','damage','decrease') " +
                     "  AND a.adjustmentQuantity > 0 " +
                     "  AND a.adjustmentTime >= :start AND a.adjustmentTime < :endPlus1 " +
                     "  AND a.deletedAt IS NULL AND b.deletedAt IS NULL")
@@ -809,7 +818,7 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
                     "SELECT COALESCE(SUM(ABS(a.adjustmentQuantity)), 0) " +
                     "FROM MaterialBatchAdjustment a JOIN a.batch b " +
                     "WHERE b.factoryId = :fid AND b.materialTypeId = :mid " +
-                    "  AND (a.adjustmentType IN ('loss','damage') OR a.adjustmentQuantity < 0) " +
+                    "  AND (LOWER(a.adjustmentType) IN ('loss','damage','decrease') OR a.adjustmentQuantity < 0) " +
                     "  AND a.adjustmentTime >= :start AND a.adjustmentTime < :endPlus1 " +
                     "  AND a.deletedAt IS NULL AND b.deletedAt IS NULL")
                     .setParameter("fid", factoryId)
@@ -840,7 +849,7 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
                     "SELECT SUM(a.adjustmentQuantity * b.unitPrice) " +
                     "FROM MaterialBatchAdjustment a JOIN a.batch b " +
                     "WHERE b.factoryId = :fid AND b.materialTypeId = :mid " +
-                    "  AND a.adjustmentType NOT IN ('loss','damage') " +
+                    "  AND LOWER(a.adjustmentType) NOT IN ('loss','damage','decrease') " +
                     "  AND a.adjustmentQuantity > 0 " +
                     "  AND a.adjustmentTime >= :start AND a.adjustmentTime < :endPlus1 " +
                     "  AND b.unitPrice IS NOT NULL " +
@@ -875,7 +884,7 @@ public class InventoryLedgerServiceImpl implements InventoryLedgerService {
                     "SELECT SUM(ABS(a.adjustmentQuantity) * b.unitPrice) " +
                     "FROM MaterialBatchAdjustment a JOIN a.batch b " +
                     "WHERE b.factoryId = :fid AND b.materialTypeId = :mid " +
-                    "  AND (a.adjustmentType IN ('loss','damage') OR a.adjustmentQuantity < 0) " +
+                    "  AND (LOWER(a.adjustmentType) IN ('loss','damage','decrease') OR a.adjustmentQuantity < 0) " +
                     "  AND a.adjustmentTime >= :start AND a.adjustmentTime < :endPlus1 " +
                     "  AND b.unitPrice IS NOT NULL " +
                     "  AND a.deletedAt IS NULL AND b.deletedAt IS NULL")
