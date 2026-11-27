@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 
 @Component
 public class CostLaborImportWorkbook {
-    static final int MAX_ROWS = 200;
+    static final int MAX_ROWS = 50;
     static final int MAX_FILE_BYTES = 512 * 1024;
     private static final List<String> COLUMNS =
             List.of("planIdentifier", "product", "process", "currentLabor", "replacementLabor");

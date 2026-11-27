@@ -345,7 +345,7 @@ onBeforeUnmount(() => {
           <el-table-column :label="tx('order')" min-width="140">
             <template #default="{ row }">{{ preview?.rows.find(entry => entry.line === row.line)?.planNumber || row.planId }}</template>
           </el-table-column>
-          <el-table-column :label="tx('importBefore')" min-width="130" align="right">
+          <el-table-column :label="tx('importSavedAmount')" min-width="130" align="right">
             <template #default="{ row }">{{ amount(row.actualLaborCost) }}</template>
           </el-table-column>
         </el-table>

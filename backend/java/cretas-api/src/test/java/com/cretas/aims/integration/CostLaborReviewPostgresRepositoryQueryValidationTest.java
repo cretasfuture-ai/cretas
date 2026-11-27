@@ -42,6 +42,7 @@ import com.cretas.aims.repository.ProductionSettlementRepository;
 import com.cretas.aims.repository.ProductionSettlementOutputLineRepository;
 import com.cretas.aims.repository.inventory.FinishedGoodsBatchRepository;
 import com.cretas.aims.repository.datacenter.OperationLogRepository;
+import com.cretas.aims.repository.finance.AccountingPeriodRepository;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.repository.config.FactoryCostSettingsRepository;
 import com.cretas.aims.security.PriceMaskResolver;
@@ -53,6 +54,7 @@ import com.cretas.aims.service.datacenter.impl.OperationLogServiceImpl;
 import com.cretas.aims.service.finance.AccountingPeriodService;
 import com.cretas.aims.service.finance.ProductionCostConsistency;
 import com.cretas.aims.service.finance.ReturnedCostSynchronizationService;
+import com.cretas.aims.service.finance.impl.AccountingPeriodServiceImpl;
 import com.cretas.aims.service.impl.ProductionPlanServiceImpl;
 import com.cretas.aims.service.inventory.FinishedGoodsReservationLock;
 import com.cretas.aims.service.unit.UnitContractService;
@@ -122,6 +124,7 @@ import java.sql.DriverManager;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -129,6 +132,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
@@ -163,7 +168,7 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
                     ProductionReportRepository.class, PieceRateRuleRepository.class, FactoryCostSettingsRepository.class,
                     ProductionPlanRepository.class, ProductionBatchRepository.class, ProductTypeRepository.class,
                     ProductionSettlementRepository.class, ProductionSettlementOutputLineRepository.class,
-                    FinishedGoodsBatchRepository.class, OperationLogRepository.class
+                    FinishedGoodsBatchRepository.class, OperationLogRepository.class, AccountingPeriodRepository.class
             }))
     @Import({CostLaborReviewService.class, CostLaborReviewExport.class, CostLaborImportService.class,
             CostLaborImportWorkbook.class, CostLaborImportToken.class, ProductionCostConsistency.class,
@@ -198,6 +203,7 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
     @Autowired CostLaborImportService laborImport;
     @Autowired ProductionPlanService planService;
     @Autowired OperationLogService auditService;
+    @Autowired AccountingPeriodRepository accountingPeriods;
     @MockBean ProcessSecretAccessService secretAccess;
     @MockBean ProcessSecretAggregateExclusions secretExclusions;
     @MockBean BusinessRowScope rowScope;
@@ -615,6 +621,17 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
             when(periods.getStatus(FACTORY, DATE.getYear(), DATE.getMonthValue())).thenReturn(AccountingPeriod.Status.CLOSED);
             confirm(31, importToken).andExpect(status().isConflict())
                     .andExpect(jsonPath("$.errorCode").value("COST_LABOR_IMPORT_CLOSEDPERIOD"));
+            when(periods.getStatus(FACTORY, DATE.getYear(), DATE.getMonthValue())).thenAnswer(invocation -> {
+                assertThat(jdbc.queryForObject("""
+                        SELECT count(*) FROM pg_locks
+                        WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted
+                        """, Long.class)).isZero();
+                return AccountingPeriod.Status.CLOSED;
+            });
+            preview(31, editedFile(List.of(PLAN), List.of("28.00")))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.rows[0].error").isNotEmpty())
+                    .andExpect(jsonPath("$.data.token").doesNotExist());
             assertThat(labor(SECOND)).isEqualByComparingTo("15.00");
             assertThat(labor(PLAN)).isEqualByComparingTo("10.00");
             assertThat(tableCounts()).isEqualTo(before);
@@ -632,7 +649,7 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
         long audits = auditCount("UPDATE_ACTUAL_COSTS", true);
         var before = tableCounts();
         var transactionsTemplate = new TransactionTemplate(transactions);
-        String outputId = transactionsTemplate.execute(tx -> addPostedSettlement());
+        String outputId = transactionsTemplate.execute(tx -> addPostedSettlement(SECOND, "S6B-SETTLED", "S6B-POSTED-FG"));
         try {
             when(breakdown.computeByPlan(FACTORY, SECOND, false))
                     .thenReturn(OrderCostBreakdownDTO.builder().hasData(true)
@@ -664,13 +681,71 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
         }
     }
 
-    private String addPostedSettlement() {
+    @Test
+    void measuresConfirmationAtImportLimitIncludingPostedSettlements() throws Exception {
+        final int rowCount = 50;
+        final int settledCount = 10;
+        var ids = IntStream.range(0, rowCount).mapToObj(i -> "S6B-TIMING-" + i).toList();
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            Long creator = em.find(ProductionPlan.class, PLAN).getCreatedBy();
+            for (String id : ids) {
+                var plan = new ProductionPlan();
+                plan.setId(id);
+                plan.setFactoryId(FACTORY);
+                plan.setPlanNumber("ORDER-" + id);
+                plan.setProductTypeId("S6A-SKU");
+                plan.setPlannedQuantity(BigDecimal.TEN);
+                plan.setPlannedUnit("pcs");
+                plan.setCreatedBy(creator);
+                plan.setStatus(ProductionPlanStatus.COMPLETED);
+                plan.setActualLaborCost(new BigDecimal("10.00"));
+                em.persist(plan);
+            }
+            for (String id : ids.subList(0, settledCount)) {
+                addPostedSettlement(id, id + "-SETTLED", id + "-FG");
+                when(breakdown.computeByPlan(FACTORY, id, false))
+                        .thenReturn(OrderCostBreakdownDTO.builder().hasData(true)
+                                .totalCost(new BigDecimal("64.20")).laborCost(new BigDecimal("12.00")).build());
+            }
+        });
+        var periodLookup = new AccountingPeriodServiceImpl(accountingPeriods);
+        when(periods.getStatus(eq(FACTORY), anyInt(), anyInt())).thenAnswer(invocation ->
+                periodLookup.getStatus(FACTORY, invocation.getArgument(1), invocation.getArgument(2)));
+        preview(31, editedFile(Collections.nCopies(rowCount + 1, ids.getFirst()),
+                Collections.nCopies(rowCount + 1, "40.00")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("COST_LABOR_IMPORT_TOOMANYPLANS"));
+        String token = confirmedToken(preview(31, editedFile(ids, Collections.nCopies(rowCount, "40.00")))
+                .andExpect(jsonPath("$.data.changeCount").value(rowCount)));
+        assertThat(token).isNotBlank();
+        long audits = auditCount("UPDATE_ACTUAL_COSTS", true);
+
+        long started = System.nanoTime();
+        var confirmation = confirm(31, token);
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+
+        confirmation.andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replayed").value(false))
+                .andExpect(jsonPath("$.data.rows.length()").value(rowCount));
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM production_plans
+                WHERE factory_id = ? AND id LIKE 'S6B-TIMING-%' AND actual_labor_cost = 40.00
+                """, Long.class, FACTORY)).isEqualTo(rowCount);
+        for (String id : ids.subList(0, settledCount)) {
+            verify(breakdown).computeByPlan(FACTORY, id, false);
+        }
+        awaitAuditCount(audits + rowCount);
+        System.out.printf("COST_LABOR_IMPORT_CONFIRM rows=%d postedSettlements=%d elapsedMs=%d%n",
+                rowCount, settledCount, elapsedMs);
+    }
+
+    private String addPostedSettlement(String planId, String settlementId, String goodsId) {
         var settlement = new ProductionSettlement();
-        settlement.setId("S6B-SETTLED");
+        settlement.setId(settlementId);
         settlement.setFactoryId(FACTORY);
-        settlement.setProductionPlanId(SECOND);
-        settlement.setPlanNumber("ORDER-" + SECOND);
-        settlement.setIdempotencyKey("s6b-posted-fixture");
+        settlement.setProductionPlanId(planId);
+        settlement.setPlanNumber("ORDER-" + planId);
+        settlement.setIdempotencyKey(settlementId);
         settlement.setPlannedQuantity(BigDecimal.TEN);
         settlement.setActualFinishedQuantity(BigDecimal.TEN);
         settlement.setQuantityUnit("pcs");
@@ -680,10 +755,10 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
         settlement.setWarehouseReceivedAt(DATE.atTime(11, 0));
         em.persist(settlement);
         var goods = new FinishedGoodsBatch();
-        goods.setId("S6B-POSTED-FG");
+        goods.setId(goodsId);
         goods.setFactoryId(FACTORY);
-        goods.setBatchNumber("S6B-POSTED");
-        goods.setProductionPlanId(SECOND);
+        goods.setBatchNumber(goodsId);
+        goods.setProductionPlanId(planId);
         goods.setProductTypeId("S6A-SKU");
         goods.setWarehouseId("S6B-WAREHOUSE");
         goods.setUnit("pcs");
@@ -694,7 +769,7 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
         var output = ProductionSettlementOutputLine.create();
         output.setFactoryId(FACTORY);
         output.setSettlementId(settlement.getId());
-        output.setProductionPlanId(SECOND);
+        output.setProductionPlanId(planId);
         output.setProductTypeId("S6A-SKU");
         output.setReportedBatchNumber(goods.getBatchNumber());
         output.setReportedQuantity(BigDecimal.TEN);

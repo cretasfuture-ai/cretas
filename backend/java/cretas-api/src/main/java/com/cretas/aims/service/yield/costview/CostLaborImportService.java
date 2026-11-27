@@ -122,7 +122,7 @@ public class CostLaborImportService {
                 continue;
             }
             try {
-                consistency.assertChangeAllowed(factoryId, plan.getId());
+                consistency.assertAffectedPeriodsOpen(factoryId, plan.getId());
             } catch (BusinessException e) {
                 if (!"COST_PERIOD_NOT_OPEN".equals(e.getErrorCode())) throw e;
                 rows.add(problem(input, plan, "closedPeriod"));
