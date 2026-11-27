@@ -10,7 +10,7 @@ describe('test clock under WSL backwards corrections', () => {
     let wall = 1000;
     const target = { now: () => wall };
     installNonDecreasingClock(target);
-    expect(target.now()).toBe(1001);
+    expect(target.now()).toBe(1000);
     wall = 100;
     installNonDecreasingClock(target);
     expect(target.now()).toBe(100);
