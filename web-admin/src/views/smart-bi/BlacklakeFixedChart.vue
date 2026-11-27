@@ -7,7 +7,7 @@ import { useT } from '@/i18n-pilot/useT';
 import { isTourFrame } from '@/demo/tour/frame';
 import TourChartPoint from '@/views/demo-tour/TourChartPoint.vue';
 
-const props = defineProps<{ chart: FixedChart }>();
+const props = defineProps<{ chart: FixedChart; compact?: boolean }>();
 const { t } = useT();
 const plot = ref<InstanceType<typeof VChart>>();
 const option = computed(() => {
@@ -17,10 +17,14 @@ const option = computed(() => {
     tooltip: { trigger: 'axis', confine: true, renderMode: isTourFrame() ? 'html' : 'richText',
       className: isTourFrame() ? 'tour-chart-tooltip' : undefined },
     grid: { top: 22, left: 20, right: 25, bottom: points.length > 10 ? 62 : 34, containLabel: true },
-    xAxis: { type: 'category', data: points.map(point => point.label), axisLabel: { width: 130, overflow: 'truncate' } },
+    xAxis: { type: 'category', data: points.map(point => point.label), axisLabel: { width: 130, overflow: 'truncate', hideOverlap: false } },
     yAxis: { type: 'value', name: unit, scale: unit === '%' },
     dataZoom: points.length > 10 ? [{ type: 'slider', startValue: 0, endValue: 9 }] : [],
     series: [{ type: kind, name: title, data: points.map(point => point.value), color: '#0f766e', barMaxWidth: 32 }],
+    ...(props.compact && { media: [
+      { query: { maxWidth: 720 }, option: { xAxis: { axisLabel: { width: 72, hideOverlap: true } } } },
+      { option: { xAxis: { axisLabel: { width: 130, hideOverlap: false } } } },
+    ] }),
   };
 });
 </script>
