@@ -723,7 +723,7 @@ public class ToolDispatchService {
                     orderWindow = purchaseRead
                             ? TimeRangeFilter.orderRangeFromSentence(originalInput,
                                     LocalDate.now(purchaseQueryClock.withZone(PURCHASE_FACTORY_ZONE)))
-                            : TimeRangeFilter.explicitCalendarRange(originalInput, LocalDate.now());
+                            : TimeRangeFilter.salesOrderCalendarRange(originalInput, LocalDate.now());
                 } catch (java.time.format.DateTimeParseException invalidDate) {
                     return readTurnRefusal(intent, "FAILED", "参数验证失败: 订单日期无效，请换一种说法，给出具体日期或起止日期。");
                 }
@@ -2022,7 +2022,13 @@ public class ToolDispatchService {
         String status = PREVIEW_BLOCKED;
         List<String> questions = null;
         if (Boolean.FALSE.equals(previewData.get("success"))) {
-            if (Boolean.TRUE.equals(previewData.get("needMoreInfo"))
+            if (com.cretas.aims.ai.tool.impl.config.FactoryConfigAgentTool.INTENT.equals(intent.getIntentCode())
+                    && Integer.valueOf(403).equals(previewData.get("errorCode"))) {
+                status = "PERMISSION_DENIED";
+            } else if (com.cretas.aims.ai.tool.impl.config.FactoryConfigAgentTool.INTENT.equals(intent.getIntentCode())
+                    && Integer.valueOf(400).equals(previewData.get("errorCode"))) {
+                status = "VALIDATION_FAILED";
+            } else if (Boolean.TRUE.equals(previewData.get("needMoreInfo"))
                     || "NEED_MORE_INFO".equals(previewData.get("status"))) {
                 status = "NEED_MORE_INFO";
                 Object q = previewData.get("clarificationQuestions");

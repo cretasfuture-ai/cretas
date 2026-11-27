@@ -1,15 +1,7 @@
-"""Stage 5-8 short-circuit orchestration.
+"""Intent orchestration, including the legacy classifier/model fallback.
 
-Runs stages in order: SEMANTIC → CLASSIFIER → FUSION → LLM. Short-circuits
-on strong signal at each stage per Java pipeline behavior:
-
-- Stage 5 SEMANTIC: if confidence >= AI_SEMANTIC_THRESHOLD (default 0.85),
-  skip 6/7/8.
-- Stage 6 CLASSIFIER: always runs if stage 5 didn't short-circuit.
-- Stage 7 FUSION: combines stage 5 + 6, if confidence >= AI_FUSION_THRESHOLD
-  (default 0.70), skip stage 8.
-- Stage 8 LLM: only runs if FUSION didn't short-circuit AND `enable_llm=True`.
-- All stages empty: return IntentMatchResultDto.empty(userInput=query).
+Legacy catalog vectors may contain unreviewed keywords. Their scores can
+suggest choices if the model produces no result.
 
 Failure tolerance: each matcher exception is logged and treated as []. One
 matcher's failure does not abort the pipeline; orchestration continues to
@@ -40,7 +32,6 @@ from ai.dto import (
     ReadOnlyWriteRequestDto,
 )
 from ai.matcher import fusion as fusion_module
-from ai.matcher import semantic as semantic_module
 from ai.matcher.candidates import BlendRetriever
 from ai.upload_candidate import UPLOAD_ANALYSIS_CODE, has_upload_candidate, upload_first, without_upload_candidate
 from ai.matcher.decision import domain_scope, intent_domain_of, with_task_state
@@ -386,7 +377,7 @@ class Orchestrator:
             if probs is not None and ASK_UNAVAILABLE_KEY in probs:
                 timing["lunaPredicateUnavailable"] = 1
                 probs = {code: p for code, p in probs.items() if code != ASK_UNAVAILABLE_KEY} or None
-            if probs is None and not phrase_hints:
+            if probs is None:
                 luna_reason = exit_metrics.get_luna_failure_reason()  # None = 没启用 Luna
                 modes = {c: ("WRITE" if _is_write_row(by_code[c]) else "READ") for c in codes}
                 fallback = await run_fallback(self.decision_matcher, query, role, options, history, modes,
@@ -405,7 +396,8 @@ class Orchestrator:
             return self._blocked_write_result(query, timing, t0, state, purpose)
         if not special:
             purpose = None
-        if not probs and phrase_hints and purpose not in (RequestPurpose.CONSULTATION, RequestPurpose.SOCIAL):
+        if (not probs and phrase_hints and (fallback is None or fallback.reason == "no_model_signal")
+                and purpose not in (RequestPurpose.CONSULTATION, RequestPurpose.SOCIAL)):
             return None
         result = None
         if fallback is not None:
@@ -422,10 +414,11 @@ class Orchestrator:
             result, fallback.choice_probs if fallback is not None else (probs or {}),
             codes, by_code, query, timing, t0, state, purpose,
             purpose_enabled=special, purpose_ms=timing.get("requestPurposeMs"),
+            fallback=fallback,
         )
 
     def _resolve_decision(self, result, probabilities, codes, by_code, query, timing, t0, state,
-                          purpose, *, purpose_enabled=True, purpose_ms=None, merged=None):
+                          purpose, *, purpose_enabled=True, purpose_ms=None, merged=None, fallback=None):
         # Presentation candidates are not decisions. A business intent is selected
         # only when it wins the model's full distribution and actually reaches the result.
         model_probs = {k: v for k, v in probabilities.items() if k not in (ASK_KEY, ASK_UNAVAILABLE_KEY)}
@@ -482,9 +475,12 @@ class Orchestrator:
         if selected is None:
             if result is None and not restricted and (merged is not None or not purpose_enabled):
                 return None  # Keep the configured fallback path on an unavailable matcher.
-            # Preserve the parent's genuine multi-choice clarification, including
-            # its UNRESOLVED exception. Coarse candidates and singleton guesses never qualify.
-            if result is not None and winner not in (None, NONE_KEY) and result.requiresConfirmation:
+            # Fallback's explicit ask signal has already passed its own threshold.
+            # Its Choice distribution ranks buttons independently of the winning label.
+            fallback_asks = (fallback is not None and fallback.outcome == "CLARIFY"
+                             and fallback.reason == "clarify_signal")
+            if (result is not None and result.requiresConfirmation
+                    and (fallback_asks or winner not in (None, NONE_KEY))):
                 candidates = [c for c in result.topCandidates if c.confidence and model_probs.get(c.intentCode, 0) > 0]
                 parent_buttons = purpose == RequestPurpose.UNRESOLVED and bool(timing.get("decisionClarify"))
                 if len(candidates) >= 2 and (not restricted or parent_buttons):
@@ -827,7 +823,7 @@ class Orchestrator:
         timing: Dict[str, int] = {}
 
         # ===== β Stage 0: SemanticRouter (optional) =====
-        skip_stage_8_due_to_reranking = False
+        router_candidates = []
         if self.semantic_router is not None:
             t_router = time.time()
             try:
@@ -849,25 +845,8 @@ class Orchestrator:
             if decision is not None and decision.ood_detected:
                 timing["oodDetected"] = 1
 
-            if decision is not None:
-                if decision.method == "DIRECT_EXECUTE":
-                    logger.info(
-                        "SemanticRouter DIRECT_EXECUTE (top conf=%.3f)",
-                        decision.candidates[0].confidence if decision.candidates else 0.0,
-                    )
-                    timing["totalMs"] = int((time.time() - t0) * 1000)
-                    candidates = self._apply_calibration(decision.candidates, factoryId)
-                    return self._build_result(
-                        query=query,
-                        top_candidates=candidates,
-                        method=MatchMethod.SEMANTIC,
-                        visible_intents=visible_intents,
-                        min_confidence=min_confidence,
-                        timing=timing,
-                    )
-                elif decision.method == "NEED_RERANKING":
-                    skip_stage_8_due_to_reranking = True
-                # NEED_FULL_LLM falls through, all stages run
+            if decision is not None and decision.method != "NEED_FULL_LLM":
+                router_candidates = decision.candidates
 
         # ===== Stage 5 SEMANTIC =====
         t_stage_start = time.time()
@@ -879,22 +858,6 @@ class Orchestrator:
             logger.exception("Stage 5 SEMANTIC failed, treating as empty")
             sem_candidates = []
         timing["semanticMs"] = int((time.time() - t_stage_start) * 1000)
-
-        if semantic_module.is_strong_signal(sem_candidates):
-            logger.info(
-                "Stage 5 SEMANTIC short-circuit (confidence=%.3f)",
-                sem_candidates[0].confidence,
-            )
-            timing["totalMs"] = int((time.time() - t0) * 1000)
-            sem_candidates = self._apply_calibration(sem_candidates, factoryId)
-            return self._build_result(
-                query=query,
-                top_candidates=sem_candidates,
-                method=MatchMethod.SEMANTIC,
-                visible_intents=visible_intents,
-                min_confidence=min_confidence,
-                timing=timing,
-            )
 
         # ===== Stage 6 CLASSIFIER =====
         t_stage_start = time.time()
@@ -908,8 +871,8 @@ class Orchestrator:
         timing["classifierMs"] = int((time.time() - t_stage_start) * 1000)
 
         # ===== Stage 7 FUSION =====
-        if sem_candidates or cls_candidates:
-            fused = fusion_module.fuse(sem_candidates, cls_candidates)
+        if cls_candidates and not sem_candidates and not router_candidates:
+            fused = fusion_module.fuse([], cls_candidates)
             if fusion_module.is_strong_signal(fused):
                 logger.info(
                     "Stage 7 FUSION short-circuit (confidence=%.3f)",
@@ -927,8 +890,7 @@ class Orchestrator:
                 )
 
         # ===== Stage 8 LLM =====
-        # β: also skip if NEED_RERANKING decided
-        if enable_llm and not skip_stage_8_due_to_reranking:
+        if enable_llm:
             # β C2: pick LLM tier (cheap/expensive) before stage 8
             tier = None
             if self.llm_tier_selector is not None:
@@ -983,9 +945,16 @@ class Orchestrator:
                     timing=timing,
                 )
 
-        # ===== No match =====
-        logger.info("All stages 5-8 returned empty for query=%r", query[:80])
         timing["totalMs"] = int((time.time() - t0) * 1000)
+        visible_codes = {row["intent_code"] for row in visible_intents}
+        hints = [candidate for candidate in (sem_candidates or router_candidates)
+                 if not is_retired(candidate.intentCode) and canonical_code(candidate.intentCode) in visible_codes]
+        if hints:
+            return IntentMatchResultDto(
+                userInput=query, confidence=0.0, matchMethod=MatchMethod.NONE, requiresConfirmation=True,
+                topCandidates=hints[:3], timingMs={**timing, "catalogHintsOnly": 1},
+            )
+        logger.info("All stages 5-8 returned empty for query=%r", query[:80])
         result = IntentMatchResultDto.empty(userInput=query)
         result.timingMs = timing
         return result
