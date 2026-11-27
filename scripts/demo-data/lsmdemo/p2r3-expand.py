@@ -8,6 +8,7 @@ import time
 from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING
+from http.client import HTTPException
 from pathlib import Path
 from urllib.request import Request
 
@@ -472,10 +473,21 @@ class Expansion(Pilot):
         return str(Decimal(packs) * 100 / Decimal(packs + defects))
 
     def mutation(self, step, path, body, **options):
+        if step != "settlement":
+            return super().mutation(step, path, body, **options)
         entry = self.chain.get(step)
-        if step == "settlement" and entry and entry["status"] == "pending":
+        if entry and entry["status"] == "pending":
             return self.recover_committed_settlement(entry, path, body)
-        return super().mutation(step, path, body, **options)
+        try:
+            return super().mutation(step, path, body, **options)
+        except (TimeoutError, ConnectionError, HTTPException) as error:
+            self.log("settlement_transport_interrupted", error=type(error).__name__)
+        except RuntimeError as error:
+            if not any(str(error).startswith(f"POST {PILOT['TENANT'] + path} returned {status} / ")
+                       for status in (502, 503, 504)):
+                raise
+            self.log("settlement_transport_interrupted", error=str(error))
+        return self.recover_committed_settlement(self.chain[step], path, body)
 
     def recover_committed_settlement(self, entry, path, body):
         plan = self.chain["plan"]["returned_id"]

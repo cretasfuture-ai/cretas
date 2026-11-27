@@ -123,3 +123,21 @@ class ExpansionScheduleTest(unittest.TestCase):
                     self.assertEqual("pending", entry["status"])
                     actor.get.assert_not_called()
                 actor.request.assert_not_called()
+
+    def test_settlement_timeout_reads_back_without_resending_the_write(self):
+        with TemporaryDirectory(prefix="lsmdemo-") as directory:
+            actor = EXPANSION["Expansion"].__new__(EXPANSION["Expansion"])
+            actor.execute = True
+            actor.bearer = "test-bearer"
+            actor.key = "test-key"
+            actor.chain = {}
+            actor.state = {"chains": actor.chain}
+            actor.manifest = Path(directory) / "manifest.json"
+            actor.log = Mock()
+            actor.request = Mock(side_effect=TimeoutError)
+            actor.recover_committed_settlement = Mock(return_value={"settled": True})
+            path = "/production-plans/test-plan/settle"
+            body = {"idempotencyKey": "test-settle"}
+            self.assertEqual({"settled": True}, actor.mutation("settlement", path, body))
+            actor.request.assert_called_once_with("POST", EXPANSION["PILOT"]["TENANT"] + path, body)
+            actor.recover_committed_settlement.assert_called_once_with(actor.chain["settlement"], path, body)
