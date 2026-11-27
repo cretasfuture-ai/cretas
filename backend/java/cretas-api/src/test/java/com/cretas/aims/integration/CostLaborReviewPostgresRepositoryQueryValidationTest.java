@@ -17,7 +17,10 @@ import com.cretas.aims.entity.config.FactoryCostSettings;
 import com.cretas.aims.entity.enums.WorkProcessOutputMaterialKind;
 import com.cretas.aims.entity.workprocess.WorkProcessTask;
 import com.cretas.aims.exception.GlobalExceptionHandler;
+import com.cretas.aims.i18n.FactoryLocaleResolver;
+import com.cretas.aims.i18n.RequestLocaleInterceptor;
 import com.cretas.aims.repository.FactoryRepository;
+import com.cretas.aims.repository.FactorySettingsRepository;
 import com.cretas.aims.repository.PieceRateRuleRepository;
 import com.cretas.aims.repository.ProductionReportRepository;
 import com.cretas.aims.repository.UserRepository;
@@ -30,7 +33,6 @@ import com.cretas.aims.service.processsecret.ProcessSecretAccessService;
 import com.cretas.aims.service.processsecret.ProcessSecretAggregateExclusions;
 import com.cretas.aims.service.yield.costview.CostLaborReviewExport;
 import com.cretas.aims.service.yield.costview.CostLaborReviewService;
-import com.cretas.aims.utils.ExcelUtil;
 import com.cretas.aims.utils.JwtUtil;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
@@ -43,6 +45,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.domain.EntityScan;
@@ -54,6 +57,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.FilterType;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
@@ -106,7 +110,7 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
             includeFilters = @Filter(type = FilterType.ASSIGNABLE_TYPE, classes = {
                     ProductionReportRepository.class, PieceRateRuleRepository.class, FactoryCostSettingsRepository.class
             }))
-    @Import({CostLaborReviewService.class, CostLaborReviewExport.class, ExcelUtil.class})
+    @Import({CostLaborReviewService.class, CostLaborReviewExport.class})
     static class JpaConfig {}
 
     @Autowired EntityManager em;
@@ -202,7 +206,9 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
                 .setMessageConverters(new org.springframework.http.converter.ByteArrayHttpMessageConverter(),
                         new MappingJackson2HttpMessageConverter(JSON))
                 .setControllerAdvice(new GlobalExceptionHandler())
-                .addInterceptors(auth, new PermissionInterceptor(permissions, users, JSON)).build();
+                .addInterceptors(auth, new RequestLocaleInterceptor(new FactoryLocaleResolver(users,
+                        mock(FactorySettingsRepository.class))), new PermissionInterceptor(permissions, users, JSON))
+                .build();
     }
 
     @Test
@@ -344,6 +350,33 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
             assertThat(ids).hasSize(12).doesNotHaveDuplicates().contains(Long.toString(hourlyId));
         }
         assertThat(tableCounts()).isEqualTo(before);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "zh-CN,导出说明,工序筛选,报工 ID,规则人工金额（CNY）,无外部数据",
+            "en-US,Export guide,Process filter,Report ID,Rule labor amount (CNY),No external data",
+            "it-IT,Guida all’esportazione,Filtro per fase,ID dichiarazione,Costo del lavoro da regola (CNY),Nessun dato esterno"
+    })
+    void localizesWorkbookGuideHeadersAndLabels(String language, String guide, String processFilter,
+                                                String reportId, String amount, String externalStatus) throws Exception {
+        byte[] exportBytes = mvc.perform(get("/api/mobile/{factoryId}/production/cost-labor-review/export", FACTORY)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token(31))
+                        .header(HttpHeaders.ACCEPT_LANGUAGE, language)
+                        .param("startDate", DATE.toString()).param("endDate", DATE.toString())
+                        .param("process", "Packing"))
+                .andExpect(status().isOk()).andExpect(header().string(HttpHeaders.CONTENT_LANGUAGE, language))
+                .andReturn().getResponse().getContentAsByteArray();
+        try (var workbook = WorkbookFactory.create(new ByteArrayInputStream(exportBytes))) {
+            var metadata = workbook.getSheetAt(0);
+            var details = workbook.getSheetAt(1);
+            assertThat(metadata.getSheetName()).isEqualTo(guide);
+            assertThat(metadata.getRow(4).getCell(0).getStringCellValue()).isEqualTo(processFilter);
+            assertThat(metadata.getRow(4).getCell(1).getStringCellValue()).isEqualTo("Packing");
+            assertThat(details.getRow(0).getCell(0).getStringCellValue()).isEqualTo(reportId);
+            assertThat(details.getRow(0).getCell(14).getStringCellValue()).isEqualTo(amount);
+            assertThat(details.getRow(1).getCell(13).getStringCellValue()).isEqualTo(externalStatus);
+        }
     }
 
     @ParameterizedTest
