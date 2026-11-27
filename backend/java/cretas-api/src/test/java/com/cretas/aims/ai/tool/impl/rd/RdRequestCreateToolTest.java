@@ -1,5 +1,9 @@
 package com.cretas.aims.ai.tool.impl.rd;
 
+import com.cretas.aims.ai.tool.ToolRbacGuard;
+import com.cretas.aims.security.AuthenticatedActor;
+import com.cretas.aims.security.AuthenticatedActorType;
+
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.entity.rd.RdRequest;
 import com.cretas.aims.service.rd.ProductSampleService;
@@ -184,6 +188,7 @@ class RdRequestCreateToolTest {
         Map<String, Object> ctx = new HashMap<>();
         ctx.put("factoryId", factoryId);
         ctx.put("userId", 1L);
+        ctx.put(ToolRbacGuard.SUBJECT_KEY, new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, 1L, factoryId, "operator"));
         ctx.put("userName", "test-operator");
         return ctx;
     }

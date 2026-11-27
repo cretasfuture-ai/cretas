@@ -14,6 +14,7 @@ import com.cretas.aims.controller.MobileController;
 import com.cretas.aims.controller.ScheduledTaskController;
 import com.cretas.aims.controller.UserController;
 import com.cretas.aims.controller.share.ShareLinkController;
+import com.cretas.aims.dto.user.UserExportDTO;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.DataScope;
 import com.cretas.aims.exception.AuthorizationException;
@@ -47,9 +48,11 @@ import com.cretas.aims.utils.CookieAuthHelper;
 import com.cretas.aims.utils.ExcelUtil;
 import com.cretas.aims.utils.FactoryAccessValidator;
 import com.cretas.aims.utils.JwtUtil;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
@@ -57,11 +60,14 @@ import org.springframework.boot.autoconfigure.context.PropertyPlaceholderAutoCon
 import org.springframework.boot.autoconfigure.http.HttpMessageConvertersAutoConfiguration;
 import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.servlet.DispatcherServletAutoConfiguration;
+import org.springframework.boot.autoconfigure.web.servlet.MultipartAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.servlet.ServletWebServerFactoryAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.servlet.error.ErrorMvcAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.web.embedded.tomcat.TomcatWebServer;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
@@ -78,6 +84,10 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Optional;
@@ -112,6 +122,7 @@ class PlatformRoleBoundaryEmbeddedTomcatContractTest {
             WebMvcAutoConfiguration.class,
             HttpMessageConvertersAutoConfiguration.class,
             JacksonAutoConfiguration.class,
+            MultipartAutoConfiguration.class,
             ErrorMvcAutoConfiguration.class
     })
     @Import({
@@ -172,6 +183,7 @@ class PlatformRoleBoundaryEmbeddedTomcatContractTest {
     @Autowired private JwtUtil jwtUtil;
     @Autowired private FactoryAccessValidator factoryAccessValidator;
     @Autowired private UserServiceImpl userService;
+    @Autowired private ObjectMapper objectMapper;
     @Autowired private ServletWebServerApplicationContext serverContext;
     @LocalServerPort private int port;
 
@@ -273,6 +285,36 @@ class PlatformRoleBoundaryEmbeddedTomcatContractTest {
         assertThat(send("POST", "/api/mobile/F001/users", hrAdmin, base + "\"roleCode\":\"operator\"}").status())
                 .as("positive control: an ordinary factory role is created").isEqualTo(200);
         assertThat(calls(userRepository, "save")).isEqualTo(1);
+    }
+
+    @Test
+    void factoryAccountCreationRespectsRoleAndTenant() throws IOException {
+        String base = "{\"username\":\"new_worker\",\"password\":\"Abc12345\",";
+        String root = base + "\"roleCode\":\"factory_super_admin\"}";
+        String employee = base + "\"roleCode\":\"operator\"}";
+
+        Reply denied = send("POST", "/api/mobile/F001/users", hrAdmin, root);
+        assertThat(denied.status()).isEqualTo(403);
+        assertThat(denied.body()).contains("USER_CREATION_ROLE_DENIED");
+        assertThat(send("POST", "/api/mobile/F002/users", hrAdmin, employee).status()).isEqualTo(403);
+        assertThat(calls(userRepository, "save")).isZero();
+
+        assertThat(send("POST", "/api/mobile/F001/users", hrAdmin, employee).status()).isEqualTo(200);
+        var saved = org.mockito.ArgumentCaptor.forClass(User.class);
+        Mockito.verify(userRepository).save(saved.capture());
+        assertThat(saved.getValue().getFactoryId()).isEqualTo("F001");
+        assertThat(saved.getValue().getRoleCode()).isEqualTo("operator");
+    }
+
+    @Test
+    void platformBypassCanCreateFactoryAdmin() throws IOException {
+        var reply = send("POST", "/api/mobile/F002/users", realPlatform,
+                "{\"username\":\"new_admin\",\"password\":\"Abc12345\",\"roleCode\":\"factory_super_admin\"}");
+        assertThat(reply.status()).isEqualTo(200);
+        var saved = org.mockito.ArgumentCaptor.forClass(User.class);
+        Mockito.verify(userRepository).save(saved.capture());
+        assertThat(saved.getValue().getFactoryId()).isEqualTo("F002");
+        assertThat(saved.getValue().getRoleCode()).isEqualTo("factory_super_admin");
     }
 
     @Test
@@ -397,22 +439,61 @@ class PlatformRoleBoundaryEmbeddedTomcatContractTest {
     }
 
     @Test
+    @ExtendWith(OutputCaptureExtension.class)
     @DisplayName("the public spreadsheet importer fails restricted rows and continues with ordinary rows")
-    void spreadsheetImportKeepsTheRoleBoundary() throws Exception {
-        var restricted = new com.cretas.aims.dto.user.UserExportDTO();
+    void spreadsheetImportKeepsTheRoleBoundary(CapturedOutput output) throws Exception {
+        var restricted = new UserExportDTO();
         restricted.setUsername("restricted_import");
         restricted.setPosition("platform_adm\u0131n");
-        var ordinary = new com.cretas.aims.dto.user.UserExportDTO();
+        var higher = new UserExportDTO();
+        higher.setUsername("higher_import");
+        higher.setRoleDisplayName("工厂超级管理员");
+        var ordinary = new UserExportDTO();
         ordinary.setUsername("ordinary_import");
         ordinary.setPosition("班组长");
+        var second = new UserExportDTO();
+        second.setUsername("second_import");
         when(excelUtil.importFromExcel(any(java.io.InputStream.class),
-                org.mockito.ArgumentMatchers.eq(com.cretas.aims.dto.user.UserExportDTO.class)))
-                .thenReturn(java.util.List.of(restricted, ordinary));
-        var result = userService.importUsersFromExcel("F001", new java.io.ByteArrayInputStream(new byte[0]));
-        assertThat(result.getFailureCount()).isEqualTo(1);
-        assertThat(result.getSuccessCount()).isEqualTo(1);
+                org.mockito.ArgumentMatchers.eq(UserExportDTO.class)))
+                .thenReturn(java.util.List.of(restricted, higher, ordinary, second));
+
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/mobile/F001/users/import?download=true"))
+                .header("Authorization", "Bearer " + hrAdmin)
+                .header("Content-Type", "multipart/form-data; boundary=hr-import-test")
+                .POST(HttpRequest.BodyPublishers.ofString("--hr-import-test\r\n"
+                        + "Content-Disposition: form-data; name=\"file\"; filename=\"workers.xlsx\"\r\n\r\n"
+                        + "fixture\r\n--hr-import-test--\r\n"))
+                .build();
+        HttpResponse<String> reply;
+        try (var client = HttpClient.newHttpClient()) {
+            reply = client.send(request, HttpResponse.BodyHandlers.ofString());
+        }
+        assertThat(reply.statusCode()).isEqualTo(200);
+        assertThat(reply.headers().firstValue("Cache-Control")).contains("no-store");
+        assertThat(reply.headers().firstValue("Content-Disposition").orElseThrow()).startsWith("attachment");
+        var result = objectMapper.readTree(reply.body()).path("data");
+        assertThat(result.path("failureCount").asInt()).isEqualTo(2);
+        assertThat(result.path("successCount").asInt()).isEqualTo(2);
+        var credentials = result.path("initialCredentials");
+        assertThat(credentials.size()).isEqualTo(2);
+        String firstPassword = credentials.get(0).path("initialPassword").asText();
+        String secondPassword = credentials.get(1).path("initialPassword").asText();
+        assertThat(firstPassword.length()).isGreaterThanOrEqualTo(20);
+        assertThat(secondPassword.length()).isGreaterThanOrEqualTo(20);
+        assertThat(firstPassword.equals(secondPassword)).isFalse();
+        assertThat(credentials.get(0).path("username").asText()).isEqualTo("ordinary_import");
+        assertThat(credentials.get(1).path("username").asText()).isEqualTo("second_import");
+        assertThat(result.path("successData").get(0).has("initialPassword")).isFalse();
+
+        var encoded = org.mockito.ArgumentCaptor.forClass(String.class);
+        Mockito.verify(passwordEncoder, Mockito.times(2)).encode(encoded.capture());
+        assertThat(encoded.getAllValues().equals(java.util.List.of(firstPassword, secondPassword))).isTrue();
         var saved = org.mockito.ArgumentCaptor.forClass(User.class);
-        org.mockito.Mockito.verify(userRepository).save(saved.capture());
-        assertThat(saved.getValue().getUsername()).isEqualTo("ordinary_import");
+        Mockito.verify(userRepository, Mockito.times(2)).save(saved.capture());
+        assertThat(saved.getAllValues()).extracting(User::getUsername).containsExactly("ordinary_import", "second_import");
+        assertThat(saved.getAllValues()).extracting(User::getPasswordHash).containsOnly("encoded");
+        assertThat(saved.getAllValues()).extracting(User::getFactoryId).containsOnly("F001");
+        assertThat(output.getAll().contains(firstPassword) || output.getAll().contains(secondPassword))
+                .as("initial credentials must stay out of the logs").isFalse();
     }
 }

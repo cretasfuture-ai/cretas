@@ -1,6 +1,7 @@
 package com.cretas.aims.ai.tool.impl.rd;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.security.ActorIdentityGuard;
 import com.cretas.aims.service.rd.ProductSampleService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,7 +27,7 @@ public class RdRequestCreateTool extends AbstractBusinessTool {
     @Override protected Map<String, Object> doExecute(String factoryId, Map<String, Object> params, Map<String, Object> context) throws Exception {
         var req = sampleService.createRequest(factoryId, getString(params, "customerName"),
                 getString(params, "customerContact"), getString(params, "requirements"),
-                getString(params, "urgency"), getLong(params, "userId"));
+                getString(params, "urgency"), ActorIdentityGuard.requireFactoryToolActor(factoryId, context));
         return buildSimpleResult("研发需求已创建", Map.of("requestNumber", req.getRequestNumber(), "status", req.getStatus()));
     }
 

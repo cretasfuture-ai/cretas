@@ -1,11 +1,14 @@
 package com.cretas.aims.service.impl;
 
 import com.cretas.aims.i18n.SupportedLocale;
+import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.annotation.Loggable;
 import com.cretas.aims.dto.common.PageRequest;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.user.CreateUserRequest;
 import com.cretas.aims.dto.user.UserDTO;
+import com.cretas.aims.dto.user.UserExportDTO;
+import com.cretas.aims.dto.user.UserImportResult;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.FactoryUserRole;
 import com.cretas.aims.entity.enums.HireType;
@@ -14,6 +17,8 @@ import com.cretas.aims.exception.EntityNotFoundException;
 import com.cretas.aims.mapper.UserMapper;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.security.PlatformRoleBoundary;
+import com.cretas.aims.security.UserCreationScope;
 import com.cretas.aims.service.UserService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -33,6 +38,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
@@ -600,58 +606,63 @@ public class UserServiceImpl implements UserService {
 
     @Override
     // 不使用@Transactional，让每个save操作独立进行，避免单行失败导致整体回滚
-    public com.cretas.aims.dto.common.ImportResult<UserDTO> importUsersFromExcel(
-            String factoryId,
+    public UserImportResult importUsersFromExcel(
+            UserCreationScope scope,
             java.io.InputStream inputStream) {
+        String factoryId = scope.factoryId();
         log.info("开始从Excel批量导入用户: factoryId={}", factoryId);
 
         // 1. 解析Excel文件
-        List<com.cretas.aims.dto.user.UserExportDTO> excelData;
+        List<UserExportDTO> excelData;
         try {
-            excelData = excelUtil.importFromExcel(inputStream,
-                    com.cretas.aims.dto.user.UserExportDTO.class);
+            excelData = excelUtil.importFromExcel(inputStream, UserExportDTO.class);
         } catch (Exception e) {
-            log.error("Excel文件解析失败: factoryId={}", factoryId, e);
-            throw new RuntimeException("Excel文件格式错误或无法解析: " + e.getMessage());
+            log.warn("Excel文件解析失败: factoryId={}, errorType={}", factoryId, e.getClass().getSimpleName());
+            throw new BusinessException(400, ErrorMessages.text("userImport.invalidWorkbook"))
+                    .withHint(ErrorMessages.text("userImport.fileTypeHint"));
         }
 
-        com.cretas.aims.dto.common.ImportResult<UserDTO> result =
-                com.cretas.aims.dto.common.ImportResult.create(excelData.size());
+        UserImportResult result = new UserImportResult(excelData.size());
 
         // 2. 逐行验证并导入
         for (int i = 0; i < excelData.size(); i++) {
-            com.cretas.aims.dto.user.UserExportDTO exportDTO = excelData.get(i);
+            UserExportDTO exportDTO = excelData.get(i);
             int rowNumber = i + 2; // Excel行号（从2开始，1是表头）
 
             try {
                 // 2.1 验证必填字段
                 if (exportDTO.getUsername() == null || exportDTO.getUsername().trim().isEmpty()) {
-                    result.addFailure(rowNumber, "用户名不能为空", toJsonString(exportDTO));
+                    result.addFailure(rowNumber, ErrorMessages.text("userImport.usernameRequired"), toJsonString(exportDTO));
                     continue;
                 }
 
+                User imported = convertFromExportDTO(exportDTO, factoryId);
+                scope.requireAssignable(imported.getRoleEnum());
+
                 // 2.2 验证用户名唯一性（全局唯一）
                 if (userRepository.countByUsernameIncludingDeleted(exportDTO.getUsername()) > 0) {
-                    result.addFailure(rowNumber, "用户名已存在: " + exportDTO.getUsername(),
+                    result.addFailure(rowNumber, ErrorMessages.text("userImport.duplicateUsername"),
                             toJsonString(exportDTO));
                     continue;
                 }
 
-                // 2.3 转换为Entity
-                User user = convertFromExportDTO(exportDTO, factoryId);
+                String initialPassword = UUID.randomUUID().toString().replace("-", "");
+                imported.setPasswordHash(passwordEncoder.encode(initialPassword));
 
                 // 2.4 保存
-                User saved = userRepository.save(user);
+                User saved = userRepository.save(imported);
 
                 // 2.5 转换为DTO并记录成功
                 UserDTO dto = userMapper.toDTO(saved);
-                result.addSuccess(dto);
+                result.addCreatedUser(dto, initialPassword);
 
                 log.debug("成功导入用户: row={}, username={}", rowNumber, exportDTO.getUsername());
 
+            } catch (BusinessException e) {
+                result.addFailure(rowNumber, e.getMessage(), toJsonString(exportDTO));
             } catch (Exception e) {
-                log.error("导入用户失败: factoryId={}, row={}, data={}", factoryId, rowNumber, exportDTO, e);
-                result.addFailure(rowNumber, "保存失败: " + e.getMessage(), toJsonString(exportDTO));
+                log.error("导入用户失败: factoryId={}, row={}, errorType={}", factoryId, rowNumber, e.getClass().getSimpleName());
+                result.addFailure(rowNumber, ErrorMessages.text("userImport.rowSaveFailed"), toJsonString(exportDTO));
             }
         }
 
@@ -663,26 +674,21 @@ public class UserServiceImpl implements UserService {
     /**
      * 从UserExportDTO转换为User实体
      */
-    private User convertFromExportDTO(com.cretas.aims.dto.user.UserExportDTO dto, String factoryId) {
+    private User convertFromExportDTO(UserExportDTO dto, String factoryId) {
         User user = new User();
         // User实体的ID是Integer自增类型，不需要手动设置
         user.setFactoryId(factoryId);
         user.setUsername(dto.getUsername());
 
-        // 生成默认密码: username123
-        String defaultPassword = dto.getUsername() + "123";
-        user.setPasswordHash(passwordEncoder.encode(defaultPassword));
-
         user.setFullName(dto.getFullName());
         // User实体没有email字段，跳过
         user.setPhone(dto.getPhone());
         user.setDepartment(dto.getDepartmentDisplayName());
-        com.cretas.aims.security.PlatformRoleBoundary.refuseOnFactoryUser(dto.getPosition(), null);
+        PlatformRoleBoundary.refuseOnFactoryUser(dto.getPosition(), null);
         user.setPosition(dto.getPosition());
 
         // 解析角色（roleDisplayName转roleCode）
         String importedRole = parseRoleCode(dto.getRoleDisplayName());
-        com.cretas.aims.security.PlatformRoleBoundary.refuseOnFactoryUser(importedRole, null);
         user.setRoleCode(importedRole);
 
         user.setMonthlySalary(dto.getMonthlySalary());
@@ -699,26 +705,26 @@ public class UserServiceImpl implements UserService {
      */
     private String parseRoleCode(String roleDisplayName) {
         if (roleDisplayName == null || roleDisplayName.trim().isEmpty()) {
-            return "factory_operator"; // 默认角色
+            return FactoryUserRole.operator.name();
         }
 
         // 根据显示名称映射到角色代码
         switch (roleDisplayName.trim()) {
-            case "工厂超级管理员":
+            case "工厂超级管理员", "工厂总监", "factory_super_admin":
                 return "factory_super_admin";
-            case "工厂管理员":
-                return "factory_admin";
+            case "工厂管理员", "factory_admin":
+                throw UserCreationScope.roleDenied();
             case "部门管理员":
                 return "department_admin";
             case "生产主管":
-                return "production_supervisor";
+                return FactoryUserRole.workshop_supervisor.name();
             case "质检员":
                 return "quality_inspector";
             case "操作员":
-                return "factory_operator";
+                return FactoryUserRole.operator.name();
             default:
                 log.warn("未识别的角色显示名称: {}, 使用默认角色", roleDisplayName);
-                return "factory_operator";
+                return FactoryUserRole.operator.name();
         }
     }
 
