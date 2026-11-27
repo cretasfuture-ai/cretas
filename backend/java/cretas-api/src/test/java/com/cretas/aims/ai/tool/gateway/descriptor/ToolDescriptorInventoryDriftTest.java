@@ -212,7 +212,8 @@ class ToolDescriptorInventoryDriftTest {
         assertThat(countOverride(tools, flags -> flags.hasPermission())).isEqualTo(74);
         assertThat(countOverride(tools, flags -> flags.requiredPermissions())).isEqualTo(197);
         // 2026-11-05: canvas_product_process_workflow_config explicitly versions fixed-share preview (v1.1.0).
-        assertThat(countOverride(tools, flags -> flags.version())).isEqualTo(27);
+        // B452: hr_leave_submit versions the applicant-scoped confirmation command.
+        assertThat(countOverride(tools, flags -> flags.version())).isEqualTo(28);
         assertThat(countOverride(tools, flags -> flags.domainTags())).isEqualTo(41);
 
         assertThat(countActions(tools)).containsExactlyInAnyOrderEntriesOf(Map.of(
@@ -460,6 +461,9 @@ class ToolDescriptorInventoryDriftTest {
             Set<String> values = new LinkedHashSet<>();
             while (matcher.find()) {
                 values.add(matcher.group(1));
+            }
+            if (body.contains("PermissionService.LEAVE_SUBMIT_SELF_PERMISSION")) {
+                values.add(com.cretas.aims.service.PermissionService.LEAVE_SUBMIT_SELF_PERMISSION);
             }
             if (!body.contains("Set.of(") && !body.contains("Collections.emptySet(")) {
                 throw new IllegalStateException("cannot parse string set metadata in " + path);
