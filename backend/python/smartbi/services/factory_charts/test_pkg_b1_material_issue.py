@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from . import blacklake_cost, conversation, conversation_store, engine
 from smartbi.api import financial_dashboard as api
 from .test_detail_api import clean_details  # noqa: F401
+from .test_blacklake_metric_contract import _rows
 from tests.analysis_cache_fixtures import analysis_cache  # noqa: F401
 
 
@@ -84,5 +85,48 @@ async def test_factory_analysis_route_exposes_material_ranking(monkeypatch, anal
         assert data['status'] == 'answered', json.dumps(data, ensure_ascii=False)
         assert '51厂牛腩' in data['answer'] and '1,192,249.00' in data['answer'], data
         assert '盒马牛腩块' in data['answer'] and '巴西/504厂牛腩' in data['answer'], data
+    finally:
+        conversation_store.set_store_for_tests(old)
+
+
+@pytest.mark.asyncio
+async def test_defects_followup_uses_week_across_stages(monkeypatch, analysis_cache):
+    from smartbi.services import external_production
+    from datetime import datetime, timezone
+    collected = datetime(2026, 11, 27, tzinfo=timezone.utc)
+    async def reports(_factory, start, end, **_kwargs):
+        rows = [r for r in _rows() if (not start or r['report_date'] >= start) and (not end or r['report_date'] <= end)]
+        return external_production.ExternalProduction(collected, rows)
+    monkeypatch.setattr(external_production, 'business_today', lambda: date(2026, 11, 27))
+    monkeypatch.setattr(external_production, 'load_external_production', reports)
+    monkeypatch.setattr(blacklake_cost, 'load', AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(blacklake_cost, 'load_issues', AsyncMock(return_value=(None, None)))
+    coverage = AsyncMock(return_value=' 数据缺口：11-21, 11-22 没有报工。')
+    monkeypatch.setattr('smartbi.services.factory_charts.blacklake_gaps.coverage_notice', coverage)
+    async def provider(_slot, payload, **_kwargs):
+        body = json.loads(payload['messages'][1]['content'])
+        if isinstance(body, list):
+            return {'choices': [{'message': {'content': json.dumps({'rankings': [
+                {'id': item['id'], 'reason_code': item['allowed_reason_codes'][0]} for item in body]})}}]}
+        item = next(item for item in body['catalog'] if item['familyId'].endswith('process.defects'))
+        return {'choices': [{'message': {'content': json.dumps({'selected_ids': [item['id']]})}}]}
+    monkeypatch.setattr('common.llm_router.call_chain', provider)
+    old = conversation_store.set_store_for_tests(conversation_store.MemoryConversationStore())
+    app = FastAPI()
+    @app.middleware('http')
+    async def identity(request: Request, call_next):
+        request.state.factory_id, request.state.user_id, request.state.role = 'TEST', 1, 'factory_super_admin'
+        request.state.configured_blacklake_catalogue = True
+        return await call_next(request)
+    app.include_router(api.router)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            first = (await client.post('/factory-analysis', json={'question': '上周产量是多少'})).json()['data']
+            result = (await client.post('/factory-analysis', json={'question': '上周不良有哪些', 'contextId': first['contextId']})).json()['data']
+        assert result['status'] == 'answered', json.dumps(result, ensure_ascii=False)
+        assert '523' in result['answer'] and '砍排修油' in result['answer'], result
+        assert '999' not in result['answer'], result
+        assert '11-21, 11-22 没有报工' in result['answer']
+        assert coverage.await_args.args[1:3] == (date(2026, 11, 16), date(2026, 11, 22))
     finally:
         conversation_store.set_store_for_tests(old)
