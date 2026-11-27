@@ -604,6 +604,10 @@ def execute_month(args, schedule, db):
                   "ar": str(sum(Decimal(row["ar"]) for row in results)),
                   "ap": str(sum(Decimal(row["ap"]) for row in results)),
                   "posted_vouchers": sum(len(row["vouchers"]) for row in results), "etl": runner.refresh_etl("month-etl")}
+        facts = runpy.run_path(str(HERE / "p2r3-month-facts.py"))["read_month"](args.directory, args.start.month, db)
+        result["facts"] = facts
+        result["facts_complete"] = all(row["expected"] == row["matched"] and not row["missing"] for row in facts[:2]) and (
+            facts[2]["days"] == facts[2]["expected"])
         save(args.directory / f"p2r3-month-{args.start:%Y-%m}.json", result)
         print(json.dumps({"kind": "month_reconciled", **result}, ensure_ascii=True), flush=True)
 

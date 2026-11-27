@@ -106,6 +106,10 @@ def main():
               "main_db": main_db, "smartbi": smartbi, "llm": llm, "effects": effects, "final_etl": full_etl,
               "visible_business_names": run_psql("cretas_prod_db", "p2r3-cleanup-readback.sql"),
               "legacy_accounting": run_psql("cretas_prod_db", "p2r3-legacy-accounting-readback.sql")}
+    read_month_facts = runpy.run_path(str(HERE / "p2r3-month-facts.py"))["read_month"]
+    with EXPAND["ScopedDatabase"](PILOT["DB_HOST"]) as db:
+        for month, summary in zip(range(6, 12), report["monthly"]):
+            summary["facts"] = read_month_facts(root, month, db)
     observed = [Decimal(row.get("product_yield_percentage", "100")) for row in entries]
     report["yield"] = {"min": min(observed), "median": median(observed), "max": max(observed),
                        "exact_80": observed.count(80), "exact_100": observed.count(100),

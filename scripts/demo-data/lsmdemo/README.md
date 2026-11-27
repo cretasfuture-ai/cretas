@@ -87,6 +87,9 @@ python3 -m unittest discover -s . -p test_p2r2_dates.py
 python3 p2r3-verify-pilot.py /private/task-directory
 python3 p2r3-expand.py /private/task-directory
 python3 p2r3-expand.py /private/task-directory --start 2026-06-01 --end 2026-06-30 --limit 1 --execute LSMDEMO-P2R3
+python3 p2r3-month-facts.py /private/task-directory 6
 ```
 
 扩量脚本不带 `--execute` 时只计算日历。带执行参数时一次处理一月。`--finalize-month` 要求该月的完整日历和全部对账证据，然后走产品结账和指定租户的 ETL。每笔链的目录保留单独的创建 ID、写入意向、确认结果、日期前值和财务读回。实际执行、已通过的月份及待续项目以私有任务回执为准。
+
+月份 ETL 用本轮登记的工厂批次和报工主键逐笔核对 Silver 的业务日期，并核对 Gold 的日覆盖。外围设备和班次 SQL 可先在独立的 PostgreSQL 17 临时实例运行 `bash test_p2r3_peripherals_pg.sh` 验证新增 ID、重复执行和其他租户的对照。
