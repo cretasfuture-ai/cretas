@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * 实现 CLOSED → OPEN → HALF_OPEN → CLOSED 状态机，
  * 当 Python 服务连续失败达到阈值后自动熔断，避免级联超时。
  *
- * 线程安全：使用 AtomicReference + AtomicInteger 实现无锁状态管理。
+ * 线程安全：同步准入和状态转换，指标可独立读取。
  *
  * @author Cretas Team
  * @version 1.0.0
@@ -40,6 +40,7 @@ public class PythonServiceCircuitBreaker {
     private final AtomicInteger consecutiveSuccessesInHalfOpen = new AtomicInteger(0);
     private final AtomicInteger halfOpenCallCount = new AtomicInteger(0);
     private final AtomicLong lastStateChangeTime = new AtomicLong(System.currentTimeMillis());
+    private long probeGeneration;
 
     // 统计指标
     private final AtomicLong totalRequests = new AtomicLong(0);
@@ -65,7 +66,7 @@ public class PythonServiceCircuitBreaker {
      *
      * @return true 如果允许调用（CLOSED 或 HALF_OPEN 且未超过探测上限）
      */
-    public boolean isCallPermitted() {
+    public synchronized boolean isCallPermitted() {
         CircuitState currentState = state.get();
 
         switch (currentState) {
@@ -80,20 +81,34 @@ public class PythonServiceCircuitBreaker {
                         halfOpenCallCount.set(0);
                         consecutiveSuccessesInHalfOpen.set(0);
                         lastStateChangeTime.set(System.currentTimeMillis());
+                        probeGeneration++;
                         log.warn("熔断器状态转换: OPEN → HALF_OPEN (等待 {}ms 后允许探测)", elapsed);
                     }
                     // 转换成功后允许调用（作为第一个探测）
-                    return halfOpenCallCount.incrementAndGet() <= halfOpenMaxCalls;
+                    return admitProbe();
                 }
                 return false;
 
             case HALF_OPEN:
                 // 限制半开状态下的并发探测数
-                return halfOpenCallCount.incrementAndGet() <= halfOpenMaxCalls;
+                return admitProbe();
 
             default:
                 return false;
         }
+    }
+
+    private boolean admitProbe() {
+        if (halfOpenCallCount.get() >= halfOpenMaxCalls) return false;
+        halfOpenCallCount.incrementAndGet();
+        return true;
+    }
+
+    record StreamPermit(long probeGeneration) { }
+
+    synchronized StreamPermit acquireStreamPermit() {
+        if (!isCallPermitted()) return null;
+        return new StreamPermit(state.get() == CircuitState.HALF_OPEN ? probeGeneration : -1);
     }
 
     /**
@@ -102,7 +117,7 @@ public class PythonServiceCircuitBreaker {
      * CLOSED 状态：重置连续失败计数
      * HALF_OPEN 状态：累加连续成功计数，达到阈值则转为 CLOSED
      */
-    public void recordSuccess() {
+    public synchronized void recordSuccess() {
         totalRequests.incrementAndGet();
         CircuitState currentState = state.get();
 
@@ -128,7 +143,7 @@ public class PythonServiceCircuitBreaker {
      * CLOSED 状态：累加连续失败计数，达到阈值则转为 OPEN
      * HALF_OPEN 状态：任何失败立即转为 OPEN
      */
-    public void recordFailure() {
+    public synchronized void recordFailure() {
         totalRequests.incrementAndGet();
         totalFailures.incrementAndGet();
         CircuitState currentState = state.get();
@@ -151,6 +166,13 @@ public class PythonServiceCircuitBreaker {
                 totalCircuitBroken.incrementAndGet();
                 log.warn("熔断器状态转换: HALF_OPEN → OPEN (探测失败，重新熔断 {}ms)", openDurationMs);
             }
+        }
+    }
+
+    /** A locally cancelled call provides no information about Python's health. */
+    synchronized void releaseCancelledProbe(StreamPermit permit) {
+        if (state.get() == CircuitState.HALF_OPEN && permit.probeGeneration() == probeGeneration) {
+            halfOpenCallCount.decrementAndGet();
         }
     }
 

@@ -158,7 +158,14 @@ public class ClarificationCandidateService {
                         + "？请说出物料名称，或者说明要统计全部物料。";
                 var rephrase = IntentExecuteResponse.SuggestedAction.builder()
                         .actionCode("REPHRASE").actionName("补充要统计的物料").build();
-                return new Clarification(List.of(rephrase), question, STATUS_NEED_CLARIFICATION);
+                List<IntentExecuteResponse.SuggestedAction> weightActions = new ArrayList<>();
+                actions.stream()
+                        .filter(a -> "SELECT_INTENT".equals(a.getActionCode())
+                                && (UploadAnalysisEntryService.CHOICE_PREFIX + matchResult.getVerifiedUploadSourceId())
+                                        .equals(a.getParameters().get("intentCode")))
+                        .forEach(weightActions::add);
+                weightActions.add(rephrase);
+                return new Clarification(weightActions, question, STATUS_NEED_CLARIFICATION);
             }
         }
         return new Clarification(actions, clarificationMessage(actions), STATUS_NEED_CLARIFICATION);
@@ -281,6 +288,12 @@ public class ClarificationCandidateService {
     static IntentExecuteResponse attachChoiceSession(
             com.cretas.aims.service.ConversationService conversationService, IntentExecuteResponse response,
             String factoryId, Long userId, String userInput) {
+        return attachChoiceSession(conversationService, response, factoryId, userId, userInput, null);
+    }
+
+    static IntentExecuteResponse attachChoiceSession(
+            com.cretas.aims.service.ConversationService conversationService, IntentExecuteResponse response,
+            String factoryId, Long userId, String userInput, String priorSlotSessionId) {
         if (conversationService == null || response == null || userId == null
                 || userInput == null || userInput.isBlank()
                 || (response.getSessionId() != null && !response.getSessionId().isBlank())
@@ -305,8 +318,13 @@ public class ClarificationCandidateService {
         if (options.isEmpty()) {
             return response;
         }
-        String sessionId = conversationService.startClarificationChoice(
-                factoryId, userId, userInput, options, response.getMessage());
+        boolean linkSlot = priorSlotSessionId != null && options.stream()
+                .anyMatch(option -> UploadAnalysisEntryService.isChoiceCode(option.getIntentCode()));
+        String sessionId = linkSlot
+                ? conversationService.startClarificationChoice(
+                        factoryId, userId, userInput, options, response.getMessage(), priorSlotSessionId)
+                : conversationService.startClarificationChoice(
+                        factoryId, userId, userInput, options, response.getMessage());
         if (sessionId == null || sessionId.isBlank()) {
             return response;
         }

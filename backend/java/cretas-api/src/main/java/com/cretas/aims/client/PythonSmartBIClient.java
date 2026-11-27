@@ -54,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -104,7 +105,19 @@ public class PythonSmartBIClient {
     private static final int MAX_SSE_EVENT_BYTES = 1024 * 1024;
     private static final long MAX_ERROR_INSPECTION_BYTES = 8L * 1024L;
     private static final Set<String> ALLOWED_GENERAL_ANALYSIS_EVENTS = Set.of(
-            "status", "chunk", "charts", "done", "error", "ai_turn");
+            "status", "chunk", "data_source", "charts", "done", "error", "ai_turn");
+    private static final ThreadLocal<HttpCallCancellation> ANALYSIS_CANCELLATION = new ThreadLocal<>();
+
+    public static <T> T withGeneralAnalysisCancellation(HttpCallCancellation cancellation, Supplier<T> analysis) {
+        HttpCallCancellation previous = ANALYSIS_CANCELLATION.get();
+        ANALYSIS_CANCELLATION.set(cancellation);
+        try {
+            return analysis.get();
+        } finally {
+            if (previous == null) ANALYSIS_CANCELLATION.remove();
+            else ANALYSIS_CANCELLATION.set(previous);
+        }
+    }
 
     @Autowired(required = false)
     private com.cretas.aims.service.intent.AiLevelIntentCachePolicy levelPolicy;
@@ -650,11 +663,18 @@ public class PythonSmartBIClient {
                 .post(RequestBody.create(JSON, requestJson)), true);
         forwardLevel(identity.factoryId(), builder);
 
-        if (!circuitBreaker.isCallPermitted()) {
+        HttpCallCancellation cancellation = ANALYSIS_CANCELLATION.get();
+        if (cancellation != null && cancellation.isCancelled()) {
+            throw new IOException("General analysis stream delivery was interrupted");
+        }
+        var permit = circuitBreaker.acquireStreamPermit();
+        if (permit == null) {
             throw new IOException("Python SmartBI general analysis stream is unavailable");
         }
+        Call call = httpClient.newCall(builder.build());
+        if (cancellation != null) cancellation.attach(call);
         try {
-            executeGeneralAnalysisStream(builder.build(), consumer);
+            executeGeneralAnalysisStream(call, consumer);
             circuitBreaker.recordSuccess();
         } catch (GeneralAnalysisConsumerException disconnectedConsumer) {
             // The Python transport may be healthy while the browser/client has
@@ -662,12 +682,19 @@ public class PythonSmartBIClient {
             // service circuit breaker with a downstream delivery failure. A
             // successful Python event also resolves the probe acquired by
             // isCallPermitted(), which is essential in HALF_OPEN.
-            circuitBreaker.recordSuccess();
+            if (cancellation != null && cancellation.isCancelled()) circuitBreaker.releaseCancelledProbe(permit);
+            else circuitBreaker.recordSuccess();
             throw new IOException("General analysis stream delivery was interrupted");
         } catch (IOException | RuntimeException failure) {
+            if (cancellation != null && cancellation.isCancelled()) {
+                circuitBreaker.releaseCancelledProbe(permit);
+                throw new IOException("General analysis stream delivery was interrupted");
+            }
             circuitBreaker.recordFailure();
             serviceAvailable.set(false);
             throw new IOException("Python SmartBI general analysis stream is unavailable");
+        } finally {
+            if (cancellation != null) cancellation.detach(call);
         }
     }
 
@@ -681,9 +708,9 @@ public class PythonSmartBIClient {
     }
 
     private void executeGeneralAnalysisStream(
-            Request request,
+            Call call,
             GeneralAnalysisEventConsumer consumer) throws IOException {
-        try (Response response = httpClient.newCall(request).execute()) {
+        try (Response response = call.execute()) {
             if (!response.isSuccessful()) {
                 inspectErrorBodyBounded(response.body());
                 throw sanitizedUpstreamFailure(response.code());

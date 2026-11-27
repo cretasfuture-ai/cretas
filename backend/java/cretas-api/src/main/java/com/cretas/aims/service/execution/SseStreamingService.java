@@ -65,6 +65,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -81,12 +82,18 @@ public class SseStreamingService {
     private com.cretas.aims.service.intent.AiLevelIntentCachePolicy levelPolicy;
 
     private static final long SSE_TIMEOUT_MS = 120_000L;
+    private static final int SSE_WORKERS = 8;
 
     private final ExecutorService sseExecutor = new StreamExecutor();
+    private final ScheduledThreadPoolExecutor uploadHeartbeats = new ScheduledThreadPoolExecutor(
+            SSE_WORKERS, Thread.ofVirtual().name("intent-sse-upload-heartbeat").factory());
+    {
+        uploadHeartbeats.setRemoveOnCancelPolicy(true);
+    }
 
     private final class StreamExecutor extends ThreadPoolExecutor {
         private StreamExecutor() {
-            super(8, 8, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), work -> {
+            super(SSE_WORKERS, SSE_WORKERS, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), work -> {
                 Thread thread = new Thread(work, "intent-sse");
                 thread.setDaemon(true);
                 return thread;
@@ -301,6 +308,7 @@ public class SseStreamingService {
     public void destroy() {
         log.info("关闭 SSE 执行器线程池...");
         sseExecutor.shutdown();
+        uploadHeartbeats.shutdownNow();
     }
 
     /**
@@ -557,9 +565,9 @@ public class SseStreamingService {
                                     UploadAnalysisEntryService.CHOICE_PREFIX + pickVerification.uploadId())) {
                         request.setIntentCode(null);
                         request.setUserInput(settled.get().getOriginalInput());
-                        IntentExecuteResponse picked = uploadAnalysisEntry.stream(
-                                factoryId, request, userId, userRole, pickVerification.uploadId(),
-                                (eventName, eventData) -> sendSseEvent(emitter, eventName, eventData));
+                        closeOpenSlotSession(factoryId, userId, settled.get().getPriorSlotSessionId());
+                        IntentExecuteResponse picked = streamUpload(
+                                emitter, lifecycle, factoryId, request, userId, userRole, pickVerification.uploadId());
                         streamTerminalResponse(emitter, picked, startTime);
                         return;
                     }
@@ -648,6 +656,8 @@ public class SseStreamingService {
             Optional<com.cretas.aims.entity.conversation.ConversationSession> openAtStart = factoryPackConstrained
                     ? Optional.empty() : openSlotSession(factoryId, userId, request);
             boolean openTaskAtStart = openAtStart.isPresent();
+            String priorSlotSessionId = openAtStart.map(
+                    com.cretas.aims.entity.conversation.ConversationSession::getSessionId).orElse(null);
             if (!factoryPackConstrained
                     && streamSlotContinuation(emitter, factoryId, request, userId, userRole, startTime,
                             factoryPackRoute, openAtStart)) {
@@ -750,18 +760,17 @@ public class SseStreamingService {
             }
 
             String levelTicket = com.cretas.aims.client.AiLevelRequest.takeResponseTicket();
-            if (levelTicket != null) {
-                sendSseEvent(emitter, "ai_turn", Map.of("turnId", levelTicket));
-            }
             com.cretas.aims.service.intent.flywheel.IntentFlywheelTurnContext.noteRecognition(matchResult);
 
             // 这一次识别选了上传表: 逐块转发上传流, 恰好一个终态; 选了系统能力 / 先问则照原流程用这一次结果继续
             if (verifiedUpload != null && UploadAnalysisEntryService.choseUpload(matchResult)) {
-                IntentExecuteResponse uploadResult = uploadAnalysisEntry.stream(
-                        factoryId, request, userId, userRole, verifiedUpload,
-                        (eventName, eventData) -> sendSseEvent(emitter, eventName, eventData));
+                IntentExecuteResponse uploadResult = streamUpload(
+                        emitter, lifecycle, factoryId, request, userId, userRole, verifiedUpload);
                 streamTerminalResponse(emitter, uploadResult, startTime);
                 return;
+            }
+            if (levelTicket != null) {
+                sendSseEvent(emitter, "ai_turn", Map.of("turnId", levelTicket));
             }
 
             if (verifiedUpload != null && matchResult.getBestMatch() != null
@@ -769,7 +778,7 @@ public class SseStreamingService {
                 IntentExecuteResponse upClarify = buildClarificationResponseForStream(
                         matchResult, factoryId, userId, userRole, request.getMode());
                 upClarify = ClarificationCandidateService.attachChoiceSession(
-                        conversationService, upClarify, factoryId, userId, userInput);
+                        conversationService, upClarify, factoryId, userId, userInput, priorSlotSessionId);
                 streamTerminalResponse(emitter, upClarify, startTime);
                 return;
             }
@@ -796,7 +805,7 @@ public class SseStreamingService {
                             matchResult, factoryId, userId, userRole, request.getMode());
                     if (trustedFactoryActor) {
                         clarification = ClarificationCandidateService.attachChoiceSession(
-                                conversationService, clarification, factoryId, userId, userInput);
+                                conversationService, clarification, factoryId, userId, userInput, priorSlotSessionId);
                     }
                     streamTerminalResponse(emitter, clarification, startTime);
                 } else {
@@ -868,14 +877,14 @@ public class SseStreamingService {
             boolean conflictingWechatParameters = existingContext != null && explicitWechatNote.entrySet().stream()
                     .anyMatch(e -> !e.getValue().equals(existingContext.getOrDefault(e.getKey(), e.getValue())));
             if (conflictingWechatParameters || (explicitWechatNote.isEmpty()
-                    && Boolean.TRUE.equals(matchResult.getRequiresConfirmation())
-                    && !Boolean.TRUE.equals(request.getForceExecute()))) {
+                    && Boolean.TRUE.equals(matchResult.getRequiresConfirmation()))) {
                 IntentExecuteResponse clarificationResponse = buildClarificationResponseForStream(
                         matchResult, factoryId, userId, userRole, request.getMode());
                 if (trustedFactoryActor) {
                     clarificationResponse = ClarificationCandidateService.attachChoiceSession(
                             conversationService, clarificationResponse, factoryId, userId,
-                            userInput != null && !userInput.isBlank() ? userInput : matchResult.getUserInput());
+                            userInput != null && !userInput.isBlank() ? userInput : matchResult.getUserInput(),
+                            priorSlotSessionId);
                 }
                 sendSseEvent(emitter, "result", clarificationResponse);
                 sendSseEvent(emitter, "complete", Map.of(
@@ -1841,12 +1850,20 @@ public class SseStreamingService {
 
     /** 用户点了按钮 (显式意图码): 之前没答完的缺参追问作废。 */
     private void closeOpenSlotSession(String factoryId, Long userId, IntentExecuteRequest request, String reason) {
-        Optional<com.cretas.aims.entity.conversation.ConversationSession> open =
-                openSlotSession(factoryId, userId, request);
+        var open = openSlotSession(factoryId, userId, request);
         if (open.isPresent()) {
             log.info("[SSE][SlotContinuation] 关闭未答完的缺参追问: session={}, reason={}",
                     open.get().getSessionId(), reason);
             conversationService.cancelConversation(factoryId, userId, open.get().getSessionId());
+        }
+    }
+
+    private void closeOpenSlotSession(String factoryId, Long userId, String priorSlotSessionId) {
+        if (priorSlotSessionId == null) return;
+        try {
+            conversationService.closeClarificationSlot(factoryId, userId, priorSlotSessionId);
+        } catch (org.springframework.dao.OptimisticLockingFailureException concurrent) {
+            log.debug("[SSE][SlotContinuation] Session changed during upload selection: {}", priorSlotSessionId);
         }
     }
 
@@ -2268,6 +2285,29 @@ public class SseStreamingService {
             } finally {
                 lifecycle.cancellation.cancel();
             }
+        }
+    }
+
+    private IntentExecuteResponse streamUpload(SseEmitter emitter, StreamLifecycle lifecycle, String factoryId,
+                                               IntentExecuteRequest request, Long userId, String userRole,
+                                               Long uploadId) {
+        // Servlet containers discover a disconnected peer on a write, even when Python is silent.
+        var heartbeat = uploadHeartbeats.scheduleWithFixedDelay(() -> {
+            synchronized (lifecycle) {
+                if (lifecycle.closed()) return;
+                try {
+                    emitter.send(SseEmitter.event().comment("keepalive"));
+                } catch (IOException | IllegalStateException disconnected) {
+                    lifecycle.cancellation.cancel();
+                }
+            }
+        }, 5, 5, TimeUnit.SECONDS);
+        try {
+            return com.cretas.aims.client.PythonSmartBIClient.withGeneralAnalysisCancellation(lifecycle.cancellation,
+                    () -> uploadAnalysisEntry.stream(factoryId, request, userId, userRole, uploadId,
+                            (eventName, eventData) -> sendSseEvent(emitter, eventName, eventData)));
+        } finally {
+            heartbeat.cancel(false);
         }
     }
 
