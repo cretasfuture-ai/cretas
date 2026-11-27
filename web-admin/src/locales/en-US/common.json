@@ -582,6 +582,7 @@
   "common.dashboard.costOnlyPeriods": "Months with cost data only were excluded from totals and gross profit ({periods}).",
   "common.dashboard.analysis.sales.emptyTitle": "No sales data for the selected period",
   "common.dashboard.analysis.sales.emptyDesc": "Adjust the date range, grouping or product category and look again.",
+  "common.dashboard.analysis.finance.uploadedGrossProfitDescription": "Gross profit is sales revenue minus sales costs (based on uploaded data). See Cost Analysis for details.",
   "common.dashboard.analysis.finance.emptyTitle": "No finance data for the selected period",
   "common.dashboard.analysis.finance.emptyDesc": "Adjust the date range or analysis type and look again.",
   "common.dashboard.analysis.profitDenied": "No access (finance view permission required)",

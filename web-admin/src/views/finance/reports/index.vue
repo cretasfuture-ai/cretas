@@ -8,6 +8,7 @@ import { ElMessage } from 'element-plus';
 import type { CsTableColumn } from '@/types/csTable';
 import { toDateString } from '@/utils/dateFormat';
 import { ApiError } from '@/types/api';
+import { i18n } from '@/i18n';
 import { summarizeProfitAnalysis, type ProfitAnalysisSummary } from '@/utils/financeProfitSummary';
 
 const authStore = useAuthStore();
@@ -383,8 +384,8 @@ function handleExport() {
           </UTable>
           <p v-else class="empty" data-testid="reports-cost-empty">该期无成本细分数据 — 可在「成本分析」页面查看明细或检查 Excel 上传是否包含 原材料 / 人工 / 制造费用 列</p>
 
-          <UAlert color="info" variant="soft" icon="i-lucide-info" class="mt-4" title="数据说明"
-            description="当前显示的是所选日期范围内的财务汇总数据。详细的成本分析请前往「成本分析」页面查看。" />
+          <UAlert color="info" variant="soft" icon="i-lucide-info" class="mt-4" title="数据说明" data-testid="reports-data-description"
+            :description="i18n.global.t('common.dashboard.analysis.finance.uploadedGrossProfitDescription')" />
         </template>
         <p v-else class="empty" data-testid="reports-no-permission">您没有查看价格/财务数据的权限</p>
       </div>

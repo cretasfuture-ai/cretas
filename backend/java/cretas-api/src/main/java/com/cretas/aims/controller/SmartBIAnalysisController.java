@@ -318,7 +318,7 @@ public class SmartBIAnalysisController {
             if (grossProfit != null) {
                 String coverageNotice = ChatReadMessages.profitCoverageNotice(grossProfit);
                 if (coverageNotice != null) return coverageNotice;
-                return String.format("During %s to %s, gross profit was %s yuan.",
+                return ChatReadMessages.text("finance.uploadedGrossProfit",
                         startDate, endDate, grossProfit.getValue().setScale(2, java.math.RoundingMode.HALF_UP).toPlainString());
             }
         }

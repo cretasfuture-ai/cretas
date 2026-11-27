@@ -1463,7 +1463,10 @@ public class SmartBIServiceImpl implements SmartBIService {
                 if (content != null && !content.isBlank() && content.length() > 30) {
                     log.info("LLM responseText 生成成功: factoryId={}, intent={}, len={}",
                             factoryId, intentName, content.length());
-                    return redacted.restore(content.trim());
+                    String answer = redacted.restore(content.trim());
+                    return intentResult.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS
+                            ? ChatReadMessages.text("finance.uploadedProfitAnswer", answer)
+                            : answer;
                 }
             }
         } catch (Exception e) {
@@ -1501,7 +1504,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                 return String.format("以下是%s的财务概览：", periodDesc);
 
             case QUERY_PROFIT_ANALYSIS:
-                return String.format("以下是%s的利润分析：", periodDesc);
+                return ChatReadMessages.text("finance.uploadedProfitSummary", periodDesc);
 
             case COMPARE_PERIOD:
                 return "以下是环比/同比对比分析结果：";

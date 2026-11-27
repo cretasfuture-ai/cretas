@@ -1,5 +1,7 @@
 package com.cretas.aims.service.smartbi.impl;
 
+import com.cretas.aims.ai.client.PythonLLMClient;
+import com.cretas.aims.ai.dto.ChatCompletionResponse;
 import com.cretas.aims.controller.SmartBIAnalysisController;
 import com.cretas.aims.dto.smartbi.DateRange;
 import com.cretas.aims.dto.smartbi.ExcelParseResponse;
@@ -122,9 +124,31 @@ class FinanceProfitAvailabilityContractTest {
         var query = NLQueryRequest.builder().query(question).build();
         String warning = ChatReadMessages.text("finance.costOnlyPeriods", "2026-11");
         assertThat(smartBi.processQuery(FACTORY, 1L, query).getResponseText())
-                .contains(warning, "80.00");
+                .contains("按上传的财务/销售表计算", warning, "80.00");
         assertThat(controller.query(FACTORY, query).getBody().getData().getResponseText())
-                .contains(warning, "80.00");
+                .contains("按上传的财务/销售表计算", warning, "80.00");
+
+        range.setEndDate(NOV.minusDays(1));
+        range.setOriginalExpression("10月");
+        assertThat(smartBi.processQuery(FACTORY, 1L, query).getResponseText())
+                .contains("按上传的财务/销售表计算", "10月");
+        assertThat(controller.query(FACTORY, query).getBody().getData().getResponseText())
+                .contains("按上传的财务/销售表计算", "80.00");
+
+        var llm = mock(PythonLLMClient.class);
+        String summary = "10月毛利为80.00元，毛利率为40%，可以进一步检查销售成本的构成。";
+        var message = new ChatCompletionResponse.Message();
+        message.setContent(summary);
+        var choice = new ChatCompletionResponse.Choice();
+        choice.setMessage(message);
+        var completion = new ChatCompletionResponse();
+        completion.setChoices(List.of(choice));
+        when(llm.chatCompletion(any())).thenReturn(completion);
+        ReflectionTestUtils.setField(smartBi, "pythonLLMClient", llm);
+        ReflectionTestUtils.setField(smartBi, "llmInsightEnabled", true);
+        assertThat(smartBi.processQuery(FACTORY, 1L, query).getResponseText())
+                .contains("按上传的财务/销售表计算", summary);
+        verify(llm).chatCompletion(any());
     }
 
     private void stubOctoberRevenueAndOctoberNovemberCosts() {
