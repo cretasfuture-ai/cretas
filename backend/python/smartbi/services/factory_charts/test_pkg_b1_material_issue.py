@@ -123,10 +123,13 @@ async def test_defects_followup_uses_week_across_stages(monkeypatch, analysis_ca
         async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
             first = (await client.post('/factory-analysis', json={'question': '上周产量是多少'})).json()['data']
             result = (await client.post('/factory-analysis', json={'question': '上周不良有哪些', 'contextId': first['contextId']})).json()['data']
+            fresh = (await client.post('/factory-analysis', json={'question': '上周不良有哪些'})).json()['data']
         assert result['status'] == 'answered', json.dumps(result, ensure_ascii=False)
         assert '523' in result['answer'] and '砍排修油' in result['answer'], result
         assert '999' not in result['answer'], result
         assert '11-21, 11-22 没有报工' in result['answer']
         assert coverage.await_args.args[1:3] == (date(2026, 11, 16), date(2026, 11, 22))
+        assert fresh['status'] == 'answered' and '砍排修油' in fresh['answer'] and '523' in fresh['answer'], fresh
+        assert '999' not in fresh['answer'] and '11-21, 11-22 没有报工' in fresh['answer']
     finally:
         conversation_store.set_store_for_tests(old)
