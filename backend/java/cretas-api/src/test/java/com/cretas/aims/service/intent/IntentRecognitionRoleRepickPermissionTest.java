@@ -309,6 +309,12 @@ class IntentRecognitionRoleRepickPermissionTest {
     @DisplayName("仓库员 4 句短语表命中: 照本机近邻都改选原料批次查询, 跳过餐饮意图与只像句式的「查一下出货」")
     void warehouseWorkerAllPhraseHitsLandOnReadHeCanUse() {
         semanticNeighboursAvailable();
+        // Supply a permitted semantic neighbour explicitly. Live neighbours for this
+        // utterance contain only denied or write tools; the catalog keyword cannot
+        // supply the missing read candidate anymore.
+        var stockNeighbours = new ArrayList<>(LIVE_NEIGHBOURS.get("查库存"));
+        stockNeighbours.add(near("MATERIAL_BATCH_QUERY", "原料批次库存", 0.86));
+        when(semantic.findTopKMatches(eq("查库存"), anyInt(), anyDouble())).thenReturn(stockNeighbours);
         List<String> got = new ArrayList<>();
         for (String q : PHRASE_HITS) {
             got.add(q + "=" + code(recognize(q, WAREHOUSE_USER, "warehouse_worker")));

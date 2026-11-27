@@ -160,6 +160,7 @@ class LearnedRoutingEligibilityContractTest {
         intent.setDescription("公开意图描述");
         when(intents.findAllEnabled()).thenReturn(List.of(intent));
         when(expressions.findByIsActiveTrue()).thenReturn(List.of());
+        when(embedding.isAvailable()).thenReturn(true);
         when(embedding.encodeBatch(List.of("公开意图描述"))).thenReturn(List.of(vector));
         var cache = new IntentEmbeddingCacheServiceImpl(intents, mock(SemanticCacheConfigRepository.class),
                 embedding, expressions, requestCache);
