@@ -78,6 +78,7 @@ jobs:
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/fresh-db-progress.txt
 
   progress:
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'progress (ignored label)' || 'progress' }}
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.run != 'false' }}
     # Keep the verified Aurora label set literal.

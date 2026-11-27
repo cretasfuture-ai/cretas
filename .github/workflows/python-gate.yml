@@ -131,6 +131,7 @@ jobs:
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/python-gate.txt
 
   pytest:
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'pytest (ignored label)' || 'pytest' }}
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (inputs.pr_fast_tests != '' || needs.changes.outputs.run != 'false') }}
     # ⛔ 不要手工改这一行 —— 它由 `python scripts/ci/switch_ci_runner.py hosted|self-hosted`

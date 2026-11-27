@@ -76,6 +76,7 @@ jobs:
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/soft-delete-scan-surface.txt
 
   scan-surface-in-sync:
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'scan-surface-in-sync (ignored label)' || 'scan-surface-in-sync' }}
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.run != 'false' }}
     # ⛔ 字面量 —— `${{ vars.X }}` 在 runs-on 里求值为空(见 .claude/rules/ci-runner-routing.md)。

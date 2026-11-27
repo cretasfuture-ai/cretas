@@ -63,6 +63,7 @@ jobs:
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/ops-script-tests.txt
 
   script-tests:
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'script-tests (ignored label)' || 'script-tests' }}
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.run != 'false' }}
     # ⛔ 字面量。`${{ vars.X }}` 在 `runs-on` 里求值为**空**(job 被派成 ubuntu-latest

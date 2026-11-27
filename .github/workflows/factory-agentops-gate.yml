@@ -65,6 +65,7 @@ jobs:
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/factory-agentops-gate.txt
 
   factory-agentops-gate:
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'factory-agentops-gate (ignored label)' || 'factory-agentops-gate' }}
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.run != 'false' }}
     runs-on: ubuntu-latest
