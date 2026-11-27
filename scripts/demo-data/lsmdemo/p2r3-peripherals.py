@@ -28,15 +28,19 @@ def verified_batches(root):
         key = f"LSM-{day:%Y%m%d}-{ordinal:02d}"
         if key == "LSM-20260602-01":
             EXPAND["expansion_gate"](root)
-            manifest = read_json(root / "p2-created-ids.json")
+            directory = root
         else:
             directory = root / "p2r3-chains" / key
             result = read_json(directory / "reconciled.json")
             require(result["other_factory_modules"] == 31, f"Unconfirmed core batch {key}")
-            manifest = read_json(directory / "p2-created-ids.json")
+        manifest = read_json(directory / "p2-created-ids.json")
         require(manifest["factory_id"] == "LSMDEMO", "Batch ID ledger crosses tenant")
         batch = manifest["chains"][key]["batch"]["result"]
-        cohorts.append((key, day, batch))
+        finished, = [row for row in read_json(directory / "p2r2-chain-posted.json") if row["kind"] == "finished"]
+        require(finished["production_date"] == day.isoformat() and finished["batch_number"] == batch["batchNumber"]
+                and finished["expire_date"] and date.fromisoformat(finished["expire_date"]) > day,
+                f"Finished stock dates or batch number are missing for {key}")
+        cohorts.append((key, day, batch, date.fromisoformat(finished["expire_date"])))
     require(len(cohorts) == sum(item["chains"] for item in summaries), "Peripheral cohort is missing core batches")
     return cohorts
 
@@ -71,7 +75,7 @@ class PeripheralRun(Pilot):
 
     def labels(self, cohorts):
         body = []
-        for key, day, batch in cohorts:
+        for key, day, batch, expires in cohorts:
             require(batch["productTypeId"] == self.master["productId"] and isinstance(batch["id"], int),
                     "An unregistered product or batch entered the label request")
             code = "LSMDEMO-LABEL-" + key
@@ -79,7 +83,9 @@ class PeripheralRun(Pilot):
                          "batchId": str(batch["id"]), "productionBatchId": batch["id"],
                          "traceCode": batch["batchNumber"], "qrContent": batch["batchNumber"],
                          "productName": batch["productName"], "specification": "250 g／盒",
-                         "productionDate": day.isoformat() + "T10:04:00", "status": "ACTIVE"})
+                         "productionDate": day.isoformat() + "T10:04:00",
+                         "expiryDate": expires.isoformat() + "T10:04:00",
+                         "shelfLifeDays": (expires - day).days, "status": "ACTIVE"})
         ids = []
         for start in range(0, len(body), 20):
             portion = body[start:start + 20]
@@ -89,13 +95,16 @@ class PeripheralRun(Pilot):
             codes = "_".join(row["labelCode"] for row in portion)
             actual = sql_rows("""BEGIN READ ONLY;
                 SELECT jsonb_build_object('id', id, 'code', label_code, 'batch', production_batch_id,
-                    'trace', trace_code, 'print_count', print_count, 'printed_at', last_printed_at, 'status', status)
+                    'trace', trace_code, 'print_count', print_count, 'printed_at', last_printed_at, 'status', status,
+                    'produced', production_date::date, 'expires', expiry_date::date)
                 FROM public.labels WHERE factory_id = 'LSMDEMO' AND deleted_at IS NULL
                     AND label_code = ANY(string_to_array(:'codes', '_')) ORDER BY label_code;
                 ROLLBACK;""", {"codes": codes})
             require({row["id"] for row in actual} == {row["id"] for row in rows}
-                    and [(row["code"], row["batch"], row["trace"]) for row in actual] ==
-                    [(item["labelCode"], item["productionBatchId"], item["traceCode"]) for item in portion]
+                    and [(row["code"], row["batch"], row["trace"], row["produced"], row["expires"])
+                         for row in actual] ==
+                    [(item["labelCode"], item["productionBatchId"], item["traceCode"],
+                      item["productionDate"][:10], item["expiryDate"][:10]) for item in portion]
                     and all(row["status"] == "ACTIVE" and row["print_count"] == 0 and row["printed_at"] is None for row in actual),
                     "Label scope, batch linkage or printing check failed")
             ids.extend(row["id"] for row in actual)
