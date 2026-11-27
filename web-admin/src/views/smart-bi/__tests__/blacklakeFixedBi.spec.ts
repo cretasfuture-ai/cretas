@@ -118,6 +118,16 @@ describe('fixed Blacklake metrics match their original measures', () => {
     expect(result.charts.find(item => item.key === 'cost-product')?.finding).toContain('含黑湖测试单 1 张');
   });
 
+  it('warns for negative material cost even without a corroborating credit flag', () => {
+    const order = { workOrderCode: 'WO', costDate: '2026-11-24', productCode: 'CP', productName: '产品', outputUnit: 'KG', outputQty: 1, materialCost: -10, laborCost: 0, totalCost: -10, unitCost: -10, inputByUnit: [], yieldRate: null, yieldUnavailableReason: null } as const;
+    const sample = { ...cost, daily: [{ ...cost.daily[0], hasMaterialCredit: false }], workOrders: [order] };
+    const chart = fixedBiSnapshot('dashboard', { production, cost: sample }, before).charts.find(item => item.key === 'cost-daily')!;
+    expect(chart.finding).toContain('共 1 张');
+    expect(chart.points[0].label).toContain('冲销');
+    const positive = fixedBiSnapshot('dashboard', { production, cost: { ...sample, workOrders: [{ ...order, materialCost: 10 }] } }, before).charts.find(item => item.key === 'cost-daily')!;
+    expect(positive.points[0].label).not.toContain('冲销');
+  });
+
   it('never derives sales from production or hours from labor cost', () => {
     for (const name of ['sales', 'labor'] as const) {
       const result = fixedBiSnapshot(name, { production, cost }, before);
