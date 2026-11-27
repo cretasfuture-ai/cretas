@@ -17,6 +17,8 @@ import com.cretas.aims.entity.enums.FactoryType;
 import com.cretas.aims.entity.enums.FactoryUserRole;
 import com.cretas.aims.entity.intent.IntentPreviewToken.TokenStatus;
 import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.i18n.AiOutputLanguage;
+import com.cretas.aims.i18n.RequestLocaleContext;
 import com.cretas.aims.repository.UserRepository;
 import com.cretas.aims.entity.crew.DigitalCrewDelegationLock;
 import com.cretas.aims.repository.crew.DigitalCrewDelegationLockRepository;
@@ -320,9 +322,14 @@ public class DigitalCrewService {
         if (module != null && !member.modules().contains(module)) {
             String owner = DigitalCrewCatalog.ownerOf(module).map(Member::key).orElse(null);
             String ownerName = owner == null ? "其他岗位" : DigitalCrewCatalog.member(owner).map(Member::name).orElse(owner);
+            String foreignOwnerName = owner == null
+                    ? AiOutputLanguage.choose(RequestLocaleContext.currentLanguage(), ownerName, "the appropriate role", "il ruolo competente")
+                    : ownerName;
             return new AskView("OUT_OF_SCOPE", memberKey, resp.getStatus(),
-                    "这件事（" + nz(resp.getIntentName(), resp.getIntentCode()) + "）不归" + member.name() + "管，请找「"
-                            + ownerName + "」。这次没有查数据，也没有执行任何写操作。",
+                    AiOutputLanguage.choose(RequestLocaleContext.currentLanguage(),
+                            "这件事（" + nz(resp.getIntentName(), resp.getIntentCode()) + "）不归" + member.name() + "管，请找「" + ownerName + "」。这次没有查数据，也没有执行任何写操作。",
+                            "This task (" + nz(resp.getIntentName(), resp.getIntentCode()) + ") is outside " + member.name() + "'s scope. Please contact " + foreignOwnerName + ". No data was queried and no changes were made.",
+                            "Questa attività (" + nz(resp.getIntentName(), resp.getIntentCode()) + ") non è di competenza di " + member.name() + ". Contatta " + foreignOwnerName + ". Non sono stati consultati dati né apportate modifiche."),
                     resp.getIntentCode(), resp.getIntentName(), pack, owner, null, List.of(), resp.getSessionId());
         }
 
@@ -335,27 +342,24 @@ public class DigitalCrewService {
         if (writeBlocked || deniedWrite) {
             if (requiredPermission == null || requiredPermission.isBlank()) {
                 return new AskView("REFUSED", memberKey, resp.getStatus(),
-                        "这件事是写操作，但系统里没有登记谁有权确认，所以不交办。没有执行任何写操作。",
+                        AiOutputLanguage.choose(RequestLocaleContext.currentLanguage(), "这件事是写操作，但系统里没有登记谁有权确认，所以不交办。没有执行任何写操作。", "This change cannot be delegated because no confirmer is registered. No changes were made.", "Questa modifica non può essere delegata perché non è registrato chi può confermarla. Nessuna modifica è stata eseguita."),
                         resp.getIntentCode(), resp.getIntentName(), pack, null, null, List.of(), resp.getSessionId());
             }
             if (!isWriteLevel(requiredPermission) && hasReadLevelCode(requiredPermission)) {
                 // 读写混合码 (如请假提交 hr:read,hr:read_write): 本人有读权限就能办的个人自助操作, 不代办 (#1816 L2)
                 return new AskView("REFUSED", memberKey, resp.getStatus(),
-                        "这件事（" + nz(resp.getIntentName(), resp.getIntentCode()) + "）是个人自助操作，请自己办，数字班组不代办。"
-                                + "没有执行任何写操作。",
+                        AiOutputLanguage.choose(RequestLocaleContext.currentLanguage(), "这件事（" + nz(resp.getIntentName(), resp.getIntentCode()) + "）是个人自助操作，请自己办，数字班组不代办。" + "没有执行任何写操作。", "This task (" + nz(resp.getIntentName(), resp.getIntentCode()) + ") is self-service. Please do it yourself. No changes were made.", "Questa attività (" + nz(resp.getIntentName(), resp.getIntentCode()) + ") è personale. Eseguila direttamente. Nessuna modifica è stata eseguita."),
                         resp.getIntentCode(), resp.getIntentName(), pack, null, null, List.of(), resp.getSessionId());
             }
             if (!isWriteLevel(requiredPermission) || module == null) {
                 return new AskView("REFUSED", memberKey, resp.getStatus(),
-                        "这件事是写操作，但登记的权限「" + requiredPermission + "」不是写权限，没法判断谁有权确认，所以不交办。"
-                                + "没有执行任何写操作。请管理员在意图配置里登记写权限。",
+                        AiOutputLanguage.choose(RequestLocaleContext.currentLanguage(), "这件事是写操作，但登记的权限「" + requiredPermission + "」不是写权限，没法判断谁有权确认，所以不交办。" + "没有执行任何写操作。请管理员在意图配置里登记写权限。", "The registered permission " + requiredPermission + " is not a write permission, so this change cannot be delegated. No changes were made. Ask an administrator to register the write permission.", "Il permesso registrato " + requiredPermission + " non consente la scrittura, quindi la modifica non può essere delegata. Nessuna modifica è stata eseguita. Chiedi a un amministratore di registrare il permesso di scrittura."),
                         resp.getIntentCode(), resp.getIntentName(), pack, null, null, List.of(), resp.getSessionId());
             }
             ItemView item = delegate(factoryId, actor, member, input, intent, requiredPermission, module);
             String who = deniedWrite ? "你没有这项写权限，" : "";
             return new AskView("DELEGATED", memberKey, resp.getStatus(),
-                    who + member.name() + "把这件事整理好了，记为「已交办」，放进「待办 › 等我确认」。"
-                            + "有权限的人先看改前改后的预览、再确认才会执行。现在没有执行任何写操作，也不扣额度。",
+                    AiOutputLanguage.choose(RequestLocaleContext.currentLanguage(), who + member.name() + "把这件事整理好了，记为「已交办」，放进「待办 › 等我确认」。" + "有权限的人先看改前改后的预览、再确认才会执行。现在没有执行任何写操作，也不扣额度。", (deniedWrite ? "You do not have write permission. " : "") + member.name() + " prepared and delegated this task for confirmation. An authorized person must review and confirm it before execution. No changes or quota charges have occurred.", (deniedWrite ? "Non hai il permesso di scrittura. " : "") + member.name() + " ha preparato e delegato l'attività per la conferma. Una persona autorizzata deve esaminare e confermare prima dell'esecuzione. Nessuna modifica è stata eseguita e non è stata consumata quota."),
                     resp.getIntentCode(), resp.getIntentName(), pack, null, item, List.of(), resp.getSessionId());
         }
 
