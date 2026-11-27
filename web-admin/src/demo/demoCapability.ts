@@ -1,4 +1,5 @@
 import { shallowRef } from 'vue'
+import type { AxiosRequestConfig } from 'axios'
 
 export interface DemoActor {
   factoryId: string
@@ -34,16 +35,18 @@ export function canRecoverDemo(owner: DemoActor | null): boolean {
 }
 
 export async function readDemoCapability(
-  client: { get(path: string): Promise<unknown> },
+  client: { get(path: string, options: AxiosRequestConfig & { _silent: boolean }): Promise<unknown> },
   owner: DemoActor,
-): Promise<DemoCapability> {
-  const response = await client.get(`/${owner.factoryId}/demo-sandbox/capability`) as {
+): Promise<DemoCapability & { hasActiveSession: boolean }> {
+  const response = await client.get(`/${owner.factoryId}/demo-sandbox/capability`, { _silent: true }) as {
     success?: boolean
-    data?: { canStart?: unknown; canRecover?: unknown }
+    data?: { canStart?: unknown; canRecover?: unknown; hasActiveSession?: unknown }
   } | null
   if (response?.success !== true || typeof response.data?.canStart !== 'boolean'
-    || typeof response.data.canRecover !== 'boolean' || (response.data.canStart && !response.data.canRecover)) {
+    || typeof response.data.canRecover !== 'boolean' || typeof response.data.hasActiveSession !== 'boolean'
+    || ((response.data.canStart || response.data.hasActiveSession) && !response.data.canRecover)) {
     throw new Error('无法核对演示权限')
   }
-  return { ...owner, canStart: response.data.canStart, canRecover: response.data.canRecover }
+  const { canStart, canRecover, hasActiveSession } = response.data
+  return { ...owner, canStart, canRecover, hasActiveSession }
 }

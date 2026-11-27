@@ -109,9 +109,11 @@ describe('批发侧栏与顶栏同源、换租户不串布局（真挂载）', (
     identity(role, undefined, 'FACTORY', factoryId, actorId);
     const { wrapper, router } = await chrome();
     expect(wrapper.find('.demo-flow-entry').exists()).toBe(false);
-    const capabilityResponse = { get: vi.fn().mockResolvedValue({ success: true, data: { canStart, canRecover: canStart } }) };
+    const capabilityResponse = { get: vi.fn().mockResolvedValue({
+      success: true, data: { canStart, canRecover: canStart, hasActiveSession: false },
+    }) };
     demoCapability.value = await readDemoCapability(capabilityResponse, { factoryId, actorId });
-    expect(capabilityResponse.get).toHaveBeenCalledWith(`/${factoryId}/demo-sandbox/capability`);
+    expect(capabilityResponse.get).toHaveBeenCalledWith(`/${factoryId}/demo-sandbox/capability`, { _silent: true });
     await flushPromises();
     const entry = wrapper.find('.demo-flow-entry');
     expect(entry.exists()).toBe(canStart);

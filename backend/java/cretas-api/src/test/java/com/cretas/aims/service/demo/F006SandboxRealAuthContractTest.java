@@ -22,7 +22,6 @@ import com.cretas.aims.service.mobile.WebLoginSessionService;
 import com.cretas.aims.utils.CookieAuthHelper;
 import com.cretas.aims.utils.JwtUtil;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import okhttp3.OkHttpClient;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -45,6 +44,7 @@ import org.springframework.web.context.support.AnnotationConfigWebApplicationCon
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import jakarta.servlet.http.Cookie;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Optional;
@@ -56,6 +56,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -86,9 +87,9 @@ class F006SandboxRealAuthContractTest {
     @BeforeEach
     void setUp() throws Exception {
         manager = new MockWebServer();
-        manager.start();
+        manager.start(InetAddress.getByName("127.0.0.1"), 0);
         lsmdemoManager = new MockWebServer();
-        lsmdemoManager.start();
+        lsmdemoManager.start(InetAddress.getByName("127.0.0.1"), 0);
         productionWrites = new AtomicInteger();
         productionWriteCounter = productionWrites;
 
@@ -114,14 +115,6 @@ class F006SandboxRealAuthContractTest {
         ReflectionTestUtils.setField(jwt, "refreshExpiration", 7_200_000L);
         actorToken = jwt.generateToken(1309L, "F006", "f006_admin", "factory_super_admin");
 
-        DemoSandboxGatewayService gateway = new DemoSandboxGatewayService(
-                new ObjectMapper(),
-                new OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build(),
-                true);
-        ReflectionTestUtils.setField(gateway, "enabled", true);
-        ReflectionTestUtils.setField(gateway, "controlKey", CONTROL_KEY);
-        ReflectionTestUtils.setField(gateway, "managerBaseUrl", manager.url("/").toString());
-
         JwtAuthInterceptor realJwt = new JwtAuthInterceptor();
         ReflectionTestUtils.setField(realJwt, "jwtUtil", jwt);
         ReflectionTestUtils.setField(realJwt, "tokenBlacklistService", allowlistedBlacklist());
@@ -132,14 +125,18 @@ class F006SandboxRealAuthContractTest {
         context = new AnnotationConfigWebApplicationContext();
         context.setServletContext(new MockServletContext());
         context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("real-auth-test",
-                Map.of("cretas.demo.sandbox.enabled", "true",
-                        "cretas.demo.sandbox.factories[LSMDEMO].actor-id", "1765",
-                        "cretas.demo.sandbox.factories[LSMDEMO].actor-username", "lsmdemo_admin",
-                        "cretas.demo.sandbox.factories[LSMDEMO].manager-base-url", lsmdemoManager.url("/").toString(),
-                        "cretas.demo.sandbox.factories[LSMDEMO].control-key", LSM_CONTROL_KEY,
-                        "cretas.demo.sandbox.factories[LSMDEMO].slot", "lsmdemo")));
-        gateway.bindFactories(context.getEnvironment());
-        gateway.validateConfiguration();
+                Map.ofEntries(
+                        Map.entry("cretas.demo.sandbox.enabled", "true"),
+                        Map.entry("cretas.demo.sandbox.factories[F006].actor-id", "1309"),
+                        Map.entry("cretas.demo.sandbox.factories[F006].actor-username", "f006_admin"),
+                        Map.entry("cretas.demo.sandbox.factories[F006].manager-base-url", loopbackUrl(manager)),
+                        Map.entry("cretas.demo.sandbox.factories[F006].control-key", CONTROL_KEY),
+                        Map.entry("cretas.demo.sandbox.factories[F006].slot", "f006-test"),
+                        Map.entry("cretas.demo.sandbox.factories[LSMDEMO].actor-id", "1765"),
+                        Map.entry("cretas.demo.sandbox.factories[LSMDEMO].actor-username", "lsmdemo_admin"),
+                        Map.entry("cretas.demo.sandbox.factories[LSMDEMO].manager-base-url", loopbackUrl(lsmdemoManager)),
+                        Map.entry("cretas.demo.sandbox.factories[LSMDEMO].control-key", LSM_CONTROL_KEY),
+                        Map.entry("cretas.demo.sandbox.factories[LSMDEMO].slot", "lsmdemo"))));
         context.addBeanFactoryPostProcessor(factory -> {
             factory.registerSingleton("objectMapper", new ObjectMapper());
             factory.registerSingleton("jwtUtil", jwt);
@@ -149,7 +146,6 @@ class F006SandboxRealAuthContractTest {
             factory.registerSingleton("factoryRepository", mock(FactoryRepository.class));
             factory.registerSingleton("userRepository", users);
             factory.registerSingleton("mobileService", mobile);
-            factory.registerSingleton("demoSandboxGatewayService", gateway);
             factory.registerSingleton("demoReadOnlyInterceptor", allow(DemoReadOnlyInterceptor.class));
             factory.registerSingleton("permissionInterceptor", allow(PermissionInterceptor.class));
             factory.registerSingleton("requireRoleInterceptor", allow(RequireRoleInterceptor.class));
@@ -161,6 +157,10 @@ class F006SandboxRealAuthContractTest {
         context.register(Mvc.class, ProductionWriteProbe.class, Errors.class);
         context.refresh();
         mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup(context).build();
+    }
+
+    private static String loopbackUrl(MockWebServer server) {
+        return "http://127.0.0.1:" + server.getPort();
     }
 
     @AfterEach
@@ -275,10 +275,11 @@ class F006SandboxRealAuthContractTest {
         String token = registerActor(1765L, "LSMDEMO", "lsmdemo_admin", "factory_super_admin");
         String base = "/api/mobile/LSMDEMO/demo-sandbox";
         UUID session = UUID.randomUUID();
-        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base + "/capability")
+        lsmdemoManager.enqueue(new MockResponse().setBody("{\"success\":true,\"data\":null}"));
+        mvc.perform(get(base + "/capability")
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
-                .andExpect(content().json("{\"data\":{\"canStart\":true,\"canRecover\":true}}"));
+                .andExpect(content().json("{\"data\":{\"canStart\":true,\"canRecover\":true,\"hasActiveSession\":false}}"));
         lsmdemoManager.enqueue(new MockResponse().setResponseCode(200).setBody(
                 "{\"success\":true,\"data\":{\"sessionId\":\"" + session + "\",\"status\":\"READY\",\"actor\":1765}}"));
         mvc.perform(post(base + "/sessions").header("Authorization", "Bearer " + token))
@@ -293,7 +294,7 @@ class F006SandboxRealAuthContractTest {
                 .andExpect(status().isConflict());
         assertThat(productionWrites).hasValue(0);
         assertThat(manager.getRequestCount()).isZero();
-        for (String path : new String[]{"/sessions", "/sessions/" + session + "/proxy/api/mobile/LSMDEMO/orders",
+        for (String path : new String[]{"/actors/1765/session", "/sessions", "/sessions/" + session + "/proxy/api/mobile/LSMDEMO/orders",
                 "/actors/1765/session"}) {
             var forwarded = lsmdemoManager.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS);
             assertThat(forwarded).isNotNull();
@@ -303,6 +304,25 @@ class F006SandboxRealAuthContractTest {
             assertThat(LSM_CONTROL_KEY.equals(forwarded.getHeader(DemoSandboxGatewayService.CONTROL_KEY_HEADER))).isTrue();
             assertThat(forwarded.getHeader("Authorization")).isNull();
         }
+    }
+
+    @Test
+    void capabilityConfirmsActiveSessionForItsOwnerAndSkipsManagersForOtherAccounts() throws Exception {
+        String token = registerActor(1765L, "LSMDEMO", "lsmdemo_admin", "viewer");
+        String route = "/api/mobile/LSMDEMO/demo-sandbox/capability";
+        lsmdemoManager.enqueue(activeSessionResponse());
+        mvc.perform(get(route).header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(content().json("{\"data\":{\"canStart\":false,\"canRecover\":true,\"hasActiveSession\":true}}"));
+        for (String factory : new String[]{"LSMDEMO", "LIUSHANMEN"}) {
+            String other = registerActor(9003L, factory, "other_admin", "factory_super_admin");
+            mvc.perform(get("/api/mobile/" + factory + "/demo-sandbox/capability")
+                            .header("Authorization", "Bearer " + other))
+                    .andExpect(status().isOk())
+                    .andExpect(content().json("{\"data\":{\"canStart\":false,\"canRecover\":false,\"hasActiveSession\":false}}"));
+        }
+        assertThat(lsmdemoManager.getRequestCount()).isEqualTo(1);
+        assertThat(manager.getRequestCount()).isZero();
     }
 
     @Test
@@ -363,7 +383,8 @@ class F006SandboxRealAuthContractTest {
     }
 
     @EnableWebMvc
-    @Import({WebMvcConfig.class, LocaleMvcTestConfiguration.class, DemoSandboxWriteGuardConfiguration.class, DemoSandboxController.class})
+    @Import({WebMvcConfig.class, LocaleMvcTestConfiguration.class, DemoSandboxWriteGuardConfiguration.class,
+            DemoSandboxController.class, DemoSandboxGatewayService.class})
     static class Mvc {
         @Bean CookieAuthHelper cookieAuthHelper() { return new CookieAuthHelper(); }
     }

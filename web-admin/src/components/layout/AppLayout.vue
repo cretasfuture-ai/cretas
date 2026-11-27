@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { digitalWorkdeskTitle } from '@/router/digitalEmployeeProps';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   queryWithoutReturnScroll,
@@ -19,7 +19,7 @@ import InlineCustomerService from '@/components/support/InlineCustomerService.vu
 import ReturnBanner from './ReturnBanner.vue';
 import F006SandboxBanner from './F006SandboxBanner.vue';
 import { canStartDemo, demoActor, demoCapability, readDemoCapability } from '@/demo/demoCapability';
-import { recoverActiveSandbox, sandboxSession, selectSandboxActor } from '@/demo/f006Sandbox';
+import { clearVerifiedInactiveSandbox, recoverActiveSandbox, sandboxSession, selectSandboxActor } from '@/demo/f006Sandbox';
 import request from '@/api/request';
 import F006NativeToolbar from './F006NativeToolbar.vue';
 import { nativePlayback, restoreNativeDemo } from '@/demo/f006NativeRuntime';
@@ -34,40 +34,54 @@ const route = useRoute();
 const router = useRouter();
 const workspaceTabs = ref<InstanceType<typeof WorkspaceTabs>>();
 const workspaceScope = computed(() => sandboxSession.value ? `${sandboxSession.value.factoryId}:sandbox:${sandboxSession.value.sessionId}` : `${authStore.factoryId || authStore.currentRole || 'authenticated'}:${authStore.user?.id || ''}`);
-const sandboxBootstrapDone = ref(false);
+const sandboxRecoveryPending = ref(false);
 const sandboxBootstrapError = ref('');
 let sandboxBootstrapGeneration = 0;
-const sandboxReady = computed(() => sandboxBootstrapDone.value && (!sandboxSession.value || sandboxSession.value.status === 'READY'));
-async function bootstrapSandbox(): Promise<void> {
+// Cached VERIFYING sessions still fence requests while capability is pending.
+// The layout only blocks recovery after the server confirms the session.
+const sandboxReady = computed(() => !sandboxRecoveryPending.value
+  && (!sandboxSession.value || ['VERIFYING', 'READY'].includes(sandboxSession.value.status)));
+async function bootstrapSandbox(retryRecovery = false): Promise<void> {
   const generation = ++sandboxBootstrapGeneration;
-  sandboxBootstrapDone.value = false;
+  if (!retryRecovery) sandboxRecoveryPending.value = false;
   demoCapability.value = null;
   restoreNativeDemo(null);
   sandboxBootstrapError.value = '';
   if (authStore.isPlatform) {
     selectSandboxActor(null, null);
-    sandboxBootstrapDone.value = true;
     return;
   }
   selectSandboxActor(authStore.user?.id, authStore.factoryId);
   const owner = demoActor(authStore.factoryId, authStore.user?.id);
-  if (!owner) { sandboxBootstrapDone.value = !authStore.factoryId || Boolean(authStore.user?.id); return; }
+  if (!owner) return;
+  const sessionBeforeLookup = sandboxSession.value;
+  const stillCurrent = () => generation === sandboxBootstrapGeneration;
+  const capability = await readDemoCapability(request, owner).catch((): null => null);
+  if (!stillCurrent()) return;
+  if (!capability) {
+    if (retryRecovery) sandboxBootstrapError.value = '无法核对演示状态，请重试';
+    return;
+  }
+  sandboxRecoveryPending.value = capability.hasActiveSession;
   try {
-    const capability = await readDemoCapability(request, owner);
-    if (generation !== sandboxBootstrapGeneration) return;
-    if (capability.canRecover || sandboxSession.value) {
-      await serializeSandboxLifecycle(() => recoverActiveSandbox(request, owner, () => generation === sandboxBootstrapGeneration));
+    if (capability.hasActiveSession) {
+      await serializeSandboxLifecycle(async () => {
+        if (stillCurrent()) await recoverActiveSandbox(request, owner, stillCurrent);
+      });
+    } else if (sessionBeforeLookup && sandboxSession.value === sessionBeforeLookup) {
+      clearVerifiedInactiveSandbox(owner);
     }
-    if (generation !== sandboxBootstrapGeneration) return;
+    if (!stillCurrent()) return;
     demoCapability.value = capability;
     restoreNativeDemo(capability.canStart ? owner : null);
-    sandboxBootstrapDone.value = true;
+    sandboxRecoveryPending.value = false;
   } catch {
-    if (generation !== sandboxBootstrapGeneration) return;
+    if (!stillCurrent()) return;
     sandboxBootstrapError.value = '无法核对演示状态，请重试';
   }
 }
 watch(() => [authStore.factoryId, authStore.user?.id, authStore.currentRole, authStore.isPlatform], () => void bootstrapSandbox(), { immediate: true });
+onBeforeUnmount(() => { sandboxBootstrapGeneration++; });
 
 function closeReference(): void {
   workspace.closeReference();
@@ -156,9 +170,9 @@ function pinDraggedReference(event: DragEvent): void {
     <div class="app-main" :style="mainStyle">
       <!-- 顶部栏 -->
       <AppHeader v-if="sandboxReady && !isReferenceFrame" />
-      <F006NativeToolbar v-if="nativePlayback.enabled && canStartDemo(authStore.factoryId, authStore.user?.id, authStore.currentRole)" :bootstrap-ready="sandboxBootstrapDone" />
-      <GlobalAiControl v-if="!isReferenceFrame && sandboxBootstrapDone && authStore.user?.id" :bootstrap-ready="sandboxBootstrapDone && sandboxReady" />
-      <F006SandboxBanner v-if="sandboxSession && !nativePlayback.enabled && !pageAgentState.scope && pageAgentState.phase !== 'preparing'" />
+      <F006NativeToolbar v-if="nativePlayback.enabled && canStartDemo(authStore.factoryId, authStore.user?.id, authStore.currentRole)" :bootstrap-ready="!sandboxRecoveryPending" />
+      <GlobalAiControl v-if="!isReferenceFrame && !sandboxRecoveryPending && authStore.user?.id" :bootstrap-ready="sandboxReady" />
+      <F006SandboxBanner v-if="sandboxSession && sandboxSession.status !== 'VERIFYING' && !nativePlayback.enabled && !pageAgentState.scope && pageAgentState.phase !== 'preparing'" />
 
       <WorkspaceTabs v-if="sandboxReady && !isReferenceFrame" ref="workspaceTabs" />
 
@@ -168,7 +182,7 @@ function pinDraggedReference(event: DragEvent): void {
       <!-- 内容区 -->
       <div class="workspace-content-shell" :class="{ 'has-reference': workspace.referenceTab && !isReferenceFrame }">
         <main class="app-content" :class="{ 'reference-frame-content': isReferenceFrame }">
-          <el-result v-if="!sandboxReady" icon="info" title="正在核对演示状态" :sub-title="sandboxBootstrapError || '沙盒准备或清理完成后，即可继续。'"><template v-if="sandboxBootstrapError" #extra><el-button @click="bootstrapSandbox">重试</el-button></template></el-result>
+          <el-result v-if="!sandboxReady" icon="info" title="正在核对演示状态" :sub-title="sandboxBootstrapError || '沙盒准备或清理完成后，即可继续。'"><template v-if="sandboxBootstrapError" #extra><el-button @click="bootstrapSandbox(true)">重试</el-button></template></el-result>
           <router-view v-else v-slot="{ Component }">
             <!--
               每个活标签保留一个缓存实例；关闭或失效后旧缓存连同实例一起释放。

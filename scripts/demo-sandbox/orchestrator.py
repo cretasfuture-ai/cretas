@@ -346,7 +346,7 @@ class SandboxOrchestrator:
             if conditions: parts.append(f"DO $$ BEGIN IF EXISTS(SELECT 1 FROM public.{identifier(table)} WHERE {' OR '.join(conditions)}) THEN RAISE EXCEPTION 'sandbox tenant leak'; END IF; END $$;")
         for table, count in meta['counts'].items():
             parts.append(f"DO $$ BEGIN IF (SELECT count(*) FROM public.{identifier(table)})<>{int(count)} THEN RAISE EXCEPTION 'sandbox baseline count mismatch'; END IF; END $$;")
-        parts += [f"DO $ BEGIN IF EXISTS(SELECT 1 FROM public.factories WHERE id<>'{self.identity.factory_id}') THEN RAISE EXCEPTION 'sandbox factory leak'; END IF; END $$;", 'COMMIT;']
+        parts += [f"DO $$ BEGIN IF EXISTS(SELECT 1 FROM public.factories WHERE id<>'{self.identity.factory_id}') THEN RAISE EXCEPTION 'sandbox factory leak'; END IF; END $$;", 'COMMIT;']
         return '\n'.join(parts)
 
     def _content_hashes(self, tables):

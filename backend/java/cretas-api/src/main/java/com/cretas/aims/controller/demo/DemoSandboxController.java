@@ -43,7 +43,11 @@ public class DemoSandboxController {
             @PathVariable String factoryId,
             @RequestHeader(value = "Authorization", required = false) String authorization) {
         User actor = authenticatedFactoryActor(factoryId, authorization);
-        return ApiResponse.success(Map.of("canStart", gateway.canStart(actor), "canRecover", gateway.canRecover(actor)));
+        boolean canRecover = gateway.canRecover(actor);
+        return ApiResponse.success(Map.of(
+                "canStart", gateway.canStart(actor),
+                "canRecover", canRecover,
+                "hasActiveSession", canRecover && gateway.activeSession(actor).isPresent()));
     }
 
     @PostMapping("/sessions")

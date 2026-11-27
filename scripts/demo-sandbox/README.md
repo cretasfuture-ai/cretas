@@ -5,6 +5,13 @@ gateway's existing enable flag and F006 settings retain their behavior. Other
 factories require an explicit gateway allowlist entry and a separately
 provisioned manager. The same code serves all slots.
 
+With `cretas.demo.sandbox.enabled=true`, the gateway validates F006 at startup.
+If `factories[F006]` is absent, the legacy F006 manager URL and
+`cretas.demo.sandbox.control-key` supply that slot. The legacy key must be at
+least 32 characters even when LSMDEMO is the only explicit map entry. A missing
+or invalid key prevents startup. Use the existing F006 key on both gateway
+colors and inject a distinct key for LSMDEMO.
+
 The browser fills normal forms and uses normal business endpoints. An active
 session routes those requests through the gateway and loopback manager to an
 independent Java service, PostgreSQL database and Redis. Production JWTs and
@@ -217,3 +224,19 @@ Confirm actual capacity on the host before enabling both slots concurrently.
    received zero demo writes. Verify the existing F006 round separately.
    Drain and verify LSMDEMO cleanup before removing its gateway entry during
    rollback, since removal also removes the production write fence for that actor.
+
+## PostgreSQL reset regression
+
+Run the bootstrap and reset regression on a disposable PostgreSQL 17 cluster
+with pgvector available. Run this from the repository root as a local user
+with permission to use `pg_virtualenv`.
+
+```sh
+pg_virtualenv -t sh -c '
+  createdb cretas_demo_reset_fixture &&
+  CRETAS_DEMO_SANDBOX_PG_TEST=cretas_demo_reset_fixture python3 -m unittest discover -s scripts/demo-sandbox/tests -p test_postgres_restore.py -v
+'
+```
+
+The fixture verifies committed baseline data, sequence reset, and rollback
+when the restored factory is outside the slot.

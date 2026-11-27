@@ -171,11 +171,15 @@ export async function recoverActiveSandbox(client: SandboxClient, owner: DemoAct
   const envelope = response as { success?: boolean; data?: unknown; message?: string }
   if (!envelope || envelope.success !== true || !('data' in envelope)) throw new Error(envelope?.message || '无法核对演示状态')
   if (envelope.data != null) updateSandboxSession(sessionData(response, owner), true)
-  else if (sandboxSession.value) {
-    // Only the server's explicit no-active-session proof can release corrupt local state.
-    removeStoredSession(owner)
-    sandboxSession.value = null
-  }
+  else clearVerifiedInactiveSandbox(owner)
+}
+export function clearVerifiedInactiveSandbox(owner: DemoActor): void {
+  // Only an explicit no-active-session response for this owner can release local state.
+  if (!sandboxSession.value) return
+  const currentOwner = sessionOwner(sandboxSession.value)
+  if (currentOwner && !sameDemoActor(currentOwner, owner)) return
+  removeStoredSession(owner)
+  sandboxSession.value = null
 }
 export async function endSandbox(client: SandboxClient): Promise<SandboxSession> {
   const current = sandboxSession.value

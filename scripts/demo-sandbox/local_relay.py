@@ -74,8 +74,12 @@ class Relay:
         prefix=self.factory+'/demo-sandbox'
         if route==prefix+'/capability' and method=='GET' and not suffix:
             can_start = user.get('roleCode', user.get('role')) == 'factory_super_admin' and user.get('username') == self.identity.actor_username
+            active = self._data(self._manager('/actors/'+self.actor+'/session','GET',headers,None))
+            if active is not None and not isinstance(active, dict):
+                raise RelayUnavailable('upstream state unverified')
             return 200, {'Content-Type':'application/json'}, json.dumps(
-                {'success':True,'data':{'canStart':can_start,'canRecover':True}}).encode()
+                {'success':True,'data':{'canStart':can_start,'canRecover':True,
+                 'hasActiveSession':bool(active) and str(active.get('status')).upper() != 'ENDED'}}).encode()
         if route==prefix+'/active-session' and method=='GET' and not suffix: return self._manager('/actors/'+self.actor+'/session',method,headers,body)
         if route==prefix+'/sessions' and method=='POST' and not suffix:
             self._admin(user)
@@ -99,7 +103,7 @@ class Relay:
     def _manager(self,path,method,headers,body):
         target=self.manager+path
         actor=headers.get('X-Sandbox-Actor-Id',self.actor)
-        if actor!='1309': raise RelayError('actor mismatch')
+        if actor!=self.actor: raise RelayError('actor mismatch')
         control=self.cfg.get('control_key','')
         mh={'X-Sandbox-Control-Key':control,'X-Sandbox-Actor-Id':self.actor,
             'X-Sandbox-Factory-Id':self.identity.factory_id,'X-Sandbox-Slot':self.identity.name}
