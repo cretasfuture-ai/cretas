@@ -12,7 +12,6 @@ import com.cretas.aims.service.MobileService;
 import com.cretas.aims.service.supplier.SupplierImportService;
 import com.cretas.aims.service.SupplierService;
 import com.cretas.aims.service.impl.PermissionServiceImpl;
-import com.cretas.aims.security.PriceMaskResolver;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -91,8 +90,7 @@ class SupplierExportPermissionGateTest {
         when(suppliers.exportSupplierList(eq(F), anyBoolean())).thenReturn(new byte[] {1, 2, 3});
         when(suppliers.getSupplierList(eq(F), any(PageRequest.class)))
                 .thenReturn(PageResponse.of(List.of(), 1, 20, 0L));
-        PriceMaskResolver priceMask = mock(PriceMaskResolver.class);
-        SupplierController controller = new SupplierController(suppliers, mock(MobileService.class), priceMask,
+        SupplierController controller = new SupplierController(suppliers, mock(MobileService.class), null,
                 mock(SupplierImportService.class), new ObjectMapper());
         mvc = MockMvcBuilders.standaloneSetup(controller)
                 .addInterceptors(new PermissionInterceptor(permissions, users, new ObjectMapper()))

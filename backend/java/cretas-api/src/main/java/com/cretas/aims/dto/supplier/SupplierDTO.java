@@ -1,5 +1,6 @@
 package com.cretas.aims.dto.supplier;
 
+import com.cretas.aims.security.CounterpartyAmount;
 import com.cretas.aims.security.PriceSensitive;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.AllArgsConstructor;
@@ -38,8 +39,9 @@ public class SupplierDTO {
     private String suppliedMaterials;
     private String paymentTerms;
     private Integer deliveryDays;
+    @CounterpartyAmount
     private BigDecimal creditLimit;
-    @PriceSensitive
+    @CounterpartyAmount
     private BigDecimal currentBalance;
     // 评级信息
     private Integer rating;

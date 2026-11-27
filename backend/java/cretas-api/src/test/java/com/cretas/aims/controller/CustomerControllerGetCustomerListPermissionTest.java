@@ -5,7 +5,6 @@ import com.cretas.aims.config.PermissionInterceptor;
 import com.cretas.aims.dto.common.PageResponse;
 import com.cretas.aims.dto.customer.CustomerDTO;
 import com.cretas.aims.entity.User;
-import com.cretas.aims.security.PriceMaskResolver;
 import com.cretas.aims.service.CustomerPriceMemoryService;
 import com.cretas.aims.service.CustomerService;
 import com.cretas.aims.service.MobileService;
@@ -67,7 +66,6 @@ class CustomerControllerGetCustomerListPermissionTest {
 
     @Mock private CustomerService customerService;
     @Mock private MobileService mobileService;
-    @Mock private PriceMaskResolver priceMaskResolver;
     @Mock private CustomerPriceMemoryService customerPriceMemoryService;
     @Mock private PermissionService permissionService;
     @Mock private UserRepository userRepository;
@@ -80,7 +78,7 @@ class CustomerControllerGetCustomerListPermissionTest {
 
     private MockMvc buildMockMvc() {
         CustomerController controller = new CustomerController(
-                customerService, mobileService, priceMaskResolver, customerPriceMemoryService);
+                customerService, mobileService, null, customerPriceMemoryService);
         return MockMvcBuilders.standaloneSetup(controller)
                 .addInterceptors(new PermissionInterceptor(permissionService, userRepository, new ObjectMapper()))
                 .build();

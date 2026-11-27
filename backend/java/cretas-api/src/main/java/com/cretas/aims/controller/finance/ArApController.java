@@ -235,6 +235,7 @@ public class ArApController {
             @RequestParam(required = false) String counterpartyId,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {
+        requireReadAmounts(factoryId);
         PageResponse<ArApTransaction> result = arApService.getTransactions(
                 factoryId, counterpartyType, counterpartyId, page, size);
         return ApiResponse.success("查询成功", projectTransactions(factoryId, result, true));
@@ -257,6 +258,7 @@ public class ArApController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate dueTo,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {
+        requireReadAmounts(factoryId);
         PageResponse<ArApTransaction> raw = arApService.getReceivableItems(
                 factoryId, counterpartyId, overdueOnly, unsettledOnly, dueFrom, dueTo, page, size);
         PageResponse<ArApTransaction> projected = projectTransactions(factoryId, raw, true);
@@ -308,6 +310,7 @@ public class ArApController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate toDate,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {
+        requireReadAmounts(factoryId);
         PageResponse<ArApTransaction> result = arApService.getPendingAdjustments(
                 factoryId, counterpartyType, minAmount, maxAmount, fromDate, toDate, page, size);
         return ApiResponse.success("查询成功", projectTransactions(factoryId, result, false));
@@ -361,6 +364,7 @@ public class ArApController {
             @RequestParam String counterpartyId,
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate) {
+        requireReadAmounts(factoryId);
         Map<String, Object> statement = arApService.getStatement(
                 factoryId, counterpartyType, counterpartyId, startDate, endDate);
         Map<String, Object> summary = new LinkedHashMap<>(statement);
@@ -413,6 +417,11 @@ public class ArApController {
 
     // ==================== 内部方法 ====================
 
+    private void requireReadAmounts(String factoryId) {
+        var decision = com.cretas.aims.security.ArApAmountAccess.currentOrDenied(amountAccess, factoryId);
+        decision.requireOwners(factoryId);
+    }
+
     private Long extractUserId(String authorization) {
         String token = TokenUtils.extractToken(authorization);
         return mobileService.getUserFromToken(token).getId();
@@ -435,7 +444,15 @@ public class ArApController {
             }
             return transaction;
         }
-        return financeRowScopeQuery.responseTransaction(factoryId, transaction);
+        ArApTransaction scoped = financeRowScopeQuery.responseTransaction(factoryId, transaction);
+        if (scoped == null || scoped.getBalanceAfter() == null
+                || com.cretas.aims.security.ArApAmountAccess.currentOrDenied(amountAccess, factoryId).wholeFactory()) {
+            return scoped;
+        }
+        ArApTransaction hidden = new ArApTransaction();
+        org.springframework.beans.BeanUtils.copyProperties(scoped, hidden);
+        hidden.setBalanceAfter(null);
+        return hidden;
     }
 
     private PageResponse<ArApTransaction> projectTransactions(String factoryId,

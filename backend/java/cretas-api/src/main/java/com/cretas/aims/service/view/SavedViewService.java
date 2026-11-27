@@ -41,6 +41,8 @@ public class SavedViewService {
     private final UserRepository userRepository;
     private final PermissionService permissionService;
     private final ObjectMapper strictMapper;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.cretas.aims.security.ArApAmountAccess amountAccess;
 
     public SavedViewService(SavedViewRepository repository, ViewEntityCatalog catalog,
                             ViewDefinitionValidator validator, ViewQueryEngine engine,
@@ -59,12 +61,13 @@ public class SavedViewService {
     /** 可建视图的实体与字段, 带当前用户是否有权 (前端据此只展示可用项)。 */
     public List<EntityOption> options(String factoryId, Long userId) {
         User user = requireUser(factoryId, userId);
+        boolean showAmounts = com.cretas.aims.service.report.CounterpartyAmountProjection.visible(amountAccess, factoryId);
         List<EntityOption> out = new ArrayList<>();
         for (ViewEntityCatalog.EntitySpec spec : catalog.all()) {
             boolean entityOk = permissionService.hasAnyPermission(user, spec.readAnyPermission().toArray(new String[0]));
             List<FieldOption> fields = new ArrayList<>();
             for (ViewEntityCatalog.FieldSpec fs : spec.fields().values()) {
-                boolean ok = entityOk && fieldAllowed(user, fs);
+                boolean ok = entityOk && fieldAllowed(user, fs, showAmounts);
                 fields.add(new FieldOption(fs.name(), fs.label(), fs.type().name().toLowerCase(), ok,
                         opsOf(fs.type())));
             }
@@ -154,26 +157,31 @@ public class SavedViewService {
 
         List<String> visible = new ArrayList<>();
         List<String> hidden = new ArrayList<>();
+        boolean showAmounts = com.cretas.aims.service.report.CounterpartyAmountProjection.visible(amountAccess, factoryId);
         for (String col : def.getColumns()) {
-            (fieldAllowed(user, spec.fields().get(col)) ? visible : hidden).add(col);
+            (fieldAllowed(user, spec.fields().get(col), showAmounts) ? visible : hidden).add(col);
         }
         if (visible.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "您无权查看此视图中的任何列");
         }
         for (ViewDefinition.Filter f : def.getFilters()) {
-            if (!fieldAllowed(user, spec.fields().get(f.getField()))) {
+            if (!fieldAllowed(user, spec.fields().get(f.getField()), showAmounts)) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                         "此视图按您无权查看的字段过滤: " + f.getField());
             }
         }
         ViewDefinition.Sort sort = def.getSort();
-        if (sort != null && !fieldAllowed(user, spec.fields().get(sort.getField()))) {
+        if (sort != null && !fieldAllowed(user, spec.fields().get(sort.getField()), showAmounts)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "此视图按您无权查看的字段排序: " + sort.getField());
         }
 
         int limit = def.getLimit() == null ? ViewDefinitionValidator.DEFAULT_LIMIT : def.getLimit();
         List<Map<String, Object>> rows = engine.run(spec, factoryId, visible, def.getFilters(), sort, limit + 1);
+        if (showAmounts) {
+            rows.forEach(row -> com.cretas.aims.security.PriceSensitiveContext.approveKeys(
+                    row, java.util.Set.of("creditLimit", "currentBalance")));
+        }
         boolean truncated = rows.size() > limit;
         if (truncated) rows = new ArrayList<>(rows.subList(0, limit));
         return new ExecuteResult(v.getId(), v.getName(), v.getVersion(), spec.key(), visible, hidden, rows,
@@ -194,7 +202,8 @@ public class SavedViewService {
         }
     }
 
-    private boolean fieldAllowed(User user, ViewEntityCatalog.FieldSpec fs) {
+    private boolean fieldAllowed(User user, ViewEntityCatalog.FieldSpec fs, boolean showAmounts) {
+        if (fs.anyPermission().contains(PermissionService.AR_AP_AMOUNT_VIEW_PERMISSION)) return showAmounts;
         return !fs.restricted() || permissionService.hasAnyPermission(user, fs.anyPermission().toArray(new String[0]));
     }
 

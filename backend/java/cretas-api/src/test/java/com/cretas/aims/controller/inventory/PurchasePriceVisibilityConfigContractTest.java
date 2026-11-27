@@ -139,6 +139,7 @@ class PurchasePriceVisibilityConfigContractTest {
     /** 与 F006 验收时读到的一致: procurement 只有超管 / 采购经理 rw, 其余角色「-」。 */
     private final Map<String, Map<String, String>> override = new HashMap<>();
     private PermissionServiceImpl permissions;
+    private com.cretas.aims.service.canvas.ThresholdResolverService amountThresholds;
     private MockMvc mvc;
 
     @BeforeEach
@@ -308,13 +309,14 @@ class PurchasePriceVisibilityConfigContractTest {
                 "pendingReceiptAmount", new BigDecimal("20"), "pendingInvoiceAmount", new BigDecimal("50"),
                 "pendingPayable", new BigDecimal("35"), "paidAmount", new BigDecimal("15"),
                 "committedOrderCount", 2L));
-        var controller = new SupplierController(service, null, null, null, json);
         var scopes = mock(org.springframework.jdbc.core.JdbcTemplate.class);
         when(scopes.queryForObject(anyString(), eq(String.class), eq(F), anyString())).thenReturn("ALL");
-        ReflectionTestUtils.setField(controller, "amountAccess",
-                new ArApAmountAccess(new PriceVisibility(permissions), users,
-                        new DataScopeResolver(users, null, scopes)));
-        return controller;
+        amountThresholds = mock(com.cretas.aims.service.canvas.ThresholdResolverService.class);
+        when(amountThresholds.getString(eq(F), eq(com.cretas.aims.service.canvas.ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW),
+                org.mockito.ArgumentMatchers.isNull())).thenReturn("department_admin");
+        ReflectionTestUtils.setField(permissions, "thresholdResolver", amountThresholds);
+        return new SupplierController(service, null, new ArApAmountAccess(new PriceVisibility(permissions), users,
+                new DataScopeResolver(users, null, scopes)), null, json);
     }
 
     private ArApController receivableItems() {
@@ -332,6 +334,10 @@ class PurchasePriceVisibilityConfigContractTest {
         when(rowScope.responseRecordTransactions(eq(F), any())).thenAnswer(inv -> inv.getArgument(1));
         var controller = new ArApController(service, json, null, null, null);
         ReflectionTestUtils.setField(controller, "financeRowScopeQuery", rowScope);
+        var scopes = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        when(scopes.queryForObject(anyString(), eq(String.class), eq(F), anyString())).thenReturn("ALL");
+        ReflectionTestUtils.setField(controller, "amountAccess", new ArApAmountAccess(new PriceVisibility(permissions), users,
+                new DataScopeResolver(users, null, scopes)));
         return controller;
     }
 
@@ -750,11 +756,13 @@ class PurchasePriceVisibilityConfigContractTest {
     }
 
     @Test
-    void receivableItemsExposeAmountsToConfiguredFinanceReadOnly() throws Exception {
+    void receivableItemsRequireAnAmountGrantForAnAdmittedFinanceReader() throws Exception {
         String url = "/api/mobile/" + F + "/finance/receivable-items";
         var amounts = Map.of("amount", "60", "settledAmount", "20", "outstandingAmount", "40");
-        assertTradeAmounts(body(PROCUREMENT, url, 200).at("/data/content/0"), "id", "AR-1", amounts, false);
         grant("procurement_manager", "finance", "r");
+        assertThat(body(PROCUREMENT, url, 403).path("message").asText()).isEqualTo(ArApAmountAccess.deniedMessage());
+        when(amountThresholds.getString(eq(F), eq(com.cretas.aims.service.canvas.ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW),
+                org.mockito.ArgumentMatchers.isNull())).thenReturn("department_admin,procurement_manager");
         JsonNode visible = body(PROCUREMENT, url, 200).at("/data/content/0");
         assertTradeAmounts(visible, "id", "AR-1", amounts, true);
         assertThat(visible.path("overdue").asBoolean()).isTrue();

@@ -261,6 +261,14 @@ public final class ToolResultPriceMask {
         row.forEach((key, value) -> {
             BeanPropertyDefinition property = properties.get(key);
             if (property != null || !knownPropertiesOnly) {
+                if (property != null && property.getPrimaryMember() != null
+                        && property.getPrimaryMember().hasAnnotation(CounterpartyAmount.class)) {
+                    if (row.get("factoryId") instanceof String factory && ArApAmountAccess.hasBoundWholeFactoryOrPlatform(factory)) {
+                        result.put(key, value);
+                        PriceSensitiveContext.recordVisible(property.getName());
+                    }
+                    return;
+                }
                 String spec = priceSpec(property);
                 boolean hidden = spec != null && hidesUntypedProperty(spec, hasDynamicScope);
                 result.put(key, hidden ? null : projectNested(mapper, property, value, knownPropertiesOnly));

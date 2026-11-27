@@ -2,6 +2,7 @@ package com.cretas.aims.service.view;
 
 import com.cretas.aims.entity.Customer;
 import com.cretas.aims.entity.Supplier;
+import com.cretas.aims.service.PermissionService;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -43,7 +44,7 @@ public class ViewEntityCatalog {
                              Map<String, FieldSpec> fields) {
     }
 
-    private static final Set<String> FINANCE_READ = Set.of("finance:read_write", "finance:read");
+    private static final Set<String> AR_AP_AMOUNT = Set.of(PermissionService.AR_AP_AMOUNT_VIEW_PERMISSION);
 
     private final Map<String, EntitySpec> entities = new LinkedHashMap<>();
 
@@ -59,8 +60,8 @@ public class ViewEntityCatalog {
                         f("phone", "电话", FieldType.STRING, null),
                         f("rating", "评分", FieldType.NUMBER, null),
                         f("isActive", "启用", FieldType.BOOLEAN, null),
-                        f("creditLimit", "信用额度", FieldType.NUMBER, FINANCE_READ),
-                        f("currentBalance", "当前应收余额", FieldType.NUMBER, FINANCE_READ)))));
+                        f("creditLimit", "信用额度", FieldType.NUMBER, AR_AP_AMOUNT),
+                        f("currentBalance", "当前应收余额", FieldType.NUMBER, AR_AP_AMOUNT)))));
         register(new EntitySpec("suppliers", "供应商", Supplier.class,
                 Set.of("procurement:read_write", "procurement:read", "finance:read_write", "finance:read"),
                 fields(List.of(
@@ -73,8 +74,8 @@ public class ViewEntityCatalog {
                         f("deliveryDays", "交货天数", FieldType.NUMBER, null),
                         f("rating", "评分", FieldType.NUMBER, null),
                         f("isActive", "启用", FieldType.BOOLEAN, null),
-                        f("creditLimit", "信用额度", FieldType.NUMBER, FINANCE_READ),
-                        f("currentBalance", "当前应付余额", FieldType.NUMBER, FINANCE_READ)))));
+                        f("creditLimit", "信用额度", FieldType.NUMBER, AR_AP_AMOUNT),
+                        f("currentBalance", "当前应付余额", FieldType.NUMBER, AR_AP_AMOUNT)))));
     }
 
     private void register(EntitySpec spec) {

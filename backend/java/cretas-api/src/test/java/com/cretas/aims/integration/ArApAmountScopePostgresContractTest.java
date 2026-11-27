@@ -181,10 +181,11 @@ class ArApAmountScopePostgresContractTest {
     @EntityScan("com.cretas.aims.entity")
     @EnableJpaRepositories(basePackages = "com.cretas.aims.repository", includeFilters = @Filter(
             type = FilterType.REGEX, pattern = ".*\\.(UserRepository|RoleDefinitionRepository|ArApTransactionRepository"
-            + "|FactoryModuleConfigRepository|PlatformRolePermissionRepository|ToolCallCacheRepository|ToolCallRecordRepository)"))
+            + "|FactoryModuleConfigRepository|FactoryThresholdRepository|PlatformRolePermissionRepository|ToolCallCacheRepository|ToolCallRecordRepository)"))
     @Import({PermissionServiceImpl.class, PriceVisibility.class, PriceFieldResponseAdvice.class, ArApAmountAccess.class,
             ArApReportProjection.class, ArApServiceImpl.class, FinanceRowScopeQuery.class,
-            FinancePaymentReferenceLock.class,
+            FinancePaymentReferenceLock.class, com.cretas.aims.config.PriceSensitiveJacksonConfig.class,
+            com.cretas.aims.service.canvas.impl.ThresholdResolverServiceImpl.class,
             BusinessRowScope.class, DataScopeResolver.class, ToolCallRedundancyServiceImpl.class,
             ToolRbacGuard.class, ToolRbacEnforcer.class, PermissionInterceptor.class, AsyncConfig.class})
     static class Runtime {
@@ -272,6 +273,8 @@ class ArApAmountScopePostgresContractTest {
     @Autowired private ToolCallRedundancyServiceImpl redundancy;
     @Autowired private ToolCallCacheRepository cacheRows;
     @Autowired private ObjectMapper mapper;
+    @Autowired private com.cretas.aims.service.canvas.ThresholdResolverService thresholds;
+    private static final String AMOUNT_KEY = com.cretas.aims.service.canvas.ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW;
     private AuthenticatedActor finance;
     private AuthenticatedActor priceHidden;
     private AuthenticatedActor platform;
@@ -290,6 +293,9 @@ class ArApAmountScopePostgresContractTest {
             if (!connection.getMetaData().getTables(null, SCHEMA, "sales_orders", null).next()) {
                 FinanceScopePostgresContractTest.createOwnershipSourceTables(statement);
             }
+            if (!connection.getMetaData().getTables(null, SCHEMA, "factory_thresholds", null).next()) {
+                runMigration(connection, "V20260823_01__thresholds_hub.sql");
+            }
         }
         jdbc.execute("CREATE TABLE IF NOT EXISTS factory_role_data_scopes (factory_id varchar, role_code varchar, data_scope varchar)");
         jdbc.execute("DELETE FROM factory_role_data_scopes");
@@ -301,6 +307,9 @@ class ArApAmountScopePostgresContractTest {
         platform = new AuthenticatedActor(AuthenticatedActorType.PLATFORM_ADMIN, priceHidden.id(), null, "platform_admin");
         grants = configs.save(FactoryModuleConfig.builder().factoryId(FACTORY).moduleCode("finance").build());
         setFinanceLevel("rw");
+        jdbc.update("DELETE FROM factory_thresholds WHERE threshold_key=?", AMOUNT_KEY);
+        thresholds.invalidateAll();
+        setArApRoles("finance_manager,viewer");
         addLedger(FACTORY, "ar", "CUSTOMER", "AR_INVOICE", "12345.67");
         addLedger(FACTORY, "ap", "SUPPLIER", "AP_INVOICE", "5433.19");
         addLedger(FACTORY, "ar-advance", "CUSTOMER", "AR_PAYMENT", "43.56");
@@ -379,10 +388,12 @@ class ArApAmountScopePostgresContractTest {
         JsonNode readOnlyFinance = getData(finance, "reports/finance");
         assertBalances(readOnlyFinance, true);
         assertThat(readOnlyFinance.get("totalRevenue").isNull()).isTrue();
-        // Same account retains report entry via the original price grant but loses the finance page grant.
+        // Changing finance module access leaves the independent amount grant in place.
         grants.setRoleModuleOverride(Map.of("finance_manager", Map.of("finance", "-", "analytics", "r"),
                 "viewer", Map.of("finance", "r", "analytics", "r", "sales", "r")));
         grants = configs.save(grants);
+        assertBalances(getData(finance, "reports/finance"), true);
+        setArApRoles("");
         assertBalances(getData(finance, "reports/finance"), false);
     }
 
@@ -425,9 +436,9 @@ class ArApAmountScopePostgresContractTest {
             assertBalances(financeData(denied), false);
             assertThat(denied.getFormattedText()).contains(DENIED);
             assertThat(denied.getMessage()).contains(DENIED);
-            setFinanceLevel("-");
+            setArApRoles("");
             assertBalances(financeData(ask(tool, intent, session, finance)), false);
-            setFinanceLevel("rw");
+            setArApRoles("finance_manager,viewer");
             assertBalances(financeData(ask(tool, intent, session, finance)), true);
             if (tool instanceof ReportFinanceTool) {
                 assertBalances(financeData(stream(tool, intent, session, finance)), true);
@@ -502,19 +513,20 @@ class ArApAmountScopePostgresContractTest {
         supplier.setCurrentBalance(new BigDecimal(SUPPLIER_AMOUNTS.get("currentBalance")));
         when(supplierRows.findByIdAndFactoryId("SUP", FACTORY)).thenReturn(Optional.of(supplier));
         var admission = mock(com.cretas.aims.service.SupplierAdmissionRuleService.class);
-        var customerController = new com.cretas.aims.controller.CustomerController(customerService, null, null, null);
-        var supplierController = new com.cretas.aims.controller.SupplierController(supplierService, null, null, null, mapper);
-        ReflectionTestUtils.setField(customerController, "amountAccess", amountAccess);
-        ReflectionTestUtils.setField(supplierController, "amountAccess", amountAccess);
+        seedCounterpartyDirectory(customerService, supplierService, supplierRows, supplier);
+        var customerController = new com.cretas.aims.controller.CustomerController(customerService, null, amountAccess, null);
+        var supplierController = new com.cretas.aims.controller.SupplierController(supplierService, null, amountAccess, null, mapper);
         var arApController = new ArApController(ledger, mapper, null, null, null);
         ReflectionTestUtils.setField(arApController, "amountAccess", amountAccess);
         var credit = new com.cretas.aims.controller.CustomerCreditController(
                 new com.cretas.aims.service.crm.impl.CustomerCreditCheckServiceImpl(customers), amountAccess);
         http = standaloneSetup(customerController, supplierController,
                 new com.cretas.aims.controller.SupplierAdmissionController(admission, supplierRows, amountAccess),
-                credit, arApController, new ReportController(reports, null, null, null, null))
+                credit, arApController, new com.cretas.aims.controller.finance.AccountController(
+                        mock(com.cretas.aims.service.finance.AccountService.class)))
                 .setControllerAdvice(advice, new com.cretas.aims.exception.GlobalExceptionHandler())
-                .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper))
+                .setMessageConverters(new org.springframework.http.converter.ByteArrayHttpMessageConverter(),
+                        new MappingJackson2HttpMessageConverter(mapper))
                 .addFilters(new PriceSensitiveContextFilter()).addInterceptors(permissionInterceptor).build();
         var tool = new com.cretas.aims.ai.tool.impl.crm.CustomerStatsTool();
         ReflectionTestUtils.setField(tool, "objectMapper", mapper);
@@ -525,43 +537,38 @@ class ArApAmountScopePostgresContractTest {
         var intent = AIIntentConfig.builder().intentCode("CUSTOMER_STATS").intentName("Customer statistics")
                 .intentCategory("CRM").toolName(tool.getToolName()).build();
 
-        jdbc.update("INSERT INTO platform_role_permissions (role_code,module_code,permission_level,created_at,updated_at) "
-                        + "VALUES (?,?,?,NOW(),NOW())",
-                "sales_manager", "finance", "-");
-        grants.setRoleModuleOverride(Map.of("sales_manager", Map.of("analytics", "r", "sales", "rw"),
-                "procurement_manager", Map.of("procurement", "rw")));
-        configs.save(grants);
+        for (String role : List.of("sales_manager", "procurement_manager")) {
+            jdbc.update("INSERT INTO platform_role_permissions (role_code,module_code,permission_level,created_at,updated_at) "
+                    + "VALUES (?,'finance','-',NOW(),NOW())", role);
+        }
         try {
-            assertThat(amountAccess.forActor(FACTORY, sales).visible()).isFalse();
-            var migration = new org.springframework.core.io.ClassPathResource(
-                    "db/flyway/V20261127_381__counterparty_amount_default_access.sql");
+            jdbc.update("DELETE FROM factory_thresholds WHERE factory_id=? AND threshold_key=?", FACTORY, AMOUNT_KEY);
             try (var connection = java.util.Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
-                org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection, migration);
-                org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection, migration);
+                runMigration(connection, "V20261127_381__ar_ap_amount_permission.sql");
+                runMigration(connection, "V20261127_381__ar_ap_amount_permission.sql");
             }
+            thresholds.invalidateAll();
             permissions.invalidateCache();
             assertThat(jdbc.queryForList("SELECT permission_level FROM platform_role_permissions "
                     + "WHERE module_code='finance' AND role_code IN ('sales_manager','procurement_manager')", String.class))
-                    .containsExactlyInAnyOrder("r", "r");
+                    .containsExactlyInAnyOrder("-", "-");
+            assertThat(jdbc.queryForList("SELECT threshold_value FROM factory_thresholds WHERE factory_id='*' AND threshold_key=?",
+                    String.class, AMOUNT_KEY)).containsExactly("sales_manager,procurement_manager");
 
             for (boolean visible : List.of(true, false)) {
                 if (!visible) {
-                    grants.setRoleModuleOverride(Map.of(
-                            "sales_manager", Map.of("finance", "-", "analytics", "r", "sales", "rw"),
-                            "procurement_manager", Map.of("finance", "-", "procurement", "rw")));
-                    configs.save(grants);
-                    permissions.invalidateCache();
+                    setArApRoles("");
                 }
-                assertBalances(getData(sales, "reports/finance"), visible);
-                if (visible) {
-                    assertThat(getData(sales, "finance/overview").path("totalReceivable").decimalValue())
-                            .isEqualByComparingTo("12302.11");
-                } else {
-                    http.perform(get("/api/mobile/{factoryId}/finance/overview", FACTORY)
-                                    .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, sales)
-                                    .requestAttr("userId", sales.id()))
-                            .andExpect(status().isForbidden());
+                for (String path : List.of("finance/overview", "finance/accounts/tree")) {
+                    http.perform(get("/api/mobile/{factoryId}/" + path, FACTORY)
+                            .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, sales)
+                            .requestAttr("userId", sales.id())).andExpect(status().isForbidden());
                 }
+                assertThat(permissions.hasPermission(users.findById(sales.id()).orElseThrow(),
+                        PriceFieldResponseAdvice.PRICE_VIEW_PERMISSION)).isTrue();
+                assertThat(permissions.hasPermission(users.findById(buyer.id()).orElseThrow(),
+                        PriceFieldResponseAdvice.PRICE_VIEW_PERMISSION)).isTrue();
+                assertDirectoryAmounts(sales, buyer, visible);
                 JsonNode customer = getData(sales, "customers/CREDIT/statistics");
                 assertThat(customer.path("customerId").asText()).isEqualTo("CREDIT");
                 assertCounterpartyAmounts(customer, CUSTOMER_AMOUNTS, visible);
@@ -571,6 +578,8 @@ class ArApAmountScopePostgresContractTest {
                 JsonNode supplierStats = getData(buyer, "suppliers/SUP/statistics");
                 assertThat(supplierStats.path("supplierId").asText()).isEqualTo("SUP");
                 assertCounterpartyAmounts(supplierStats, SUPPLIER_AMOUNTS, visible);
+                assertCounterpartyAmounts(getData(platform, "customers/CREDIT/statistics"), CUSTOMER_AMOUNTS, true);
+                assertCounterpartyAmounts(getData(platform, "suppliers/SUP/statistics"), SUPPLIER_AMOUNTS, true);
                 JsonNode report = getData(buyer, "supplier-admission/report/SUP");
                 assertThat(report.at("/supplier/id").asText()).isEqualTo("SUP");
                 for (String field : List.of("creditLimit", "currentBalance")) {
@@ -599,8 +608,12 @@ class ArApAmountScopePostgresContractTest {
                         .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8))
                         .path("data");
                 assertThat(precheck.path("exceeds").asBoolean()).isTrue();
-                assertThat(precheck.path("creditLimit").isNumber() || precheck.path("used").isNumber()
-                        || precheck.path("available").isNumber() || precheck.path("utilizationRate").isNumber()).isFalse();
+                if (visible) {
+                    assertThat(precheck.path("used").decimalValue()).isEqualByComparingTo("9823.57");
+                    assertThat(precheck.path("available").isNumber()).isTrue();
+                } else {
+                    assertThat(precheck).isEqualTo(mapper.readTree("{\"exceeds\":true}"));
+                }
                 for (boolean streamed : List.of(false, true)) {
                     for (boolean individual : List.of(false, true)) {
                         String session = UUID.randomUUID().toString();
@@ -623,10 +636,79 @@ class ArApAmountScopePostgresContractTest {
                     }
                 }
             }
+            jdbc.update("UPDATE factory_thresholds SET threshold_value=default_value,enabled=false WHERE factory_id=? AND threshold_key=?",
+                    FACTORY, AMOUNT_KEY);
+            thresholds.invalidate(FACTORY, AMOUNT_KEY);
+            assertCounterpartyAmounts(getData(sales, "customers/CREDIT/statistics"), CUSTOMER_AMOUNTS, false);
         } finally {
             jdbc.update("DELETE FROM platform_role_permissions WHERE module_code='finance' "
                     + "AND role_code IN ('sales_manager','procurement_manager')");
             permissions.invalidateCache();
+        }
+    }
+
+    private void seedCounterpartyDirectory(com.cretas.aims.service.CustomerService customerService,
+                                           com.cretas.aims.service.SupplierService supplierService,
+                                           SupplierRepository supplierRows, com.cretas.aims.entity.Supplier supplier) {
+        var customer = creditCustomers().findByIdAndFactoryId("CREDIT", FACTORY).orElseThrow();
+        var customerDto = com.cretas.aims.dto.customer.CustomerDTO.builder().factoryId(FACTORY)
+                .id(customer.getId()).name(customer.getName()).creditLimit(customer.getCreditLimit())
+                .currentBalance(customer.getCurrentBalance()).build();
+        var supplierDto = com.cretas.aims.dto.supplier.SupplierDTO.builder().factoryId(FACTORY)
+                .id(supplier.getId()).name(supplier.getName()).creditLimit(supplier.getCreditLimit())
+                .currentBalance(supplier.getCurrentBalance()).build();
+        when(customerService.getCustomerById(FACTORY, "CREDIT")).thenReturn(customerDto);
+        when(customerService.getCustomerList(eq(FACTORY), any())).thenReturn(
+                com.cretas.aims.dto.common.PageResponse.of(List.of(customerDto), 1, 20, 1L));
+        when(customerService.getCustomerList(eq(FACTORY), any(), any(), any(), any(), any())).thenReturn(
+                com.cretas.aims.dto.common.PageResponse.of(List.of(customerDto), 1, 20, 1L));
+        when(supplierService.getSupplierById(FACTORY, "SUP")).thenReturn(supplierDto);
+        when(supplierService.getSupplierList(eq(FACTORY), any())).thenReturn(
+                com.cretas.aims.dto.common.PageResponse.of(List.of(supplierDto), 1, 20, 1L));
+        var buyerRows = mock(CustomerRepository.class);
+        when(buyerRows.findByFactoryId(FACTORY)).thenReturn(List.of(customer));
+        when(supplierRows.findByFactoryId(FACTORY)).thenReturn(List.of(supplier));
+        var customerMapper = mock(com.cretas.aims.mapper.CustomerMapper.class);
+        var supplierMapper = mock(com.cretas.aims.mapper.SupplierMapper.class);
+        when(customerMapper.toDTO(customer)).thenReturn(customerDto);
+        when(supplierMapper.toDTO(supplier)).thenReturn(supplierDto);
+        var excel = new com.cretas.aims.utils.ExcelUtil();
+        var customerExporter = new com.cretas.aims.service.impl.CustomerServiceImpl(buyerRows, customerMapper, excel);
+        var supplierExporter = new com.cretas.aims.service.impl.SupplierServiceImpl(supplierRows, supplierMapper, excel);
+        when(customerService.exportCustomerList(eq(FACTORY), org.mockito.ArgumentMatchers.anyBoolean()))
+                .thenAnswer(call -> customerExporter.exportCustomerList(FACTORY, call.getArgument(1)));
+        when(supplierService.exportSupplierList(eq(FACTORY), org.mockito.ArgumentMatchers.anyBoolean()))
+                .thenAnswer(call -> supplierExporter.exportSupplierList(FACTORY, call.getArgument(1)));
+    }
+
+    private void assertDirectoryAmounts(AuthenticatedActor sales, AuthenticatedActor buyer, boolean visible) throws Exception {
+        for (String path : List.of("customers", "customers/CREDIT", "suppliers", "suppliers/SUP")) {
+            boolean customer = path.startsWith("customers");
+            JsonNode row = getData(customer ? sales : buyer, path);
+            if (!path.contains("/")) row = row.path("content").path(0);
+            assertThat(row.path("id").asText()).as(path).isEqualTo(customer ? "CREDIT" : "SUP");
+            var amounts = customer ? CUSTOMER_AMOUNTS : SUPPLIER_AMOUNTS;
+            for (String key : List.of("creditLimit", "currentBalance")) {
+                if (visible) {
+                    assertThat(row.path(key).isNumber()).as(path + "/" + key).isTrue();
+                    assertThat(row.path(key).decimalValue()).isEqualByComparingTo(amounts.get(key));
+                } else {
+                    assertThat(row.has(key)).as(path + "/" + key).isFalse();
+                }
+            }
+        }
+        for (String path : List.of("customers/export", "suppliers/export")) {
+            boolean customer = path.startsWith("customers");
+            var actor = customer ? sales : buyer;
+            byte[] bytes = http.perform(get("/api/mobile/{factoryId}/" + path, FACTORY)
+                            .header("Authorization", "Bearer test")
+                            .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor).requestAttr("userId", actor.id()))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+            String text = workbookText(bytes);
+            assertThat(text).contains(customer ? "Credit fixture" : "Supplier fixture");
+            assertThat(text.contains(customer ? "10000" : "25000")).isEqualTo(visible);
+            assertThat(text.contains("9823.57")).isEqualTo(visible && customer);
+            assertThat(text).doesNotContain("24359.39");
         }
     }
 
@@ -794,6 +876,7 @@ class ArApAmountScopePostgresContractTest {
         for (boolean streamed : List.of(false, true)) {
             for (boolean revoke : List.of(false, true)) {
                 setFinanceLevel("rw");
+                setArApRoles("finance_manager,viewer");
                 setLedgerScope("ALL");
                 var tool = spy(ledgerReportTool());
                 var calls = new AtomicInteger();
@@ -842,6 +925,7 @@ class ArApAmountScopePostgresContractTest {
         for (boolean streamed : List.of(false, true)) {
             for (boolean revoke : List.of(false, true)) {
                 setFinanceLevel("rw");
+                setArApRoles("finance_manager,viewer");
                 setLedgerScope("ALL");
                 String session = UUID.randomUUID().toString();
                 var first = financeTurn(streamed, tool, finance, session, null);
@@ -933,6 +1017,7 @@ class ArApAmountScopePostgresContractTest {
                 .contains("principal is unavailable");
         for (boolean revoke : List.of(false, true)) {
             setFinanceLevel("rw");
+            setArApRoles("finance_manager,viewer");
             setLedgerScope("ALL");
             var changingTool = spy(ledgerReportTool());
             var calls = new AtomicInteger();
@@ -959,7 +1044,7 @@ class ArApAmountScopePostgresContractTest {
 
     private void changeLedgerAccess(boolean revoke) {
         if (revoke) {
-            setFinanceLevel("-");
+            setArApRoles("");
         } else {
             setLedgerScope("SELF");
         }
@@ -1060,7 +1145,7 @@ class ArApAmountScopePostgresContractTest {
                 new com.cretas.aims.service.reports.OperatingReportExporter());
         var entry = standaloneSetup(controller).build();
         for (String level : List.of("rw", "-", "rw")) {
-            setFinanceLevel(level);
+            setArApRoles(level.equals("rw") ? "finance_manager,viewer" : "");
             for (String suffix : List.of("", "/42", "/42/export?format=pdf", "/42/export?format=pptx")) {
                 var result = entry.perform(get("/api/mobile/{factoryId}/ai/reports" + suffix, FACTORY)
                                 .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, finance))
@@ -1102,7 +1187,7 @@ class ArApAmountScopePostgresContractTest {
         ReflectionTestUtils.setField(controller, "insightPrices", priceAccess);
         var entry = standaloneSetup(controller).build();
         for (String level : List.of("rw", "-")) {
-            setFinanceLevel(level);
+            setArApRoles(level.equals("rw") ? "finance_manager,viewer" : "");
             var response = entry.perform(get("/api/mobile/{factoryId}/smart-bi/dashboard", FACTORY)
                             .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, finance))
                     .andExpect(status().isOk()).andReturn().getResponse();
@@ -1177,6 +1262,21 @@ class ArApAmountScopePostgresContractTest {
                 "viewer", Map.of("finance", "r", "analytics", "r", "sales", "r")));
         grants = configs.save(grants);
         permissions.invalidateCache();
+    }
+
+    private static void runMigration(java.sql.Connection connection, String filename) {
+        org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
+                new org.springframework.core.io.ClassPathResource("db/flyway/" + filename));
+    }
+
+    private void setArApRoles(String roles) {
+        jdbc.update("""
+                INSERT INTO factory_thresholds (factory_id,threshold_key,category,value_type,threshold_value,default_value)
+                VALUES (?,?,'FINANCE','STRING',?,?)
+                ON CONFLICT (factory_id,threshold_key) WHERE deleted_at IS NULL
+                DO UPDATE SET threshold_value=excluded.threshold_value
+                """, FACTORY, AMOUNT_KEY, roles, "sales_manager,procurement_manager");
+        thresholds.invalidate(FACTORY, AMOUNT_KEY);
     }
 
     private void addLedger(String factory, String counterparty, String type, String transaction, String amount) {

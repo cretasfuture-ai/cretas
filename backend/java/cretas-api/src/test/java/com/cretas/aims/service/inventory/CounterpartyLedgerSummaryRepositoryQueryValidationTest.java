@@ -303,12 +303,12 @@ class CounterpartyLedgerSummaryRepositoryQueryValidationTest extends TradeJpaQue
         TradeJpaFixtures.createProductionSettings(em, F, "{\"counterpartyLedgerScopeMode\":\"HIDDEN\"}");
         var hiddenArSummary = httpSummary(mvc, userId, SELF_ROLE, true, "CUS-1");
         assertThat(hiddenArSummary.required("counterpartyLedgerScopeMode").asText()).isEqualTo("HIDDEN");
-        assertThat(hiddenArSummary.required("pendingCollection").isNull()).isTrue();
-        assertThat(hiddenArSummary.required("receivedAmount").isNull()).isTrue();
+        assertThat(hiddenArSummary.hasNonNull("pendingCollection")).isFalse();
+        assertThat(hiddenArSummary.hasNonNull("receivedAmount")).isFalse();
         var hiddenApSummary = httpSummary(mvc, userId, SELF_ROLE, false, "SUP-1");
         assertThat(hiddenApSummary.required("counterpartyLedgerScopeMode").asText()).isEqualTo("HIDDEN");
-        assertThat(hiddenApSummary.required("pendingPayable").isNull()).isTrue();
-        assertThat(hiddenApSummary.required("paidAmount").isNull()).isTrue();
+        assertThat(hiddenApSummary.hasNonNull("pendingPayable")).isFalse();
+        assertThat(hiddenApSummary.hasNonNull("paidAmount")).isFalse();
         assertHttpTotals(mvc, all, ALL_ROLE, ar, "CUS-1", 6, "912", "150", "HIDDEN");
         assertHttpTotals(mvc, all, ALL_ROLE, ap, "SUP-1", 5, "815", "275", "HIDDEN");
     }
@@ -408,7 +408,7 @@ class CounterpartyLedgerSummaryRepositoryQueryValidationTest extends TradeJpaQue
         var permissions = mock(PermissionService.class);
         when(permissions.hasConfiguredPermission(any(User.class), eq("finance:read"), anySet())).thenReturn(true);
         when(permissions.hasPermission(any(User.class), eq("procurement:price:view"))).thenReturn(true);
-        when(permissions.hasFreshFinanceRead(any(User.class))).thenReturn(true);
+        when(permissions.hasPermission(any(User.class), eq(PermissionService.AR_AP_AMOUNT_VIEW_PERMISSION))).thenReturn(true);
         var access = new com.cretas.aims.security.ArApAmountAccess(
                 new com.cretas.aims.security.PriceVisibility(permissions), users, resolver);
         ReflectionTestUtils.setField(arAp, "amountAccess", access);
@@ -416,8 +416,8 @@ class CounterpartyLedgerSummaryRepositoryQueryValidationTest extends TradeJpaQue
         var advice = new PriceFieldResponseAdvice();
         ReflectionTestUtils.setField(advice, "permissionService", permissions);
         ReflectionTestUtils.setField(advice, "userRepository", users);
-        return MockMvcBuilders.standaloneSetup(new CustomerController(customer, null, null, null),
-                        new SupplierController(supplier, null, null, null, null), arAp)
+        return MockMvcBuilders.standaloneSetup(new CustomerController(customer, null, access, null),
+                        new SupplierController(supplier, null, access, null, null), arAp)
                 .addInterceptors(new DataScopeRouteInterceptor(resolver, config))
                 .setControllerAdvice(advice, new GlobalExceptionHandler())
                 .addFilters(new PriceSensitiveContextFilter())
@@ -456,6 +456,11 @@ class CounterpartyLedgerSummaryRepositoryQueryValidationTest extends TradeJpaQue
         assertThat(summary.required("counterpartyLedgerScopeMode").asText()).isEqualTo(mode);
         String netKey = ar ? "pendingCollection" : "pendingPayable";
         String paidKey = ar ? "receivedAmount" : "paidAmount";
+        if (!ALL_ROLE.equals(role)) {
+            assertThat(summary.hasNonNull(netKey)).as(netKey).isFalse();
+            assertThat(summary.hasNonNull(paidKey)).as(paidKey).isFalse();
+            return;
+        }
         assertThat(summary.path(netKey).numberValue()).as(netKey).isNotNull();
         assertThat(summary.path(paidKey).numberValue()).as(paidKey).isNotNull();
         assertThat(summary.path(netKey).decimalValue()).isEqualByComparingTo(net);

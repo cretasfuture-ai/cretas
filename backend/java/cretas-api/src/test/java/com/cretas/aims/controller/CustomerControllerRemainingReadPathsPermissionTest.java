@@ -6,7 +6,6 @@ import com.cretas.aims.dto.customer.CustomerDTO;
 import com.cretas.aims.dto.customer.CustomerOptionDTO;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.repository.UserRepository;
-import com.cretas.aims.security.PriceMaskResolver;
 import com.cretas.aims.service.CustomerPriceMemoryService;
 import com.cretas.aims.service.CustomerService;
 import com.cretas.aims.service.MobileService;
@@ -120,7 +119,7 @@ class CustomerControllerRemainingReadPathsPermissionTest {
 
     @Mock private CustomerService customerService;
     @Mock private MobileService mobileService;
-    @Mock private PriceMaskResolver priceMaskResolver;
+    @Mock private com.cretas.aims.security.ArApAmountAccess amountAccess;
     @Mock private CustomerPriceMemoryService customerPriceMemoryService;
     @Mock private PermissionService permissionService;
     @Mock private UserRepository userRepository;
@@ -184,7 +183,7 @@ class CustomerControllerRemainingReadPathsPermissionTest {
 
     private MockMvc buildMockMvc() {
         CustomerController controller = new CustomerController(
-                customerService, mobileService, priceMaskResolver, customerPriceMemoryService);
+                customerService, mobileService, amountAccess, customerPriceMemoryService);
         return MockMvcBuilders.standaloneSetup(controller)
                 .addInterceptors(new PermissionInterceptor(permissionService, userRepository, new ObjectMapper()))
                 .build();
@@ -229,7 +228,6 @@ class CustomerControllerRemainingReadPathsPermissionTest {
         when(customerService.getCustomerById(anyString(), anyString())).thenReturn(new CustomerDTO());
         when(customerService.exportCustomerList(anyString(), org.mockito.ArgumentMatchers.anyBoolean()))
                 .thenReturn(new byte[] {1, 2, 3});
-        when(priceMaskResolver.shouldMaskPrice(any())).thenReturn(false);
         when(customerPriceMemoryService.getLatest(anyString(), anyString(), anyString()))
                 .thenReturn(Optional.empty());
     }
@@ -301,7 +299,7 @@ class CustomerControllerRemainingReadPathsPermissionTest {
         verifyNoInteractions(customerService);
         verifyNoInteractions(customerPriceMemoryService);
         // 导出那条还会先解析价格掩码 —— 它同样不该被叫到。
-        org.mockito.Mockito.verify(priceMaskResolver, never()).shouldMaskPrice(any());
+        org.mockito.Mockito.verify(amountAccess, never()).current(any());
     }
 
     // ================================================================ 仓储最小口子 (反向)

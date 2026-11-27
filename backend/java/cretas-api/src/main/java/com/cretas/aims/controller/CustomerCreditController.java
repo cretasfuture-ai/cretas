@@ -18,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
+import java.util.Map;
 
 /**
  * P1 #23 S-CREDIT-1 — 客户信用状态查询 API (2026-05-17).
@@ -39,9 +40,9 @@ public class CustomerCreditController {
     @GetMapping("/{customerId}/credit-status")
     @Operation(
             summary = "查询客户信用状态",
-            description = "信用面板金额受往来金额权限控制；传入拟下单金额时只返回是否超额。"
+            description = "信用金额受往来金额权限控制；无该权限的下单预检只返回是否超额。"
     )
-    public ApiResponse<CreditStatusDTO> getCreditStatus(
+    public ApiResponse<?> getCreditStatus(
             @Parameter(description = "工厂ID", example = "F001", required = true)
             @PathVariable @NotBlank String factoryId,
             @Parameter(description = "客户ID", required = true)
@@ -49,15 +50,16 @@ public class CustomerCreditController {
             @Parameter(description = "可选: 拟下单金额, 用于预判是否超额", example = "5000.00")
             @RequestParam(required = false) BigDecimal requestedAmount) {
 
-        if (requestedAmount == null && !CounterpartyAmountProjection.visible(amountAccess, factoryId)) {
+        boolean showAmounts = CounterpartyAmountProjection.visible(amountAccess, factoryId);
+        if (requestedAmount == null && !showAmounts) {
             return ApiResponse.success(ArApAmountAccess.deniedMessage(), null);
         }
         BigDecimal req = requestedAmount != null ? requestedAmount : BigDecimal.ZERO;
         log.debug("查询客户信用: factoryId={}, customerId={}, requestedAmount={}",
                 factoryId, customerId, req);
         CreditStatusDTO dto = creditCheckService.checkCreditAvailable(factoryId, customerId, req);
-        if (requestedAmount != null) {
-            return ApiResponse.success("查询成功", CreditStatusDTO.builder().exceeds(dto.isExceeds()).build());
+        if (!showAmounts) {
+            return ApiResponse.success(ArApAmountAccess.deniedMessage(), Map.of("exceeds", dto.isExceeds()));
         }
         return ApiResponse.success("查询成功", dto);
     }

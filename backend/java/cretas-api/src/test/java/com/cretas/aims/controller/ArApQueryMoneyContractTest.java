@@ -68,7 +68,8 @@ class ArApQueryMoneyContractTest {
         when(access.current("F006")).thenReturn(new ArApAmountAccess.Decision("F006", ACTOR,
                 canViewPrice ? ArApAmountAccess.Scope.FACTORY : ArApAmountAccess.Scope.DENIED, List.of()));
         ReflectionTestUtils.setField(controller, "amountAccess", access);
-        return MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(advice)
+        return MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(advice,
+                        new com.cretas.aims.exception.GlobalExceptionHandler())
                 .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
     }
 
@@ -148,16 +149,20 @@ class ArApQueryMoneyContractTest {
                         .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, ACTOR)
                         .param("counterpartyType", "CUSTOMER").param("counterpartyId", "audit-customer")
                         .param("startDate", "2026-10-01").param("endDate", "2026-10-03"))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.transactionCount").value(1))
+                .andExpect(allowed ? status().isOk() : status().isForbidden());
+        if (!allowed) {
+            result.andExpect(jsonPath("$.message").value(ArApAmountAccess.deniedMessage()));
+            verifyNoInteractions(service);
+            return;
+        }
+        result.andExpect(jsonPath("$.data.transactionCount").value(1))
                 .andExpect(jsonPath("$.data.transactions[0].id").value("audit-tx"));
         for (String key : List.of("openingBalance", "periodDebit", "periodCredit", "closingBalance")) {
-            if (allowed) result.andExpect(jsonPath("$.data." + key).value(12.3));
-            else result.andExpect(jsonPath("$.data." + key).value(nullValue()));
+            result.andExpect(jsonPath("$.data." + key).value(12.3));
         }
         Map<String, Number> amounts = Map.of("amount", 12.3, "balanceAfter", 0, "settledAmount", 2.3, "outstandingAmount", 10);
         for (var entry : amounts.entrySet()) {
-            if (allowed) result.andExpect(jsonPath("$.data.transactions[0]." + entry.getKey()).value(entry.getValue()));
-            else result.andExpect(jsonPath("$.data.transactions[0]." + entry.getKey()).value(nullValue()));
+            result.andExpect(jsonPath("$.data.transactions[0]." + entry.getKey()).value(entry.getValue()));
         }
     }
 }
