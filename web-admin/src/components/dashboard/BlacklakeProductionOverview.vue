@@ -25,7 +25,7 @@ function outputIsOutdated(reportDate: string | null, today: string): boolean {
   if (!reportDate) return false;
   const report = Date.parse(`${reportDate}T00:00:00Z`);
   const current = Date.parse(`${today}T00:00:00Z`);
-  return Number.isFinite(report) && Number.isFinite(current) && current - report > 86400000;
+  return Number.isFinite(report) && Number.isFinite(current) && current - report > 2 * 86400000;
 }
 </script>
 
@@ -59,7 +59,7 @@ function outputIsOutdated(reportDate: string | null, today: string): boolean {
       <dl class="production-metrics">
         <div>
           <dt>{{ t('common.dashboard.blacklake.latestOutput') }}<span v-if="data.latestReportDate"> · {{ data.latestReportDate }}</span></dt>
-          <span v-if="outputIsOutdated(data.latestReportDate, data.weekEnd)" class="snapshot stale" role="status">{{ t('common.dashboard.blacklake.stale') }}</span>
+          <span v-if="outputIsOutdated(data.latestActivityDate ?? data.latestReportDate, data.weekEnd)" class="snapshot stale" role="status">{{ t('common.dashboard.blacklake.stale') }}</span>
           <dd>{{ displayOutput(data.latestOutput) || t('common.dashboard.blacklake.emptyOutput') }}</dd>
         </div>
         <div>

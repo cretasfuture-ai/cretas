@@ -90,6 +90,31 @@ describe('fixed Blacklake metrics match their original measures', () => {
     expect(result.notices.join('\n')).toContain('2026-11-23 物料 A · M1（工单 WO1）');
   });
 
+  it('marks test products last and retains semi-finished and zero-defect charts', () => {
+    const sample = { ...production, rows: [
+      { ...row('2026-11-24', 20, 0), productCode: 'CP1', productName: '测试产品' },
+      { ...row('2026-11-24', 10, 0), productCode: 'CP2', productName: '正常产品' },
+      { ...row('2026-11-24', 30, 0), productCode: 'BCP1', productName: '半成品' },
+      row('2026-11-24', 10, 1, 'KG', '砍排修油'),
+    ] };
+    const result = fixedBiSnapshot('factory', { production: sample, cost: null }, before);
+    const products = result.charts.find(item => item.key === 'products-KG')!;
+    expect(products.total).toBe(60);
+    expect(products.points.at(-1)?.label).toContain('黑湖测试单');
+    expect(products.points).toContainEqual({ label: '半成品入库', value: 30 });
+    expect(products.finding).toContain('含半成品 30 KG');
+    expect(result.charts.filter(item => item.key.startsWith('quality-'))).toHaveLength(2);
+  });
+
+  it('marks negative material cost days and explains their count', () => {
+    const order = { workOrderCode: 'WO', costDate: '2026-11-24', productCode: 'CP', productName: '测试产品', outputUnit: 'KG', outputQty: 1, materialCost: -10, laborCost: 0, totalCost: -10, unitCost: -10, inputByUnit: [], yieldRate: null, yieldUnavailableReason: null } as const;
+    const result = fixedBiSnapshot('dashboard', { production, cost: { ...cost, workOrders: [order] } }, before);
+    const daily = result.charts.find(item => item.key === 'cost-daily')!;
+    expect(daily.points[0].label).toContain('冲销');
+    expect(daily.finding).toContain('共 1 张');
+    expect(result.charts.find(item => item.key === 'cost-product')?.finding).toContain('含黑湖测试单 1 张');
+  });
+
   it('never derives sales from production or hours from labor cost', () => {
     for (const name of ['sales', 'labor'] as const) {
       const result = fixedBiSnapshot(name, { production, cost }, before);

@@ -50,7 +50,8 @@ describe('BlacklakeProductionOverview finished goods reports', () => {
   });
 
   it('does not warn for yesterday or a missing report date', () => {
-    expect(mountCard({ latestReportDate: '2026-11-26', weekEnd: '2026-11-27' }).find('[role="status"]').exists()).toBe(false);
+    expect(mountCard({ latestReportDate: '2026-11-25', weekEnd: '2026-11-27' }).find('[role="status"]').exists()).toBe(false);
+    expect(mountCard({ latestReportDate: '2026-11-24', latestActivityDate: '2026-11-26', weekEnd: '2026-11-27' }).find('[role="status"]').exists()).toBe(false);
     expect(mountCard({ latestReportDate: null }).find('[role="status"]').exists()).toBe(false);
   });
 
