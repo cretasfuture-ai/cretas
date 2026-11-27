@@ -57,7 +57,7 @@ function syncQuery(name: string | number) {
 
 <template>
   <div class="inventory-query-hub">
-    <el-tabs v-model="activeTab" class="hub-tabs" @tab-change="syncQuery">
+    <el-tabs data-tour="inventory.tabs" v-model="activeTab" class="hub-tabs" @tab-change="syncQuery">
       <el-tab-pane label="分仓库存查询" name="by-warehouse" lazy>
         <InventoryByWarehouse />
       </el-tab-pane>

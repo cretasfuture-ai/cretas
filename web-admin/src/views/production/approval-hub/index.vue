@@ -50,7 +50,7 @@ function syncQuery(name: string | number) {
 
 <template>
   <div class="approval-hub">
-    <el-tabs v-model="activeTab" class="hub-tabs" @tab-change="syncQuery">
+    <el-tabs data-tour="production.reporting" v-model="activeTab" class="hub-tabs" @tab-change="syncQuery">
       <el-tab-pane v-if="showApprovalTab" label="报工审批" name="approval" lazy>
         <ProductionApproval />
       </el-tab-pane>

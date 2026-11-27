@@ -25,11 +25,13 @@ import { nativePlayback } from '@/demo/f006NativeRuntime';
 import { serializeSandboxLifecycle } from '@/demo/f006SandboxLifecycle';
 import GlobalAiControl from './GlobalAiControl.vue';
 import { pageAgentState } from '@/ai/pageAgentRuntime';
+import { isTourFrame } from '@/demo/tour/frame';
 
 const appStore = useAppStore();
 const authStore = useAuthStore();
 const workspace = useWorkspaceStore();
 const route = useRoute();
+const tourFrame = isTourFrame();
 const router = useRouter();
 const workspaceTabs = ref<InstanceType<typeof WorkspaceTabs>>();
 const workspaceScope = computed(() => sandboxSession.value ? `F006:sandbox:${sandboxSession.value.sessionId}` : `${authStore.factoryId || authStore.currentRole || 'authenticated'}:${authStore.user?.id || ''}`);
@@ -42,6 +44,11 @@ async function bootstrapSandbox(): Promise<void> {
   sandboxBootstrapDone.value = false;
   selectSandboxActor(authStore.user?.id, authStore.factoryId);
   sandboxBootstrapError.value = '';
+  if (tourFrame) {
+    sandboxBootstrapDone.value = !sandboxSession.value;
+    if (!sandboxBootstrapDone.value) document.documentElement.dataset.tourRouteError = 'true';
+    return;
+  }
   if (authStore.factoryId === 'F006' && !authStore.user?.id) return;
   if (authStore.factoryId !== 'F006' || Number(authStore.user?.id) !== 1309) { sandboxBootstrapDone.value = true; return; }
   try {
@@ -62,7 +69,7 @@ const customerServiceUrl = (import.meta.env.VITE_CUSTOMER_SERVICE_URL as string 
 
 onMounted(() => appStore.initResponsive());
 
-const isReferenceFrame = computed(() => String(route.query._workspaceReference || '') === '1');
+const isReferenceFrame = computed(() => tourFrame || String(route.query._workspaceReference || '') === '1');
 const workspaceCacheKeys = computed(() => workspace.tabs.map(tab => workspace.cacheKeyFor(tab.key)));
 
 watch(
@@ -85,7 +92,7 @@ watch(
  */
 watch(
   () => [route.fullPath, authStore.factoryId, workspaceScope.value, digitalWorkdeskTitle(route.path, String(route.meta.title || ''))],
-  () => workspace.openRoute({
+  () => !tourFrame && route.name !== 'DemoTour' && workspace.openRoute({
     fullPath: route.fullPath,
     path: route.path,
     name: route.name,
@@ -139,9 +146,9 @@ function pinDraggedReference(event: DragEvent): void {
     <div class="app-main" :style="mainStyle">
       <!-- 顶部栏 -->
       <AppHeader v-if="sandboxReady && !isReferenceFrame" />
-      <F006NativeToolbar v-if="nativePlayback.enabled && authStore.factoryId === 'F006' && Number(authStore.user?.id) === 1309 && authStore.currentRole === 'factory_super_admin'" :bootstrap-ready="sandboxBootstrapDone" />
+      <F006NativeToolbar v-if="!tourFrame && nativePlayback.enabled && authStore.factoryId === 'F006' && Number(authStore.user?.id) === 1309 && authStore.currentRole === 'factory_super_admin'" :bootstrap-ready="sandboxBootstrapDone" />
       <GlobalAiControl v-if="!isReferenceFrame && sandboxBootstrapDone && authStore.user?.id" :bootstrap-ready="sandboxBootstrapDone && sandboxReady" />
-      <F006SandboxBanner v-if="sandboxSession && !nativePlayback.enabled && !pageAgentState.scope && pageAgentState.phase !== 'preparing'" />
+      <F006SandboxBanner v-if="!tourFrame && sandboxSession && !nativePlayback.enabled && !pageAgentState.scope && pageAgentState.phase !== 'preparing'" />
 
       <WorkspaceTabs v-if="sandboxReady && !isReferenceFrame" ref="workspaceTabs" />
 
@@ -158,13 +165,13 @@ function pinDraggedReference(event: DragEvent): void {
               cacheKeyFor 保留原有的刷新代次；工厂变化清空整个缓存边界。
               参考 iframe 没有任务标签，直接渲染自己的只读路由。
             -->
-            <component v-if="isReferenceFrame" :is="Component" />
+            <component v-if="isReferenceFrame || route.name === 'DemoTour'" :is="Component" />
             <WorkspaceRouteCache
-              v-else
+              v-if="!isReferenceFrame"
               :key="workspaceScope"
-              :component="Component"
+              :component="route.name === 'DemoTour' ? undefined : Component"
               :cache-keys="workspaceCacheKeys"
-              :active-key="workspace.cacheKeyFor(workspaceRouteKey({ path: route.path, query: route.query }))"
+              :active-key="route.name === 'DemoTour' ? '' : workspace.cacheKeyFor(workspaceRouteKey({ path: route.path, query: route.query }))"
             />
           </router-view>
         </main>

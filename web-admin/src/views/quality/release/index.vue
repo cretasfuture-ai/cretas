@@ -178,7 +178,7 @@ onMounted(() => {
       <el-button :icon="Refresh" :loading="loading || recordsLoading" @click="loadPending(); loadRecords(); timeoutTabRef?.reload()">刷新</el-button>
     </div>
 
-    <el-tabs v-model="activeTab">
+    <el-tabs data-tour="quality.release" v-model="activeTab">
       <el-tab-pane :label="`待检 (${pending.length})`" name="pending">
         <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon class="mb" />
         <el-table v-loading="loading" :data="pending" stripe data-testid="qc-pending-table">

@@ -638,7 +638,7 @@ onActivated(() => {
       <el-alert v-if="errorMessage" type="error" :closable="false" show-icon class="page-error" :title="errorMessage" />
       <el-alert v-if="actionNotice" type="success" :closable="false" show-icon class="page-notice" :title="actionNotice" />
 
-      <div v-if="!route.query.batchId" class="batch-picker">
+      <div v-if="!route.query.batchId" data-tour="quality.recalls" class="batch-picker">
         <span class="picker-label">选择生产批次</span>
         <el-select
           v-model="selectedBatchId"
