@@ -118,8 +118,6 @@ public class CostLaborReviewService {
         }
     }
 
-    private record EffectiveCostRules(List<CostLaborRateRule> versions, boolean hasActiveTimeRule) {}
-
     private record UnitPair(String reportUnit, String ruleUnit) {}
 
     private record Calculation(Status status, BigDecimal amount) {
@@ -156,7 +154,7 @@ public class CostLaborReviewService {
                 ? List.of() : rules.findByFactoryIdAndIsActive(factoryId, false);
         Map<RuleKey, Optional<PieceRateRule>> selectedRules = new HashMap<>();
         Map<CostRuleKey, CostSelection> selectedCostRules = new HashMap<>();
-        Map<LocalDate, EffectiveCostRules> costRulesByDate = new HashMap<>();
+        Map<LocalDate, List<CostLaborRateRule>> costRulesByDate = new HashMap<>();
         Map<UnitPair, Boolean> equivalentUnits = new HashMap<>();
         BigDecimal hourlyRate = settings.findByFactoryId(factoryId)
                 .map(FactoryCostSettings::getLaborHourlyRate).orElse(null);
@@ -175,21 +173,21 @@ public class CostLaborReviewService {
             RuleSource ruleSource;
             CostLaborRateRule costRule = null;
             CostLaborRateRule revokedRule = null;
-            var effective = costRulesByDate.computeIfAbsent(report.reportDate(),
-                    date -> effectiveCostRules(versionsByRule, date));
-            if (basis == Basis.TIME && !effective.hasActiveTimeRule()) {
-                rule = hourly(personMinutes, hourlyRate);
-                ruleSource = RuleSource.FACTORY_HOURLY_SETTINGS;
-            } else if (hasCostRules) {
+            if (basis == Basis.TIME || hasCostRules) {
+                var effective = costRulesByDate.computeIfAbsent(report.reportDate(),
+                        date -> effectiveCostRules(versionsByRule, date));
                 var key = new CostRuleKey(report.processId(), stage(report), report.productId(), report.reportDate(), basis);
-                var selected = selectedCostRules.computeIfAbsent(key, lookup -> selectCostRule(effective.versions(), lookup));
+                var selected = selectedCostRules.computeIfAbsent(key, lookup -> selectCostRule(effective, lookup));
                 costRule = selected.applicable();
-                ruleSource = RuleSource.COST_RULE;
-                rule = costRule == null
-                        ? Calculation.unavailable(selected.unavailableStatus())
-                        : basis == Basis.PIECE ? costPiece(factoryId, report, costRule, equivalentUnits)
-                                : hourly(personMinutes, costRule.getRate());
-                if (rule.status() == Status.RULE_REVOKED) revokedRule = selected.inactive();
+                if (basis == Basis.TIME) {
+                    rule = hourly(personMinutes, costRule == null ? hourlyRate : costRule.getRate());
+                    ruleSource = costRule == null ? RuleSource.FACTORY_HOURLY_SETTINGS : RuleSource.COST_RULE;
+                } else {
+                    ruleSource = RuleSource.COST_RULE;
+                    rule = costRule == null ? Calculation.unavailable(selected.unavailableStatus())
+                            : costPiece(factoryId, report, costRule, equivalentUnits);
+                    if (rule.status() == Status.RULE_REVOKED) revokedRule = selected.inactive();
+                }
             } else {
                 rule = piece(factoryId, report, selectedRules, disabledRules);
                 ruleSource = RuleSource.PAYROLL_FALLBACK;
@@ -267,27 +265,28 @@ public class CostLaborReviewService {
         return report.processCategory() == null ? report.processId() : report.processCategory();
     }
 
-    private static EffectiveCostRules effectiveCostRules(Map<UUID, List<CostLaborRateRule>> versionsByRule, LocalDate date) {
+    private static List<CostLaborRateRule> effectiveCostRules(Map<UUID, List<CostLaborRateRule>> versionsByRule,
+                                                             LocalDate date) {
         // Resolve the version before checking the end date to avoid reviving superseded versions.
-        var versions = versionsByRule.values().stream()
+        return versionsByRule.values().stream()
                 .flatMap(history -> history.stream()
                         .filter(rule -> rule.getEffectiveFrom() == null || !date.isBefore(rule.getEffectiveFrom()))
                         .findFirst().stream())
                 .filter(rule -> rule.getEffectiveTo() == null || !date.isAfter(rule.getEffectiveTo()))
                 .toList();
-        return new EffectiveCostRules(versions, versions.stream().anyMatch(rule ->
-                rule.getBasis() == Basis.TIME && rule.getStatus() == CostLaborRateRule.Status.ACTIVE));
     }
 
     private static CostSelection selectCostRule(List<CostLaborRateRule> versions, CostRuleKey key) {
         // Match the three payroll query steps and PostgreSQL's default NULLS FIRST for DESC.
         var ranking = Comparator.comparingInt(key::selectionStep)
                 .thenComparing(CostLaborRateRule::getPriority, Comparator.nullsFirst(Comparator.reverseOrder()))
+                .thenComparing(CostLaborRateRule::getSourcePayrollRuleId, Comparator.nullsLast(Comparator.naturalOrder()))
                 .thenComparing(CostLaborRateRule::getId);
         CostLaborRateRule applicable = null;
         CostLaborRateRule inactive = null;
         for (var rule : versions) {
             if (rule.getBasis() != key.basis()) continue;
+            if (key.basis() == Basis.TIME && !key.coversScope(rule)) continue;
             if (rule.getStatus() == CostLaborRateRule.Status.ACTIVE) {
                 if (applicable == null || ranking.compare(rule, applicable) < 0) applicable = rule;
             } else if (key.coversScope(rule) && (inactive == null || ranking.compare(rule, inactive) < 0)) {

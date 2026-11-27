@@ -470,6 +470,46 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
     }
 
     @Test
+    void hourlyCostRuleAppliesOnlyToCoveredReports() throws Exception {
+        LocalDate date = DATE.plusDays(2);
+        BigDecimal previousRate = jdbc.queryForObject(
+                "SELECT labor_hourly_rate FROM factory_cost_settings WHERE factory_id = ?", BigDecimal.class, FACTORY);
+        try {
+            new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+                jdbc.update("UPDATE factory_cost_settings SET labor_hourly_rate = ? WHERE factory_id = ?",
+                        new BigDecimal("25"), FACTORY);
+                var packing = report("s6c-hourly-packing", "HOURS", null, 31L);
+                packing.setWorkProcessTaskId(em.find(ProductionReport.class, pieceId).getWorkProcessTaskId());
+                var cutting = report("s6c-hourly-cutting", "HOURS", null, 31L);
+                for (var entry : List.of(packing, cutting)) {
+                    entry.setProductTypeId("S6A-SKU");
+                    entry.setReportDate(date);
+                    entry.setTotalWorkMinutes(60);
+                    em.persist(entry);
+                }
+            });
+            var packingRule = costRules.create(FACTORY, 31L, new CostLaborRateRuleService.Edit(null,
+                    "Packing hourly", "S6A-WP", null, null, CostLaborReviewService.Basis.TIME,
+                    new BigDecimal("40"), "h", 0, date, null));
+            request(FACTORY, "", 31, Map.of("process", "s6c-hourly-packing"), date).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.rows.length()").value(1))
+                    .andExpect(jsonPath("$.data.rows[0].ruleAmount").value(40))
+                    .andExpect(jsonPath("$.data.rows[0].ruleSource").value("COST_RULE"))
+                    .andExpect(jsonPath("$.data.rows[0].costRuleId").value(packingRule.getRuleId().toString()));
+            request(FACTORY, "", 31, Map.of("process", "s6c-hourly-cutting"), date).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.rows.length()").value(1))
+                    .andExpect(jsonPath("$.data.rows[0].ruleAmount").value(25))
+                    .andExpect(jsonPath("$.data.rows[0].ruleSource").value("FACTORY_HOURLY_SETTINGS"))
+                    .andExpect(jsonPath("$.data.rows[0].costRuleId").isEmpty());
+        } finally {
+            jdbc.update("DELETE FROM production_reports WHERE factory_id = ? AND process_category IN (?, ?)",
+                    FACTORY, "s6c-hourly-packing", "s6c-hourly-cutting");
+            jdbc.update("UPDATE factory_cost_settings SET labor_hourly_rate = ? WHERE factory_id = ?",
+                    previousRate, FACTORY);
+        }
+    }
+
+    @Test
     void copyingPayrollPreservesEveryReportAmount() throws Exception {
         LocalDate date = DATE.plusDays(2);
         new TransactionTemplate(transactions).executeWithoutResult(tx -> {
