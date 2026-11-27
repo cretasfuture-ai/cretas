@@ -1498,7 +1498,8 @@ public class FactoryStocktakeServiceImpl implements FactoryStocktakeService {
 
     private static boolean rawInventoryDrifted(BigDecimal live, BigDecimal snapshot) {
         // 历史盘点快照在写入时使用四位小数，按旧精度仍相同时允许继续处理。
-        return live.compareTo(snapshot) != 0 && live.setScale(4, RoundingMode.HALF_UP).compareTo(snapshot) != 0;
+        return live.compareTo(snapshot) != 0 && (snapshot.stripTrailingZeros().scale() > 4
+                || live.setScale(4, RoundingMode.HALF_UP).compareTo(snapshot) != 0);
     }
 
     private String duplicateStocktakeNextAction(FactoryStocktake.Status status) {

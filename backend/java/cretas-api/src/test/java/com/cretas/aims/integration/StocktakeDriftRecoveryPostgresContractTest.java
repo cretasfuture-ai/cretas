@@ -555,6 +555,15 @@ class StocktakeDriftRecoveryPostgresContractTest {
                 .setParameter("id", batch.getId()).getSingleResult()).isEqualTo(new BigDecimal("3.0000"));
     }
 
+    @Test
+    void sixDecimalSnapshotRejectsOneMicroUnitOfDrift() {
+        Fixture fixture = persistFixture("STOCKTAKE-MICRO-DRIFT", new BigDecimal("0.814123"),
+                new BigDecimal("0.500000"), new BigDecimal("0.814124"));
+        assertThatThrownBy(() -> stocktakeService.apply(fixture.sourceId, FACTORY, 7000L))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        error -> assertThat(error.getErrorCode()).isEqualTo("STOCKTAKE_DRIFT"));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"0.814", "0.814123"})
     void rawStocktakeShortagePersistsExactReceiptAndAudit(String shortage) {

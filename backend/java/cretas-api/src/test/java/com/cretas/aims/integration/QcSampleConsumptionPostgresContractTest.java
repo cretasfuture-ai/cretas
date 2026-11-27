@@ -27,6 +27,7 @@ import com.cretas.aims.repository.quality.QcSampleStockMovementRepository;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.service.DisposalRecordService;
+import com.cretas.aims.dto.inventory.WarehouseTransferReceiptRequest;
 import com.cretas.aims.service.FuturePlanMatchingService;
 import com.cretas.aims.service.MaterialBatchService;
 import com.cretas.aims.service.factory.WarehouseResolver;
@@ -259,7 +260,8 @@ class QcSampleConsumptionPostgresContractTest {
                 + "process_sheet_rows, process_sheet_row_change_log, production_plans, product_types, "
                 + "quality_inspections, production_alerts, wastage_reports, return_orders, return_order_items, "
                 + "recall_events, business_links, internal_transfers, internal_transfer_items, "
-                + "inventory_ledger_snapshots, accounting_periods, users RESTART IDENTITY");
+                + "inventory_ledger_snapshots, accounting_periods, users, warehouse_transfer_movements, "
+                + "factory_warehouses, factories RESTART IDENTITY");
         when(aggregateExclusions.forCurrentCaller(anyString(), anyString()))
                 .thenReturn(ProcessSecretAggregateExclusions.Scope.EMPTY);
         when(permissionService.roleHasConfiguredPermission(any(), any(), any())).thenReturn(true);
@@ -357,6 +359,74 @@ class QcSampleConsumptionPostgresContractTest {
         assertThat(materialBatches.findById("RAW-1").orElseThrow().getCurrentQuantity())
                 .isEqualTo(new BigDecimal("0.814000"));
         assertAuditQuantities("-0.814000", "1.628000", "0.814000");
+    }
+
+    @Test
+    void stagedDispatchAndPartialReceiptMatchBatchesBeforeConfirmation() {
+        LocalDate today = LocalDate.now();
+        Long item = prepareStagedTransfer(today);
+        transfers.dispatchWarehouseTransfer(FACTORY, "INV-STAGED", OPERATOR);
+        assertStagedLedger(today, "10", "0.814", "0", "9.186");
+        // The current balance includes today's dispatch, but the previous period closing does not.
+        assertStagedLedger(today.minusDays(1), "10", "0", "0", "10");
+
+        transfers.receiveWarehouseTransfer(FACTORY, "INV-STAGED", OPERATOR,
+                new WarehouseTransferReceiptRequest(UUID.randomUUID(), Map.of(item, new BigDecimal("0.314"))));
+        assertThat(text("SELECT status FROM internal_transfers WHERE id='INV-STAGED'")).isEqualTo("SHIPPED");
+        assertStagedLedger(today, "10", "0.814", "0.314", "9.500");
+    }
+
+    @Test
+    void crossMonthConfirmationMovesStockOnActualDispatchAndReceiptDates() {
+        LocalDate today = LocalDate.now();
+        LocalDate shipDay = today.withDayOfMonth(1).minusDays(1);
+        Long item = prepareStagedTransfer(shipDay);
+        transfers.dispatchWarehouseTransfer(FACTORY, "INV-STAGED", OPERATOR);
+        // Historical rows can have only the required consumption_time field populated.
+        outside.update("UPDATE material_consumptions SET consumed_at=NULL, consumption_time=? WHERE source_type='TRANSFER_OUT'",
+                shipDay.atTime(23, 59, 59, 500_000_000));
+        outside.update("UPDATE internal_transfers SET shipped_at=? WHERE id='INV-STAGED'", shipDay.atTime(23, 59, 59));
+        assertStagedLedger(shipDay, "10", "0.814", "0", "9.186");
+
+        transfers.receiveWarehouseTransfer(FACTORY, "INV-STAGED", OPERATOR,
+                new WarehouseTransferReceiptRequest(UUID.randomUUID(), Map.of(item, new BigDecimal("0.814"))));
+        assertThat(text("SELECT status FROM internal_transfers WHERE id='INV-STAGED'")).isEqualTo("CONFIRMED");
+        assertStagedLedger(shipDay, "10", "0.814", "0", "9.186");
+        assertStagedLedger(today, "9.186", "0", "0.814", "10");
+    }
+
+    private Long prepareStagedTransfer(LocalDate shipDay) {
+        insert("factories", cols("id", FACTORY, "name", "Inventory transfer fixture", "type", "FACTORY", "is_active", true));
+        insert("raw_material_types", cols("id", "M1", "factory_id", FACTORY, "code", "M1", "name", "鸭", "unit", "kg",
+                "tax_treatment", "TAXABLE"));
+        insert("factory_warehouses", cols("id", "FROM-WH", "factory_id", FACTORY, "code", "FROM-WH", "type", "RAW", "is_active", true));
+        insert("factory_warehouses", cols("id", "TO-WH", "factory_id", FACTORY, "code", "TO-WH", "type", "WIP", "is_active", true));
+        material("RAW-1", FACTORY, "RAW", "10", "kg", "AVAILABLE");
+        outside.update("UPDATE material_batches SET warehouse_id='FROM-WH', ownership='COMPANY_OWNED', inbound_date=? WHERE id='RAW-1'",
+                shipDay.minusDays(2));
+        insert("internal_transfers", cols("id", "INV-STAGED", "transfer_number", "INV-STAGED", "status", "APPROVED",
+                "transfer_type", "WAREHOUSE_TO_WAREHOUSE", "source_factory_id", FACTORY, "target_factory_id", FACTORY,
+                "source_warehouse_id", "FROM-WH", "target_warehouse_id", "TO-WH", "transfer_date", shipDay,
+                "vflag", "UNCREATED"));
+        insert("internal_transfer_items", cols("transfer_id", "INV-STAGED", "item_type", "RAW_MATERIAL",
+                "source_batch_id", "RAW-1", "material_type_id", "M1", "quantity", new BigDecimal("0.814"), "unit", "kg"));
+        return outside.queryForObject("SELECT id FROM internal_transfer_items WHERE transfer_id='INV-STAGED'", Long.class);
+    }
+
+    private void assertStagedLedger(LocalDate date, String opening, String out, String in, String closing) {
+        var line = ledger.getLedger(FACTORY, date, date, "M1").get(0);
+        assertThat(line.getClosingQty()).as("closing at %s", date).isEqualByComparingTo(closing);
+        assertThat(line.getOpeningQty()).isEqualByComparingTo(opening);
+        assertThat(line.getTransferOutQty()).isEqualByComparingTo(out);
+        assertThat(line.getTransferInQty()).isEqualByComparingTo(in);
+        assertThat(line.getOutboundProductionQty()).isEqualByComparingTo("0");
+        BigDecimal batchStockAtDate = outside.queryForObject("""
+                SELECT sum(b.receipt_quantity - b.used_quantity + COALESCE((
+                    SELECT sum(c.quantity) FROM material_consumptions c WHERE c.factory_id=b.factory_id AND c.batch_id=b.id
+                      AND c.source_type='TRANSFER_OUT' AND COALESCE(c.consumed_at,c.consumption_time)>=?
+                ),0)) FROM material_batches b WHERE b.factory_id=? AND b.material_type_id='M1' AND b.inbound_date<=?
+                """, BigDecimal.class, date.plusDays(1).atStartOfDay(), FACTORY, date);
+        assertThat(line.getClosingQty()).isEqualByComparingTo(batchStockAtDate);
     }
 
     @Test
@@ -928,12 +998,22 @@ class QcSampleConsumptionPostgresContractTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void purchaseReturnPreservesSamplePrecisionOnlyWhenSampleNetIsPositive(boolean sampled) {
+    void purchaseReturnPreservesStockPrecisionWithOrWithoutSample(boolean sampled) {
         prepareMaterialWithGramsUsed(sampled);
         materialReturnOrder();
         returns.completeReturnOrder(FACTORY, "RETURN-1");
         assertThat(text("SELECT status FROM return_orders WHERE id='RETURN-1'")).isEqualTo("COMPLETED");
-        assertMaterialUseAfterPosting(sampled, "PURCHASE_RETURN", sampled ? "1.003" : "1.00");
+        assertMaterialUseAfterPosting(sampled, "PURCHASE_RETURN", "1.003");
+    }
+
+    @Test
+    void fractionalPurchaseReturnReconcilesStockAndAudit() {
+        prepareMaterialWithGramsUsed(false);
+        materialReturnOrder();
+        outside.update("UPDATE return_order_items SET quantity=0.814 WHERE return_order_id='RETURN-1'");
+        returns.completeReturnOrder(FACTORY, "RETURN-1");
+        assertMaterialUseAfterPosting(false, "PURCHASE_RETURN", "0.817");
+        assertAuditQuantities("-0.814000", "9.997000", "9.183000");
     }
 
     private static void wastageReport() {
