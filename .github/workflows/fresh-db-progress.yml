@@ -56,8 +56,7 @@ jobs:
   #   清单: scripts/ci/trigger-paths/fresh-db-progress.txt (原 on.pull_request.paths 原样搬过去)。
   #   pull_request / merge_group 按 diff 判, 其余事件 (push / schedule / workflow_dispatch) 一律 run=true;
   #   取不到 diff 也 run=true —— 宁可多跑, ⛔ 不因为没量到而跳过。
-  # 下游作业的 if 写成 `!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.run != 'false'`: 本作业自己失败
-  # (输出为空) 时下游照跑, ⛔ 不让判定仪器坏掉变成「被跳过 = 必需检查通过」。
+  # 仅在 changes 成功且命中路径时运行下游作业。changes 失败仍使工作流失败。
   changes:
     if: ${{ (github.event_name != 'pull_request' || github.base_ref != 'main' || vars.RELEASE_TRAIN_FAST_ONLY != '1' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
     runs-on: ubuntu-latest
@@ -80,7 +79,7 @@ jobs:
   progress:
     name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'progress (ignored label)' || 'progress' }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run != 'false' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run != 'false' }}
     # Keep the verified Aurora label set literal.
     runs-on: ubuntu-latest
     timeout-minutes: 30

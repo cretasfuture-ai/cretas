@@ -26,6 +26,69 @@ def git(*args):
 
 
 class ReleaseTrainTest(unittest.TestCase):
+    def test_train_only_accepts_same_repository_heads(self):
+        runner = train.Train(SimpleNamespace(repo="fixture/train", dry_run=True))
+        head = "a" * 40
+        pr = {"number": 42, "state": "open", "draft": False, "base": {"ref": "main"},
+              "head": {"sha": head, "ref": "topic", "repo": {"full_name": "fixture/train"}},
+              "labels": [{"name": "train"}], "mergeable": True}
+        with patch.object(runner, "fast_green", return_value=True) as fast_green, \
+                patch.object(runner, "reviewed", return_value=True) as reviewed, \
+                patch.object(runner, "api", return_value=[[]]) as api, \
+                patch.object(runner, "set_labels") as labels, patch.object(train, "git") as source:
+            for repo in ({"full_name": "outside/train"}, {"full_name": "fixture/train-fork"}, {}, None):
+                with self.subTest(repo=repo), patch.object(
+                    runner, "current_pr", return_value={**pr, "head": {**pr["head"], "repo": repo}},
+                ):
+                    self.assertEqual(runner.candidate(42, "b" * 40),
+                                     (None, "列车仅接受本仓库分支的 PR"))
+            source.assert_not_called()
+            fast_green.assert_not_called()
+            reviewed.assert_not_called()
+            api.assert_not_called()
+            labels.assert_not_called()
+
+            source.side_effect = ["", head, "web-admin/src/components/Ordinary.vue"]
+            with patch.object(runner, "current_pr", return_value=pr):
+                self.assertEqual(runner.candidate(42, "b" * 40), (head, ""))
+            fast_green.assert_called_once_with(pr)
+            labels.assert_called_once_with(42, {"train"}, admit=True)
+
+    def test_redline_paths_cover_auth_config_and_dependency_manifests(self):
+        examples = (
+            "backend/java/cretas-api/src/main/java/com/cretas/aims/config/JwtAuthInterceptor.java",
+            "backend/java/cretas-api/src/main/java/com/cretas/aims/utils/JwtUtil.java",
+            "backend/java/cretas-api/src/main/java/com/cretas/aims/utils/AuthContext.java",
+            "backend/java/cretas-api/src/main/java/com/cretas/aims/utils/SecurityUtils.java",
+            "backend/java/cretas-api/src/main/java/com/cretas/aims/utils/TenantResolver.java",
+            "backend/java/cretas-api/src/main/java/com/cretas/aims/config/WebConfiguration.java",
+            "backend/java/cretas-api/pom.xml",
+            "pom.xml",
+            "web-admin/package.json",
+            "web-admin/package-lock.json",
+            "frontend/yarn.lock",
+            "frontend/pnpm-lock.yaml",
+            "bun.lockb",
+            "web-admin/npm-shrinkwrap.json",
+        )
+        for path in examples:
+            with self.subTest(path=path):
+                self.assertTrue(train.paths.matches(path, train.REDLINE))
+        self.assertFalse(train.paths.matches("web-admin/src/components/Ordinary.vue", train.REDLINE))
+
+    def test_only_an_organizer_approval_comment_can_dispatch(self):
+        with patch.dict(os.environ, {"RELEASE_TRAIN_ORGANIZERS": "alex, REVIEW-OWNER  second"}):
+            runner = train.Train(SimpleNamespace(repo="fixture/train", dry_run=True))
+        comment = {"body": "终审通过", "user": {"login": "review-owner"}, "author_association": "MEMBER"}
+        event = {"action": "created", "issue": {"pull_request": {"url": "pr"}}, "comment": comment}
+        self.assertTrue(runner.authorize_comment(event))
+        self.assertTrue(runner.authorize_comment({**event, "comment": {**comment, "body": "终审通过 " + "a" * 40}}))
+        for change in ({"user": {"login": "review"}}, {"user": {"login": "review-owner2"}},
+                       {"author_association": "NONE"}, {"body": "终审通过吗"}):
+            with self.subTest(change=change):
+                self.assertFalse(runner.authorize_comment({**event, "comment": {**comment, **change}}))
+        self.assertFalse(runner.authorize_comment({**event, "issue": {}}))
+
     def test_unmapped_java_path_uses_every_fast_contract_once(self):
         unmapped = fast.JAVA + "src/main/java/com/cretas/aims/service/NoMappingTrainProbeService.java"
         mode, selected, missing = fast.select(fast.JAVA, [unmapped])

@@ -79,6 +79,17 @@ class Train:
                            re.split(r"[,\s]+", os.environ.get("RELEASE_TRAIN_ORGANIZERS", "")) if login}
         self.run_url = f"https://github.com/{self.repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
 
+    def organizer_comment(self, comment):
+        return (comment.get("user", {}).get("login", "").lower() in self.organizers
+                and comment.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"})
+
+    def authorize_comment(self, event):
+        comment = event.get("comment", {})
+        return (event.get("action") == "created"
+                and bool(event.get("issue", {}).get("pull_request"))
+                and self.organizer_comment(comment)
+                and re.fullmatch(r"终审通过(?: [a-f0-9]{40})?", comment.get("body", "").strip()) is not None)
+
     def api(self, path, *, paginated=False, fields=None, method=None):
         options = ["--paginate", "--slurp"] if paginated else []
         if method:
@@ -128,9 +139,7 @@ class Train:
         if any(review["state"] == "APPROVED" and review["commit_id"] == head
                and login in self.organizers for login, review in latest.items()):
             return True
-        approvals = [comment for comment in comments
-                     if comment["user"]["login"].lower() in self.organizers
-                     and comment["author_association"] in {"OWNER", "MEMBER", "COLLABORATOR"}]
+        approvals = [comment for comment in comments if self.organizer_comment(comment)]
         if any(comment["body"].strip() == f"终审通过 {head}" for comment in approvals):
             return True
         plain = [comment for comment in approvals if comment["body"].strip() == "终审通过"]
@@ -174,9 +183,12 @@ class Train:
 
     def candidate(self, number, base):
         pr = self.current_pr(number)
-        head = pr["head"]["sha"]
+        head_info = pr["head"]
+        if (head_info.get("repo") or {}).get("full_name") != self.repo:
+            return None, "列车仅接受本仓库分支的 PR"
+        head = head_info["sha"]
         if (pr["state"] != "open" or pr["draft"] or pr["base"]["ref"] != "main"
-                or not pr["head"]["repo"] or pr["head"]["ref"].startswith("train/")):
+                or head_info["ref"].startswith("train/")):
             return None, "PR 要求为指向 main 的开放非草稿"
         labels = {label["name"] for label in pr["labels"]}
         if not SHA.fullmatch(head):
@@ -524,7 +536,8 @@ def main():
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "cretasfuture-ai/cretas"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--pr", type=int, action="append")
-    parser.add_argument("phase", choices=["assemble", "attribute", "retry", "wait-lanes", "complete"], nargs="?", default="assemble")
+    parser.add_argument("phase", choices=["authorize-comment", "assemble", "attribute", "retry", "wait-lanes", "complete"],
+                        nargs="?", default="assemble")
     args = parser.parse_args()
     if not args.dry_run and (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REF") != "refs/heads/main"):
         parser.error("Writing train refs or statuses requires the main release-train workflow")
@@ -535,7 +548,11 @@ def main():
     train = Train(args)
     first = retry = None
     try:
-        if args.phase == "assemble":
+        if args.phase == "authorize-comment":
+            event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+            allowed = os.environ.get("GITHUB_EVENT_NAME") == "issue_comment" and train.authorize_comment(event)
+            output(allowed=str(allowed).lower())
+        elif args.phase == "assemble":
             if not args.dry_run and not train.organizers:
                 raise ValueError("RELEASE_TRAIN_ORGANIZERS is empty")
             if not args.dry_run:
