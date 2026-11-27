@@ -95,13 +95,16 @@ describe('fixed Blacklake metrics match their original measures', () => {
       { ...row('2026-11-24', 20, 0), productCode: 'CP1', productName: '测试产品' },
       { ...row('2026-11-24', 10, 0), productCode: 'CP2', productName: '正常产品' },
       { ...row('2026-11-24', 30, 0), productCode: 'BCP1', productName: '半成品' },
+      { ...row('2026-11-24', 7, 0), productCode: 'OTHER', productName: '其他产品' },
       row('2026-11-24', 10, 1, 'KG', '砍排修油'),
     ] };
     const result = fixedBiSnapshot('factory', { production: sample, cost: null }, before);
     const products = result.charts.find(item => item.key === 'products-KG')!;
-    expect(products.total).toBe(60);
+    expect(products.total).toBe(67);
     expect(products.points.at(-1)?.label).toContain('黑湖测试单');
     expect(products.points).toContainEqual({ label: '半成品入库', value: 30 });
+    expect(products.points).toContainEqual({ label: '其他编码入库', value: 7 });
+    expect(products.points.some(point => point.label.includes('其他产品'))).toBe(false);
     expect(products.finding).toContain('含半成品 30 KG');
     expect(result.charts.filter(item => item.key.startsWith('quality-'))).toHaveLength(2);
   });

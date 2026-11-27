@@ -166,7 +166,8 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
       case 'products': {
         const byDate = metric === 'finished';
         const key = byDate ? (row: ExternalProductionRow) => row.reportDate
-          : (row: ExternalProductionRow) => row.productCode.startsWith('BCP') ? bi('chart.semiFinished') : productLabel(row.productName, row.productCode);
+          : (row: ExternalProductionRow) => row.productCode.startsWith('BCP') ? bi('chart.semiFinished')
+            : row.productCode.startsWith('CP') ? productLabel(row.productName, row.productCode) : bi('chart.otherReceipts');
         const basis = bi('chart.finishedBasis');
         for (const unit of units) {
           charts.push(...chart({ key: `${metric}-${unit}`, title: bi(byDate ? 'chart.finished' : 'chart.products'),
