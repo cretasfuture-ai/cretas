@@ -57,7 +57,10 @@ export interface FixedChart {
 }
 
 export const formatBiValue = (value: number, unit: string) => `${localeNumber(value, { maximumFractionDigits: 6 })} ${unit}`;
-const productLabel = (name: string | null, code: string) => name && name !== code ? `${name} · ${code}` : name || code || bi('chart.unknownProduct');
+const productLabel = (name: string | null, code: string) => {
+  const label = name && name !== code ? `${name} · ${code}` : name || code || bi('chart.unknownProduct');
+  return name?.includes('测试') ? `${label}（黑湖测试单）` : label;
+};
 const total = (points: Point[]) => points.reduce((sum, point) => sum + point.value, 0);
 
 function grouped<Row>(rows: Row[], key: (row: Row) => string, value: (row: Row) => number): Point[] {
@@ -74,7 +77,7 @@ function chart(input: ChartInput, prior: Point[], totals?: { current: number; pr
   if (!input.points.length) return [];
   const points = [...input.points].sort(input.kind === 'line'
     ? (a, b) => a.label.localeCompare(b.label)
-    : (a, b) => b.value - a.value || a.label.localeCompare(b.label, defaultLocale));
+    : (a, b) => Number(a.label.includes('黑湖测试单')) - Number(b.label.includes('黑湖测试单')) || b.value - a.value || a.label.localeCompare(b.label, defaultLocale));
   const highest = points.reduce((high, point) => point.value > high.value ? point : high);
   const current = totals?.current ?? total(points);
   const previous = totals ? totals.previous : (prior.length ? total(prior) : null);
@@ -163,12 +166,19 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
       case 'products': {
         const byDate = metric === 'finished';
         const key = byDate ? (row: ExternalProductionRow) => row.reportDate
-          : (row: ExternalProductionRow) => productLabel(row.productName, row.productCode);
+          : (row: ExternalProductionRow) => row.productCode.startsWith('BCP') ? '半成品入库' : productLabel(row.productName, row.productCode);
         const basis = bi('chart.finishedBasis');
         for (const unit of units) {
           charts.push(...chart({ key: `${metric}-${unit}`, title: bi(byDate ? 'chart.finished' : 'chart.products'),
             unit, basis, kind: byDate ? 'line' : 'bar', points: grouped(finished(rows, unit), key, row => row.goodQty) },
           grouped(finished(prior, unit), key, row => row.goodQty)));
+        }
+        if (!byDate) {
+          for (const unit of units) {
+            const semi = finished(rows, unit).filter(row => row.productCode.startsWith('BCP')).reduce((sum, row) => sum + row.goodQty, 0);
+            const productChart = charts.find(item => item.key === `products-${unit}`);
+            if (semi && productChart) productChart.finding += `；含半成品 ${formatBiValue(semi, unit)}`;
+          }
         }
         break;
       }
@@ -218,11 +228,25 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
           charts.push(...chart({ key: 'cost-product', title: bi('chart.costProduct'), unit: bi('chart.yuan'), kind: 'bar',
             points: productCosts(cost), basis: bi('chart.costProductBasis') }, productCosts(previous.cost)));
         }
+        const testOrders = cost?.workOrders.filter(row => row.productName?.includes('测试')) ?? [];
+        const testCost = testOrders.reduce((sum, row) => sum + (row.totalCost ?? 0), 0);
+        if (testOrders.length && testOrders.every(row => row.totalCost !== null)) {
+          const productChart = charts.find(item => item.key === 'cost-product');
+          if (productChart) productChart.finding += `；含黑湖测试单 ${testOrders.length} 张，${formatBiValue(testCost, bi('chart.yuan'))}`;
+        }
         const summary = cost?.summary;
         if (summary?.costMissingOrders) notices.push(bi('chart.missingCost', { count: summary.costMissingOrders }));
         if (summary?.overheadMissingCount) notices.push(bi('chart.missingOverhead', { count: summary.overheadMissingCount }));
         for (const day of cost?.daily.filter(row => row.hasMaterialCredit) ?? []) {
-          notices.push(bi('chart.materialCredit', { date: day.costDate }));
+          const count = cost?.workOrders.filter(row => row.costDate === day.costDate && row.materialCost !== null && row.materialCost < 0).length ?? 0;
+          const warning = count ? `${day.costDate} 含黑湖冲销工单（负材料成本），共 ${count} 张` : bi('chart.materialCredit', { date: day.costDate });
+          notices.push(warning);
+          const dailyChart = charts.find(item => item.key === 'cost-daily');
+          if (dailyChart) {
+            dailyChart.finding += `；${warning}`;
+            const point = dailyChart.points.find(item => item.label === day.costDate);
+            if (point) point.label += '（冲销）';
+          }
         }
         break;
       }
