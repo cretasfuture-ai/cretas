@@ -462,15 +462,12 @@ describe('分支可达性（棘轮：空转的权限分支只许变少）', () =
     expect(f).toBeUndefined();
   });
 
-  it('真实用例：路由 meta.module 已经拦过一次，页面里再判一次就是空转', () => {
-    // `/finance/reports` 的 `meta.module = 'finance'` 让守卫先拦一道；
-    // 页面里 `canAccess('finance')` 对**所有走得到的主体**恒为真。
+  it('真实用例：财务报表不再保留未使用的重复权限判断', () => {
+    // `/finance/reports` 的 `meta.module = 'finance'` 已由路由守卫检查。
     const f = RESULT.findings.find(
       (x) => x.relFile.endsWith('finance/reports/index.vue') && x.key === "perm.canAccess('finance')",
     );
-    expect(f).toBeDefined();
-    expect(f?.verdict).toBe('VACUOUS');
-    expect(f?.detail).toContain('恒为真');
+    expect(f).toBeUndefined();
   });
 
   it('真实用例：Sales 数字专员的 employeeCanWrite 绑定到 sales 权限', () => {

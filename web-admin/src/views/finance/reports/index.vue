@@ -12,7 +12,6 @@ import { ApiError } from '@/types/api';
 const authStore = useAuthStore();
 const permissionStore = usePermissionStore();
 const factoryId = computed(() => authStore.factoryId);
-const canRead = computed(() => permissionStore.canAccess('finance'));
 const canViewPrice = computed(() => permissionStore.canViewPrice);
 
 const loading = ref(false);

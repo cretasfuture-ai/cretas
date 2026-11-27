@@ -8,7 +8,7 @@ import { ElEmpty } from 'element-plus';
 import { fixedBiHasExternalSource } from '@/composables/useFixedBiSource';
 import { productionTabs } from '@/router/smartBiSources';
 import { useAuthStore } from '@/store/modules/auth';
-import { canSeeFactoryTypeGatedTabs, canSeeProductionDataAnalysis } from '@/views/production/productionAnalysisTab';
+import { canSeeProductionDataAnalysis } from '@/views/production/productionAnalysisTab';
 import type { FixedBiModule } from './blacklakeFixedBi';
 import FixedBiSourcePage from './FixedBiSourcePage.vue';
 import { useSmartBiSections } from './useSmartBiSections';
@@ -49,7 +49,7 @@ const canSee = useSmartBiSections();
 const tabs = computed(() => productionTabs.filter(tab => canSee(tab.key)
   || (tab.key === 'cost-summary' && canSee('yield-cost'))));
 const active = computed(() => tabs.value.find(tab => tab.key === route.query.tab)?.key ?? tabs.value[0]?.key);
-const legacySectionsAllowed = computed(() => canSeeFactoryTypeGatedTabs(auth.factoryType));
+const legacySectionsAllowed = computed(() => auth.factoryType !== 'RESTAURANT' && auth.factoryType !== 'FACTORY');
 const section = computed(() => {
   if (active.value === 'data-analysis' && route.query.section === 'workshop-report') return 'workshop-report';
   if (active.value === 'cost-summary' && route.query.section === 'yield-cost') return 'yield-cost';
