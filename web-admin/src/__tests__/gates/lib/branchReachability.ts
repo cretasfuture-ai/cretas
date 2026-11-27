@@ -1470,7 +1470,11 @@ export function branchesIn(file: string): Branch[] {
         // Vue declarations return configuration objects. The visitor still inspects
         // conditions inside the component setup and render functions.
         const vueDeclaration = callName === 'withDefaults' || callName === 'defineComponent';
-        if (!vueDeclaration && (
+        // The ternary visitor already counts the condition used to initialize a ref.
+        const refInit = ts.isCallExpression(body) && callName === 'ref' && body.arguments.length === 1
+          ? body.arguments[0] : undefined;
+        const refWithConditionalInit = refInit && ts.isConditionalExpression(unwrap(refInit));
+        if (!vueDeclaration && !refWithConditionalInit && (
           isBooleanShaped(body, env) ||
           (couldHideADecision && !isPlainAlias && mentionsCarrier(body, env) &&
             (!ts.isCallExpression(body) || (!knownWorkdeskComposable && hasRoleDecision(body, env))))

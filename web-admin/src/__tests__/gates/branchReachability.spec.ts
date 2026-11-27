@@ -340,6 +340,19 @@ describe('分支可达性（棘轮：空转的权限分支只许变少）', () =
     expect(f?.values['viewer@FACTORY']).toBe('F');
   });
 
+  it('counts the condition used to initialize a Vue ref once', () => {
+    const findings = judgeSource(
+      H,
+      SFC("import { ref } from 'vue';" +
+        "const section = ref(authStore.factoryType === 'FACTORY' ? 'purchase' : 'receive');"),
+      ['factory_super_admin@FACTORY', 'factory_super_admin@RESTAURANT'],
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]?.verdict).toBe('EFFECTIVE');
+    expect(findings[0]?.values['factory_super_admin@FACTORY']).toBe('T');
+    expect(findings[0]?.values['factory_super_admin@RESTAURANT']).toBe('F');
+  });
+
   it('counts the condition inside an inline Vue component once', () => {
     const findings = judgeSource(
       H,
