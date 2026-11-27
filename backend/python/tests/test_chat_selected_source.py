@@ -123,7 +123,10 @@ async def test_auto_upload_sse_obeys_source_decision(route, monkeypatch, decisio
     monkeypatch.setattr(upload_auto_select, "load_candidates", catalogs)
 
     async def choose(messages, choices, *, name):
+        from common.process_secret_harness import PROCESS_SECRET_HARNESS
+
         assert name == "upload_table"
+        assert messages[0]["content"].startswith(PROCESS_SECRET_HARNESS)
         context = json.loads(messages[-1]["content"])
         assert context["question"] == QUESTION and set(context["tables"]) == {"table_1", "table_2"}
         assert "工时" in messages[-1]["content"] and "系统当前" in messages[0]["content"]

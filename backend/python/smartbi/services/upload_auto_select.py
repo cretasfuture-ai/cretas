@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Sequence, Set, Tuple
 
+from common.process_secret_harness import with_process_secret_harness
+
 _CJK_RUN = re.compile(r"[一-鿿]+")
 
 # 问题里的口语说法 → 表里常见的列名用词。只补词, 不删词。
@@ -187,11 +189,11 @@ async def decide_upload(question: str, candidates: Sequence[UploadCandidate], *,
     choices = [(key, f"使用表 {key}") for key in by_key] + [("none", "没有可确定的合适上传表")]
     try:
         scores = await call_decision_choice(
-            [{"role": "system", "content": instruction}, {"role": "user", "content": context}],
+            [{"role": "system", "content": with_process_secret_harness(instruction)}, {"role": "user", "content": context}],
             choices, name="upload_table",
         )
     except LLMChainExhausted:
-        scores = await call_aliyun_decision_choice(f"{instruction}\n{context}", choices, name="upload_table")
+        scores = await call_aliyun_decision_choice(f"{with_process_secret_harness(instruction)}\n{context}", choices, name="upload_table")
     if set(scores) != {key for key, _ in choices} or any(not 0 <= p <= 1 for p in scores.values()):
         return None
     ranked = sorted(scores, key=scores.__getitem__, reverse=True)
