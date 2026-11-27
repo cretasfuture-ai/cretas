@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ClayIllustration from '@/components/common/ClayIllustration.vue';
 import { useT } from '@/i18n-pilot/useT';
 
 const { t } = useT();
@@ -762,6 +763,7 @@ function formatDate(dateStr?: string): string {
         v-if="filteredTemplates.length === 0 && !loading"
         description="暂无模板"
       >
+        <template #image><ClayIllustration name="empty-chart" :width="96" :height="96" /></template>
         <el-button type="primary" @click="handleCreate">创建第一个模板</el-button>
       </el-empty>
     </div>
