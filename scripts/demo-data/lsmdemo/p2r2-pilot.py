@@ -433,11 +433,11 @@ class Pilot:
                   "receivedQuantity": item["quantity"], "unit": item.get("quantityUnit") or item["unit"],
                   "supplierBatchNumber": f"{self.key}-{index:02d}"}
                  for index, item in enumerate(purchase["items"], 1)]
-        receipt = self.mutation("receipt", "/warehouse/receiving/receipts", {
+        receipt = self.create_purchase_receipt("/warehouse/receiving/receipts", {
             "purchaseOrderId": purchase["id"], "supplierId": self.supplier,
             "warehouseId": self.master["rawWarehouseId"], "receiveDate": self.business_date,
             "remark": self.key, "items": lines,
-        }, entity="purchase_receipt", readback="/warehouse/receiving/receipts/{id}")
+        })
         require(receipt["purchaseOrderId"] == purchase["id"], "Receipt is linked to another purchase order")
         path = f"/warehouse/receiving/receipts/{receipt['id']}"
         if "confirm-receipt" not in self.chain or self.chain["confirm-receipt"]["status"] == "pending":
@@ -452,6 +452,9 @@ class Pilot:
                 and readback["status"] == "CONFIRMED", "Receipt confirmation failed readback")
         self.log("receipt_readback", id=receipt["id"], status=readback["status"], business_date=readback["receiveDate"])
         return sale, purchase, readback
+
+    def create_purchase_receipt(self, path, payload):
+        return self.mutation("receipt", path, payload, entity="purchase_receipt", readback=path + "/{id}")
 
     def plan_and_batch(self, sale, packs):
         sales_id = sale["id"]

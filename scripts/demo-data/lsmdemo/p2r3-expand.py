@@ -281,38 +281,55 @@ class Expansion(Pilot):
         require(result["id"] == requisition_id and result["status"] == "PICKING", "Exact-ID re-pick failed readback")
 
     def create_primary_delivery(self, path, payload):
-        for attempt in range(3):
-            entry = self.chain.get("delivery")
+        return self.retry_number_collision("delivery", path, payload, super().create_primary_delivery,
+                                           self.reconcile_delivery_collision)
+
+    def create_purchase_receipt(self, path, payload):
+        return self.retry_number_collision("receipt", path, payload, super().create_purchase_receipt,
+                                           self.reconcile_receipt_collision)
+
+    def retry_number_collision(self, step, path, payload, create, reconcile):
+        for attempt in range(4):
+            entry = self.chain.get(step)
             if entry and entry["status"] == "pending":
-                self.reconcile_delivery_collision(entry, path, payload)
+                reconcile(entry, path, payload)
             try:
-                return super().create_primary_delivery(path, payload)
+                return create(path, payload)
             except RuntimeError:
-                if attempt == 2:
+                if attempt == 3 or self.chain.get(step, {}).get("status") != "pending":
                     raise
 
     def reconcile_delivery_collision(self, entry, path, payload):
+        self.reconcile_document_collision("delivery", entry, path, """BEGIN READ ONLY;
+            SELECT jsonb_build_object('count', count(*)) FROM public.sales_delivery_records
+            WHERE factory_id = 'LSMDEMO' AND (sales_order_id = :'sale' OR idempotency_key = :'dedup');
+            ROLLBACK;""", {"sale": payload["salesOrderId"], "dedup": payload["idempotencyKey"]},
+            "A delivery exists for the sales order or idempotency key")
+
+    def reconcile_receipt_collision(self, entry, path, payload):
+        self.reconcile_document_collision("receipt", entry, path, """BEGIN READ ONLY;
+            SELECT jsonb_build_object('count', count(*)) FROM public.purchase_receive_records
+            WHERE factory_id = 'LSMDEMO' AND (purchase_order_id = :'purchase' OR remark = :'key');
+            ROLLBACK;""", {"purchase": payload["purchaseOrderId"], "key": payload["remark"]},
+            "A receipt exists for the purchase order or business key")
+
+    def reconcile_document_collision(self, step, entry, path, statement, params, conflict):
         events = [json.loads(line) for line in (self.directory / "p2r2-execution.jsonl").read_text(encoding="utf-8").splitlines()]
         attempts = [i for i, event in enumerate(events) if event.get("kind") == "mutation_intent"
-                    and event.get("step") == "delivery" and event.get("fingerprint") == entry["fingerprint"]]
-        require(attempts and attempts[-1] + 1 < len(events), "No readback checkpoint for the delivery attempt")
+                    and event.get("step") == step and event.get("fingerprint") == entry["fingerprint"]]
+        require(attempts and attempts[-1] + 1 < len(events), "No readback checkpoint for the document attempt")
         rejection = events[attempts[-1] + 1]
         require(not entry.get("returned_id") and rejection.get("kind") == "http_rejected"
                 and rejection.get("status") == 409 and rejection.get("method") == "POST"
                 and rejection.get("path") == PILOT["TENANT"] + path
-                and rejection.get("message") == "数据已存在，请勿重复提交", "Delivery outcome requires exact reconciliation")
-        sale = payload["salesOrderId"]
-        dedup = payload["idempotencyKey"]
-        result = self.query("""BEGIN READ ONLY;
-            SELECT jsonb_build_object('count', count(*)) FROM public.sales_delivery_records
-            WHERE factory_id = 'LSMDEMO' AND (sales_order_id = :'sale' OR idempotency_key = :'dedup');
-            ROLLBACK;""", {"sale": sale, "dedup": dedup})
-        require(result == [{"count": 0}], "A delivery exists for the sales order or idempotency key")
+                and rejection.get("message") == "数据已存在，请勿重复提交", "Document outcome requires exact reconciliation")
+        result = self.query(statement, params)
+        require(result == [{"count": 0}], conflict)
         self.state.setdefault("resolved_rejections", []).append({**entry, "readback": result[0], "http_status": 409,
                                                                     "rejected_at": rejection["at"]})
-        self.chain.pop("delivery")
+        self.chain.pop(step)
         save(self.manifest, self.state)
-        self.log("delivery_collision_reconciled", sale=sale, idempotency_key=dedup, rows=0)
+        self.log(f"{step}_collision_reconciled", identity=params, rows=0)
 
     def adjust_lots(self, kind, owner, ids):
         step = f"historical-{kind}-lots"
