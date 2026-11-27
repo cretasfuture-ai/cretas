@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch, watchEffect } from 'vue';
+import { computed, inject, onBeforeUnmount, ref, watch, watchEffect } from 'vue';
+import { routeLocationKey } from 'vue-router';
 import type { ExternalCostData, ExternalCostMetrics, ExternalIssueQuantity, ExternalMaterialIssue, ExternalWorkOrderCost } from '@/api/smartbi/factoryGold';
 import echarts from '@/utils/echarts';
 import { useT } from '@/i18n-pilot/useT';
@@ -17,7 +18,10 @@ const props = defineProps<{
   dateRange?: string;
   detailsOnly?: boolean;
   laborReviewDates?: [string, string];
+  view?: 'analysis' | 'summary';
 }>();
+const route = inject(routeLocationKey, null);
+const summaryView = computed(() => (props.view ?? (route?.path === '/production-analytics/cost-summary' ? 'summary' : 'analysis')) === 'summary');
 const dataVersion = computed(() => JSON.stringify([
   props.data.costCollectedAt, props.data.issueCollectedAt, props.dateRange,
 ]));
@@ -207,12 +211,12 @@ onBeforeUnmount(() => {
         :to="{ path: '/smart-bi/analysis', query: { tab: 'query', mode: 'factory', source: 'business' } }">自由问数出图</RouterLink>
       <el-tag v-if="data.stale" type="warning" effect="plain">数据未更新</el-tag>
     </div>
-    <BlacklakeCostOverview v-if="!data.permissionMessage" :factory-id="factoryId" :can-view-price="canViewPrice" />
+    <BlacklakeCostOverview v-if="!data.permissionMessage" :factory-id="factoryId" :can-view-price="canViewPrice" :show-unit-costs="summaryView" />
     <el-alert v-if="data.permissionMessage || !canViewPrice"
       :title="data.permissionMessage || '当前身份没有成本查看权限'" type="warning" :closable="false" show-icon />
     <el-empty v-else-if="!data.summary" :description="data.costCollectedAt || data.issueCollectedAt
       ? '所选期间暂无黑湖工单成本和生产领料' : '尚未收到黑湖工单成本或生产领料快照'" />
-    <template v-else>
+    <template v-else-if="!summaryView">
       <div class="kpis">
         <el-card v-for="{ key, label, missingKey, missingLabel } in moneyFields" :key="key" shadow="never">
           <div class="metric-label">{{ label }}</div>

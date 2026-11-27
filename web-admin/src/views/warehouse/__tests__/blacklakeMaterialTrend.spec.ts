@@ -11,7 +11,7 @@ describe('Blacklake material trends', () => {
     const rows = blacklakeMaterialTrends([
       issue('A', '51厂牛腩', 1192249, 47), issue('BCP2', '盒马牛腩块', 993784.32, 43),
       issue('C', '巴西/504厂牛腩', 553779.27, 28), issue('BCP1', '缓化料', 11405.02, 0.15),
-      issue('D', '牛肉', 500, 1), issue('E', '牛肉', 300, 45),
+      issue('D', '牛肉', 500, 1), issue('D', '牛肉', 500, 45), issue('E', '牛肉', 300, 45),
     ], '2026-11');
     expect(rows.slice(0, 3).map(row => row.code)).toEqual(['A', 'BCP2', 'C']);
     expect(rows.find(row => row.code === 'BCP1')?.warning).toBe(true);
