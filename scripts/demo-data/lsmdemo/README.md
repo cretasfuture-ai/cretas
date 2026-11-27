@@ -30,4 +30,19 @@ bash restore-drill.sh --rollback
 python3 preview.py --dry-run --day 2026-10-21 --master /private/verified-master.json
 ```
 
-输入包含实时核对过的 `factoryId`、`supplierId`、`customerId`、`rawWarehouseId`、`productId`、`materialId`、`packagingId`、`workflowRevisionId`。预览 SKU 对应 250 g／盒的已发布六步工艺。销售及采购价格是计划假设。请求和日期 SQL 都输出成 JSON Lines，带状态前提以及由真实 API 响应填充的占位符。程序没有 HTTP 或 SQL 传输。生产业务写入由获批后的执行器实现并经隔离链路验证。
+输入包含实时核对过的 `factoryId`、`supplierId`、`customerId`、`rawWarehouseId`、`productId`、`materialId`、`packagingId`、`workflowRevisionId`。预览 SKU 对应 250 g／盒的已发布六步工艺。销售及采购价格是计划假设。请求和日期 SQL 都输出成 JSON Lines，带状态前提以及由真实 API 响应填充的占位符。程序只在本地渲染请求预览。生产业务写入以当期任务卡的试点判据为准。
+
+## 第 2 阶段生产预检
+
+从本目录执行以下预检。登录密码经 `LSMDEMO_PREFLIGHT_PASSWORD` 由本地私有凭证注入。
+
+```bash
+python3 p2-preflight.py live-jar
+python3 p2-preflight.py api
+ssh -o BatchMode=yes root@47.100.235.168 'sudo -u postgres psql -X -q -d cretas_prod_db -f -' < p2-preflight.sql
+ssh -o BatchMode=yes root@47.100.235.168 'sudo -u postgres psql -X -q -d smartbi_prod_db -f -' < p2-preflight.sql
+```
+
+预检按实际网关槽位读取运行中 JVM 持有的 JAR，用本机 `javap` 核对发运应收、收货应付、凭证取日。API 探针登录后复核 LSMDEMO 身份，只发固定 GET。两库读数分别在只读一致性事务内取样。月度发运额取单头，已按实发挂账的应收另按发运月和交易月展示，便于识别月份差异。金额对账仍需按实际税率和折扣计算。
+
+2026-11-27 预检确认，两个凭证生成器可继承源订单日期，发运和收货触发的应收、应付交易却以服务器当天入账。追溯到发运单可以确认金额来源，按交易日期取数的往来对账仍归入执行月。P2 在 2026-06-02 生产试点前停止，恢复执行依赖受支持的历史挂账路径与同月对账验证。会计期间操作和造数待此条件满足后执行。
