@@ -87,7 +87,7 @@ def analyse(rows, gold_of, snap, visible):
 
 
 def report(a):
-    from decision_layer_eval import load_catalog
+    from eval_catalog import load_catalog
     visible = {r['intent_code']: r for r in load_catalog(a.catalog)}
     if not visible:
         raise ValueError('empty active intent catalog')
