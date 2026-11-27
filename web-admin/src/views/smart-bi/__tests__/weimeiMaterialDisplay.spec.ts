@@ -1,9 +1,20 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { i18n } from '@/i18n';
 import { displayWeimeiMaterialAnswer, displayWeimeiMaterialData } from '../../../utils/weimeiMaterialDisplay';
 
 describe('味美 FAR02 展示', () => {
+  it('按语言展示别名并保留其他工厂原值', () => {
+    const previous = i18n.global.locale.value;
+    try {
+      for (const [locale, expected] of [['zh-CN', '面粉（FAR02）'], ['en-US', 'Flour (FAR02)'], ['it-IT', 'Farina (FAR02)']] as const) {
+        i18n.global.locale.value = locale;
+        expect(displayWeimeiMaterialAnswer('FAR02', 'FOOD_0000_001')).toBe(expected);
+        expect(displayWeimeiMaterialAnswer('FAR02', 'LIUSHANMEN')).toBe('FAR02');
+      }
+    } finally { i18n.global.locale.value = previous; }
+  });
   it('只替换味美已核实的物料表述', () => {
     expect(displayWeimeiMaterialAnswer('FAR01 饺子粉、FAR02 面粉', 'FOOD_0000_001'))
       .toBe('FAR01 饺子粉、面粉（FAR02）');

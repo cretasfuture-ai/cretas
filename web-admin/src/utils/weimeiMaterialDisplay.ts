@@ -1,8 +1,10 @@
+import { i18n } from '@/i18n';
+
 /** Display-only alias for the verified Weimei answer wording; keep source data intact. */
 export function displayWeimeiMaterialAnswer(text: string, factoryId: unknown): string {
   if (factoryId !== 'FOOD_0000_001') return text;
-  if (text === 'FAR02') return '面粉（FAR02）';
-  return text.replace(/\bFAR02 面粉/g, '面粉（FAR02）');
+  if (text === 'FAR02') return i18n.global.t('common.materialAliases.far02');
+  return text.replace(/\bFAR02 \u9762\u7c89/g, () => i18n.global.t('common.materialAliases.far02'));
 }
 
 /** Clone display data; never change property names or follow-up request payloads. */
