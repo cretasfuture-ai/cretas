@@ -45,7 +45,7 @@ FULL_JOBS = {
     "fresh-db / progress", "ops / script-tests", "soft-delete / scan-surface-in-sync",
     "inventory / Tool descriptor inventory drift gate",
 }
-FAST_SHARDS, PG_SHARDS = 4, 5
+FAST_SHARDS, PG_SHARDS = 6, 5
 PR_LANES = {
     "java-gate-pr.yml": {"fast-contracts", "postgres-reversal-concurrency", "factory-restore-cli"}
     | {f"fast-contracts-shard ({i}/{FAST_SHARDS})" for i in range(FAST_SHARDS)}
