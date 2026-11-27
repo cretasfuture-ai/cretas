@@ -112,6 +112,10 @@ def build(dataset):
             return
         series = Series(key, title, "生产", unit, points, dataset.source, aggregate, *weights)
         candidate = series_candidate(series, kind)
+        if key.startswith(("process.defect_rate@", "finished.defect_rate@")) and all(value == 0 for _, value in points):
+            # A recorded zero rate is neutral, not an exceptional high point.
+            candidate["findings"]["attention"] = []
+            candidate["findings"]["suggestions"] = []
         candidate["engine"] = {"pointDrilldown": False}
         if source_unit:
             candidate["engine"]["sourceQuantityUnit"] = source_unit
