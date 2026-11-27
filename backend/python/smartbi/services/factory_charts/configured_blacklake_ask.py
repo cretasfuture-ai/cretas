@@ -391,23 +391,24 @@ def _cost_answer(rows, question: str, tr) -> str | None:
     currency = tr("元", "CNY", "CNY")
     if "单位成本" in question:
         groups = defaultdict(list)
+        if any(not row["output_unit"] or row["output_qty"] is None or row["total_cost"] is None for row in rows):
+            return tr("工单缺少产出单位、产出量或总成本，无法完整计算单位成本。",
+                      "Work orders have missing output units, quantities or total costs; unit cost cannot be calculated completely.",
+                      "Dati di produzione o costo totale mancanti: impossibile calcolare il costo unitario completo.")
         for row in rows:
-            if row["output_unit"] and (row["output_qty"] or 0) > 0 and (row["unit_cost"] or 0) > 0:
-                if (row["material_cost"] or 0) >= 0 and (row["total_cost"] or 0) >= 0:
-                    groups[row["output_unit"]].append((row["output_qty"], row["unit_cost"]))
+            groups[row["output_unit"]].append((row["output_qty"], row["total_cost"]))
         if not groups:
             return None
-        values = [f"{sum(qty * cost for qty, cost in entries) / sum(qty for qty, _ in entries):.4f} {currency}/{unit}"
+        if any(sum(qty for qty, _ in entries) <= 0 for entries in groups.values()):
+            return tr("工单产出总量不大于零，无法计算单位成本。", "Total output is not positive; unit cost cannot be calculated.",
+                      "La produzione totale non è positiva: impossibile calcolare il costo unitario.")
+        values = [f"{sum(cost for _, cost in entries) / sum(qty for qty, _ in entries):.4f} {currency}/{unit}"
                   for unit, entries in sorted(groups.items())]
         amounts = tr("；", "; ", "; ").join(values)
-        return tr(f"工单加权单位成本：{amounts}。按黑湖上报单价和工单产出量加权，"
-                  "排除负材料或负总成本、缺少正单价或有效产出量的工单，不含制费。",
-                  f"Weighted work order unit cost: {amounts}. The calculation uses unit costs and output quantities "
-                  "reported by Blacklake. It excludes manufacturing overhead and work orders with negative material "
-                  "or total costs, missing positive unit costs or invalid output quantities.",
-                  f"Costo unitario ponderato degli ordini di produzione: {amounts}. Il calcolo usa i costi unitari e le "
-                  "quantità prodotte registrate in Blacklake. Esclude le spese generali di produzione e gli ordini con costi "
-                  "dei materiali o costi totali negativi, senza un costo unitario positivo o con quantità prodotte non valide.")
+        reversals = sum(1 for row in rows if row["material_cost"] is not None and row["material_cost"] < 0)
+        return tr(f"工单单位成本：{amounts}。按全部工单总成本除以产出量，不含制费。含 {reversals} 张黑湖冲销工单（负材料成本）。",
+                  f"Work order unit cost: {amounts}. Total cost divided by output, excluding overhead; includes {reversals} Blacklake reversal orders with negative material cost.",
+                  f"Costo unitario: {amounts}. Costo totale diviso produzione, escluse spese generali; include {reversals} ordini di storno con costo materiali negativo.")
     column = "material_cost" if re.search(r"材料成本|原料成本", question) else (
         "labor_cost" if "人工成本" in question else "total_cost"
     )

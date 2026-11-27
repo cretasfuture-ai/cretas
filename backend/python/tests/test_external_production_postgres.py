@@ -892,14 +892,14 @@ async def test_configured_ask_uses_exact_natural_week_and_keeps_missing_week_emp
         for query, expected in [
             ("上周工单数多少", "共 2 单"),
             ("上周生产总成本", "150.00 元"),
-            ("上周成品入库单位成本", "13.2257 元/KG"),
+            ("上周成品入库单位成本", "9.0909 元/KG"),
         ]:
             response = await client.post(ASK_ROUTE, headers=cost_auth, json={**question, "question": query})
             result = response.json()["data"]
             assert result["sourceLabel"] == "黑湖" and expected in result["answer"]
             assert "900" not in result["answer"]
             if "单位成本" in query:
-                assert "排除负材料或负总成本、缺少正单价或有效产出量的工单" in result["answer"]
+                assert "含 1 张黑湖冲销工单（负材料成本）" in result["answer"]
         denied = await client.post(ASK_ROUTE, headers=_headers(tenant), json={**question, "question": "上周生产总成本"})
         assert "权限" in denied.json()["data"]["answer"] and "150" not in denied.text
         clarify = (await client.post(ASK_ROUTE, headers=_headers(tenant),
