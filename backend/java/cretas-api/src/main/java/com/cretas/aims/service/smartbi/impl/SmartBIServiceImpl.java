@@ -481,15 +481,7 @@ public class SmartBIServiceImpl implements SmartBIService {
 
         // 6. 生成响应文本
         // FIX BUG #5 (Apr 15 2026): try LLM-summarized analysis first; fall back to template only if LLM fails
-        String responseText = null;
-        if (intentResult.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS && data instanceof List<?> metrics) {
-            responseText = metrics.stream().filter(MetricResult.class::isInstance).map(MetricResult.class::cast)
-                    .filter(metric -> MetricCalculatorService.GROSS_PROFIT.equals(metric.getMetricCode()))
-                    .findFirst().map(ChatReadMessages::profitCoverageNotice).orElse(null);
-        }
-        if (responseText == null) {
-            responseText = generateLLMResponseText(factoryId, request.getEffectiveQuery(), intentResult, data);
-        }
+        String responseText = generateLLMResponseText(factoryId, request.getEffectiveQuery(), intentResult, data);
         if (responseText == null || responseText.isBlank()) {
             responseText = generateResponseText(intentResult, data);
         }
@@ -1422,6 +1414,13 @@ public class SmartBIServiceImpl implements SmartBIService {
      * Quota guard: shares the same daily quota check as insights pipeline.
      */
     private String generateLLMResponseText(String factoryId, String userQuery, IntentResult intentResult, Object data) {
+        // Preserve the coverage of legacy profit metrics before asking the model to summarize them.
+        if (intentResult.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS && data instanceof List<?> metrics) {
+            String coverageNotice = metrics.stream().filter(MetricResult.class::isInstance).map(MetricResult.class::cast)
+                    .filter(metric -> MetricCalculatorService.GROSS_PROFIT.equals(metric.getMetricCode()))
+                    .findFirst().map(ChatReadMessages::profitCoverageNotice).orElse(null);
+            if (coverageNotice != null) return coverageNotice;
+        }
         if (!llmInsightEnabled || pythonLLMClient == null) return null;
         if (data == null) return null;
         if (!checkQuota(factoryId)) return null;

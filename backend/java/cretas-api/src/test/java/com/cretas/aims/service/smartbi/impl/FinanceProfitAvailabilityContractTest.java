@@ -48,7 +48,7 @@ class FinanceProfitAvailabilityContractTest {
     private final FinanceAnalysisServiceImpl analysis = new FinanceAnalysisServiceImpl(finance, sales, null, null, null);
 
     @Test
-    void queryAndTrendReportAnUnknownCostWithoutInventingGrossOrNetProfit() {
+    void legacyProfitQueryAndTrendReportAnUnknownCost() {
         var october = sale(OCT, "200", new BigDecimal("-120"));
         var november = sale(NOV, "100", BigDecimal.ZERO);
         when(sales.findByFactoryIdAndOrderDateBetween(FACTORY, OCT, END)).thenReturn(List.of(october, november));
@@ -68,9 +68,9 @@ class FinanceProfitAvailabilityContractTest {
         var intent = mock(SmartBIIntentService.class);
         var usage = mock(SmartBiUsageRecordRepository.class);
         when(usage.countTodayUsage(eq(FACTORY), any())).thenReturn(0L);
-        String question = "What was the gross profit?";
+        String question = "Show the profit analysis for this period.";
         when(intent.recognizeIntent(question)).thenReturn(IntentResult.builder()
-                .intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS)
+                .intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS).parameters(Map.of("metric", "利润"))
                 .timeRange(DateRange.builder().startDate(OCT).endDate(END).build()).build());
         var smartBi = new SmartBIServiceImpl(null, null, null, analysis, intent, null, null, null, usage,
                 mock(SmartBiBillingConfigRepository.class), mock(SmartBiQueryHistoryRepository.class),
@@ -98,14 +98,15 @@ class FinanceProfitAvailabilityContractTest {
     }
 
     @Test
-    void bothQueryPathsNameTheExcludedCostOnlyMonth() {
+    void bothLegacyProfitQueryPathsNameTheExcludedCostOnlyMonth() {
         stubOctoberRevenueAndOctoberNovemberCosts();
         var intent = mock(SmartBIIntentService.class);
         var usage = mock(SmartBiUsageRecordRepository.class);
         when(usage.countTodayUsage(eq(FACTORY), any())).thenReturn(0L);
-        String question = "What was the gross profit?";
+        String question = "Show the profit analysis for this period.";
         var range = DateRange.builder().startDate(OCT).endDate(END).build();
-        var recognized = IntentResult.builder().intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS).timeRange(range).build();
+        var recognized = IntentResult.builder().intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS)
+                .parameters(Map.of("metric", "利润")).timeRange(range).build();
         when(intent.recognizeIntent(question)).thenReturn(recognized);
         when(intent.recognizeIntent(question, null)).thenReturn(recognized);
         when(intent.parseTimeRange(question)).thenReturn(range);
