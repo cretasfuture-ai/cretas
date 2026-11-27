@@ -28,6 +28,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -70,7 +71,7 @@ class FinanceProfitAvailabilityContractTest {
         when(usage.countTodayUsage(eq(FACTORY), any())).thenReturn(0L);
         String question = "Show the profit analysis for this period.";
         when(intent.recognizeIntent(question)).thenReturn(IntentResult.builder()
-                .intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS).parameters(Map.of("metric", "利润"))
+                .intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS).parameters(new HashMap<>(Map.of("metric", "利润")))
                 .timeRange(DateRange.builder().startDate(OCT).endDate(END).build()).build());
         var smartBi = new SmartBIServiceImpl(null, null, null, analysis, intent, null, null, null, usage,
                 mock(SmartBiBillingConfigRepository.class), mock(SmartBiQueryHistoryRepository.class),
@@ -106,7 +107,7 @@ class FinanceProfitAvailabilityContractTest {
         String question = "Show the profit analysis for this period.";
         var range = DateRange.builder().startDate(OCT).endDate(END).build();
         var recognized = IntentResult.builder().intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS)
-                .parameters(Map.of("metric", "利润")).timeRange(range).build();
+                .parameters(new HashMap<>(Map.of("metric", "利润"))).timeRange(range).build();
         when(intent.recognizeIntent(question)).thenReturn(recognized);
         when(intent.recognizeIntent(question, null)).thenReturn(recognized);
         when(intent.parseTimeRange(question)).thenReturn(range);
