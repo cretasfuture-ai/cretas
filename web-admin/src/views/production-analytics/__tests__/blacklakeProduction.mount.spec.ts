@@ -1,6 +1,7 @@
 import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils';
 import ElementPlus, { ElSelect } from 'element-plus';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { routeLocationKey } from 'vue-router';
 import type { ExternalCostData, ExternalCostMetrics, ExternalProductionData, ExternalProductionRow } from '@/api/smartbi/factoryGold';
 import BlacklakeCostAnalysis from '../BlacklakeCostAnalysis.vue';
 import BlacklakeBarChart from '../BlacklakeBarChart.vue';
@@ -112,6 +113,20 @@ afterEach(() => {
 });
 
 describe('黑湖生产分析页面', () => {
+  it.each([
+    ['/production-analytics/cost-summary', true],
+    ['/production-analytics/cost', false],
+  ])('成本入口 %s 显示对应布局', async (path, summary) => {
+    const options = mountOptions();
+    const page = mount(BlacklakeCostAnalysis, {
+      global: { ...options.global, provide: { [routeLocationKey as symbol]: { path } } },
+      props: { factoryId: 'LIUSHANMEN', canViewPrice: true, data: costSnapshot },
+    });
+    await flushPromises();
+    expect(page.getComponent({ name: 'BlacklakeCostOverview' }).props('showUnitCosts')).toBe(summary);
+    expect(page.find('.kpis').exists()).toBe(!summary);
+    page.unmount();
+  });
   it('冲销工单按原日期列出，测试工单排在末尾并标识', async () => {
     const normal = costSnapshot.workOrders[0];
     const credit = { ...normal, costDate: '2026-11-04', workOrderCode: 'GD202611040009', materialCost: -263784.13 };

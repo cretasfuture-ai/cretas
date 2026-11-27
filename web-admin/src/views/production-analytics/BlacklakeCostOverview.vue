@@ -4,7 +4,7 @@ import { getExternalCost, type ExternalCostData } from '@/api/smartbi/factoryGol
 import { useT } from '@/i18n-pilot/useT';
 import { fmtMoney } from './costAnalysisFormat';
 
-const props = defineProps<{ factoryId: string; canViewPrice: boolean }>();
+const props = withDefaults(defineProps<{ factoryId: string; canViewPrice: boolean; showUnitCosts?: boolean }>(), { showUnitCosts: true });
 const { t } = useT();
 const data = ref<ExternalCostData | null>(null);
 const error = ref(false);
@@ -49,8 +49,8 @@ const unitCosts = computed(() => {
       <h3>{{ t('common.blacklakeCost.overview') }}</h3>
       <p>{{ t('common.blacklakeCost.overviewTotals', { cost: fmtMoney(data.summary.totalCost, 2), orders: data.summary.workOrderCount, products: data.products.length }) }}</p>
       <p>{{ t('common.blacklakeCost.overheadExcluded') }}</p>
-      <h3>{{ t('common.blacklakeCost.monthUnits', { month }) }}</h3>
-      <el-table :data="unitCosts" data-testid="blacklake-unit-summary">
+      <h3 v-if="showUnitCosts">{{ t('common.blacklakeCost.monthUnits', { month }) }}</h3>
+      <el-table v-if="showUnitCosts" :data="unitCosts" data-testid="blacklake-unit-summary">
         <el-table-column prop="unit" :label="t('common.blacklakeCost.unitFallback')" />
         <el-table-column :label="t('common.blacklakeCost.detail.unitCost')">
           <template #default="{ row }">{{ fmtMoney(row.cost, 4) }}</template>

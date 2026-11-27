@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch, watchEffect } from 'vue';
+import { computed, inject, onBeforeUnmount, ref, watch, watchEffect } from 'vue';
+import { routeLocationKey } from 'vue-router';
 import type { ExternalCostData, ExternalCostMetrics, ExternalIssueQuantity, ExternalMaterialIssue, ExternalWorkOrderCost } from '@/api/smartbi/factoryGold';
 import echarts from '@/utils/echarts';
 import { useT } from '@/i18n-pilot/useT';
@@ -17,7 +18,10 @@ const props = defineProps<{
   dateRange?: string;
   detailsOnly?: boolean;
   laborReviewDates?: [string, string];
+  view?: 'analysis' | 'summary';
 }>();
+const route = inject(routeLocationKey, null);
+const summaryView = computed(() => (props.view ?? (route?.path === '/production-analytics/cost-summary' ? 'summary' : 'analysis')) === 'summary');
 const dataVersion = computed(() => JSON.stringify([
   props.data.costCollectedAt, props.data.issueCollectedAt, props.dateRange,
 ]));
@@ -207,12 +211,12 @@ onBeforeUnmount(() => {
         :to="{ path: '/smart-bi/analysis', query: { tab: 'query', mode: 'factory', source: 'business' } }">自由问数出图</RouterLink>
       <el-tag v-if="data.stale" type="warning" effect="plain">数据未更新</el-tag>
     </div>
-    <BlacklakeCostOverview v-if="!data.permissionMessage" :factory-id="factoryId" :can-view-price="canViewPrice" />
+    <BlacklakeCostOverview v-if="!data.permissionMessage" :factory-id="factoryId" :can-view-price="canViewPrice" :show-unit-costs="summaryView" />
     <el-alert v-if="data.permissionMessage || !canViewPrice"
       :title="data.permissionMessage || '当前身份没有成本查看权限'" type="warning" :closable="false" show-icon />
     <el-empty v-else-if="!data.summary" :description="data.costCollectedAt || data.issueCollectedAt
       ? '所选期间暂无黑湖工单成本和生产领料' : '尚未收到黑湖工单成本或生产领料快照'" />
-    <template v-else>
+    <template v-else-if="!summaryView">
       <div class="kpis">
         <el-card v-for="{ key, label, missingKey, missingLabel } in moneyFields" :key="key" shadow="never">
           <div class="metric-label">{{ label }}</div>
@@ -262,7 +266,7 @@ onBeforeUnmount(() => {
           这些日期的工单含黑湖材料负账，趋势按原始金额汇总。
         </p>
         <p v-for="[date, codes] in creditOrdersByDate" :key="date" class="basis">
-          {{ date }} 含黑湖冲销工单：{{ codes.join('、') }}。
+          {{ t('common.blacklakeCost.creditOrders', { date, codes: codes.join('、') }) }}
         </p>
         <BlacklakeChartAnalysis :chart="trendInsight" :factory-id="factoryId" metric="每日工单总成本"
           :basis="`${basis} 含冲销或负成本工单的日期保留在图上，未纳入分析。`"
@@ -347,7 +351,7 @@ onBeforeUnmount(() => {
         <ul v-if="orderCards.length" class="mobile-cost-details" data-testid="blacklake-mobile-work-orders">
           <li v-for="order in orderCards" :key="order.code" class="cost-detail">
             <strong>{{ order.name }}</strong>
-            <div class="basis">{{ order.code }} <el-tag v-if="isBlacklakeTestOrder(order.code)" type="warning">黑湖测试单</el-tag></div>
+            <div class="basis">{{ order.code }} <el-tag v-if="isBlacklakeTestOrder(order.code)" type="warning">{{ t('common.blacklakeCost.testOrderTag') }}</el-tag></div>
             <dl>
               <div v-for="field in order.fields" :key="field.label">
                 <dt>{{ field.label }}</dt>
@@ -361,7 +365,7 @@ onBeforeUnmount(() => {
           :empty-text="t('common.blacklakeCost.detail.empty')" @sort-change="sortOrders">
           <el-table-column prop="costDate" label="日期" width="105" sortable="custom" />
           <el-table-column prop="workOrderCode" label="工单号" min-width="132" sortable="custom">
-            <template #default="{ row }">{{ row.workOrderCode }} <el-tag v-if="isBlacklakeTestOrder(row.workOrderCode)" type="warning">黑湖测试单</el-tag></template>
+            <template #default="{ row }">{{ row.workOrderCode }} <el-tag v-if="isBlacklakeTestOrder(row.workOrderCode)" type="warning">{{ t('common.blacklakeCost.testOrderTag') }}</el-tag></template>
           </el-table-column>
           <el-table-column prop="productName" label="产品" min-width="154" sortable="custom">
             <template #default="{ row }">{{ row.productName || row.productCode }}<br><small>{{ row.productCode }}</small></template>
@@ -393,7 +397,7 @@ onBeforeUnmount(() => {
           empty-text="所选期间及相关工单暂无生产领料" @sort-change="sortIssues">
           <el-table-column prop="issueDate" label="领料日" width="112" sortable="custom" />
           <el-table-column prop="workOrderCode" label="工单号" min-width="140" sortable="custom">
-            <template #default="{ row }">{{ row.workOrderCode || '未关联' }} <el-tag v-if="isBlacklakeTestIssue(row)" type="warning">黑湖测试单</el-tag></template>
+            <template #default="{ row }">{{ row.workOrderCode || '未关联' }} <el-tag v-if="isBlacklakeTestIssue(row)" type="warning">{{ t('common.blacklakeCost.testOrderTag') }}</el-tag></template>
           </el-table-column>
           <el-table-column prop="materialName" label="物料" min-width="195" sortable="custom">
             <template #default="{ row }">{{ row.materialName || row.materialCode }}<br><small>{{ row.materialCode }}</small></template>

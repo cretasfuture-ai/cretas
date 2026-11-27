@@ -19,6 +19,6 @@ export function blacklakeMaterialTrends(issues: ExternalMaterialIssue[], month: 
     ...group,
     points: group.points.sort((a, b) => a.issueDate.localeCompare(b.issueDate)),
     warning: /半成品|缓化料/.test(group.name) || (median != null && group.unit.toUpperCase() === 'KG'
-      && group.points.length > 0 && group.points.every(row => row.effectiveUnitPrice! < median * LOW_PRICE_RATIO)),
+      && group.points.some(row => row.effectiveUnitPrice! < median * LOW_PRICE_RATIO)),
   }));
 }

@@ -88,15 +88,25 @@ onBeforeUnmount(() => {
 async function loadMaterials() {
   if (!factoryId.value) return;
   loading.value = true;
-  try {
-    if (canViewPrice.value) {
+  externalError.value = false;
+  if (canViewPrice.value) {
+    try {
       const result = await getExternalCost({ factoryId: factoryId.value });
       if (!result.success) throw new Error(result.message);
       if (result.data) {
         external.value = result.data;
+        loading.value = false;
         return;
       }
+    } catch (error) {
+      // 没有经营分析权限（403）= 本账号看不到黑湖数据，按普通物料页显示；其它失败要明确报出，并继续显示本系统物料
+      if ((error as { status?: number }).status !== 403) {
+        externalError.value = true;
+        console.error('Failed to load Blacklake material issues:', error);
+      }
     }
+  }
+  try {
     const response = await get<MaterialRow[]>(
       `/${factoryId.value}/raw-material-types/active`
     );
@@ -104,7 +114,6 @@ async function loadMaterials() {
       tableData.value = Array.isArray(response.data) ? response.data : [];
     }
   } catch (error) {
-    externalError.value = true;
     console.error('Failed to load materials:', error);
     ElMessage.error(t('warehouse.materialpricetrendview.message_920e3fe31a20'));
   } finally {
@@ -284,8 +293,8 @@ onBeforeUnmount(() => {
         </el-table-column>
       </el-table>
     </UCard>
-    <el-alert v-else-if="externalError" type="error" :closable="false" :title="t('warehouse.blacklakeMaterial.error')" />
-    <UCard v-else class="page-card" >
+    <el-alert v-if="!external && externalError" type="error" :closable="false" :title="t('warehouse.blacklakeMaterial.error')" />
+    <UCard v-if="!external" class="page-card" >
       <template #header>
         <div class="card-header">
           <div class="header-left">
