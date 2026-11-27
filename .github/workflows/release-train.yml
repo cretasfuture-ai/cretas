@@ -1,0 +1,176 @@
+name: Release Train
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  pull_request_target:
+    branches: [main]
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: ['CI/CD Pipeline (manual)', Source Hygiene, Secret regression gate]
+    types: [completed]
+  repository_dispatch:
+    types: [next-release-train]
+  workflow_dispatch:
+
+concurrency:
+  group: release-train-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  assemble:
+    if: ${{
+      github.ref == 'refs/heads/main' && vars.RELEASE_TRAIN_ENABLED == '1' &&
+      (github.event_name != 'pull_request_target' || github.event.label.name == 'train') &&
+      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && startsWith(github.event.comment.body, '终审通过'))) &&
+      (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'))
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: write
+      issues: write
+    outputs:
+      sha: ${{ steps.train.outputs.sha }}
+      base: ${{ steps.train.outputs.base }}
+      manifest: ${{ steps.train.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: train
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TRAIN_ORGANIZERS: ${{ vars.RELEASE_TRAIN_ORGANIZERS }}
+          RELEASE_TRAIN_ADMIN_TOKEN: ${{ secrets.RELEASE_TRAIN_ADMIN_TOKEN }}
+        run: bash scripts/ci/release-train.sh assemble
+
+  first-ci:
+    needs: assemble
+    if: needs.assemble.outputs.sha != ''
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: write # Needed by the reusable JPA workflow's inactive main notifier.
+    uses: ./.github/workflows/release-train-ci.yml
+    with:
+      sha: ${{ needs.assemble.outputs.sha }}
+      base: ${{ needs.assemble.outputs.base }}
+      manifest: ${{ needs.assemble.outputs.manifest }}
+
+  attribute:
+    needs: [assemble, first-ci]
+    if: ${{ !cancelled() && needs.first-ci.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      drop: ${{ steps.failure.outputs.drop }}
+      failed_tests: ${{ steps.failure.outputs.failed_tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIRST_MANIFEST: ${{ needs.assemble.outputs.manifest }}
+        run: bash scripts/ci/release-train.sh attribute
+
+  reassemble:
+    needs: [assemble, attribute]
+    if: needs.attribute.outputs.drop != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: write
+      issues: write
+    outputs:
+      sha: ${{ steps.train.outputs.sha }}
+      base: ${{ steps.train.outputs.base }}
+      manifest: ${{ steps.train.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: train
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TRAIN_ORGANIZERS: ${{ vars.RELEASE_TRAIN_ORGANIZERS }}
+          RELEASE_TRAIN_ADMIN_TOKEN: ${{ secrets.RELEASE_TRAIN_ADMIN_TOKEN }}
+          FIRST_MANIFEST: ${{ needs.assemble.outputs.manifest }}
+          DROPPED_PR: ${{ needs.attribute.outputs.drop }}
+          FAILED_TESTS: ${{ needs.attribute.outputs.failed_tests }}
+        run: bash scripts/ci/release-train.sh retry
+
+  retry-ci:
+    needs: reassemble
+    if: needs.reassemble.outputs.sha != ''
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: write # Needed by the reusable JPA workflow's inactive main notifier.
+    uses: ./.github/workflows/release-train-ci.yml
+    with:
+      sha: ${{ needs.reassemble.outputs.sha }}
+      base: ${{ needs.reassemble.outputs.base }}
+      manifest: ${{ needs.reassemble.outputs.manifest }}
+
+  publish:
+    needs: [assemble, first-ci, attribute, reassemble, retry-ci]
+    if: ${{ !cancelled() && needs.assemble.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      actions: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: complete
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_MERGE: ${{ vars.RELEASE_TRAIN_AUTO_MERGE }}
+          RELEASE_TRAIN_ORGANIZERS: ${{ vars.RELEASE_TRAIN_ORGANIZERS }}
+          RELEASE_TRAIN_ADMIN_TOKEN: ${{ secrets.RELEASE_TRAIN_ADMIN_TOKEN }}
+          ASSEMBLY_RESULT: ${{ needs.assemble.result }}
+          FIRST_RESULT: ${{ needs.first-ci.result }}
+          FIRST_MANIFEST: ${{ needs.assemble.outputs.manifest }}
+          DROPPED_PR: ${{ needs.attribute.outputs.drop }}
+          RETRY_RESULT: ${{ needs.retry-ci.result }}
+          RETRY_MANIFEST: ${{ needs.reassemble.outputs.manifest }}
+        run: bash scripts/ci/release-train.sh complete
+      - name: Queue the next train
+        if: steps.complete.outputs.merged != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=next-release-train
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: train-outbox-${{ github.run_id }}-${{ github.run_attempt }}
+          path: outbox/TRAIN-*.md
+          if-no-files-found: error
+          retention-days: 14

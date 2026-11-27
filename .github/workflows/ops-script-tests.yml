@@ -8,6 +8,11 @@ name: Ops script tests
 #    阴性对照变成了恒真式。新闸该有自己的 workflow。
 
 on:
+  workflow_call:
+    inputs:
+      train_sha:
+        type: string
+        required: true
   # 🔴 2026-09-06 加 push:main —— 此前只在 pull_request 跑, main 自己从不跑。#660 合并后
   #    main 在 test-soft-delete-orphans-sql-drift.sh 上红了半天没人看见, 直到下一个无关 PR
   #    (#658) 撞上才发现: 「main 是绿的」当时是没人量过的假设。
@@ -18,12 +23,13 @@ on:
   # pull_request 不带 paths (合并队列/必需检查要求每个 PR 都报告结果); 触发路径清单在
   # scripts/ci/trigger-paths/ops-script-tests.txt, 由下面的 changes 作业判定原作业跑不跑。
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ops-script-tests-${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.ref }}-${{ inputs.train_sha || 'standard' }}
   cancel-in-progress: true
 
 permissions:
@@ -34,9 +40,10 @@ jobs:
   #   清单: scripts/ci/trigger-paths/ops-script-tests.txt (原 on.pull_request.paths 原样搬过去)。
   #   pull_request / merge_group 按 diff 判, 其余事件 (push / schedule / workflow_dispatch) 一律 run=true;
   #   取不到 diff 也 run=true —— 宁可多跑, ⛔ 不因为没量到而跳过。
-  # 下游作业的 if 写成 `!cancelled() && needs.changes.outputs.run != 'false'`: 本作业自己失败
+  # 下游作业的 if 写成 `!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.run != 'false'`: 本作业自己失败
   # (输出为空) 时下游照跑, ⛔ 不让判定仪器坏掉变成「被跳过 = 必需检查通过」。
   changes:
+    if: ${{ (github.event_name != 'pull_request' || github.base_ref != 'main' || vars.RELEASE_TRAIN_FAST_ONLY != '1' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -44,12 +51,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.train_sha || '' }}
           # 三点 diff 要 merge-base; 只要提交与树, blob 按需取。
           fetch-depth: 0
           filter: blob:none
       - id: filter
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ (inputs.train_sha || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/ops-script-tests.txt
@@ -65,6 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.train_sha || '' }}
           # 🔴 test-pipeline-tail-swallows-rc.sh 只拦**新增**行 ⇒ 要 merge-base ⇒ 要全历史。
           #    浅克隆下它会如实报 `base=<unavailable> —— **没量到**`, ⛔ 不会假绿, 但也就没用了。
           fetch-depth: 0

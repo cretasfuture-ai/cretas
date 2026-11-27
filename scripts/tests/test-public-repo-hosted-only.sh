@@ -229,11 +229,11 @@ for wf in MINI_WORKFLOWS:
     if not trigger or 'labeled' not in trigger.group(1).split(', '):
         print(f'FAIL: {wf} misses pull_request labeled recovery trigger')
         ok = False
-    labels = ('ci-hosted', 'java-full-ready')
+    labels = ('ci-hosted', 'java-full-ready', 'full-ci')
     ignored = "github.event.action == 'labeled'" + ''.join(f" && github.event.label.name != '{label}'" for label in labels)
     accepted = "github.event.action != 'labeled'" + ''.join(f" || github.event.label.name == '{label}'" for label in labels)
     group_guard = f"({ignored} && format('ignored-label-{{0}}', github.run_id)) || "
-    job_condition = f"    if: ${{{{ {accepted} }}}}"
+    job_condition = f"&& ({accepted})"
     actual = label_wiring_errors(wf, text, group_guard, job_condition, ignored)
     bad_group = label_wiring_errors(wf, text.replace(group_guard, '', 1), group_guard, job_condition, ignored)
     bad_filter = label_wiring_errors(wf, text.replace(job_condition, '', 1), group_guard, job_condition, ignored)

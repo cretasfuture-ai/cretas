@@ -32,6 +32,11 @@ name: Tool descriptor inventory gate (post-merge)
 # 两者之一变动时触发。改 controller / service / repository 不该让人等它。
 # 测试类自身也纳入 —— 基线数字写在它里面, 改基线必须重跑。
 on:
+  workflow_call:
+    inputs:
+      train_sha:
+        type: string
+        required: true
   push:
     branches: [main]
     paths:
@@ -42,7 +47,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: tool-inventory-gate-${{ github.ref }}
+  group: tool-inventory-gate-${{ github.ref }}-${{ inputs.train_sha || 'standard' }}
   # 同 jpa-gate-main.yml: 合并后触发不做 cancel-in-progress —— 每个进 main 的 commit
   # 都该被验一次, 否则连续合并时中间那些 commit 等于没验。
   cancel-in-progress: false
@@ -57,6 +62,8 @@ jobs:
     # 扫描并解析 yaml。测试执行本身约 4 秒, 其余耗时全部是 javac。
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.train_sha || '' }}
 
       - uses: actions/setup-java@v4
         with:
