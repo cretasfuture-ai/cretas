@@ -63,6 +63,7 @@ class FinishedGoodsAdmissionOrderAstContractTest {
             "FactoryStocktakeServiceImpl#apply/4",
             "FactoryStocktakeServiceImpl#recountAfterDrift/5",
             "ColdChainBatchExposureService#holdBatches/5",
+            "CostLaborImportService#confirm/3",
             "FgReservationLedgerService#releaseAllForOrder/2",
             "ProductionPlanServiceImpl#confirmWarehouseReceipt/4",
             "ProductionPlanServiceImpl#recalculateSettledPlanCosts/2",
