@@ -1965,5 +1965,15 @@
   "common.dashboard.systemSalesSourceNote": "I KPI qui sotto si basano sugli ordini di vendita del sistema gestionale (intero storico, esclusi gli ordini annullati, le bozze e gli ordini respinti dall’ufficio finanziario). I grafici e le classifiche delle vendite richiedono i relativi report. Per i dettagli, consulta {analysisLink}.",
   "common.templateCard.peakAndTrough": "Picco: {peakPeriod} ({peakValue}). Minimo: {troughPeriod} ({troughValue}).",
   "common.templateCard.topRank": "{label} è al primo posto ({value}).",
-  "common.templateCard.topRankWithShare": "{label} è al primo posto ({value}) e rappresenta il {share}% del totale della tabella ({total})."
+  "common.templateCard.topRankWithShare": "{label} è al primo posto ({value}) e rappresenta il {share}% del totale della tabella ({total}).",
+  "common.blacklakeFixed.synthesis.finished": "Prodotti finiti ricevuti: {values}.",
+  "common.blacklakeFixed.synthesis.cost": "Costo totale: {total}; prodotto con costo maggiore: {product} ({amount}).",
+  "common.blacklakeFixed.synthesis.quality": "Tasso di difetti di {process} ({unit}): {rate}%; massimo il {date}: {peak}%",
+  "common.blacklakeFixed.synthesis.zero": "Le altre {count} fasi non hanno segnalato difetti.",
+  "common.blacklakeFixed.synthesis.stale": "Dati non aggiornati",
+  "common.blacklakeFixed.synthesis.overhead": "I costi escludono le spese generali",
+  "common.blacklakeFixed.synthesis.incomplete": "Periodo precedente incompleto; nessun confronto",
+  "common.blacklakeFixed.synthesis.expand": "Mostra tutto",
+  "common.blacklakeFixed.synthesis.collapse": "Riduci",
+  "common.blacklakeFixed.synthesis.missingDays": "Nessun rapporto per {count} giorni; i più recenti: {dates}"
 }

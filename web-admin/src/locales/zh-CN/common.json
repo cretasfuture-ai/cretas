@@ -1965,5 +1965,15 @@
   "common.dashboard.systemSalesSourceNote": "以下 KPI 来自业务系统销售订单（全部历史，不含已取消、草稿、财务驳回）。销售图表与排行需要相应的销售报表，更多见 {analysisLink}。",
   "common.templateCard.peakAndTrough": "峰值 {peakPeriod}（{peakValue}），谷值 {troughPeriod}（{troughValue}）。",
   "common.templateCard.topRank": "{label}排名第一（{value}）。",
-  "common.templateCard.topRankWithShare": "{label}排名第一（{value}），占该表合计 {total}的 {share}%。"
+  "common.templateCard.topRankWithShare": "{label}排名第一（{value}），占该表合计 {total}的 {share}%。",
+  "common.blacklakeFixed.synthesis.finished": "成品入库合计：{values}。",
+  "common.blacklakeFixed.synthesis.cost": "成本合计 {total} 元；成本最高的产品是 {product}（{amount} 元）。",
+  "common.blacklakeFixed.synthesis.quality": "{process}（{unit}）不良率 {rate}%，最高为 {date} 的 {peak}%",
+  "common.blacklakeFixed.synthesis.zero": "其余 {count} 道工序没有报不良。",
+  "common.blacklakeFixed.synthesis.stale": "数据未更新",
+  "common.blacklakeFixed.synthesis.overhead": "成本不含制费",
+  "common.blacklakeFixed.synthesis.incomplete": "前一期数据不全，不比较",
+  "common.blacklakeFixed.synthesis.expand": "展开全部",
+  "common.blacklakeFixed.synthesis.collapse": "收起",
+  "common.blacklakeFixed.synthesis.missingDays": "{count} 天没有报工记录，最近为 {dates}"
 }

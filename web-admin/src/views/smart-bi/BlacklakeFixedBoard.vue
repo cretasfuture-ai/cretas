@@ -10,12 +10,14 @@ import BlacklakeCostAnalysis from '@/views/production-analytics/BlacklakeCostAna
 import CostLaborReview from '@/views/production-analytics/CostLaborReview.vue';
 import BlacklakeUnitCostChart from '@/views/production-analytics/BlacklakeUnitCostChart.vue';
 import { BLACKLAKE_MODULES, fixedBiSnapshot, type FixedBiModule, type Period, type Snapshot } from './blacklakeFixedBi';
+import { blacklakeSynthesis } from './blacklakeSynthesis';
 
 const props = defineProps<{ factoryId: string; module: FixedBiModule; defaultPeriod: Period | null; overview: ExternalProductionOverview | null }>();
 const { t } = useT();
 const FactoryAnalysisChat = defineAsyncComponent(() => import('./FactoryAnalysisChat.vue'));
 const aiPanelOpen = ref(false);
 const costDetailsOpen = ref(false);
+const synthesisOpen = ref(false);
 const costTab = ref<'summary' | 'labor'>('summary');
 const initialReviewPeriod = recentCalendarRange(30);
 const dateRange = ref<Period | null>(null);
@@ -42,6 +44,7 @@ const comparisonPeriod = computed<Period | null>(() => {
   start.setDate(start.getDate() - 1);
   return recentCalendarRange(days, start);
 });
+const conciseSynthesis = computed(() => blacklakeSynthesis(current.value, props.overview, comparisonPeriod.value, t));
 
 watch(() => props.factoryId, () => {
   dateRange.value = null;
@@ -134,6 +137,21 @@ const collectedAt = computed(() => {
     <template v-else>
       <section class="synthesis" data-testid="blacklake-synthesis" :aria-label="t('common.blacklakeFixed.board.summary')">
         <h3>{{ t('common.blacklakeFixed.board.summary') }}</h3>
+        <template v-if="props.module === 'dashboard' || props.module === 'factory'">
+          <p v-if="selection">{{ selection[0] }} – {{ selection[1] }}</p>
+          <ul v-if="conciseSynthesis.findings.length">
+            <li v-for="finding in conciseSynthesis.findings" :key="finding">{{ finding }}</li>
+          </ul>
+          <p v-else>{{ t('common.blacklakeFixed.board.noSnapshot') }}</p>
+          <el-button link type="primary" :aria-expanded="synthesisOpen" @click="synthesisOpen = !synthesisOpen">{{ t(synthesisOpen ? 'common.blacklakeFixed.synthesis.collapse' : 'common.blacklakeFixed.synthesis.expand') }}</el-button>
+          <template v-if="synthesisOpen">
+            <ul><li v-for="chart in snapshot.charts" :key="chart.key">{{ chart.title }}: {{ chart.total.toLocaleString(undefined, { maximumFractionDigits: chart.unit === '%' || chart.unit.toUpperCase() === 'KG' ? 1 : 2 }) }} {{ chart.unit }}</li></ul>
+            <ul><li v-for="notice in snapshot.notices" :key="notice">{{ notice }}</li></ul>
+          </template>
+          <ul v-if="errors.length"><li v-for="error in errors" :key="error.key + error.period">{{ t(error.key, { period: t(error.period) }) }}</li></ul>
+          <el-button v-if="errors.length" @click="revision++">{{ t('common.blacklakeFixed.board.retry') }}</el-button>
+        </template>
+        <template v-else>
         <p v-if="selection && comparisonPeriod">{{ t('common.blacklakeFixed.board.periodSummary', {
           start: selection[0], end: selection[1], previousStart: comparisonPeriod[0], previousEnd: comparisonPeriod[1],
         }) }}</p>
@@ -149,6 +167,7 @@ const collectedAt = computed(() => {
         </ul>
         <p v-else>{{ t('common.blacklakeFixed.board.noWarnings') }}</p>
         <el-button v-if="errors.length" @click="revision++">{{ t('common.blacklakeFixed.board.retry') }}</el-button>
+        </template>
       </section>
       <div v-if="snapshot.charts.length" class="charts">
         <BlacklakeFixedChart v-for="chart in snapshot.charts" :key="chart.key" :chart="chart" :compact="props.module === 'cost'" />

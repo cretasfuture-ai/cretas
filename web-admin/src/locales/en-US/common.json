@@ -1965,5 +1965,15 @@
   "common.dashboard.systemSalesSourceNote": "The KPIs below use sales orders from the business system (all history, excluding cancelled orders, drafts, and orders rejected by Finance). Sales charts and rankings require the corresponding sales reports. See {analysisLink} for details.",
   "common.templateCard.peakAndTrough": "Peak: {peakPeriod} ({peakValue}). Low: {troughPeriod} ({troughValue}).",
   "common.templateCard.topRank": "{label} ranks first ({value}).",
-  "common.templateCard.topRankWithShare": "{label} ranks first ({value}), accounting for {share}% of the table total ({total})."
+  "common.templateCard.topRankWithShare": "{label} ranks first ({value}), accounting for {share}% of the table total ({total}).",
+  "common.blacklakeFixed.synthesis.finished": "Finished goods received: {values}.",
+  "common.blacklakeFixed.synthesis.cost": "Total cost: {total}; highest-cost product: {product} ({amount}).",
+  "common.blacklakeFixed.synthesis.quality": "{process} ({unit}) defect rate {rate}%; highest on {date}: {peak}%",
+  "common.blacklakeFixed.synthesis.zero": "The other {count} processes reported no defects.",
+  "common.blacklakeFixed.synthesis.stale": "Data is stale",
+  "common.blacklakeFixed.synthesis.overhead": "Costs exclude overhead",
+  "common.blacklakeFixed.synthesis.incomplete": "Previous period is incomplete; no comparison",
+  "common.blacklakeFixed.synthesis.expand": "Show all",
+  "common.blacklakeFixed.synthesis.collapse": "Show less",
+  "common.blacklakeFixed.synthesis.missingDays": "No production reports on {count} days; most recent: {dates}"
 }
