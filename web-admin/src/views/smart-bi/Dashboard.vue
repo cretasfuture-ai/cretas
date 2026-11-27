@@ -9,6 +9,7 @@ import { useRouter } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import { usePermissionStore } from '@/store/modules/permission';
 import { get } from '@/api/request';
+import { isTourFrame } from '@/demo/tour/frame';
 import { i18n } from '@/i18n';
 import { getGoldDataRange } from '@/api/smartbi/dataRange';
 import { getKpiSummary, getTrendBundle } from '@/api/smartbi/gold';
@@ -1188,7 +1189,7 @@ async function loadDashboardData() {
 }
 
 async function loadLLMInsights() {
-  if (!factoryId.value || !dashboardData.value) return;
+  if (isTourFrame() || !factoryId.value || !dashboardData.value) return;
   const signal = abortController?.signal;
   insightsLoading.value = true;
   insightsTookLong.value = false;
@@ -1851,10 +1852,10 @@ onUnmounted(() => {
         <el-card class="kpi-card"><ChartSkeleton type="kpi" /></el-card>
       </el-col>
     </el-row>
-    <el-row v-else data-tour="dashboard.kpi" :gutter="16" class="kpi-section kpi-fade-in" aria-label="KPI指标" aria-live="polite" :aria-busy="loading">
+    <el-row v-else data-tour="dashboard.kpi" :data-tour-data="!dashboardData || loading ? 'loading' : kpiData.totalRevenue != null && showAmounts ? 'ready' : 'empty'" :gutter="16" class="kpi-section kpi-fade-in" aria-label="KPI指标" aria-live="polite" :aria-busy="loading">
       <el-col v-if="showAmounts" :xs="24" :sm="12" :md="6">
         <CapabilityGate card-id="dashboard_revenue_month" :requires="['date', 'net_amount']" :force="isGoldMode">
-        <el-card class="kpi-card revenue">
+        <el-card class="kpi-card revenue" data-tour="dashboard.revenue">
           <div class="kpi-icon">
             <el-icon><DataLine /></el-icon>
           </div>
@@ -2086,7 +2087,7 @@ onUnmounted(() => {
     </el-row>
 
     <!-- AI 洞察区 -->
-    <el-row data-tour="dashboard.insight" :gutter="16" class="insight-section" aria-label="AI智能洞察" aria-live="polite" :aria-busy="loading">
+    <el-row data-tour="dashboard.insight" :data-tour-data="!dashboardData || loading || insightsLoading ? 'loading' : aiInsights.length ? 'ready' : 'empty'" :gutter="16" class="insight-section" aria-label="AI智能洞察" aria-live="polite" :aria-busy="loading">
       <el-col :span="24">
         <el-card class="insight-card" v-loading="loading">
           <template #header>
@@ -2127,15 +2128,17 @@ onUnmounted(() => {
                 {{ insight.title }}
               </el-tag>
               <span class="insight-content">
-                <template v-for="(seg, si) in parseInsightCitations(insight.content)" :key="si">
-                  <span
-                    v-if="seg.chartIndex != null"
-                    class="insight-citation"
-                    :title="'来源: ' + seg.chartTitle"
-                    @click="scrollToChart(seg.chartIndex)"
-                  >{{ seg.text }}<sup>[{{ seg.chartIndex + 1 }}]</sup></span>
-                  <span v-else>{{ seg.text }}</span>
-                </template>
+                <span data-tour="dashboard.finding">
+                  <template v-for="(seg, si) in parseInsightCitations(insight.content)" :key="si">
+                    <span
+                      v-if="seg.chartIndex != null"
+                      class="insight-citation"
+                      :title="'来源: ' + seg.chartTitle"
+                      @click="scrollToChart(seg.chartIndex)"
+                    >{{ seg.text }}<sup>[{{ seg.chartIndex + 1 }}]</sup></span>
+                    <span v-else>{{ seg.text }}</span>
+                  </template>
+                </span>
               </span>
               <span v-if="insight.suggestion" class="insight-suggestion">
                 <el-icon aria-label="建议" role="img"><InfoFilled /></el-icon> {{ insight.suggestion }}

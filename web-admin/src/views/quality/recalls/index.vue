@@ -641,6 +641,7 @@ onActivated(() => {
       <div v-if="!route.query.batchId" data-tour="quality.recalls" class="batch-picker">
         <span class="picker-label">选择生产批次</span>
         <el-select
+          data-tour="quality.recall-picker"
           v-model="selectedBatchId"
           filterable
           clearable
