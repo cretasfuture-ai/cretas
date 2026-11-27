@@ -204,7 +204,7 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     from smartbi_compat._rbac_role import ANALYTICS_READ_ROLES
     from smartbi.api.factory_production_gold import _can_view_cost
     from starlette.concurrency import run_in_threadpool
-    from smartbi.services.factory_charts import blacklake_production, engine, sources, ranking, finance_sources, operational_sources, captured_sources, trusted_business_sources, detail_store, details
+    from smartbi.services.factory_charts import blacklake_production, configured_source, engine, sources, ranking, finance_sources, operational_sources, captured_sources, trusted_business_sources, detail_store, details
     from common.smartbi_analysis_cache import request_scope
 
     factory_id = require_same_factory(http_request, request.factory_id)
@@ -216,6 +216,7 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     stock_ask = getattr(http_request.state, 'native_stock_question', None) if request.source == 'business' else None
     errors, extra_gaps = [], []
     window_records, window_excluded = None, []
+    blacklake_catalogue = False
     if request.start_date or request.end_date:
         if request.source == 'upload':
             raise HTTPException(422, '上传报表不支持按日期窗口分析')
@@ -264,11 +265,18 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         if len(frame) > 20000:
             raise HTTPException(422, '报表超过两万行安全上限，请拆分报表后重试')
     else:
+        try:
+            blacklake_catalogue = await configured_source.is_blacklake(http_request, factory_id)
+        except Exception:
+            logger.exception("Factory chart source verification failed")
+            raise HTTPException(503, "暂时无法核实本厂分析数据来源") from None
         load_key = (factory_id, role, request.start_date, request.end_date, request.year, request.period_type,
                     request.start_month, request.end_month, request.include_current_stock,
                     request.analysis_subject if stock_ask and conversation.is_joint_intent(stock_ask.question) else None)
         loaded = getattr(http_request.state, 'native_stock_load', None) if stock_ask else None
-        if loaded and loaded[0] == load_key:
+        if blacklake_catalogue:
+            datasets, errors, extra_gaps = await configured_source.load(factory_id, request, can_price, http_request)
+        elif loaded and loaded[0] == load_key:
             datasets, errors, extra_gaps = [list(items) for items in loaded[1]]
         else:
             datasets, errors, extra_gaps = await sources.load(factory_id, request, can_price, auth_request=http_request)
@@ -299,6 +307,20 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     subjects = engine.analysis_subjects(datasets, can_price, **subject_options)
     scoped_datasets, subject_gap, scope_label = engine.scope_datasets(
         datasets, request, subjects, can_price, **subject_options)
+    scoped_gaps = []
+    for gap in extra_gaps:
+        if gap.get('id') == 'finished_goods.current_snapshot' and '_bySubject' in gap:
+            gap = dict(gap)
+            by_subject = gap.pop('_bySubject')
+            if request.guided and request.analysis_subject:
+                if subject_gap and subject_gap.get('id') == 'analysis.subject':
+                    continue
+                selected = by_subject.get(request.analysis_subject)
+                if not selected:
+                    continue
+                gap.update(selected)
+        scoped_gaps.append(gap)
+    extra_gaps = scoped_gaps
     if material_stock:
         material_ids = {
             str(value) for dataset in scoped_datasets if dataset.source.startswith("inventory ·")
@@ -339,13 +361,18 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         balances, failed_stock = native_period.stock_totals(stock_datasets)
         failed_stock.update(error['source'] for error in errors
                             if error.get('source') in native_period.CURRENT_STOCK_SOURCES)
-        if any(gap.get('id') == 'finished_goods.current_snapshot' for gap in extra_gaps):
+        finished_gaps = [gap for gap in extra_gaps if gap.get('id') == 'finished_goods.current_snapshot']
+        if finished_gaps:
             failed_stock.add('finished-goods-inventory')
         read_sources = native_period.stock_source_keys(stock_datasets) - failed_stock
         unavailable_stock = native_period.CURRENT_STOCK_SOURCES - read_sources
         stock_readings = {'readAt': stock_read_at, 'balances': balances,
                           'readSources': sorted(read_sources), 'failedSources': sorted(failed_stock),
                           'unavailableSources': sorted(unavailable_stock)}
+        stock_readings['negativeFinishedRows'] = sum(
+            int(dataset.frame['数量'].lt(0).sum()) for dataset in stock_datasets
+            if dataset.source.startswith('finished-goods-inventory ·') and '数量' in dataset.frame)
+        stock_readings['missingFinishedQuantityRows'] = sum(gap.get('missingQuantityRows', 0) for gap in finished_gaps)
         if request.start_date and request.end_date:
             stock_readings['production'] = native_period.production_totals(scoped_datasets)
             # Build snapshot charts on their own scope. They cannot take part in
@@ -438,7 +465,8 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         'jointUploads': ({'inspectionUploadId': request.inspection_upload_id,
                           'costUploadId': request.cost_upload_id}
                          if request.inspection_upload_id is not None else None),
-        'sourceLabel': '本厂业务系统' if request.source == 'business' else f'本厂上传报表 #{request.upload_id}',
+        'sourceLabel': ('黑湖' if blacklake_catalogue else '本厂业务系统')
+                       if request.source == 'business' else f'本厂上传报表 #{request.upload_id}',
         'period': {'label': label, 'year': request.year, 'periodType': request.period_type,
                    'startMonth': request.start_month, 'endMonth': request.end_month,
                    **({'startDate': request.start_date.isoformat(), 'endDate': request.end_date.isoformat()}
@@ -850,7 +878,8 @@ def _stock_analysis_text(data, question, window, locale):
         return f"{fact['label']}: {conversation.render_quantity(fact['value'], fact['unit'], locale)}"
 
     lines = [native_period.stock_opening(stock['readAt'], locale)]
-    stock_lines = [render(fact) for fact in facts if fact['value'] != '0']
+    finished_label = native_period.stock_label('finished-goods-inventory', locale)
+    stock_lines = [render(fact) for fact in facts if fact['value'] != '0' or fact['label'] == finished_label]
     lines.extend(stock_lines)
     if facts and not stock_lines:
         lines.append({
@@ -870,6 +899,8 @@ def _stock_analysis_text(data, question, window, locale):
         }.get(locale, '当前库存数量暂不可用。'))
     missing_sources = sources.intersection(stock['unavailableSources'])
     limitations = [native_period.stock_partial_notice(missing_sources, locale)] if missing_sources else []
+    if 'finished-goods-inventory' in sources:
+        limitations.extend(native_period.finished_stock_notices(stock, locale))
     lines.extend(limitations)
     if window and native_period.production_question(question):
         lines.append(native_period.opening(*window, locale))
@@ -1164,7 +1195,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
         listing_sources = native_period.stock_listing_sources(request.question)
         prefixes = tuple(prefix for source in listing_sources for prefix in native_period.QUANTITY_CHART_PREFIXES[source])
         verified_ids = [item['id'] for item in catalog if item['id'].startswith(prefixes)]
-        if listing_mode == 'low' and listing_sources == {'inventory'}:
+        if (listing_mode == 'low' and listing_sources == {'inventory'}
+                and not getattr(http_request.state, 'configured_blacklake_catalogue', False)):
             from asyncpg import PostgresError
 
             from smartbi.services.factory_charts import sources
@@ -1182,7 +1214,10 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 listing_answer, listing_limits = conversation.render_stock_minimums(minimum_rows, locale)
         elif listing_mode != 'low':
             listing_answer = conversation.render_stock_order(
-                listing_mode, getattr(http_request.state, 'native_named_balances', {}), locale)
+                listing_mode, getattr(http_request.state, 'native_named_balances', {}), locale,
+                finished=listing_sources == {'finished-goods-inventory'})
+        if 'finished-goods-inventory' in listing_sources:
+            listing_limits.extend(native_period.finished_stock_notices(recommendation_data.get('currentStock') or {}, locale))
         if listing_answer and listing_sources == {'inventory'} and not effective_scope.get('analysis_subject'):
             scope_label = {
                 'en-US': 'Scope: all factory materials. ',
@@ -1194,6 +1229,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                 'en-US': 'The stock information needed to answer is unavailable.',
                 'it-IT': 'Le informazioni di giacenza necessarie non sono disponibili.',
             }.get(locale, '暂时没有可核对的库存数据来回答这个问题。')
+            answer = '\n'.join([answer, *listing_limits])
             conversation.touch_context(context, request.question, [], scope=scope)
             return _analysis_response(recommendation_data, factory_id=factory_id, source=context.source,
                                       question=request.question, status='answered' if listing_answer else 'unavailable',
@@ -1330,8 +1366,8 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
     notice = (native_period.excluded_notice(recommendation_data.get('windowExcluded') or [], request.question,
                                             request_ai_locale(http_request)) if window else '')
     if listing_answer:
-        answer = "\n".join([listing_answer, *limitations])
         limitations = [*listing_limits, *limitations]
+        answer = "\n".join([listing_answer, *limitations])
     else:
         answer = conversation.render_answer(
             request.question, selected, facts, limitations, locale=request_ai_locale(http_request),

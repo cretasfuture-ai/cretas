@@ -36,11 +36,11 @@ public class QualityDispositionDecisionGuard {
         if (!Objects.equals(factoryId, candidate.getFactoryId())) {
             throw new BusinessException(403, "质检记录不属于当前工厂");
         }
-        // Reuse the existing tenant-scoped production row lock. Different inspections or
-        // applications for the same batch must share this mutex, not only their audit row.
+        InspectionStageService.requireProductionDisposition(candidate);
+        // Acquire plan rows before an individual inspection can proceed to inventory disposition.
         Long batchId = candidate.getProductionBatchId();
         if (batchId != null) {
-            batches.findByIdAndFactoryIdForUpdate(batchId, factoryId)
+            QualityProductionBatchLock.lock(batches, entityManager, factoryId, batchId)
                     .orElseThrow(() -> new EntityNotFoundException("ProductionBatch", batchId.toString()));
         }
         QualityInspection current = entityManager.find(QualityInspection.class, candidate.getId());

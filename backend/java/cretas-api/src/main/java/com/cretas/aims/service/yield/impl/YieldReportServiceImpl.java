@@ -1,5 +1,9 @@
 package com.cretas.aims.service.yield.impl;
 
+import com.cretas.aims.service.yield.costview.ByproductCostAllocation;
+import com.cretas.aims.service.yield.costview.ByproductCostAllocation.Weight;
+import static com.cretas.aims.service.yield.costview.ByproductCostAllocation.Reason.MISSING_MAIN_WEIGHT;
+
 import com.cretas.aims.dto.FactorySettingsDTO;
 import com.cretas.aims.service.yield.balance.MaterialBalanceCalculator;
 import com.cretas.aims.service.yield.balance.MaterialBalanceThresholdProvider;
@@ -115,6 +119,9 @@ public class YieldReportServiceImpl implements YieldReportService {
     private final com.cretas.aims.repository.ProductWorkProcessRepository productWorkProcessRepository;
     private final CostReconcileService costReconcileService;
     private final ProcessSheetRowRepository processSheetRowRepository;
+
+    @Autowired
+    private com.cretas.aims.service.quality.QualityDefectItemService defectItemService;
 
     @Autowired
     private WorkflowTaskPortRepository workflowTaskPortRepository;
@@ -423,6 +430,10 @@ public class YieldReportServiceImpl implements YieldReportService {
         String effInputUnit = (isSegment || isOutput) ? null : req.getInputUnit();
         BigDecimal effOutput = (isInput || isSegment) ? null : req.getOutputQuantity();
         String effOutputUnit = (isInput || isSegment) ? null : req.getOutputUnit();
+        var defectAllocations = req.getDefectItems() == null || req.getDefectItems().isEmpty()
+                ? List.<com.cretas.aims.service.quality.QualityDefectItemService.Allocation>of()
+                : defectItemService.validateAllocations(factoryId, t.getWorkProcessId(),
+                        req.getDefectQuantity(), !isInput && !isSegment, req.getDefectItems());
         List<YieldReportRequest.LaborSegment> effSegs = (isInput || isOutput) ? null : req.getLaborSegments();
         List<MaterialBatchRef> effMaterialRefs = (isSegment || isOutput) ? null : req.getMaterialBatchRefs();
         validateWorkflowRequestUnits(factoryId, t, effInput, effInputUnit, effOutput, effOutputUnit, effMaterialRefs);
@@ -668,6 +679,9 @@ public class YieldReportServiceImpl implements YieldReportService {
                     req.getReworkRatio(), r);
         }
         ProductionReport saved = reportRepo.save(r);
+        if (!defectAllocations.isEmpty()) {
+            defectItemService.saveAllocations(saved, defectAllocations);
+        }
 
         // Keep the report and its ordinary LOW/HIGH deviation case in the same transaction.
         // The service is feature-gated off during the compatibility rollout.
@@ -1906,6 +1920,15 @@ public class YieldReportServiceImpl implements YieldReportService {
     @Override
     @Transactional(readOnly = true)
     public BatchYieldDTO getYield(String factoryId, Long batchId) {
+        return getYield(factoryId, batchId, false);
+    }
+
+    @Override
+    public BatchYieldDTO getYieldForAnalysis(String factoryId, Long batchId) {
+        return getYield(factoryId, batchId, true);
+    }
+
+    private BatchYieldDTO getYield(String factoryId, Long batchId, boolean analysis) {
         List<ProductionReport> reports = reportRepo.findYieldReportsByBatch(factoryId, batchId);
         // P0-2: 解析末道产品标准克重, 打通 kg↔份 折算 (跨单位且无克重时 cumulative 保持 null, 诚实)
         ProductionBatch batch = productionBatchRepository.findByIdAndFactoryId(batchId, factoryId).orElse(null);
@@ -1915,7 +1938,18 @@ public class YieldReportServiceImpl implements YieldReportService {
             dto.setBatchId(batch.getId());
             dto.setBatchNumber(batch.getBatchNumber());
         }
-        enrichFromProcessSheetRows(factoryId, batchId, dto);
+        boolean fromSheet = enrichFromProcessSheetRows(factoryId, batchId, dto);
+        if (analysis && !fromSheet && batch != null) {
+            Integer finalOrder = taskRepo.findByFactoryIdAndProductionBatchIdOrderByProcessOrderAsc(factoryId, batchId)
+                    .stream()
+                    .filter(task -> task.getProductTypeId() == null
+                            || Objects.equals(task.getProductTypeId(), batch.getProductTypeId()))
+                    .map(WorkProcessTask::getProcessOrder).filter(Objects::nonNull).max(Integer::compareTo)
+                    .orElse(null);
+            if (finalOrder != null) {
+                dto.setAnalysisMainWeight(analysisWeightAtStep(dto.getSteps(), finalOrder));
+            }
+        }
         netTransferredWipCost(factoryId, reports, dto);
         applyPinnedUnitConversion(dto, conversion);
         // Process-sheet enrichment can replace the sparse report steps. Resolve names afterwards
@@ -1924,6 +1958,12 @@ public class YieldReportServiceImpl implements YieldReportService {
         // G8 Wave 3 (C): 进行中标注 — 算在制 WIP 总量 + 批次完工判定
         enrichInProgressAnnotation(factoryId, batchId, dto);
         return dto;
+    }
+
+    static Weight analysisWeightAtStep(List<StepYieldDTO> steps, int finalOrder) {
+        return steps.stream().filter(step -> Objects.equals(step.getProcessOrder(), finalOrder))
+                .map(StepYieldDTO::getAnalysisMainWeight).filter(Objects::nonNull)
+                .reduce(ByproductCostAllocation::sum).orElse(null);
     }
 
     /**
@@ -2327,18 +2367,18 @@ public class YieldReportServiceImpl implements YieldReportService {
      * A finished batch may only have a sparse final ProductionReport, so the summary API
      * must fill units and cumulative yield from the saved sheet rows for the same plan/SKU.
      */
-    private void enrichFromProcessSheetRows(String factoryId, Long batchId, BatchYieldDTO dto) {
+    private boolean enrichFromProcessSheetRows(String factoryId, Long batchId, BatchYieldDTO dto) {
         if (batchId == null || dto == null) {
-            return;
+            return false;
         }
         ProductionBatch batch = productionBatchRepository.findByIdAndFactoryId(batchId, factoryId).orElse(null);
         if (batch == null || batch.getProductionPlanId() == null || batch.getProductTypeId() == null) {
-            return;
+            return false;
         }
         List<ProcessSheetRow> rows = processSheetRowRepository
                 .findByFactoryIdAndPlanId(factoryId, batch.getProductionPlanId());
         if (rows == null || rows.isEmpty()) {
-            return;
+            return false;
         }
 
         List<SheetYieldRow> allSheetRows = rows.stream()
@@ -2360,7 +2400,7 @@ public class YieldReportServiceImpl implements YieldReportService {
                         .toList()
                 : collectLineageRows(allSheetRows, exactTarget);
         if (sheetRows.isEmpty()) {
-            return;
+            return false;
         }
 
         SheetYieldRow first = sheetRows.stream()
@@ -2377,6 +2417,9 @@ public class YieldReportServiceImpl implements YieldReportService {
         }
         dto.setLastStepOutput(target.outputQuantity());
         dto.setLastStepOutputUnit(target.outputUnit());
+        // The ordinary yield summary can fall back to planned batch quantity.
+        // Only the exact batch row with explicit recorded output supplies analysis evidence.
+        dto.setAnalysisMainWeight(exactTarget == null ? null : exactTarget.analysisMainWeight());
 
         Map<Integer, StepYieldDTO> reportStepsByOrder = dto.getSteps() == null ? Map.of()
                 : dto.getSteps().stream()
@@ -2400,6 +2443,7 @@ public class YieldReportServiceImpl implements YieldReportService {
                 .toList());
         dto.setComplete(sheetRows.stream()
                 .allMatch(row -> positive(row.inputQuantity()) && row.outputQuantity() != null));
+        return true;
     }
 
     /**
@@ -2488,6 +2532,8 @@ public class YieldReportServiceImpl implements YieldReportService {
                 req.getProcessName(),
                 req.getInputQuantity(),
                 output,
+                Weight.measured(req.getOutputQuantity(), firstNonBlank(req.getOutputUnit(), req.getUnit()),
+                        MISSING_MAIN_WEIGHT),
                 inputUnit,
                 outputUnit,
                 sourceBatchNumbers,
@@ -2795,6 +2841,7 @@ public class YieldReportServiceImpl implements YieldReportService {
             String processName,
             BigDecimal inputQuantity,
             BigDecimal outputQuantity,
+            Weight analysisMainWeight,
             String inputUnit,
             String outputUnit,
             List<String> sourceBatchNumbers,

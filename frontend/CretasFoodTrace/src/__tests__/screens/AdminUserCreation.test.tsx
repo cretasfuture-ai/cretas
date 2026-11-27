@@ -140,9 +140,21 @@ it.each([
     fireEvent.press(screen.getByText(t('staff.add.roles.warehouseKeeper')));
   }
   fireEvent.press(screen.getByText(t('staff.add.submit')));
+  expect(screen.getByText(t('staff.add.validation.passwordRequired'))).toBeTruthy();
+  expect(mock.history.post).toHaveLength(0);
+
+  const passwordInput = screen.getByPlaceholderText(t('staff.add.fields.password'));
+  expect(passwordInput.props.secureTextEntry).toBe(true);
+  fireEvent.changeText(passwordInput, ` ${password}`);
+  fireEvent.press(screen.getByText(t('staff.add.submit')));
+  expect(screen.getByText(t('staff.add.validation.passwordOuterWhitespace'))).toBeTruthy();
+  expect(mock.history.post).toHaveLength(0);
+
+  fireEvent.changeText(passwordInput, password);
+  fireEvent.press(screen.getByText(t('staff.add.submit')));
 
   const payload = await expectCreateRequest(defaultUsersUrl, {
-    username: 'hr_user', fullName: 'HR User', roleCode,
+    username: 'hr_user', password, fullName: 'HR User', roleCode,
   });
   expect(payload).not.toHaveProperty('isActive');
   await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith(t('messages.success'), message, expect.any(Array)));

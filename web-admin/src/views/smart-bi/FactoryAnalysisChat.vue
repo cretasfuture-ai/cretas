@@ -6,12 +6,14 @@ import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import { ApiError } from '@/types/api';
 import { toDateString } from '@/utils/dateFormat';
+import { useT } from '@/i18n-pilot/useT';
 import PeriodSelector, { type PeriodSelection } from '@/components/smartbi/PeriodSelector.vue';
 import { getUploadHistory, type UploadHistoryItem } from '@/api/smartbi/upload';
 import { markAnalysisUnhelpful } from '@/api/smartbi/analysis-feedback';
 import type { FactoryChartPeriodType, FactoryChartSource, FactoryRecommendation, FactoryJointUploads } from '@/api/smartbi/factory-charts';
 import {
   postFactoryAnalysis,
+  SANDBOX_ANALYSIS_UNAVAILABLE,
   type FactoryAnalysisCatalogItem,
   type FactoryAnalysisData,
   type FactoryAnalysisFact,
@@ -137,6 +139,8 @@ const identityKey = computed(() => JSON.stringify([
   authStore.currentRole,
 ]));
 
+const props = defineProps<{ blacklake?: boolean }>();
+const { t } = useT();
 const source = ref<FactoryChartSource>(initialScope.source);
 const uploadId = ref<number | null>(initialScope.uploadId);
 const jointMode = ref(initialScope.jointRequested);
@@ -148,7 +152,7 @@ const uploadError = ref('');
 const period = ref<PeriodSelection>(initialScope.period);
 const analysisSubject = ref<string | null>(initialScope.analysisSubject);
 const subjectOptions = ref<Array<{ id: string; label: string }>>([]);
-const question = ref('');
+const question = ref(props.blacklake && typeof route.query.q === 'string' ? route.query.q.slice(0, 1000) : '');
 const pending = ref(false);
 const notice = ref('');
 const error = ref('');
@@ -182,7 +186,8 @@ const filteredCatalog = computed(() => {
 function catalogChartTypeLabel(chartType: string): string {
   return chartTypeNames[chartType] || '图表类型未提供';
 }
-const sourceLabel = computed(() => source.value === 'business' ? '业务系统' : '上传报表');
+const businessSourceLabel = computed(() => props.blacklake ? t('common.blacklakeFixed.ask.source') : '业务系统');
+const sourceLabel = computed(() => source.value === 'business' ? businessSourceLabel.value : '上传报表');
 const selectedJointUploads = computed<FactoryJointUploads | null>(() => {
   const value = { inspectionUploadId: inspectionUploadId.value, costUploadId: costUploadId.value };
   return source.value === 'upload' && jointMode.value && validJointUploads(value, uploadId.value) ? value : null;
@@ -570,8 +575,8 @@ async function sendQuestion(
       notice.value = '上下文已过期，需要显式重新发送问题。';
     } else {
       assistantTurn.text = errorMessage(err, '工厂分析暂时不可用，请稍后重试。');
-      error.value = assistantTurn.text;
-      if (!(err instanceof ApiError && err.code === 'DEMO_SANDBOX_ANALYSIS_UNAVAILABLE')) {
+      if (!(err instanceof ApiError && err.code === SANDBOX_ANALYSIS_UNAVAILABLE)) {
+        error.value = assistantTurn.text;
         retryQuestion.value = text;
       }
     }
@@ -683,7 +688,7 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
       <div class="scope-row">
         <label>数据源</label>
         <el-select :model-value="source" data-testid="factory-analysis-source" @update:model-value="onSourceChange">
-          <el-option label="业务系统" value="business" />
+          <el-option :label="businessSourceLabel" value="business" />
           <el-option label="上传报表" value="upload" />
         </el-select>
         <template v-if="source === 'upload'">
@@ -695,6 +700,7 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
           <span v-if="uploadError" class="scope-error">{{ uploadError }}</span>
         </template>
       </div>
+      <p v-if="blacklake && source === 'business'">{{ t('common.blacklakeFixed.ask.help') }}</p>
       <div v-if="source === 'upload' && jointMode" class="scope-row" data-testid="factory-analysis-joint-selection">
         <label>质检报表</label>
         <el-select v-model="inspectionUploadId" filterable clearable :loading="uploadsLoading" placeholder="选择质检明细" data-testid="factory-analysis-inspection-upload">
@@ -720,7 +726,6 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
 
     <div class="turns" data-testid="factory-analysis-turns">
       <article v-for="turn in turns" :key="turn.id" class="turn" :class="`turn--${turn.role}`">
-        <div class="turn__label">{{ turn.role === 'user' ? '我' : 'AI 工厂分析' }}</div>
         <div v-if="turn.metadata" class="turn__scope" data-testid="factory-analysis-turn-scope">工厂{{ factoryId }} · {{ turn.metadata.sourceLabel }} · {{ turn.metadata.periodLabel }} · {{ turn.metadata.scopeLabel || '全厂范围' }}</div>
         <div class="turn__text" :data-testid="turn.role === 'assistant' ? 'factory-analysis-answer' : 'factory-analysis-question'">{{ turn.text }}</div>
         <el-skeleton v-if="turn.loading" :rows="2" animated />
@@ -782,11 +787,32 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
 .scope-hint, .scope-error { color:var(--el-text-color-secondary); font-size:12px; }
 .scope-error { color:var(--el-color-warning); }
 .state-alert { margin-bottom:12px; }
-.turns { display:flex; flex-direction:column; gap:12px; margin-bottom:16px; }
-.turn { padding:14px 16px; border:1px solid var(--el-border-color-lighter); border-radius:10px; background:var(--el-bg-color); }
-.turn--user { background:var(--el-fill-color-extra-light); }
-.turn__label { margin-bottom:6px; color:var(--el-text-color-secondary); font-size:12px; font-weight:600; }
-.turn__text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:16px; line-height:1.55; }
+.turns {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 800px;
+  margin: 0 auto 16px;
+  padding: 0 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+.turn { box-sizing: border-box; min-width: 0; }
+.turn--assistant {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.turn--assistant + .turn--user { margin-top: 8px; }
+.turn--user {
+  align-self: flex-end;
+  max-width: min(70%, 560px);
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--el-fill-color);
+}
+.turn__text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:16px; line-height:1.6; }
 .clarification-note { margin-top:8px; color:var(--el-color-warning); font-size:13px; }
 .facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:8px; margin-top:12px; }
 .fact { display:flex; flex-direction:column; gap:3px; padding:9px; border-radius:6px; background:var(--el-fill-color-light); }
@@ -798,9 +824,11 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
 .answer-chart { min-width:0; padding:10px; border:1px solid var(--el-border-color-lighter); border-radius:8px; }
 .answer-chart__heading { display:flex; justify-content:space-between; gap:8px; margin-bottom:6px; }.answer-chart__heading span { color:var(--el-text-color-secondary); font-size:12px; }
 .followups { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.followups :deep(.el-button) { min-height: 32px; margin: 0; }
 .catalog-header { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }.catalog-header span { color:var(--el-text-color-secondary); font-size:12px; }.catalog-header .el-button { margin-left:auto; }
 .catalog-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin-top:10px; max-height:300px; overflow:auto; }
 .catalog-item { display:flex; flex-direction:column; gap:2px; padding:8px; border:1px solid var(--el-border-color-lighter); border-radius:6px; font-size:12px; }.catalog-item span,.catalog-item small { color:var(--el-text-color-secondary); }
 .composer { padding:12px; border:1px solid var(--el-border-color); border-radius:10px; background:var(--el-bg-color); }.composer__footer { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:8px; color:var(--el-text-color-secondary); font-size:12px; }
 @media (max-width:800px) { .answer-charts,.catalog-list { grid-template-columns:1fr; }.factory-analysis-chat__header { flex-direction:column; }.scope-row :deep(.period-selector) { min-width:100%; }.scope-row .el-select { flex:1; min-width:180px; } }
+@media (max-width: 420px) { .turn--user { max-width: min(78%, 320px); } }
 </style>
