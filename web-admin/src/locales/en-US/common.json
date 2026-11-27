@@ -1886,6 +1886,8 @@
   "common.blacklakeFixed.ask.checking": "Checking the factory's data source for questions…",
   "common.blacklakeFixed.ask.failed": "The factory's data source for questions could not be verified",
   "common.blacklakeFixed.ask.source": "Data synced from Blacklake",
+  "common.factoryChat.uploadReport": "Uploaded report",
+  "common.factoryChat.setPeriodAndProduct": "Set period and product",
   "common.blacklakeFixed.ask.help": "By default, answers use Blacklake production reporting data and work order costs you are authorized to view. Select an uploaded report separately.",
   "common.blacklakeFixed.board.current": "Current period",
   "common.blacklakeFixed.board.previous": "Comparison period",

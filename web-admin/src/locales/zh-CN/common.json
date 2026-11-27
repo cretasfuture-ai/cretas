@@ -1886,6 +1886,8 @@
   "common.blacklakeFixed.ask.checking": "正在核实本厂问数来源…",
   "common.blacklakeFixed.ask.failed": "暂时无法核实本厂问数来源",
   "common.blacklakeFixed.ask.source": "黑湖同步数据",
+  "common.factoryChat.uploadReport": "上传报表",
+  "common.factoryChat.setPeriodAndProduct": "设置期间与产品",
   "common.blacklakeFixed.ask.help": "默认按黑湖报工与已授权工单成本问数。上传报表需单独选择。",
   "common.blacklakeFixed.board.current": "本期",
   "common.blacklakeFixed.board.previous": "对比期",

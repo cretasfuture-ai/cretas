@@ -1886,6 +1886,8 @@
   "common.blacklakeFixed.ask.checking": "Verifica dell'origine dei dati per le domande sullo stabilimento…",
   "common.blacklakeFixed.ask.failed": "Impossibile verificare al momento l'origine dei dati per le domande sullo stabilimento",
   "common.blacklakeFixed.ask.source": "Dati sincronizzati da Blacklake",
+  "common.factoryChat.uploadReport": "Report caricato",
+  "common.factoryChat.setPeriodAndProduct": "Imposta periodo e prodotto",
   "common.blacklakeFixed.ask.help": "Per impostazione predefinita, le risposte si basano sulla registrazione della produzione in Blacklake e sui costi degli ordini di produzione che si è autorizzati a consultare. Selezionare separatamente un report caricato.",
   "common.blacklakeFixed.board.current": "Periodo corrente",
   "common.blacklakeFixed.board.previous": "Periodo di confronto",
