@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useT } from '@/i18n-pilot/useT';
+
+const { t } = useT();
 /**
  * SmartBI 查询模板管理
  * 支持查询模板的增删改查，帮助用户快速复用常用的分析查询
@@ -539,7 +542,7 @@ function formatDate(dateStr?: string): string {
         </el-breadcrumb>
         <h1>
           <el-icon><Tickets /></el-icon>
-          {{ customReports ? '自定义报表' : '查询模板管理' }}
+          {{ customReports ? t('common.smartBiNav.customReports') : '查询模板管理' }}
         </h1>
       </div>
       <div class="header-right">

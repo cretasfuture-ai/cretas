@@ -1,3 +1,4 @@
+import navZh from '@/locales/zh-CN/nav.json';
 /**
  * Vue Router 配置
  */
@@ -2620,17 +2621,17 @@ meta: { requiresAuth: true, title: '校准列表', module: 'system', roles: plat
       {
         path: smartBiPaths.overview, name: 'SmartBIOverview',
         component: () => import('@/views/smart-bi/SmartBiOverview.vue'),
-        meta: { title: '总览', requiresAuth: true },
+        meta: { title: navZh['nav.menu.smartbi_overview'], requiresAuth: true },
       },
       {
         path: smartBiPaths.production, name: 'SmartBIProductionCost',
         component: () => import('@/views/smart-bi/SmartBiProductionCost.vue'),
-        meta: { title: '生产与成本', requiresAuth: true },
+        meta: { title: navZh['nav.menu.smartbi_production_cost'], requiresAuth: true },
       },
       {
         path: smartBiPaths.inventory, name: 'SmartBIInventoryMaterial',
         component: () => import('@/views/smart-bi/SmartBiInventoryMaterial.vue'),
-        meta: { title: '进销存与物料', requiresAuth: true },
+        meta: { title: navZh['nav.menu.smartbi_inventory_material'], requiresAuth: true },
       },
       ...['/lsm/cost', '/unified/reports'].map(path => ({
         path, redirect: '/404',

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useT } from '@/i18n-pilot/useT';
+
+const { t } = useT();
 import { defineAsyncComponent, nextTick, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import FixedBiSourcePage from './FixedBiSourcePage.vue';
@@ -17,7 +20,7 @@ watch(() => route.query.section, async (section) => {
 
 <template>
   <div>
-    <h1>进销存与物料</h1>
+    <h1>{{ t('nav.menu.smartbi_inventory_material') }}</h1>
     <section v-if="canSee('inventory')" id="inventory">
       <FixedBiSourcePage page="supply"><Supply /></FixedBiSourcePage>
     </section>

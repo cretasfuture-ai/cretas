@@ -25,14 +25,14 @@ export const biSources = {
 export type BiSource = keyof typeof biSources;
 
 export const productionTabs = [
-  { key: 'data-analysis', title: '生产数据分析', group: 'production' },
-  { key: 'bom-achievement', title: 'BOM 用量对比', group: 'production' },
-  { key: 'process-io', title: '工序投入产出', group: 'production' },
-  { key: 'quality', title: '质量分析', group: 'production' },
-  { key: 'labor-efficiency', title: '人效', group: 'production' },
-  { key: 'cost-summary', title: '成本汇总', group: 'cost' },
-  { key: 'cost-variance', title: '成本差异', group: 'cost' },
-  { key: 'cost-exceptions', title: '成本损耗异常', group: 'cost' },
+  { key: 'data-analysis', titleKey: 'common.smartBiNav.productionAnalysis', group: 'production' },
+  { key: 'bom-achievement', titleKey: 'common.smartBiNav.bomComparison', group: 'production' },
+  { key: 'process-io', titleKey: 'common.smartBiNav.processIo', group: 'production' },
+  { key: 'quality', titleKey: 'common.smartBiNav.qualityAnalysis', group: 'production' },
+  { key: 'labor-efficiency', titleKey: 'common.smartBiNav.laborEfficiency', group: 'production' },
+  { key: 'cost-summary', titleKey: 'common.smartBiNav.costSummary', group: 'cost' },
+  { key: 'cost-variance', titleKey: 'common.smartBiNav.costVariance', group: 'cost' },
+  { key: 'cost-exceptions', titleKey: 'common.smartBiNav.costExceptions', group: 'cost' },
 ] as const;
 
 export function smartBiSourcesForRoute(path: string, query: LocationQuery): readonly BiSource[] {

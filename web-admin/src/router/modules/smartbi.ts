@@ -1,3 +1,4 @@
+import navZh from '@/locales/zh-CN/nav.json';
 /**
  * SmartBI 智能BI路由模块
  * 面向财务主管的经营分析工具
@@ -51,7 +52,7 @@ const smartBIRoutes: RouteRecordRaw[] = [
         name: 'SmartBIAnalysis',
         component: () => import('@/views/smart-bi/SmartBIAnalysis.vue'),
         meta: {
-          requiresAuth: true, title: '数据问答', icon: 'DataAnalysis', module: 'analytics',
+          requiresAuth: true, title: navZh['nav.menu.smartbi_ask'], icon: 'DataAnalysis', module: 'analytics',
         },
       },
       {
@@ -59,7 +60,7 @@ const smartBIRoutes: RouteRecordRaw[] = [
         name: 'SmartBIExcelUpload',
         component: () => import('@/views/smart-bi/ExcelUpload.vue'),
         meta: {
-          requiresAuth: true, title: '文件导入', icon: 'Upload', module: 'analytics',
+          requiresAuth: true, title: navZh['nav.menu.smartbi_file_import'], icon: 'Upload', module: 'analytics',
         },
       },
       {

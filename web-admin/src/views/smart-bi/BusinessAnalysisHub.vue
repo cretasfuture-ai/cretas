@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useT } from '@/i18n-pilot/useT';
+
+const { t } = useT();
 /**
  * BusinessAnalysisHub — 经营分析 (WS4)
  *
@@ -230,7 +233,7 @@ async function focusChart(key: string) {
           <el-tab-pane label="趋势" name="trend" lazy>
             <TrendsView />
           </el-tab-pane>
-          <el-tab-pane label="指标看板" name="kpi" lazy>
+          <el-tab-pane :label="t('common.smartBiNav.kpiBoard')" name="kpi" lazy>
             <el-tabs v-model="kpiSubTab" type="card" class="kpi-sub-tabs" @tab-change="syncKpiSubQuery">
               <el-tab-pane label="KPI看板" name="kpi" lazy>
                 <FactoryKpiPanel :key="authStore.factoryId" v-model:period="productionPeriod" />

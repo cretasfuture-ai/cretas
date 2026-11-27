@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useT } from '@/i18n-pilot/useT';
+
+const { t } = useT();
 import { computed, defineAsyncComponent, defineComponent, h, inject } from 'vue';
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router';
 import { ElEmpty } from 'element-plus';
@@ -17,7 +20,7 @@ const NativeProductionAnalysis = defineComponent({
     const external = inject(fixedBiHasExternalSource);
     return () => canSeeProductionDataAnalysis(auth.factoryType, external?.value ?? false)
       ? h(ProductionAnalysis)
-      : h(ElEmpty, { description: '无数据。当前工厂未接入此页所需的外部生产来源。' });
+      : h(ElEmpty, { description: t('common.smartBiNav.missingExternalSource') });
   },
 });
 const native = {
@@ -68,27 +71,27 @@ function select(tab: string, section?: string) {
 
 <template>
   <div>
-    <h1>生产与成本</h1>
+    <h1>{{ t('nav.menu.smartbi_production_cost') }}</h1>
     <nav v-for="group in (['production', 'cost'] as const)" :key="group" class="bi-tab-group">
-      <strong>{{ group === 'production' ? '生产' : '成本' }}</strong>
+      <strong>{{ group === 'production' ? t('common.smartBiNav.production') : t('common.smartBiNav.cost') }}</strong>
       <el-button v-for="tab in tabs.filter(tab => tab.group === group)" :key="tab.key"
         :type="active === tab.key ? 'primary' : 'default'" :aria-current="active === tab.key ? 'page' : undefined"
-        @click="select(tab.key)">{{ tab.title }}</el-button>
+        @click="select(tab.key)">{{ t(tab.titleKey) }}</el-button>
     </nav>
     <nav v-if="active === 'data-analysis' && legacySectionsAllowed && canSee('workshop-report')" class="bi-tab-group">
-      <el-button :type="section === 'data-analysis' ? 'primary' : 'default'" @click="select(active)">生产数据分析</el-button>
-      <el-button :type="section === 'workshop-report' ? 'primary' : 'default'" @click="select(active, 'workshop-report')">车间实时生产报表</el-button>
+      <el-button :type="section === 'data-analysis' ? 'primary' : 'default'" @click="select(active)">{{ t('common.smartBiNav.productionAnalysis') }}</el-button>
+      <el-button :type="section === 'workshop-report' ? 'primary' : 'default'" @click="select(active, 'workshop-report')">{{ t('common.smartBiNav.workshopReport') }}</el-button>
     </nav>
     <nav v-if="active === 'cost-summary'" class="bi-tab-group">
-      <el-button v-if="canSee('cost-summary')" :type="section === 'cost-summary' ? 'primary' : 'default'" @click="select(active)">成本汇总</el-button>
-      <el-button v-if="canSee('cost-summary')" :type="section === 'factory-cost' ? 'primary' : 'default'" @click="select(active, 'factory-cost')">成本分析</el-button>
-      <el-button v-if="legacySectionsAllowed && canSee('yield-cost')" :type="section === 'yield-cost' ? 'primary' : 'default'" @click="select(active, 'yield-cost')">成品出厂核算</el-button>
+      <el-button v-if="canSee('cost-summary')" :type="section === 'cost-summary' ? 'primary' : 'default'" @click="select(active)">{{ t('common.smartBiNav.costSummary') }}</el-button>
+      <el-button v-if="canSee('cost-summary')" :type="section === 'factory-cost' ? 'primary' : 'default'" @click="select(active, 'factory-cost')">{{ t('common.smartBiNav.costAnalysis') }}</el-button>
+      <el-button v-if="legacySectionsAllowed && canSee('yield-cost')" :type="section === 'yield-cost' ? 'primary' : 'default'" @click="select(active, 'yield-cost')">{{ t('common.smartBiNav.outboundCosting') }}</el-button>
     </nav>
     <FixedBiSourcePage v-if="section && showSection" :key="section" :page="modules[section]">
       <QualityResults v-if="section === 'quality'" analysis-only />
       <component v-else :is="native[section]" />
     </FixedBiSourcePage>
-    <el-empty v-else description="无数据。当前工厂类型或权限不支持此分析来源。" />
+    <el-empty v-else :description="t('common.smartBiNav.unavailableSource')" />
   </div>
 </template>
 

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useT } from '@/i18n-pilot/useT';
+
+const { t } = useT();
 import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { get } from '@/api/request';
@@ -49,7 +52,7 @@ watch(() => route.query.focus, async (focus) => {
 
 <template>
   <div class="bi-overview">
-    <h1>总览</h1>
+    <h1>{{ t('nav.menu.smartbi_overview') }}</h1>
     <FixedBiSourcePage v-if="canSee('dashboard') || canSee('overview') || canSee('indicators')"
       :page="canSee('dashboard') ? 'summary' : canSee('overview') ? 'overview' : 'indicator'">
       <Dashboard v-if="canSee('dashboard')" />
@@ -57,15 +60,15 @@ watch(() => route.query.focus, async (focus) => {
       <Indicators v-if="canSee('indicators')" />
     </FixedBiSourcePage>
     <el-card v-if="canSee('warnings')" id="bi-warnings" shadow="never">
-      <template #header>预警汇总</template>
-      <p>生产异常预警 · {{ warningLoading ? '正在读取' : warningCount === null ? '未取得条数' : `${warningCount} 条` }}</p>
+      <template #header>{{ t('common.smartBiNav.warningSummary') }}</template>
+      <p>{{ t('common.smartBiNav.productionAlert') }} · {{ warningLoading ? t('common.smartBiNav.countLoading') : warningCount === null ? t('common.smartBiNav.countUnavailable') : t('common.smartBiNav.warningCount', { count: warningCount }) }}</p>
       <router-link v-if="route.query.focus !== 'warnings'"
-        :to="{ path: smartBiPaths.overview, query: { ...route.query, focus: 'warnings' } }">查看预警详情</router-link>
+        :to="{ path: smartBiPaths.overview, query: { ...route.query, focus: 'warnings' } }">{{ t('common.smartBiNav.warningDetails') }}</router-link>
       <FixedBiSourcePage v-else page="alerts"><Alerts /></FixedBiSourcePage>
       <p v-if="canSee('quality')"><router-link
-        :to="{ path: smartBiPaths.production, query: { ...route.query, tab: 'quality' } }">质量分析</router-link> · 未取得条数</p>
+        :to="{ path: smartBiPaths.production, query: { ...route.query, tab: 'quality' } }">{{ t('common.smartBiNav.qualityAnalysis') }}</router-link> · {{ t('common.smartBiNav.countUnavailable') }}</p>
       <p v-if="canSee('cost-exceptions')"><router-link
-        :to="{ path: smartBiPaths.production, query: { ...route.query, tab: 'cost-exceptions' } }">成本损耗异常</router-link> · 未取得条数</p>
+        :to="{ path: smartBiPaths.production, query: { ...route.query, tab: 'cost-exceptions' } }">{{ t('common.smartBiNav.costExceptions') }}</router-link> · {{ t('common.smartBiNav.countUnavailable') }}</p>
     </el-card>
     <section v-if="canSee('report')" id="bi-report">
       <Reports v-if="route.query.reportId" />
