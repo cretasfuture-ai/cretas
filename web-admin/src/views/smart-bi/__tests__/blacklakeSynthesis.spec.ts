@@ -14,6 +14,12 @@ const build = (november = false) => ({
 } as unknown as Snapshot);
 const overview = { earliestActivityDate: '2026-10-15', stale: false } as Parameters<typeof blacklakeSynthesis>[1];
 describe('六膳门真实快照综合分析', () => {
+  it('有报工但数值为零不当成缺报，快照缺失明确标记', () => {
+    const rows = [{ reportDate: '2026-11-10', reportCount: 1, goodQty: 0 }] as Parameters<typeof detectBlacklakeDataGaps>[0];
+    expect(detectBlacklakeDataGaps(rows, ['2026-11-10', '2026-11-10'], null, null).missing).toEqual([]);
+    const result = blacklakeSynthesis({ period: ['2026-11-10', '2026-11-10'], production: null, cost: null }, overview, null, t);
+    expect(result.findings.join(' ')).toContain(t('common.blacklakeFixed.synthesis.gapUnavailable'));
+  });
   it('按真实报工数识别缺报和偏少，完整区间无提醒', () => {
     // Read-only SQL SUM(report_count), LIUSHANMEN, 2026-11-27.
     const counts = [30,35,44,42,36,37,41,30,45,41,45,52,28,40,25,61,36,31,24,23];

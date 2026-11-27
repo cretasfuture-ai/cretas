@@ -13,7 +13,7 @@ export function detectBlacklakeDataGaps(rows: ExternalProductionRow[], period: P
     const day = new Date(time).toISOString().slice(0, 10);
     const count = counts.get(day);
     if (!count) { missing.push(day); continue; }
-    const history = days.filter(d => d < day).slice(-14).map(d => counts.get(d) ?? 0);
+    const history = days.filter(d => d < day && (counts.get(d) ?? 0) > 0).slice(-14).map(d => counts.get(d) ?? 0);
     if (history.length === 14 && count < history.reduce((a, b) => a + b, 0) / history.length * 0.2) low.push(day);
   }
   const stale = !!collectedAt && (now.getTime() - Date.parse(collectedAt) > 36 * 3600000 ||
@@ -69,8 +69,8 @@ export function blacklakeSynthesis(snapshot: Snapshot, overview: ExternalProduct
   const warnings: string[] = [];
   if (overview?.stale || cost?.stale) warnings.push(t('common.blacklakeFixed.synthesis.stale'));
   if (cost?.summary?.overheadMissingCount) warnings.push(t('common.blacklakeFixed.synthesis.overhead'));
-  if (snapshot.period && snapshot.production) {
-    const gap = detectBlacklakeDataGaps(history, snapshot.period, snapshot.production.snapshotCollectedAt || overview?.snapshotCollectedAt || null, overview?.latestReportDate ?? null);
+  if (snapshot.period) {
+    const gap = detectBlacklakeDataGaps(history, snapshot.period, snapshot.production ? snapshot.production.snapshotCollectedAt || overview?.snapshotCollectedAt || null : null, overview?.latestReportDate ?? null);
     if (gap.unavailable) warnings.push(t('common.blacklakeFixed.synthesis.gapUnavailable'));
     else {
       if (gap.missing.length) warnings.push(t('common.blacklakeFixed.synthesis.gapMissing', { dates: gap.missing.join(', ') }));
