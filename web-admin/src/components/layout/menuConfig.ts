@@ -74,7 +74,7 @@ export const financeManagerMenu: MenuItem[] = [
   { path: '/smart-bi/analysis-hub', title: '经营分析', icon: 'TrendCharts', module: 'analytics', hideForFactoryTypes: ['FACTORY'] },
   { path: '/smart-bi/query', title: 'AI问答', icon: 'ChatDotRound', module: 'analytics', hideForFactoryTypes: ['FACTORY'] },
   { path: '/smart-bi/query-templates', title: '查询模板管理', icon: 'Tickets', module: 'analytics', hideForFactoryTypes: ['FACTORY'] },
-  { path: '/smart-bi/analysis', title: '智能数据分析', icon: 'DataAnalysis', module: 'analytics', hideForFactoryTypes: ['FACTORY'] },
+  { path: '/smart-bi/analysis', title: useT().zh('nav.menu.smartbi_ask'), icon: 'DataAnalysis', module: 'analytics', hideForFactoryTypes: ['FACTORY'] },
   // 🔴 2026-08-22: 加 hideForFactoryTypes。这两个是**餐饮口径**页(路由 module 是
   //   restaurantFinance, 路径在 /restaurant/ 下), 却出现在工厂租户的财务菜单里
   //   ⇒ owner 实测「答案都没有」—— 不是 403, 是工厂租户上**根本没有这类数据**。
@@ -628,7 +628,7 @@ const rawMenuConfig: MenuItem[] = [
       { path: '/smart-bi/dashboard', title: '经营驾驶舱', icon: 'Monitor', module: 'analytics' },
       // -- AI 探索 --
       // P3: /smart-bi/query 已合并入此页 query tab (redirect /smart-bi/query → /smart-bi/analysis?tab=query), 菜单项移除
-      { path: '/smart-bi/analysis', title: 'AI 问答 / 数据分析', icon: 'DataAnalysis', module: 'analytics', groupLabel: 'AI 探索' },
+      { path: '/smart-bi/analysis', title: useT().zh('nav.menu.smartbi_ask'), icon: 'DataAnalysis', module: 'analytics', groupLabel: 'AI 探索' },
       // -- 经营分析 --
       // WS4: 财务/销售/趋势/KPI·指标 合并为单一 hub。旧路径 (financial-dashboard/sales/
       // trends/kpi/indicator-center) 由 router redirect 保书签 → /smart-bi/analysis-hub?tab=。
@@ -639,7 +639,7 @@ const rawMenuConfig: MenuItem[] = [
       { path: '/analytics/alert-dashboard', title: '异常预警', icon: 'Warning', module: 'analytics' },
       { path: '/analytics/supply-chain', title: '进销存总览', icon: 'Histogram', module: 'analytics' },
       // -- 数据管理 --
-      { path: '/smart-bi/upload', title: 'Excel 上传', icon: 'Upload', module: 'analytics', groupLabel: '数据管理' },
+      { path: '/smart-bi/upload', title: useT().zh('nav.menu.smartbi_file_import'), icon: 'Upload', module: 'analytics', groupLabel: '数据管理' },
       { path: '/smart-bi/query-templates', title: '查询模板', icon: 'Tickets', module: 'analytics' },
       { path: '/smart-bi/data-completeness', title: '数据完整度', icon: 'DataAnalysis', module: 'analytics' },
       // Phase 0: 字段映射复核 — Excel 列无法自动映射时由人工确认并写入 pin (2026-06-15)
@@ -972,7 +972,7 @@ export function projectSmartBiMenu(visible: readonly MenuItem[], trial: boolean,
   const dataChildren = smartBiDataMenuOrder.flatMap<MenuItem>(path => {
     if (trial && !trialDataPaths.some(allowed => allowed === path)) return [];
     const child = leaves.get(path);
-    return child ? [{ ...child, title: path === '/smart-bi/upload' ? useT().zh('nav.menu.smartbi_file_import') : child.title, groupLabel: undefined }] : [];
+    return child ? [{ ...child, groupLabel: undefined }] : [];
   });
   const entries = [
     ...entry(smartBiPaths.overview, useT().zh('nav.menu.smartbi_overview'), overviewMenuPaths, 'Monitor'),

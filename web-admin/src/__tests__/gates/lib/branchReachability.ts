@@ -1467,8 +1467,10 @@ export function branchesIn(file: string): Branch[] {
         const isPlainAlias = stringReader(body, env, 0) !== null;
         const callName = ts.isCallExpression(body) ? calleeName(body) : null;
         const knownWorkdeskComposable = callName === 'useWorkdeskIntent' || callName === 'useWorkdeskRequest';
-        // `withDefaults(defineProps<...>)` is a declaration, never a gate.
-        if (callName !== 'withDefaults' && (
+        // Vue declarations return configuration objects. The visitor still inspects
+        // conditions inside the component setup and render functions.
+        const vueDeclaration = callName === 'withDefaults' || callName === 'defineComponent';
+        if (!vueDeclaration && (
           isBooleanShaped(body, env) ||
           (couldHideADecision && !isPlainAlias && mentionsCarrier(body, env) &&
             (!ts.isCallExpression(body) || (!knownWorkdeskComposable && hasRoleDecision(body, env))))
@@ -1725,6 +1727,7 @@ export function buildHarness(): Promise<Harness> {
     // 截获**生产的**守卫：把 setupRouterGuards 挂到一个假 router 上。
     let captured: GuardFn | null = null;
     routerMod.setupRouterGuards({
+      resolve: routerMod.default.resolve.bind(routerMod.default),
       beforeEach: (cb: GuardFn) => {
         captured = cb;
       },

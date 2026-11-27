@@ -340,6 +340,21 @@ describe('分支可达性（棘轮：空转的权限分支只许变少）', () =
     expect(f?.values['viewer@FACTORY']).toBe('F');
   });
 
+  it('counts the condition inside an inline Vue component once', () => {
+    const findings = judgeSource(
+      H,
+      SFC("import { defineComponent, h } from 'vue';" +
+        "const InlinePanel = defineComponent({ setup() {" +
+        "return () => authStore.factoryType === 'FACTORY' ? h('div') : null;" +
+        "} });"),
+      ['factory_super_admin@FACTORY', 'factory_super_admin@RESTAURANT'],
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]?.verdict).toBe('EFFECTIVE');
+    expect(findings[0]?.values['factory_super_admin@FACTORY']).toBe('T');
+    expect(findings[0]?.values['factory_super_admin@RESTAURANT']).toBe('F');
+  });
+
   it('动态配置对照：不硬编码默认角色的 L1/L2 模块仍有真/假两侧', () => {
     expect(RUNTIME_CONFIGURABLE_PERMISSION_MODULES)
       .toContain('production_report_correction');

@@ -55,7 +55,7 @@ describe('FIN fresh dedicated menu through current sidebar and route contracts',
   });
   it('retains factory OA and all four existing finance entries', async () => {
     identity(); const { w } = await sidebar(); for (const title of ['个人 OA', '应收应付', '销售开票', '采购收票', '收款管理']) expect(w.text()).toContain(title);
-    expect(w.text()).not.toContain('供应商月对账'); expect(w.text()).not.toContain('智能数据分析');
+    expect(w.text()).not.toContain('供应商月对账'); expect(w.text()).not.toContain('数据问答');
   });
   it('read-only finance can navigate without gaining write permission', async () => {
     const p = identity('FACTORY', 'r'); const before = JSON.stringify(p.currentPermissions); const { w } = await sidebar();
