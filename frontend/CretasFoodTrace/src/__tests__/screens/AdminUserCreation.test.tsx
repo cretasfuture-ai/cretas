@@ -117,10 +117,7 @@ it('requests an enabled account from the platform user creation screen', async (
   fireEvent.press(screen.getAllByText('选择工厂')[0]!);
   fireEvent.press(screen.getByText('Other Factory'));
   fireEvent.press(screen.getByText('QA Factory'));
-  const confirmFactory = screen.UNSAFE_getAllByType(Button).find(button =>
-    Array.isArray(button.props.children) && button.props.children.includes(1));
-  if (!confirmFactory) throw new Error('Missing factory confirmation button');
-  fireEvent.press(confirmFactory);
+  fireEvent.press(screen.getByTestId('confirm-factory-selection'));
   fireEvent.press(submit);
 
   await expectCreateRequest('/api/mobile/F006/users', {

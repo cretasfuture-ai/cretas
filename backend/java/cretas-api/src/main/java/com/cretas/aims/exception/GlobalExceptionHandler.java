@@ -1,6 +1,8 @@
 package com.cretas.aims.exception;
 
 import com.cretas.aims.dto.common.ApiResponse;
+import com.cretas.aims.dto.user.CreateUserRequest;
+import com.cretas.aims.entity.enums.FactoryUserRole;
 import com.cretas.aims.enums.ErrorCode;
 import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.i18n.FactoryLocaleResolver;
@@ -1028,6 +1030,10 @@ public class GlobalExceptionHandler {
             }
             if (cause instanceof com.fasterxml.jackson.databind.exc.InvalidFormatException ife) {
                 Class<?> target = ife.getTargetType();
+                if (target == FactoryUserRole.class && ife.getPath().stream().anyMatch(
+                        reference -> reference.getFrom() instanceof CreateUserRequest)) {
+                    return ApiResponse.error(400, "所选角色不受支持，请更新应用后重新选择角色。");
+                }
                 if (target != null && (target == java.time.LocalDate.class
                         || target == java.time.LocalDateTime.class)) {
                     Object val = ife.getValue();

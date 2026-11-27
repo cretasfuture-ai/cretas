@@ -735,6 +735,7 @@ export default function UserCreateScreen() {
 
           <Button
             mode="contained"
+            testID="confirm-factory-selection"
             onPress={() => setFactoryModalVisible(false)}
             style={styles.modalButton}
           >

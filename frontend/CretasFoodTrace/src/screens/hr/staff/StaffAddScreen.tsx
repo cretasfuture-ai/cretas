@@ -136,7 +136,7 @@ export default function StaffAddScreen() {
     try {
       const res = await userApiClient.createUser({
         username: formData.username,
-        realName: formData.fullName,
+        realName: formData.fullName, // API uses realName
         phone: formData.phone,
         email: formData.email || undefined,
         department: formData.departmentId || undefined, // API uses 'department' string field
