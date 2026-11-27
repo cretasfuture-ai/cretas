@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from common.ai_output_language import request_ai_locale
 from smartbi.services import external_production as snapshots
-from . import blacklake_ask, blacklake_cost, blacklake_production, blacklake_yield, configured_source, conversation, engine, native_period, relative_period
+from . import blacklake_ask, blacklake_cost, blacklake_gaps, blacklake_production, blacklake_yield, configured_source, conversation, engine, native_period, relative_period
 from .sources import dates
 
 
@@ -675,7 +675,8 @@ async def answer(
                 f"Total work order cost in the trend: {amount} CNY (excluding dates with negative costs and manufacturing overhead).",
                 f"Costo totale degli ordini di produzione nella serie: {amount} CNY (escluse le date con costi negativi e le spese generali di produzione).",
             ) if amount is not None else None
-        return respond(scope, period, prefix + (result or missing) + _provenance(collected, stale, tr),
+        coverage = await blacklake_gaps.coverage_notice(factory_id, start, end, tr) if start and end else ''
+        return respond(scope, period, prefix + (result or missing) + _provenance(collected, stale, tr) + coverage,
                        "answered" if result else "unavailable", products, label, charts=charts, catalog_charts=catalog)
     except ValueError as exc:
         message = tr(f"{exc}。", "Choose a shorter date range or specify a single product.",
