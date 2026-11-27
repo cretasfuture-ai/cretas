@@ -7,6 +7,7 @@
   "sales.finishedGoods.beforeAdjustment": "Quantity before",
   "sales.finishedGoods.afterAdjustment": "Quantity after",
   "sales.finishedGoods.adjustmentReason": "Reason",
+  "sales.orders_detail.cancelledWithBackgroundRelease": "Order cancelled. Stock reserved for finished product lines will be released in the background.",
   "sales.orders_detail.unlabeledBatch": "Unlabeled batch",
   "sales.deliveryAllocation.batchNumber": "Batch number",
   "sales.deliveryAllocation.productionDate": "Production date",
@@ -723,6 +724,8 @@
   "sales.salesorderlistux.label_6744b4c6a9aa": "Closed",
   "sales.orderEntry.gramNetContentHint": "The sales unit is grams. Check the product net content and the quantity on this line.",
   "sales.orderEntry.creatorUnavailable": "Creator name unavailable",
+  "sales.orderEntry.reviewerUnavailable": "Approver name unavailable",
+  "sales.orderEntry.systemReview": "Automatic approval",
   "sales.returnDetail.refundTitle": "Customer cash refund (manual entry)",
   "sales.returnDetail.refundFinanceOnly": "Finance records refunds. This account does not have access to Finance."
 }

@@ -25,7 +25,6 @@ from pydantic import BaseModel
 
 from smartbi.config import get_pg_pool
 from smartbi.services.materialized_analytics.persistence import readable_template_rows
-from common.ai_level_context import skip_unpartitioned_cache
 from smartbi.gold import (
     channel_breakdown,
     daily_trend,
@@ -47,6 +46,8 @@ from smartbi.gold import (
 from smartbi.gold.gold_read_cache import GoldReadCache, compute_cache_key
 from smartbi.services.insight_price_visibility import can_view_insight_prices
 from smartbi.services.materialized_analytics.price_projection import restrict_stored_item
+from smartbi.services.materialized_analytics.action_rec_formatter import aggregation_for_measure
+from smartbi.services.materialized_analytics.compute.polars_backend import _META_LABELS
 from smartbi.tenant_ctx import INTERNAL_SENTINEL, get_factory_id, set_factory_id
 from smartbi_compat._rbac_strip import PRICE_VIEW_ROLES, strip_price_for_role
 from smartbi.services.dashboard_price_projection import platform_reader, price_projected_route
@@ -521,8 +522,6 @@ async def _query_analysis_results_batch(
     """
     if not template_codes:
         return {"items": [], "missing_codes": [], "never_materialized_codes": []}
-    if skip_unpartitioned_cache(factory_id):
-        return {"items": [], "missing_codes": sorted(set(template_codes)), "never_materialized_codes": []}
 
     async with pool.acquire() as conn:
         if upload_id is not None:
@@ -597,6 +596,41 @@ async def _project_template_items(result: dict, request: Request) -> dict:
     return _apply_rbac_strip(result, _get_role(request))
 
 
+async def _dashboard_template_facts(pool, factory_id: str, items: list[dict]) -> None:
+    """Replace the cached Top-N share using all valid detail rows of the same upload."""
+    for item in items:
+        if item["template_code"] != "top_n_by_dim":
+            continue
+        result = item["analysis_result"] or {}
+        kpis = item["kpi_values"] or {}
+        item["kpi_values"] = kpis
+        kpis.pop("top_share_pct", None)
+        data = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(data, dict):
+            continue
+        dimension, measure, top_value = data.get("primary_dim"), data.get("measure"), kpis.get("top_value")
+        if not (isinstance(dimension, str) and isinstance(measure, str)
+                and isinstance(top_value, (int, float)) and aggregation_for_measure(measure) == "sum"):
+            continue
+        async with pool.acquire() as conn:
+            total = await conn.fetchval(
+                """
+                SELECT SUM(CASE WHEN btrim(d.row_data ->> $4::text) ~ $6
+                                THEN (d.row_data ->> $4::text)::numeric END)
+                FROM smart_bi_dynamic_data d
+                JOIN smart_bi_pg_excel_uploads u ON u.id = d.upload_id
+                WHERE u.factory_id = $1 AND d.upload_id = $2
+                  AND d.row_data ->> $3::text IS NOT NULL
+                  AND NOT (d.row_data ->> $3::text = ANY($5::text[]))
+                """,
+                factory_id, item["upload_id"], dimension, measure, sorted(_META_LABELS),
+                r"^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]{1,3})?$",
+            )
+        if total is not None and total > 0:
+            data["full_total"] = float(total)
+            kpis["top_share_pct"] = round(top_value / float(total) * 100, 2)
+
+
 @router.get("/analysis-results")
 async def get_analysis_results(
     request: Request,
@@ -604,6 +638,7 @@ async def get_analysis_results(
     template_code: Optional[str] = Query(None, description="Single template; alias for template_codes=<code>"),
     template_codes: Optional[str] = Query(None, description="CSV of template codes (1..20)"),
     factory_id: Optional[str] = Query(None, description="belt-and-suspenders; defaults to JWT tenant"),
+    dashboard_facts: bool = False,
 ):
     """Read materialized template results from smart_bi_pg_analysis_results.
 
@@ -622,6 +657,8 @@ async def get_analysis_results(
         { items: [...] }
     - Neither codes nor upload_id:
         HTTP 400
+
+    dashboard_facts reconciles the ranking proportion against the full upload.
     """
     fid = _resolve_tenant(factory_id)
     pool = await get_pg_pool()
@@ -643,6 +680,8 @@ async def get_analysis_results(
             result = await _query_analysis_results_batch(
                 pool, fid, codes_list, upload_id,
             )
+            if dashboard_facts:
+                await _dashboard_template_facts(pool, fid, result["items"])
             return await _project_template_items(result, request)
         except HTTPException:
             raise
@@ -656,8 +695,6 @@ async def get_analysis_results(
             status_code=400,
             detail="Provide template_codes= or upload_id=",
         )
-    if skip_unpartitioned_cache(fid):
-        return await _project_template_items({"items": []}, request)
     try:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
@@ -700,12 +737,15 @@ def _row_to_result(row) -> dict:
     def _iso(dt):
         return dt.isoformat() if dt is not None else None
 
+    analysis = _j(row["analysis_result"])
+    if isinstance(analysis, dict):
+        analysis = {key: value for key, value in analysis.items() if key != "rule_insight"}
     return {
         "upload_id": int(row["upload_id"]),
         "template_code": row["template_code"],
         "domain": row["domain"],
         "analysis_type": row["analysis_type"],
-        "analysis_result": _j(row["analysis_result"]),
+        "analysis_result": analysis,
         "chart_configs": _j(row["chart_configs"]),
         "kpi_values": _j(row["kpi_values"]),
         "insights": _j(row["insights"]),
