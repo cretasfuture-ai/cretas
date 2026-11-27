@@ -3,7 +3,11 @@ package com.cretas.aims.controller;
 import com.cretas.aims.entity.Supplier;
 import com.cretas.aims.annotation.RequirePermission;
 import com.cretas.aims.repository.SupplierRepository;
+import com.cretas.aims.security.ArApAmountAccess;
+import com.cretas.aims.security.PriceSensitiveContext;
 import com.cretas.aims.service.SupplierAdmissionRuleService;
+import com.cretas.aims.service.report.ArApReportProjection;
+import com.cretas.aims.service.report.CounterpartyAmountProjection;
 import com.cretas.aims.util.ErrorSanitizer;
 import com.cretas.aims.service.SupplierAdmissionRuleService.*;
 import io.swagger.v3.oas.annotations.Operation;
@@ -38,6 +42,7 @@ public class SupplierAdmissionController {
 
     private final SupplierAdmissionRuleService supplierAdmissionRuleService;
     private final SupplierRepository supplierRepository;
+    private final ArApAmountAccess amountAccess;
 
     /**
      * 评估供应商准入资格
@@ -367,7 +372,11 @@ public class SupplierAdmissionController {
 
             // 构建报告
             Map<String, Object> report = new HashMap<>();
-            report.put("supplier", buildSupplierSummary(supplier));
+            boolean showAmounts = CounterpartyAmountProjection.visible(amountAccess, factoryId);
+            report.put("supplier", buildSupplierSummary(supplier, showAmounts));
+            if (!showAmounts) {
+                report.put(ArApReportProjection.NOTICE, ArApAmountAccess.deniedMessage());
+            }
             report.put("admissionEvaluation", admissionResult);
             report.put("generatedAt", java.time.LocalDateTime.now().toString());
 
@@ -388,7 +397,7 @@ public class SupplierAdmissionController {
     /**
      * 构建供应商摘要信息
      */
-    private Map<String, Object> buildSupplierSummary(Supplier supplier) {
+    private Map<String, Object> buildSupplierSummary(Supplier supplier, boolean showAmounts) {
         Map<String, Object> summary = new HashMap<>();
         summary.put("id", supplier.getId());
         summary.put("name", supplier.getName());
@@ -399,8 +408,11 @@ public class SupplierAdmissionController {
         summary.put("isActive", supplier.getIsActive());
         summary.put("businessLicense", supplier.getBusinessLicense() != null ? "已提供" : "未提供");
         summary.put("qualityCertificates", supplier.getQualityCertificates());
-        summary.put("creditLimit", supplier.getCreditLimit());
-        summary.put("currentBalance", supplier.getCurrentBalance());
+        if (showAmounts) {
+            summary.put("creditLimit", supplier.getCreditLimit());
+            summary.put("currentBalance", supplier.getCurrentBalance());
+            PriceSensitiveContext.approveKeys(summary, Set.of("creditLimit", "currentBalance"));
+        }
         return summary;
     }
 }

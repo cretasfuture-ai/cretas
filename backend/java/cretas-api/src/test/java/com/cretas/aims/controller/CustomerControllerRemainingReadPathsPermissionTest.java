@@ -225,6 +225,7 @@ class CustomerControllerRemainingReadPathsPermissionTest {
         when(customerService.getCustomersWithOutstandingBalance(anyString())).thenReturn(List.of());
         when(customerService.getCustomerPurchaseHistory(anyString(), anyString())).thenReturn(List.of());
         when(customerService.getCustomerStatistics(anyString(), anyString())).thenReturn(Map.of());
+        when(customerService.getOverallCustomerStatistics(anyString())).thenReturn(Map.of());
         when(customerService.getCustomerById(anyString(), anyString())).thenReturn(new CustomerDTO());
         when(customerService.exportCustomerList(anyString(), org.mockito.ArgumentMatchers.anyBoolean()))
                 .thenReturn(new byte[] {1, 2, 3});

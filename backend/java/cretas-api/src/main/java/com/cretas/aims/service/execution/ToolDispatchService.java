@@ -962,6 +962,8 @@ public class ToolDispatchService {
             // scope can change between turns, and old entries predate voucher filtering.
             boolean cacheableRead = !writeOperation && !boundRead && access != null && access.cacheable()
                     && !SupplierComparisonReadIntent.TOOL.equals(tool.getToolName())
+                    // Previous customer statistics cache entries predate the counterparty amount projection.
+                    && !com.cretas.aims.ai.tool.impl.crm.CustomerStatsTool.TOOL_NAME.equals(tool.getToolName())
                     && !VOUCHER_REPORT_TOOLS.contains(tool.getToolName());
             if (cacheableRead && replayAccess == null
                     && redundancyService.isRedundant(sessionId, tool.getToolName(), cacheParams)) {

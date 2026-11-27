@@ -2,7 +2,9 @@ package com.cretas.aims.controller;
 
 import com.cretas.aims.dto.common.ApiResponse;
 import com.cretas.aims.dto.customer.CreditStatusDTO;
+import com.cretas.aims.security.ArApAmountAccess;
 import com.cretas.aims.service.crm.CustomerCreditCheckService;
+import com.cretas.aims.service.report.CounterpartyAmountProjection;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -32,11 +34,12 @@ import java.math.BigDecimal;
 public class CustomerCreditController {
 
     private final CustomerCreditCheckService creditCheckService;
+    private final ArApAmountAccess amountAccess;
 
     @GetMapping("/{customerId}/credit-status")
     @Operation(
             summary = "查询客户信用状态",
-            description = "返回 creditLimit / used / available / exceeds / severity / suggestedAction, 供信用面板 + SO 创建前预检."
+            description = "信用面板金额受往来金额权限控制；传入拟下单金额时只返回是否超额。"
     )
     public ApiResponse<CreditStatusDTO> getCreditStatus(
             @Parameter(description = "工厂ID", example = "F001", required = true)
@@ -46,6 +49,9 @@ public class CustomerCreditController {
             @Parameter(description = "可选: 拟下单金额, 用于预判是否超额", example = "5000.00")
             @RequestParam(required = false) BigDecimal requestedAmount) {
 
+        if (requestedAmount == null && !CounterpartyAmountProjection.visible(amountAccess, factoryId)) {
+            return ApiResponse.success(ArApAmountAccess.deniedMessage(), null);
+        }
         BigDecimal req = requestedAmount != null ? requestedAmount : BigDecimal.ZERO;
         log.debug("查询客户信用: factoryId={}, customerId={}, requestedAmount={}",
                 factoryId, customerId, req);

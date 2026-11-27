@@ -1,7 +1,9 @@
 package com.cretas.aims.ai.tool.impl.crm;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.security.ArApAmountAccess;
 import com.cretas.aims.service.CustomerService;
+import com.cretas.aims.service.report.CounterpartyAmountProjection;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -20,13 +22,17 @@ import java.util.*;
 @Slf4j
 @Component
 public class CustomerStatsTool extends AbstractBusinessTool {
+    public static final String TOOL_NAME = "customer_stats";
 
     @Autowired
     private CustomerService customerService;
 
+    @Autowired
+    private ArApAmountAccess amountAccess;
+
     @Override
     public String getToolName() {
-        return "customer_stats";
+        return TOOL_NAME;
     }
 
     @Override
@@ -82,18 +88,19 @@ public class CustomerStatsTool extends AbstractBusinessTool {
         Boolean includeTypeDistribution = getBoolean(params, "includeTypeDistribution", true);
 
         Map<String, Object> result = new HashMap<>();
+        boolean showAmounts = CounterpartyAmountProjection.visible(amountAccess, factoryId);
 
         if (customerId != null && !customerId.trim().isEmpty()) {
             // 查询单个客户统计
             Map<String, Object> customerStats = customerService.getCustomerStatistics(factoryId, customerId);
             result.put("customerId", customerId);
-            result.put("customerStatistics", customerStats);
+            result.put("customerStatistics", CounterpartyAmountProjection.customer(customerStats, showAmounts));
             result.put("type", "INDIVIDUAL");
             log.info("客户统计查询完成 - 客户ID: {}", customerId);
         } else {
             // 查询整体统计
             Map<String, Object> overallStats = customerService.getOverallCustomerStatistics(factoryId);
-            result.put("overallStatistics", overallStats);
+            result.put("overallStatistics", CounterpartyAmountProjection.overall(overallStats, showAmounts));
             result.put("type", "OVERALL");
 
             if (includeRatingDistribution) {

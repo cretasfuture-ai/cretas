@@ -2,6 +2,8 @@ package com.cretas.aims.controller.inventory;
 
 import com.cretas.aims.security.AuthenticatedActorType;
 import com.cretas.aims.security.AuthenticatedActor;
+import com.cretas.aims.security.ArApAmountAccess;
+import com.cretas.aims.security.DataScopeResolver;
 import com.cretas.aims.config.PermissionInterceptor;
 import com.cretas.aims.config.PriceSensitiveContextFilter;
 import com.cretas.aims.controller.CustomerController;
@@ -306,7 +308,13 @@ class PurchasePriceVisibilityConfigContractTest {
                 "pendingReceiptAmount", new BigDecimal("20"), "pendingInvoiceAmount", new BigDecimal("50"),
                 "pendingPayable", new BigDecimal("35"), "paidAmount", new BigDecimal("15"),
                 "committedOrderCount", 2L));
-        return new SupplierController(service, null, null, null, json);
+        var controller = new SupplierController(service, null, null, null, json);
+        var scopes = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        when(scopes.queryForObject(anyString(), eq(String.class), eq(F), anyString())).thenReturn("ALL");
+        ReflectionTestUtils.setField(controller, "amountAccess",
+                new ArApAmountAccess(new PriceVisibility(permissions), users,
+                        new DataScopeResolver(users, null, scopes)));
+        return controller;
     }
 
     private ArApController receivableItems() {
@@ -737,7 +745,8 @@ class PurchasePriceVisibilityConfigContractTest {
         grant("warehouse_manager", "procurement", null);
         JsonNode hidden = body(WAREHOUSE, url, 200).path("data");
         assertTradeAmounts(hidden, "supplierId", "SUP-1", purchasing, false);
-        assertTradeAmounts(hidden, "supplierId", "SUP-1", payables, false);
+        payables.keySet().forEach(key -> assertThat(hidden.has(key)).as(key).isFalse());
+        assertThat(hidden.path("arApAmountNotice").asText()).isEqualTo(ArApAmountAccess.deniedMessage());
     }
 
     @Test

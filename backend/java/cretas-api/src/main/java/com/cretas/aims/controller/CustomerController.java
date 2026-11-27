@@ -21,6 +21,9 @@ import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.enums.ErrorCode;
 import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.security.AuthenticatedActor;
+import com.cretas.aims.security.ArApAmountAccess;
+import com.cretas.aims.service.report.CounterpartyAmountProjection;
+import org.springframework.beans.factory.annotation.Autowired;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -99,6 +102,9 @@ import java.util.Map;
 @RequiredArgsConstructor
 @Tag(name = "客户管理", description = "客户管理相关接口，包括客户的创建、查询、更新、删除，状态管理、评级评分、信用额度及余额管理，购买历史统计、VIP客户查询、Excel导入导出，以及客户类型/行业分布统计等功能")
 public class CustomerController {
+
+    @Autowired
+    private ArApAmountAccess amountAccess;
 
     private final CustomerService customerService;
     private final MobileService mobileService;
@@ -615,7 +621,9 @@ public class CustomerController {
             @PathVariable @NotBlank String customerId) {
 
         Map<String, Object> statistics = customerService.getCustomerStatistics(factoryId, customerId);
-        return ApiResponse.success(CounterpartyStatisticsResponse.Customer.from(statistics));
+        boolean showAmounts = CounterpartyAmountProjection.visible(amountAccess, factoryId);
+        return ApiResponse.success(CounterpartyStatisticsResponse.Customer.from(
+                CounterpartyAmountProjection.customer(statistics, showAmounts)));
     }
 
     /**
@@ -937,6 +945,7 @@ public class CustomerController {
             @PathVariable @NotBlank String factoryId) {
 
         Map<String, Object> statistics = customerService.getOverallCustomerStatistics(factoryId);
-        return ApiResponse.success(statistics);
+        return ApiResponse.success(CounterpartyAmountProjection.overall(statistics,
+                CounterpartyAmountProjection.visible(amountAccess, factoryId)));
     }
 }

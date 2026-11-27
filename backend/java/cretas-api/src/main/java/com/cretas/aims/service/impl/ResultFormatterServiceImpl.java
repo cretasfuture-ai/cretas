@@ -1722,22 +1722,40 @@ public class ResultFormatterServiceImpl implements ResultFormatterService {
     }
 
     private String formatCustomerStats(Map<String, Object> data) {
-        Integer totalCustomers = getInteger(data, "totalCustomers");
-        Integer activeCustomers = getInteger(data, "activeCustomers");
-        Double totalSales = getDouble(data, "totalSales");
         String message = getString(data, "message");
-
         if (message != null && !message.isEmpty()) return message;
 
-        if (totalCustomers == null && activeCustomers == null && totalSales == null) {
+        Map<String, Object> individual = asMap(data.get("customerStatistics"));
+        Map<String, Object> overall = asMap(data.get("overallStatistics"));
+        Map<String, Object> statistics = individual != null ? individual : overall != null ? overall : data;
+        Integer totalCustomers = getInteger(statistics, "totalCustomers");
+        Integer activeCustomers = getInteger(statistics, "activeCustomers");
+        Double totalSales = getDouble(statistics, "totalSales");
+        if (individual == null && overall == null && totalCustomers == null && activeCustomers == null && totalSales == null) {
             return "当前暂无客户统计数据。请先在客户管理中录入客户信息。";
         }
 
         StringBuilder sb = new StringBuilder("客户统计：\n\n");
+        if (individual != null) {
+            String customerName = getString(individual, "customerName");
+            sb.append("• 客户：").append(customerName != null ? customerName : getString(individual, "customerId")).append('\n');
+            appendCustomerAmount(sb, individual, "creditLimit", "信用额度");
+            appendCustomerAmount(sb, individual, "currentBalance", "当前余额");
+            appendCustomerAmount(sb, individual, "creditAvailable", "可用额度");
+        } else if (overall != null) {
+            appendCustomerAmount(sb, overall, "totalOutstandingBalance", "总欠款");
+            appendCustomerAmount(sb, overall, "totalCreditLimit", "总信用额度");
+        }
         if (totalCustomers != null) sb.append(String.format("• 客户总数：%d 位\n", totalCustomers));
         if (activeCustomers != null) sb.append(String.format("• 活跃客户：%d 位\n", activeCustomers));
         if (totalSales != null) sb.append(String.format("• 累计销售额：¥%s\n", AMOUNT_FORMATTER.format(totalSales)));
         return sb.toString();
+    }
+
+    private void appendCustomerAmount(StringBuilder output, Map<String, Object> statistics, String key, String label) {
+        if (statistics.get(key) instanceof Number amount) {
+            output.append("• ").append(label).append("：¥").append(AMOUNT_FORMATTER.format(amount)).append('\n');
+        }
     }
 
     private String formatSalesStats(Map<String, Object> data) {

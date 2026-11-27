@@ -2,30 +2,33 @@ package com.cretas.aims.dto.inventory;
 
 import com.cretas.aims.security.PriceSensitive;
 import com.cretas.aims.service.inventory.TradeCaliberSettings;
+import com.cretas.aims.service.report.ArApReportProjection;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.math.BigDecimal;
 import java.util.Map;
 
-/** HTTP projections of the ledger statistics, including the existing compatibility keys. */
+/** HTTP serialization of counterparty statistics after the ledger amount projection. */
 public final class CounterpartyStatisticsResponse {
     private CounterpartyStatisticsResponse() {
     }
 
     public record Customer(
             String customerId, String customerName, String type, String industry, Integer rating,
-            @PriceSensitive BigDecimal creditLimit,
-            @PriceSensitive BigDecimal currentBalance,
-            @PriceSensitive BigDecimal creditAvailable,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal creditLimit,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal currentBalance,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal creditAvailable,
             Boolean isActive, Long committedOrderCount,
             @PriceSensitive BigDecimal contractAmount,
             @PriceSensitive BigDecimal averageOrderValue,
             String lastOrderDate,
             @PriceSensitive BigDecimal pendingShipmentAmount,
             @PriceSensitive BigDecimal pendingInvoiceAmount,
-            @PriceSensitive BigDecimal pendingCollection,
-            @PriceSensitive BigDecimal receivedAmount,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal pendingCollection,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal receivedAmount,
             Long totalOrders,
-            @PriceSensitive BigDecimal totalSales, TradeCaliberSettings.LedgerMode counterpartyLedgerScopeMode) {
+            @PriceSensitive BigDecimal totalSales, TradeCaliberSettings.LedgerMode counterpartyLedgerScopeMode,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String arApAmountNotice) {
 
         public static Customer from(Map<String, Object> statistics) {
             return new Customer((String) statistics.get("customerId"), (String) statistics.get("customerName"),
@@ -38,23 +41,25 @@ public final class CounterpartyStatisticsResponse {
                     (BigDecimal) statistics.get("pendingInvoiceAmount"), (BigDecimal) statistics.get("pendingCollection"),
                     (BigDecimal) statistics.get("receivedAmount"), (Long) statistics.get("totalOrders"),
                     (BigDecimal) statistics.get("totalSales"),
-                    (TradeCaliberSettings.LedgerMode) statistics.get(TradeCaliberSettings.LEDGER_KEY));
+                    (TradeCaliberSettings.LedgerMode) statistics.get(TradeCaliberSettings.LEDGER_KEY),
+                    (String) statistics.get(ArApReportProjection.NOTICE));
         }
     }
 
     public record Supplier(
             String supplierId, String supplierName, Integer rating, Boolean isActive, Long committedOrderCount,
-            @PriceSensitive(permission = PriceSensitive.PURCHASE_OR_FINANCE) BigDecimal creditLimit,
-            @PriceSensitive(permission = PriceSensitive.PURCHASE_OR_FINANCE) BigDecimal currentBalance,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal creditLimit,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal currentBalance,
             @PriceSensitive(permission = PriceSensitive.PURCHASE) BigDecimal purchaseAmount,
             @PriceSensitive(permission = PriceSensitive.PURCHASE) BigDecimal pendingReceiptAmount,
             @PriceSensitive(permission = PriceSensitive.PURCHASE) BigDecimal pendingInvoiceAmount,
-            @PriceSensitive(permission = PriceSensitive.PURCHASE_OR_FINANCE) BigDecimal pendingPayable,
-            @PriceSensitive(permission = PriceSensitive.PURCHASE_OR_FINANCE) BigDecimal paidAmount,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal pendingPayable,
+            @JsonInclude(JsonInclude.Include.NON_NULL) BigDecimal paidAmount,
             Long totalOrders,
             @PriceSensitive(permission = PriceSensitive.PURCHASE) BigDecimal totalAmount,
             Number averageDeliveryDays, Number onTimeDeliveryRate,
-            TradeCaliberSettings.LedgerMode counterpartyLedgerScopeMode) {
+            TradeCaliberSettings.LedgerMode counterpartyLedgerScopeMode,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String arApAmountNotice) {
 
         public static Supplier from(Map<String, Object> statistics) {
             return new Supplier((String) statistics.get("supplierId"), (String) statistics.get("supplierName"),
@@ -65,7 +70,8 @@ public final class CounterpartyStatisticsResponse {
                     (BigDecimal) statistics.get("pendingPayable"), (BigDecimal) statistics.get("paidAmount"),
                     (Long) statistics.get("totalOrders"), (BigDecimal) statistics.get("totalAmount"),
                     (Number) statistics.get("averageDeliveryDays"), (Number) statistics.get("onTimeDeliveryRate"),
-                    (TradeCaliberSettings.LedgerMode) statistics.get(TradeCaliberSettings.LEDGER_KEY));
+                    (TradeCaliberSettings.LedgerMode) statistics.get(TradeCaliberSettings.LEDGER_KEY),
+                    (String) statistics.get(ArApReportProjection.NOTICE));
         }
     }
 }

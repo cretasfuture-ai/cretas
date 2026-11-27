@@ -12,8 +12,11 @@ import com.cretas.aims.dto.supplier.SupplierDTO;
 import com.cretas.aims.dto.supplier.SupplierStatusChangeRequest;
 import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.security.PriceMaskResolver;
+import com.cretas.aims.security.ArApAmountAccess;
 import com.cretas.aims.service.MobileService;
 import com.cretas.aims.service.SupplierService;
+import com.cretas.aims.service.report.CounterpartyAmountProjection;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.cretas.aims.service.supplier.SupplierImportService;
 import com.cretas.aims.util.ErrorSanitizer;
 import com.cretas.aims.utils.TokenUtils;
@@ -52,6 +55,9 @@ import java.util.Map;
 @RequiredArgsConstructor
 @Tag(name = "供应商管理", description = "供应商管理相关接口，包括供应商的创建、查询、更新、删除，状态管理、评级评分、信用额度管理，供货历史统计、Excel导入导出等功能")
 public class SupplierController {
+
+    @Autowired
+    private ArApAmountAccess amountAccess;
 
     private final SupplierService supplierService;
     private final MobileService mobileService;
@@ -299,8 +305,10 @@ public class SupplierController {
             @PathVariable @NotBlank String factoryId,
             @Parameter(description = "供应商ID", example = "SUP-001", required = true)
             @PathVariable @NotBlank String supplierId) {
+        var statistics = supplierService.getSupplierStatistics(factoryId, supplierId);
+        boolean showAmounts = CounterpartyAmountProjection.visible(amountAccess, factoryId);
         return ApiResponse.success(CounterpartyStatisticsResponse.Supplier.from(
-                supplierService.getSupplierStatistics(factoryId, supplierId)));
+                CounterpartyAmountProjection.supplier(statistics, showAmounts)));
     }
 
     /**

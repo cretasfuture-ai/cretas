@@ -164,6 +164,13 @@ class ArApAmountScopePostgresContractTest {
     private static final String FACTORY = "F-ARAP";
     private static final LocalDate TODAY = LocalDate.now();
     private static final String DENIED = "没有查看往来金额的权限";
+    private static final Map<String, String> CUSTOMER_AMOUNTS = Map.of("creditLimit", "10000",
+            "currentBalance", "9823.57", "creditAvailable", "176.43",
+            "pendingCollection", "7892.56", "receivedAmount", "2107.44");
+    private static final Map<String, String> SUPPLIER_AMOUNTS = Map.of("creditLimit", "25000",
+            "currentBalance", "24359.39", "pendingPayable", "5171.29", "paidAmount", "328.71");
+    private static final Map<String, String> OVERALL_AMOUNTS = Map.of(
+            "totalOutstandingBalance", "90123.45", "totalCreditLimit", "120000");
     private static final Map<String, String> AMOUNTS = Map.of("accountsReceivable", "12302.11",
             "accountsPayable", "5378.30", "customerPrepayments", "43.56");
     private static final Set<String> TABLES = Set.of("users", "role_definitions", "ar_ap_transactions",
@@ -322,7 +329,7 @@ class ArApAmountScopePostgresContractTest {
         when(customers.findByIdAndFactoryId("CREDIT", FACTORY)).thenReturn(creditFixture);
         var creditService = new com.cretas.aims.service.crm.impl.CustomerCreditCheckServiceImpl(customers);
         http = standaloneSetup(new ReportController(reports, null, null, null, null), arApController,
-                new com.cretas.aims.controller.CustomerCreditController(creditService))
+                new com.cretas.aims.controller.CustomerCreditController(creditService, amountAccess))
                 .setControllerAdvice(advice, new com.cretas.aims.exception.GlobalExceptionHandler())
                 .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper))
                 .addFilters(new PriceSensitiveContextFilter())
@@ -473,6 +480,182 @@ class ArApAmountScopePostgresContractTest {
         assertThat(result.path("used").isNumber()).isFalse();
         assertThat(result.path("available").isNumber()).isFalse();
         assertThat(result.path("suggestedAction").isTextual()).isFalse();
+    }
+
+    @Test
+    void counterpartyJsonAndAiFollowMigratedDefaultsAndFactoryRevocation() throws Exception {
+        var sales = user("sales_manager");
+        var buyer = user("procurement_manager");
+        var customerService = mock(com.cretas.aims.service.CustomerService.class);
+        when(customerService.getCustomerStatistics(FACTORY, "CREDIT"))
+                .thenReturn(counterpartyFixture("customerId", "CREDIT", CUSTOMER_AMOUNTS));
+        when(customerService.getOverallCustomerStatistics(FACTORY))
+                .thenReturn(counterpartyFixture("totalCustomers", 4, OVERALL_AMOUNTS));
+        var supplierService = mock(com.cretas.aims.service.SupplierService.class);
+        when(supplierService.getSupplierStatistics(FACTORY, "SUP"))
+                .thenReturn(counterpartyFixture("supplierId", "SUP", SUPPLIER_AMOUNTS));
+        var supplierRows = mock(SupplierRepository.class);
+        var supplier = new com.cretas.aims.entity.Supplier();
+        supplier.setId("SUP");
+        supplier.setName("Supplier fixture");
+        supplier.setCreditLimit(new BigDecimal(SUPPLIER_AMOUNTS.get("creditLimit")));
+        supplier.setCurrentBalance(new BigDecimal(SUPPLIER_AMOUNTS.get("currentBalance")));
+        when(supplierRows.findByIdAndFactoryId("SUP", FACTORY)).thenReturn(Optional.of(supplier));
+        var admission = mock(com.cretas.aims.service.SupplierAdmissionRuleService.class);
+        var customerController = new com.cretas.aims.controller.CustomerController(customerService, null, null, null);
+        var supplierController = new com.cretas.aims.controller.SupplierController(supplierService, null, null, null, mapper);
+        ReflectionTestUtils.setField(customerController, "amountAccess", amountAccess);
+        ReflectionTestUtils.setField(supplierController, "amountAccess", amountAccess);
+        var arApController = new ArApController(ledger, mapper, null, null, null);
+        ReflectionTestUtils.setField(arApController, "amountAccess", amountAccess);
+        var credit = new com.cretas.aims.controller.CustomerCreditController(
+                new com.cretas.aims.service.crm.impl.CustomerCreditCheckServiceImpl(customers), amountAccess);
+        http = standaloneSetup(customerController, supplierController,
+                new com.cretas.aims.controller.SupplierAdmissionController(admission, supplierRows, amountAccess),
+                credit, arApController, new ReportController(reports, null, null, null, null))
+                .setControllerAdvice(advice, new com.cretas.aims.exception.GlobalExceptionHandler())
+                .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper))
+                .addFilters(new PriceSensitiveContextFilter()).addInterceptors(permissionInterceptor).build();
+        var tool = new com.cretas.aims.ai.tool.impl.crm.CustomerStatsTool();
+        ReflectionTestUtils.setField(tool, "objectMapper", mapper);
+        ReflectionTestUtils.setField(tool, "customerService", customerService);
+        ReflectionTestUtils.setField(tool, "amountAccess", amountAccess);
+        ReflectionTestUtils.setField(dispatch, "toolPriceAdvice", advice);
+        ReflectionTestUtils.setField(dispatch, "arApAmountAccess", amountAccess);
+        var intent = AIIntentConfig.builder().intentCode("CUSTOMER_STATS").intentName("Customer statistics")
+                .intentCategory("CRM").toolName(tool.getToolName()).build();
+
+        jdbc.update("INSERT INTO platform_role_permissions (role_code,module_code,permission_level,created_at,updated_at) "
+                        + "VALUES (?,?,?,NOW(),NOW())",
+                "sales_manager", "finance", "-");
+        grants.setRoleModuleOverride(Map.of("sales_manager", Map.of("analytics", "r", "sales", "rw"),
+                "procurement_manager", Map.of("procurement", "rw")));
+        configs.save(grants);
+        try {
+            assertThat(amountAccess.forActor(FACTORY, sales).visible()).isFalse();
+            var migration = new org.springframework.core.io.ClassPathResource(
+                    "db/flyway/V20261127_381__counterparty_amount_default_access.sql");
+            try (var connection = java.util.Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
+                org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection, migration);
+                org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection, migration);
+            }
+            permissions.invalidateCache();
+            assertThat(jdbc.queryForList("SELECT permission_level FROM platform_role_permissions "
+                    + "WHERE module_code='finance' AND role_code IN ('sales_manager','procurement_manager')", String.class))
+                    .containsExactlyInAnyOrder("r", "r");
+
+            for (boolean visible : List.of(true, false)) {
+                if (!visible) {
+                    grants.setRoleModuleOverride(Map.of(
+                            "sales_manager", Map.of("finance", "-", "analytics", "r", "sales", "rw"),
+                            "procurement_manager", Map.of("finance", "-", "procurement", "rw")));
+                    configs.save(grants);
+                    permissions.invalidateCache();
+                }
+                assertBalances(getData(sales, "reports/finance"), visible);
+                if (visible) {
+                    assertThat(getData(sales, "finance/overview").path("totalReceivable").decimalValue())
+                            .isEqualByComparingTo("12302.11");
+                } else {
+                    http.perform(get("/api/mobile/{factoryId}/finance/overview", FACTORY)
+                                    .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, sales)
+                                    .requestAttr("userId", sales.id()))
+                            .andExpect(status().isForbidden());
+                }
+                JsonNode customer = getData(sales, "customers/CREDIT/statistics");
+                assertThat(customer.path("customerId").asText()).isEqualTo("CREDIT");
+                assertCounterpartyAmounts(customer, CUSTOMER_AMOUNTS, visible);
+                JsonNode overall = getData(sales, "customers/overall-statistics");
+                assertThat(overall.path("totalCustomers").asInt()).isEqualTo(4);
+                assertCounterpartyAmounts(overall, OVERALL_AMOUNTS, visible);
+                JsonNode supplierStats = getData(buyer, "suppliers/SUP/statistics");
+                assertThat(supplierStats.path("supplierId").asText()).isEqualTo("SUP");
+                assertCounterpartyAmounts(supplierStats, SUPPLIER_AMOUNTS, visible);
+                JsonNode report = getData(buyer, "supplier-admission/report/SUP");
+                assertThat(report.at("/supplier/id").asText()).isEqualTo("SUP");
+                for (String field : List.of("creditLimit", "currentBalance")) {
+                    if (visible) {
+                        assertThat(report.path("supplier").path(field).decimalValue())
+                                .isEqualByComparingTo(SUPPLIER_AMOUNTS.get(field));
+                    } else {
+                        assertThat(report.path("supplier").has(field)).isFalse();
+                    }
+                }
+                assertNotice(report, visible);
+                JsonNode creditResponse = getResponse(sales, "customers/CREDIT/credit-status");
+                if (visible) {
+                    assertThat(creditResponse.at("/data/used").decimalValue()).isEqualByComparingTo("9823.57");
+                    assertThat(creditResponse.at("/data/available").decimalValue()).isEqualByComparingTo("176.43");
+                    assertThat(creditResponse.at("/data/utilizationRate").isNumber()).isTrue();
+                } else {
+                    assertThat(creditResponse.path("data").isObject()).isFalse();
+                    assertThat(creditResponse.path("message").asText()).isEqualTo(DENIED);
+                }
+                JsonNode precheck = mapper.readTree(http.perform(
+                                get("/api/mobile/{factoryId}/customers/CREDIT/credit-status", FACTORY)
+                                        .param("requestedAmount", "10000")
+                                        .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, sales)
+                                        .requestAttr("userId", sales.id()))
+                        .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8))
+                        .path("data");
+                assertThat(precheck.path("exceeds").asBoolean()).isTrue();
+                assertThat(precheck.path("creditLimit").isNumber() || precheck.path("used").isNumber()
+                        || precheck.path("available").isNumber() || precheck.path("utilizationRate").isNumber()).isFalse();
+                for (boolean streamed : List.of(false, true)) {
+                    for (boolean individual : List.of(false, true)) {
+                        String session = UUID.randomUUID().toString();
+                        String param = individual ? "CREDIT" : null;
+                        var reply = streamed ? stream(tool, intent, session, sales, null, null, param)
+                                : ordinary(tool, intent, sales, session, null, param);
+                        assertThat(reply.getStatus()).as("customer statistics: %s", reply.getMessage())
+                                .isIn("SUCCESS", "COMPLETED");
+                        JsonNode result = mapper.valueToTree(reply.getResultData());
+                        JsonNode stats = result.path(individual ? "customerStatistics" : "overallStatistics");
+                        assertCounterpartyAmounts(stats, individual ? CUSTOMER_AMOUNTS : OVERALL_AMOUNTS, visible);
+                        if (visible) {
+                            assertThat(reply.getFormattedText().replace(",", ""))
+                                    .contains(individual ? "9823.57" : "90123.45");
+                        } else {
+                            assertThat(reply.getFormattedText()).contains(DENIED);
+                            assertThat(reply.getMessage()).contains(DENIED);
+                            assertThat(mapper.writeValueAsString(reply)).doesNotContain("9823.57", "90123.45");
+                        }
+                    }
+                }
+            }
+        } finally {
+            jdbc.update("DELETE FROM platform_role_permissions WHERE module_code='finance' "
+                    + "AND role_code IN ('sales_manager','procurement_manager')");
+            permissions.invalidateCache();
+        }
+    }
+
+    private static Map<String, Object> counterpartyFixture(String identity, Object value, Map<String, String> amounts) {
+        Map<String, Object> data = new java.util.HashMap<>();
+        data.put(identity, value);
+        amounts.forEach((key, amount) -> data.put(key, new BigDecimal(amount)));
+        return data;
+    }
+
+    private static void assertCounterpartyAmounts(JsonNode data, Map<String, String> amounts, boolean visible) {
+        assertThat(data.isObject()).isTrue();
+        amounts.forEach((field, amount) -> {
+            if (visible) {
+                assertThat(data.path(field).isNumber()).as(field).isTrue();
+                assertThat(data.path(field).decimalValue()).isEqualByComparingTo(amount);
+            } else {
+                assertThat(data.has(field)).as(field).isFalse();
+            }
+        });
+        assertNotice(data, visible);
+    }
+
+    private static void assertNotice(JsonNode data, boolean visible) {
+        if (visible) {
+            assertThat(data.has(ArApReportProjection.NOTICE)).isFalse();
+        } else {
+            assertThat(data.path(ArApReportProjection.NOTICE).asText()).isEqualTo(DENIED);
+        }
     }
 
     @Test
@@ -971,9 +1154,13 @@ class ArApAmountScopePostgresContractTest {
     }
 
     private JsonNode getData(AuthenticatedActor actor, String path) throws Exception {
+        return getResponse(actor, path).path("data");
+    }
+
+    private JsonNode getResponse(AuthenticatedActor actor, String path) throws Exception {
         return mapper.readTree(http.perform(get("/api/mobile/{factoryId}/" + path, FACTORY)
                         .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor).requestAttr("userId", actor.id()))
-                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8)).path("data");
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8));
     }
 
     private AuthenticatedActor user(String role) {
@@ -1039,6 +1226,12 @@ class ArApAmountScopePostgresContractTest {
     private IntentExecuteResponse ordinary(AbstractBusinessTool tool, AIIntentConfig intent,
                                            AuthenticatedActor actor, String session,
                                            WorkdeskOutputSummarizer summarizer) throws Exception {
+        return ordinary(tool, intent, actor, session, summarizer, null);
+    }
+
+    private IntentExecuteResponse ordinary(AbstractBusinessTool tool, AIIntentConfig intent,
+                                           AuthenticatedActor actor, String session,
+                                           WorkdeskOutputSummarizer summarizer, String customerId) throws Exception {
         AIIntentService recognition = toolRecognition(tool, intent, actor);
         var orchestrator = new IntentExecutionOrchestrator(recognition, null, null, null, null, null,
                 mapper, null, null, null, null, registry, null, null, null, null, null, dispatch, null, null);
@@ -1057,9 +1250,11 @@ class ArApAmountScopePostgresContractTest {
         when(jwt.getRoleFromToken("fixture")).thenReturn(actor.role());
         MockMvc mvc = standaloneSetup(new AIIntentConfigController(recognition, executor, null, null, null, jwt, config))
                 .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
+        var payload = intentRequest(intent, session);
+        if (customerId != null) payload.setContext(Map.of("customerId", customerId));
         String body = mvc.perform(post("/api/mobile/{factoryId}/ai-intents/execute", FACTORY)
                         .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor).header("Authorization", "Bearer fixture")
-                        .contentType("application/json").content(mapper.writeValueAsString(intentRequest(intent, session))))
+                        .contentType("application/json").content(mapper.writeValueAsString(payload)))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
         return mapper.treeToValue(mapper.readTree(body).path("data"), IntentExecuteResponse.class);
     }
@@ -1083,6 +1278,12 @@ class ArApAmountScopePostgresContractTest {
     private IntentExecuteResponse stream(AbstractBusinessTool tool, AIIntentConfig intent, String session,
                                          AuthenticatedActor actor, String view,
                                          WorkdeskOutputSummarizer summarizer) throws Exception {
+        return stream(tool, intent, session, actor, view, summarizer, null);
+    }
+
+    private IntentExecuteResponse stream(AbstractBusinessTool tool, AIIntentConfig intent, String session,
+                                         AuthenticatedActor actor, String view,
+                                         WorkdeskOutputSummarizer summarizer, String customerId) throws Exception {
         AIIntentService recognition = toolRecognition(tool, intent, actor);
         var sse = new SseStreamingService(recognition, null, null, null, mapper, registry, dispatch,
                 null, null, null);
@@ -1097,6 +1298,7 @@ class ArApAmountScopePostgresContractTest {
                     .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
             var payload = intentRequest(intent, session);
             if (view != null) payload.setContext(Map.of("view", view));
+            if (customerId != null) payload.setContext(Map.of("customerId", customerId));
             var pending = streaming.perform(post("/stream").requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor)
                             .contentType("application/json").content(mapper.writeValueAsString(payload)))
                     .andExpect(request().asyncStarted()).andReturn();

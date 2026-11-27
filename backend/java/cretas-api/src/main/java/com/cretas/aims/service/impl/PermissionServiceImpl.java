@@ -364,11 +364,8 @@ public class PermissionServiceImpl implements PermissionService {
         Map<String, String> salesPerms = new HashMap<>();
         salesPerms.put("dashboard", "read");
         salesPerms.put("sales", "read_write");
-        // 2026-08-21 owner 实测拍板: 销售只管销售 —— 砍掉 production / warehouse / finance
-        // 三个只读。原话「对于销售来说, 他应该只有个人OA跟销售管理, 其他的应该没有任何信息」
-        // (工作台 dashboard 保留)。⛔ analytics / report / rd 他没点名, 不替他决定。
-        // ⚠️ 这里只是**镜像**: 真正的权威是 DB 表 platform_role_permissions,
-        //    见迁移 V20261030_08。只改这儿 prod 不会变。
+        // B381 restores finance read as the configurable half of the shared AR/AP amount gate.
+        salesPerms.put("finance", "read");
         // 2026-08-21 第二轮: 再砍 analytics —— owner「数据分析应该是最高权限,
         // 比如管理员或者老板这样子阶级的」。⛔ 只砍这一个角色, 另外 12 个持有者
         // 按他的说法多半也该收, 但那是 27 角色矩阵那一轮的事。见迁移 V20261030_09。
