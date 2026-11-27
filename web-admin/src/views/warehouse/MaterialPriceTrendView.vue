@@ -14,6 +14,9 @@ import { get } from '@/api/request';
 import { Search, Refresh } from '@element-plus/icons-vue';
 import echarts from '@/utils/echarts';
 import type { ECharts } from 'echarts/core';
+import { getExternalCost, type ExternalCostData } from '@/api/smartbi/factoryGold';
+import { blacklakeMaterialTrends } from './blacklakeMaterialTrend';
+import BlacklakeMaterialChart from './BlacklakeMaterialChart.vue';
 import ChartInsight from '@/views/smart-bi/components/ChartInsight.vue';
 import { buildPriceTrendInsight, type PricePoint } from '@/utils/chartPageInsights';
 
@@ -26,6 +29,9 @@ const canViewPrice = computed(() => permissionStore.canViewPrice);
 // ---------- state ----------
 const loading = ref(false);
 const tableData = ref<MaterialRow[]>([]);
+const external = ref<ExternalCostData | null>(null);
+const externalError = ref(false);
+const blacklakeRows = computed(() => blacklakeMaterialTrends(external.value?.materialIssues ?? [], external.value?.issueCollectedAt?.slice(0, 7) ?? ''));
 const searchKeyword = ref('');
 
 // Chart instances keyed by materialTypeId
@@ -83,6 +89,14 @@ async function loadMaterials() {
   if (!factoryId.value) return;
   loading.value = true;
   try {
+    if (canViewPrice.value) {
+      const result = await getExternalCost({ factoryId: factoryId.value });
+      if (!result.success) throw new Error(result.message);
+      if (result.data) {
+        external.value = result.data;
+        return;
+      }
+    }
     const response = await get<MaterialRow[]>(
       `/${factoryId.value}/raw-material-types/active`
     );
@@ -90,6 +104,7 @@ async function loadMaterials() {
       tableData.value = Array.isArray(response.data) ? response.data : [];
     }
   } catch (error) {
+    externalError.value = true;
     console.error('Failed to load materials:', error);
     ElMessage.error(t('warehouse.materialpricetrendview.message_920e3fe31a20'));
   } finally {
@@ -249,7 +264,28 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page-wrapper">
-    <UCard class="page-card" >
+    <UCard v-if="external" class="page-card">
+      <template #header>{{ t('warehouse.blacklakeMaterial.heading') }}</template>
+      <p>{{ t('warehouse.blacklakeMaterial.basis', { month: external.issueCollectedAt?.slice(0, 7) || '—' }) }}</p>
+      <section v-for="row in blacklakeRows.slice(0, 3)" :key="`${row.code}-${row.unit}`">
+        <h3>{{ row.name }} · {{ formatPrice(row.amount) }}</h3>
+        <BlacklakeMaterialChart :name="row.name" :unit="row.unit" :points="row.points" :warning="row.warning" />
+      </section>
+      <el-table :data="blacklakeRows" row-key="code">
+        <el-table-column prop="name" :label="t('warehouse.materialpricetrendview.label_fa53c33f04aa')" />
+        <el-table-column :label="t('warehouse.blacklakeMaterial.amount')">
+          <template #default="{ row }">{{ formatPrice(row.amount) }}</template>
+        </el-table-column>
+        <el-table-column :label="t('warehouse.blacklakeMaterial.trend')">
+          <template #default="{ row }">
+            <div v-for="point in row.points" :key="point.lineId">{{ point.issueDate }}: {{ point.effectiveUnitPrice }} / {{ row.unit }}</div>
+            <el-alert v-if="row.warning" type="warning" :closable="false" :title="t('warehouse.blacklakeMaterial.warning')" />
+          </template>
+        </el-table-column>
+      </el-table>
+    </UCard>
+    <el-alert v-else-if="externalError" type="error" :closable="false" :title="t('warehouse.blacklakeMaterial.error')" />
+    <UCard v-else class="page-card" >
       <template #header>
         <div class="card-header">
           <div class="header-left">

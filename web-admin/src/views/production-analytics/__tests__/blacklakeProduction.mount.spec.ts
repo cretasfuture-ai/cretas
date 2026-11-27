@@ -84,7 +84,7 @@ const costSnapshot: ExternalCostData = {
 
 function mountOptions(realInsight = false) {
   return { global: { plugins: [ElementPlus], stubs: {
-    RouterLink: RouterLinkStub, ChartInsight: !realInsight, ChartInsightProvider: !realInsight,
+    RouterLink: RouterLinkStub, ChartInsight: !realInsight, ChartInsightProvider: !realInsight, BlacklakeCostOverview: true,
   } } };
 }
 
