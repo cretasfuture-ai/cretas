@@ -109,7 +109,8 @@ public interface UserService {
      /**
      * 从Excel文件批量导入用户
      */
-    com.cretas.aims.dto.common.ImportResult<UserDTO> importUsersFromExcel(String factoryId, java.io.InputStream inputStream);
+    com.cretas.aims.dto.user.UserImportResult importUsersFromExcel(
+            com.cretas.aims.security.UserCreationScope scope, java.io.InputStream inputStream);
 
     /**
      * 根据入职日期范围获取用户列表（分页）

@@ -5,6 +5,8 @@ import com.cretas.aims.entity.rd.ProductSampleTrackingRecord;
 import com.cretas.aims.entity.rd.QuotationTask;
 import com.cretas.aims.entity.rd.RdRequest;
 import com.cretas.aims.event.SampleApprovedEvent;
+import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.repository.rd.ProductSampleRepository;
 import com.cretas.aims.repository.rd.ProductSampleTrackingRecordRepository;
 import com.cretas.aims.repository.rd.QuotationTaskRepository;
@@ -82,10 +84,17 @@ public class ProductSampleServiceImpl implements ProductSampleService {
     @Transactional
     public ProductSample createSample(String factoryId, String rdRequestId, String name,
                                        String specification, String grade, String mainMaterial, Long assignedTo) {
+        RdRequest request = null;
+        if (rdRequestId != null && !rdRequestId.isBlank()) {
+            request = rdRequestRepository.findById(rdRequestId)
+                    .filter(row -> factoryId.equals(row.getFactoryId()) && row.getDeletedAt() == null)
+                    .orElseThrow(() -> new BusinessException(404, ErrorMessages.text("rd.sampleRequestUnavailable"))
+                            .withHint(ErrorMessages.text("rd.sampleRequestUnavailableHint")));
+        }
         ProductSample sample = new ProductSample();
         sample.setFactoryId(factoryId);
         sample.setSampleCode(genNumber("SP"));
-        sample.setRdRequestId(rdRequestId);
+        sample.setRdRequestId(request == null ? null : request.getId());
         sample.setName(name);
         sample.setSpecification(specification);
         sample.setGrade(grade);
@@ -96,11 +105,9 @@ public class ProductSampleServiceImpl implements ProductSampleService {
         sample.setPhotoUrls("[]");
 
         // 更新研发需求状态
-        if (rdRequestId != null) {
-            rdRequestRepository.findById(rdRequestId).ifPresent(req -> {
-                req.setStatus("IN_PROGRESS");
-                rdRequestRepository.save(req);
-            });
+        if (request != null) {
+            request.setStatus("IN_PROGRESS");
+            rdRequestRepository.save(request);
         }
 
         log.info("样品创建: name={}, code={}", name, sample.getSampleCode());

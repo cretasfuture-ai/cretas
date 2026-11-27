@@ -7,10 +7,13 @@ import com.cretas.aims.dto.user.CreateUserRequest;
 import com.cretas.aims.dto.user.UpdateSkillsRequest;
 import com.cretas.aims.dto.user.UpdateMyProfileRequest;
 import com.cretas.aims.dto.user.UserDTO;
+import com.cretas.aims.dto.user.UserImportResult;
 import com.cretas.aims.entity.enums.FactoryUserRole;
 import com.cretas.aims.utils.DepartmentDisplayNames;
 import com.cretas.aims.entity.enums.HireType;
 import com.cretas.aims.exception.BusinessException;
+import com.cretas.aims.i18n.ErrorMessages;
+import com.cretas.aims.security.UserCreationScope;
 import com.cretas.aims.service.UserService;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import io.swagger.v3.oas.annotations.Operation;
@@ -18,6 +21,7 @@ import io.swagger.v3.oas.annotations.Parameter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -36,7 +40,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.format.annotation.DateTimeFormat;
-import com.cretas.aims.util.ErrorSanitizer;
 import com.cretas.aims.annotation.RequireModule;
 
 /**
@@ -76,8 +79,19 @@ public class UserController {
             @Parameter(description = "工厂ID", required = true, example = "F001")
             @PathVariable @NotBlank String factoryId,
             @Valid @RequestBody CreateUserRequest request) {
-        log.info("创建用户: factoryId={}, username={}", factoryId, request.getUsername());
-        UserDTO user = userService.createUser(factoryId, request);
+        UserCreationScope scope = UserCreationScope.fromRequest(factoryId, userRepository);
+        FactoryUserRole target = request.getRoleCode();
+        if (target == null) {
+            String position = request.getPosition();
+            target = FactoryUserRole.fromRoleCode(position);
+            if (position != null && !position.isBlank() && !target.name().equals(position)) {
+                throw UserCreationScope.roleDenied();
+            }
+            request.setRoleCode(target);
+        }
+        scope.requireAssignable(target);
+        log.info("创建用户: factoryId={}, username={}", scope.factoryId(), request.getUsername());
+        UserDTO user = userService.createUser(scope.factoryId(), request);
         return ApiResponse.success("用户创建成功", user);
     }
 
@@ -431,48 +445,45 @@ public class UserController {
     @PostMapping("/import")
     @Operation(summary = "从Excel文件批量导入用户")
     @RequirePermission("hr:read_write")
-    public ApiResponse<com.cretas.aims.dto.common.ImportResult<UserDTO>> importUsersFromExcel(
+    public ResponseEntity<ApiResponse<UserImportResult>> importUsersFromExcel(
             @Parameter(description = "工厂ID", required = true, example = "F001")
             @PathVariable @NotBlank String factoryId,
             @Parameter(description = "Excel文件 (.xlsx)", required = true)
-            @RequestParam("file") org.springframework.web.multipart.MultipartFile file) {
+            @RequestParam("file") org.springframework.web.multipart.MultipartFile file,
+            @RequestParam(defaultValue = "false") boolean download) {
 
-        log.info("从Excel批量导入用户: factoryId={}, filename={}", factoryId, file.getOriginalFilename());
+        UserCreationScope scope = UserCreationScope.fromRequest(factoryId, userRepository);
+        log.info("从Excel批量导入用户: factoryId={}", scope.factoryId());
 
         // R77: 验证文件类型 — throw BusinessException(400) + actionHint 替代 ApiResponse.error
         if (file.getOriginalFilename() == null || !file.getOriginalFilename().endsWith(".xlsx")) {
-            throw new BusinessException(400, "只支持.xlsx格式的Excel文件")
-                    .withHint("请使用模板下载按钮获取正确格式的 Excel 文件 (.xlsx)");
+            throw new BusinessException(400, ErrorMessages.text("userImport.fileType"))
+                    .withHint(ErrorMessages.text("userImport.fileTypeHint"));
         }
 
         // 验证文件大小（10MB限制）
         if (file.getSize() > 10 * 1024 * 1024) {
-            throw new BusinessException(400, "文件大小不能超过10MB")
-                    .withHint("请压缩或拆分后再次导入,单批 ≤ 10MB");
+            throw new BusinessException(400, ErrorMessages.text("userImport.fileSize"))
+                    .withHint(ErrorMessages.text("userImport.fileSizeHint"));
         }
 
         try {
-            com.cretas.aims.dto.common.ImportResult<UserDTO> result =
-                    userService.importUsersFromExcel(factoryId, file.getInputStream());
-
-            if (result.getIsFullSuccess()) {
-                log.info("用户批量导入完全成功: factoryId={}, count={}", factoryId, result.getSuccessCount());
-                return ApiResponse.success("导入成功", result);
-            } else {
-                log.warn("用户批量导入部分失败: factoryId={}, success={}, failure={}",
-                        factoryId, result.getSuccessCount(), result.getFailureCount());
-                return ApiResponse.success(
-                        String.format("导入完成：成功%d条，失败%d条",
-                                result.getSuccessCount(), result.getFailureCount()),
-                        result);
+            UserImportResult result;
+            try (var input = file.getInputStream()) {
+                result = userService.importUsersFromExcel(scope, input);
             }
+            var response = ResponseEntity.ok().cacheControl(CacheControl.noStore());
+            if (download) {
+                response.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"user-import-result.json\"");
+            }
+            String message = ErrorMessages.text("userImport.finished",
+                    "success", result.getSuccessCount().toString(), "failure", result.getFailureCount().toString());
+            return response.body(ApiResponse.success(message, result));
         } catch (BusinessException be) {
             throw be;
         } catch (Exception e) {
-            log.error("用户批量导入失败: factoryId={}", factoryId, e);
-            // R77: catch return ApiResponse.error → throw BusinessException(500)
-            // GlobalExceptionHandler maps to HTTP 500 + severity:"error" (R73-FIX-A default).
-            throw new BusinessException(500, "导入失败: " + ErrorSanitizer.sanitize(e), e);
+            log.error("用户批量导入失败: factoryId={}, errorType={}", scope.factoryId(), e.getClass().getSimpleName());
+            throw new BusinessException(500, ErrorMessages.text("userImport.failed"));
         }
     }
 

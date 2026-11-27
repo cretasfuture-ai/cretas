@@ -1,6 +1,7 @@
 package com.cretas.aims.ai.tool.impl.rd;
 
 import com.cretas.aims.ai.tool.AbstractBusinessTool;
+import com.cretas.aims.security.ActorIdentityGuard;
 import com.cretas.aims.service.rd.ProductSampleService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,7 +28,8 @@ public class SampleCreateTool extends AbstractBusinessTool {
     @Override protected Map<String, Object> doExecute(String factoryId, Map<String, Object> params, Map<String, Object> context) throws Exception {
         var sample = sampleService.createSample(factoryId, getString(params, "rdRequestId"),
                 getString(params, "name"), getString(params, "specification"),
-                getString(params, "grade"), getString(params, "mainMaterial"), getLong(params, "userId"));
+                getString(params, "grade"), getString(params, "mainMaterial"),
+                ActorIdentityGuard.requireFactoryToolActor(factoryId, context));
         return buildSimpleResult("样品已创建", Map.of("sampleCode", sample.getSampleCode(), "name", sample.getName()));
     }
 
