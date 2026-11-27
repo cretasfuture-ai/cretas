@@ -181,7 +181,8 @@ onMounted(() => {
     <el-tabs data-tour="quality.release" v-model="activeTab">
       <el-tab-pane :label="`待检 (${pending.length})`" name="pending">
         <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon class="mb" />
-        <el-table v-loading="loading" :data="pending" stripe data-testid="qc-pending-table">
+        <el-table v-loading="loading" :data="pending" stripe data-testid="qc-pending-table"
+          data-tour="quality.pending-data" :data-tour-data="loading || loadError ? 'loading' : pending.length ? 'ready' : 'empty'">
           <template #empty><ListEmptyExplain empty-title="没有待检批次" empty-hint="批次入库或完工后需要质检放行的会出现在这里；没有待检批次说明都已处理。" /></template>
           <el-table-column label="形态" width="110">
             <template #default="{ row }">
@@ -211,7 +212,7 @@ onMounted(() => {
           <el-table-column prop="producedAt" label="产出 / 入库时间" min-width="160" />
           <el-table-column label="操作" width="120" align="center" fixed="right">
             <template #default="{ row }">
-              <el-button type="primary" size="small" :data-testid="`qc-decide-${row.targetId}`" @click="openDecision(row)">
+              <el-button data-tour="quality.open-record" data-tour-action="click" type="primary" size="small" :data-testid="`qc-decide-${row.targetId}`" @click="openDecision(row)">
                 放行 / 不合格
               </el-button>
             </template>
@@ -308,7 +309,7 @@ onMounted(() => {
       </template>
       <template #footer>
         <span v-if="submitDisabledReason" class="disabled-reason">{{ submitDisabledReason }}</span>
-        <el-button @click="dialogVisible = false">取消</el-button>
+        <el-button data-tour="quality.cancel-record" data-tour-action="click" @click="dialogVisible = false">取消</el-button>
         <el-button
           type="primary"
           :loading="submitting"
