@@ -7,7 +7,7 @@ import { ApiError } from '@/types/api';
 import {
   confirmLaborImport, downloadLaborImportTemplate, exportLaborReview, getLaborReview, laborReviewStatuses, previewLaborImport,
   type LaborImportConfirmation, type LaborImportPreview, type LaborImportPreviewRow, type LaborReviewExternalStatus,
-  type LaborReviewFilter, type LaborReviewResult, type LaborReviewStatus,
+  type LaborReviewFilter, type LaborReviewResult, type LaborReviewStatus, type LaborReviewRow,
 } from '@/api/costLaborReview';
 
 const props = defineProps<{ factoryId: string; dates: [string, string] }>();
@@ -15,6 +15,13 @@ const { t } = useT();
 const permissions = usePermissionStore();
 const tx = (key: string) => t(`production.costLaborReview.${key}`);
 const statusLabel = (status: LaborReviewStatus | LaborReviewExternalStatus) => tx(status);
+function ruleSourceLabel(row: LaborReviewRow) {
+  if (!row.ruleSource) return '—';
+  if (row.ruleSource !== 'COST_RULE') return tx(row.ruleSource);
+  return row.costRuleId
+    ? t('production.costLaborReview.costRuleVersion', { id: row.costRuleId, version: row.costRuleVersion })
+    : tx('noMatchingCostRule');
+}
 const dateRange = ref<[string, string] | null>([...props.dates]);
 const process = ref('');
 const productId = ref('');
@@ -288,6 +295,9 @@ onBeforeUnmount(() => {
             <div>{{ amount(row.ruleAmount) }}</div>
             <small>{{ statusLabel(row.ruleStatus) }}</small>
           </template>
+        </el-table-column>
+        <el-table-column :label="tx('ruleSource')" min-width="205">
+          <template #default="{ row }">{{ ruleSourceLabel(row) }}</template>
         </el-table-column>
         <el-table-column :label="tx('externalAmount')" min-width="145">
           <template #default="{ row }">
