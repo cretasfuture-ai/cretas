@@ -11,6 +11,7 @@ import com.cretas.aims.repository.config.FactoryCostSettingsRepository;
 import com.cretas.aims.service.PieceRateRuleSelection;
 import com.cretas.aims.service.processsecret.ProcessSecretAccessService;
 import com.cretas.aims.service.processsecret.ProcessSecretAggregateExclusions;
+import com.cretas.aims.service.unit.CanonicalUnit;
 import com.cretas.aims.service.unit.impl.UnitContractServiceImpl;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
@@ -39,7 +40,7 @@ public class CostLaborReviewService {
     private static final int MAX_REPORTS = 10_000;
     private static final BigDecimal MINUTES_PER_HOUR = BigDecimal.valueOf(60);
     // PieceRateRule has no configurable unit. Its persisted rates are documented as CNY per 件.
-    private static final String PIECE_UNIT = UnitContractServiceImpl.crossLanguageCode("件");
+    private static final CanonicalUnit PIECE_UNIT = UnitContractServiceImpl.describeBuiltIn("件").orElseThrow();
 
     private final ProductionReportRepository reports;
     private final PieceRateRuleRepository rules;
@@ -146,7 +147,7 @@ public class CostLaborReviewService {
         if (report.outputUnit() == null || report.outputUnit().isBlank()) {
             return Calculation.unavailable(Status.MISSING_UNIT);
         }
-        if (!PIECE_UNIT.equals(UnitContractServiceImpl.crossLanguageCode(report.outputUnit()))) {
+        if (UnitContractServiceImpl.describeBuiltIn(report.outputUnit()).filter(PIECE_UNIT::equals).isEmpty()) {
             return Calculation.unavailable(Status.INCOMPARABLE_UNIT);
         }
         if (report.goodQuantity() == null) {
