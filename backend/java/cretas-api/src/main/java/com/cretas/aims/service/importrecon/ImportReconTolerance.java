@@ -4,6 +4,7 @@ import com.cretas.aims.exception.BusinessException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -18,6 +19,8 @@ public record ImportReconTolerance(Mode mode, String value) {
             .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .build();
+    private static final ObjectReader STORED_SETTINGS =
+            JSON.reader().without(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
     public enum Mode { ABSOLUTE, PERCENT }
 
@@ -64,7 +67,7 @@ public record ImportReconTolerance(Mode mode, String value) {
 
     public static ImportReconTolerance read(String productionSettings) {
         ObjectNode document = document(productionSettings);
-        if (!document.has(KEY)) return DEFAULT;
+        if (document == null || !document.has(KEY)) return DEFAULT;
         try {
             return parse(document.get(KEY));
         } catch (BusinessException invalidSetting) {
@@ -74,6 +77,7 @@ public record ImportReconTolerance(Mode mode, String value) {
 
     public static String write(String productionSettings, ImportReconTolerance tolerance) {
         ObjectNode document = document(productionSettings);
+        if (document == null) document = JSON.createObjectNode();
         document.set(KEY, JSON.valueToTree(tolerance));
         return document.toString();
     }
@@ -81,7 +85,9 @@ public record ImportReconTolerance(Mode mode, String value) {
     /** The general production settings form does not own this audited policy. */
     public static String preserveOnUpdate(String previous, String incoming) {
         ObjectNode target = document(incoming);
-        JsonNode stored = document(previous).get(KEY);
+        if (target == null) return incoming;
+        ObjectNode prior = document(previous);
+        JsonNode stored = prior == null ? null : prior.get(KEY);
         if (stored == null && !target.has(KEY)) return incoming;
         if (stored == null) target.remove(KEY);
         else target.set(KEY, stored);
@@ -91,11 +97,11 @@ public record ImportReconTolerance(Mode mode, String value) {
     private static ObjectNode document(String raw) {
         if (raw == null || raw.isBlank()) return JSON.createObjectNode();
         try {
-            if (JSON.readTree(raw) instanceof ObjectNode object) return object;
+            return STORED_SETTINGS.readTree(raw) instanceof ObjectNode object ? object : null;
         } catch (JsonProcessingException malformed) {
-            throw invalidStored();
+            // Legacy settings writers can repair an unreadable document.
+            return null;
         }
-        throw invalidStored();
     }
 
     private static BusinessException invalid() {
