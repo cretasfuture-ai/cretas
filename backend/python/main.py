@@ -371,7 +371,7 @@ async def lifespan(app: FastAPI):
     try:
         from common.llm_client import init_llm_client
         settings = get_settings()
-        await init_llm_client(settings.llm_base_url, settings.llm_api_key)
+        await init_llm_client()
     except Exception as e:
         logger.warning(f"Shared LLM client initialization failed: {e}")
 

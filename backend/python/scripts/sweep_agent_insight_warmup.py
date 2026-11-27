@@ -321,7 +321,7 @@ async def run_sweep(
         + (" PROBE" if probe else "")
     )
 
-    from smartbi.config import get_pg_pool, get_settings
+    from smartbi.config import get_pg_pool
 
     if not dry_run:
         pool = await get_pg_pool()
@@ -339,15 +339,6 @@ async def run_sweep(
     orchestrators: Dict[str, Any] = {}
 
     if not dry_run:
-        settings = get_settings()
-        llm_api_key = (
-            getattr(settings, "llm_api_key", None)
-            or os.environ.get("LLM_API_KEY")
-            or os.environ.get("DASHSCOPE_API_KEY")
-            or ""
-        )
-        llm_base_url = getattr(settings, "llm_base_url", None) or "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        llm_model = getattr(settings, "llm_model", None) or "deepseek-v4.1-flash-1017"
 
         from smartbi.agent.orchestrator import AgentOrchestrator
         from smartbi.agent.narrative_cache import NarrativeCacheService
@@ -357,9 +348,6 @@ async def run_sweep(
             cache = _NoopNarrativeCache() if no_cache else NarrativeCacheService(pool)
             orchestrators[fid] = AgentOrchestrator(
                 pool=pool,
-                llm_base_url=llm_base_url,
-                llm_api_key=llm_api_key,
-                llm_model=llm_model,
                 budget_tracker=budget,
                 cache=cache,
             )

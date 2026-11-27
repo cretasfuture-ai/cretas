@@ -19,7 +19,7 @@ from smartbi.services.financial.base import _sanitize_for_json
 from smartbi.services.financial.export_conclusions import conclusion_rows as _conclusion_rows
 from smartbi.services.factory_charts.export_guard import ExportGuardRoute, validate_export
 from smartbi.services.factory_charts.details import canonical_period_label
-from smartbi.services.factory_charts import blacklake_ask, configured_blacklake_ask, conversation, native_period
+from smartbi.services.factory_charts import configured_blacklake_ask, conversation, native_period
 from smartbi.services.insights.answer_language import factory_analysis_prompts
 from smartbi.services.factory_charts.cost_authorization import is_manufacturing_cost_column, row_product_ids
 
@@ -204,7 +204,7 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
     from smartbi_compat._rbac_role import ANALYTICS_READ_ROLES
     from smartbi.api.factory_production_gold import _can_view_cost
     from starlette.concurrency import run_in_threadpool
-    from smartbi.services.factory_charts import blacklake_production, configured_source, engine, sources, ranking, finance_sources, operational_sources, captured_sources, trusted_business_sources, detail_store, details
+    from smartbi.services.factory_charts import configured_source, engine, sources, ranking, finance_sources, operational_sources, captured_sources, trusted_business_sources, detail_store, details
     from common.smartbi_analysis_cache import request_scope
 
     factory_id = require_same_factory(http_request, request.factory_id)
@@ -439,7 +439,6 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
             raise HTTPException(exc.status_code, exc.detail) from None
     from smartbi.services.factory_charts.selection_groups import default_selection
     label = canonical_period_label(request)
-    report_scope = blacklake_production.report_scope(datasets, scoped_datasets) if request.guided else None
     return _sanitize_for_json({'success': True, 'data': {
         'factoryId': factory_id, 'source': request.source,
         'uploadId': request.upload_id if request.source == 'upload' else None,
@@ -458,7 +457,6 @@ async def factory_recommendations(request: FactoryRecommendationRequest, http_re
         'subjects': subjects,
         'analysisSubject': request.analysis_subject,
         'analysisScopeLabel': scope_label,
-        **({'blacklakeReport': report_scope} if report_scope is not None else {}),
         **({'windowRecords': window_records, 'windowExcluded': window_excluded} if window_records is not None else {}),
         **({'currentStock': stock_readings} if stock_readings is not None else {}),
         'unavailable': gaps + extra_gaps,
@@ -560,7 +558,7 @@ def _configured_blacklake_response(request, factory_id, context, result):
         status=result.status, answer=result.text, selected_ids=ids, recommendations=result.charts,
         catalog=catalog, facts=conversation.facts_for(result.charts),
         limitations=conversation.limitations_for(result.charts, catalog, request.question), context_id=context.context_id,
-        subjects=result.subjects or [], follow_up_questions=[], planner_mode={'mode': 'rule'},
+        subjects=result.subjects or [], follow_up_questions=[], planner_mode={'mode': 'ai'},
     )
 
 
@@ -968,58 +966,6 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
                                   recommendations=[], catalog=catalog, facts=[], limitations=[period_error],
                                   context_id=context.context_id, subjects=[],
                                   follow_up_questions=factory_analysis_prompts(locale, 'period', 'period_example'))
-    intent = blacklake_ask.recognize(request.question) if not conversation.is_joint_intent(request.question) else None
-    report = recommendation_data.get('blacklakeReport')
-    if intent and report is not None:
-        from smartbi.services.factory_charts.engine import _subject_id
-
-        subject_id = effective_scope.get('analysis_subject')
-        explicit_code = blacklake_ask.explicit_code(request.question)
-        product = next((item['sku'] for item in subjects if item['id'] == subject_id and item.get('sku')), None)
-        if explicit_code and subject_id == _subject_id('id', f'blacklake:{explicit_code}'):
-            product = explicit_code
-        # An exact external code missing from the current period still has a
-        # meaningful answer when the authorized snapshot read succeeded.
-        absent_code = (subject_error == '问题中的产品不在当前工厂授权数据目录中'
-                       and not request.analysis_subject and explicit_code
-                       and not any(item.get('sku') == explicit_code for item in subjects))
-        if (not subject_error and (not subject_id or product)) or absent_code:
-            # Keep the selected SKU readable even when the current period's
-            # catalogue only contains other products.
-            if product and not any(item['id'] == subject_id for item in subjects):
-                subjects = [*subjects, {'id': subject_id, 'label': product, 'sku': product}]
-            locale = request_ai_locale(http_request)
-            period = blacklake_ask.period_name(recommendation_data['period'], locale)
-            stages = set() if absent_code else set(report['stages'])
-            answer = blacklake_ask.limited_answer(
-                intent, period, stages, product or (explicit_code if absent_code else None), locale,
-            )
-            selected_ids = [] if answer else intent.select(catalog)
-            by_id = conversation._catalog_by_id(recommendation_data['recommendations'])
-            selected = [by_id[item_id] for item_id in selected_ids]
-            if not answer:
-                answer = blacklake_ask.render(request.question, intent, selected, list(by_id.values()), period, locale)
-            status = 'answered' if answer else 'unavailable'
-            answer = answer or blacklake_ask.no_data_answer(period, locale)
-            if intent.kind == 'compare':
-                selected, selected_ids = [], []
-            facts = conversation.facts_for(selected) if intent.metric in {'good', 'defects'} else []
-            limitations = conversation.limitations_for(selected, catalog, request.question)
-            notice = blacklake_ask.day_range_notice(request.question, locale)
-            if notice:
-                answer = f'{notice}\n{answer}'
-                limitations.insert(0, notice)
-            conversation.touch_context(context, request.question, selected_ids, scope=scope,
-                                       unresolved_product=bool(absent_code), unresolved_period=False,
-                                       period_error=None)
-            return _analysis_response(
-                recommendation_data, factory_id=factory_id, source=context.source,
-                question=request.question, status=status, answer=answer, selected_ids=selected_ids,
-                recommendations=selected, catalog=catalog, facts=facts,
-                limitations=limitations,
-                context_id=context.context_id, subjects=subjects, follow_up_questions=[],
-                planner_mode={'mode': 'rule'},
-            )
     if subject_error:
         conversation.touch_context(context, request.question, [], unresolved_product=True,
                                    unresolved_period=False, period_error=None, scope=scope)
@@ -1159,7 +1105,7 @@ async def _render_factory_analysis_turn(request: FactoryAnalysisRequest, http_re
             **({'selection_cacheable': selection_cacheable} if objects else {}),
             data_version={
                 'scope': effective_scope, 'source': context.source, 'uploadId': context.upload_id,
-                'period': recommendation_data.get('period'), 'blacklake': report,
+            'period': recommendation_data.get('period'),
                 'unavailable': recommendation_data.get('unavailable'),
                 'sourceErrors': recommendation_data.get('sourceErrors'),
                 **({'nativeWindowVersion': native_period.WINDOW_CACHE_VERSION} if window else {}),

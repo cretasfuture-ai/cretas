@@ -2,6 +2,7 @@
 import json
 from datetime import date
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -78,6 +79,7 @@ def finance_http(monkeypatch):
     monkeypatch.setenv('JAVA_API_BASE_URL', 'http://127.0.0.1:11010')
     monkeypatch.setattr(finance_auth.httpx, 'AsyncClient', java_client)
     monkeypatch.setattr(finance_sources.config, 'get_cretas_pool', pool)
+    monkeypatch.setattr('smartbi.services.external_production.has_configured_blacklake', AsyncMock(return_value=False))
     for loader in (sources, operational_sources, captured_sources, trusted_business_sources):
         monkeypatch.setattr(loader, 'load', empty)
     return responses, java_calls, database_calls

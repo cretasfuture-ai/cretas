@@ -306,7 +306,7 @@ async def run_precompute(
     if not dry_run:
         _bootstrap_llm_env()
 
-    from smartbi.config import get_pg_pool, get_settings
+    from smartbi.config import get_pg_pool
 
     if not dry_run:
         pool = await get_pg_pool()
@@ -323,18 +323,6 @@ async def run_precompute(
     # Build orchestrators per factory (one shared pool, budget bypassed)
     orchestrators: Dict[str, Any] = {}
     if not dry_run:
-        settings = get_settings()
-        llm_api_key = (
-            getattr(settings, "llm_api_key", None)
-            or os.environ.get("LLM_API_KEY")
-            or os.environ.get("DASHSCOPE_API_KEY")
-            or ""
-        )
-        llm_base_url = (
-            getattr(settings, "llm_base_url", None)
-            or "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        )
-        llm_model = getattr(settings, "llm_model", None) or "deepseek-v4.1-flash-1017"
 
         from smartbi.agent.orchestrator import AgentOrchestrator
         from smartbi.agent.narrative_cache import NarrativeCacheService
@@ -342,9 +330,6 @@ async def run_precompute(
         for fid in factory_ids:
             orchestrators[fid] = AgentOrchestrator(
                 pool=pool,
-                llm_base_url=llm_base_url,
-                llm_api_key=llm_api_key,
-                llm_model=llm_model,
                 budget_tracker=_NoBudgetTracker(),
                 # Use real narrative cache (TTL=0 per _run_one, so no pollution)
                 cache=NarrativeCacheService(pool),

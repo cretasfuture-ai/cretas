@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import json
 import sys
+from contextlib import AsyncExitStack
 from typing import Dict, List, Optional, Tuple
 
 import httpx
@@ -25,6 +26,7 @@ import httpx
 sys.path.insert(0, ".")
 
 from common import llm_router as r  # noqa: E402
+from common import llm_egress_health  # noqa: E402
 
 _PROMPT = "用一句话说明什么是库存周转率。"
 
@@ -78,7 +80,9 @@ def skip_reason(account: str, model: str) -> Optional[str]:
     if reason is not None:
         return reason
     _base, key = r._provider_config(account)
-    return None if key.strip() else "empty_key"
+    if not key.strip():
+        return "not_configured" if account in r._PAID_ACCOUNTS else "empty_key"
+    return None
 
 
 async def _probe(client: httpx.AsyncClient, account: str, model: str,
@@ -87,6 +91,8 @@ async def _probe(client: httpx.AsyncClient, account: str, model: str,
     skip = skip_reason(account, model)
     if skip is not None:
         return "skipped", skip
+    if client is None:
+        return "instrument", "missing_paid_egress"
     base, key = r._provider_config(account)
     # 走跟生产完全相同的两步管线(normalize → apply_slot_params), 顺序也一致
     # (见 llm_router.call_chain 的 req_payload 构造) —— 今天 normalize 是纯
@@ -101,7 +107,17 @@ async def _probe(client: httpx.AsyncClient, account: str, model: str,
     # 2026-11-12: 鉴权头按供应商取(Anthropic 是 x-api-key); Anthropic 走与生产同一个翻译层
     # (common.llm_anthropic), 只是不经脱敏客户端 —— 探针内容是固定的合成提示词。
     url = base.rstrip("/") + "/chat/completions"
-    if account == "anthropic":
+    native_decision = (account, model) == r.DECISION_CHOICE_PAIR
+    if native_decision:
+        url = base.rstrip("/") + "/decisions"
+        payload = r._decisions_payload(model, [
+            {"role": "system", "content": "Choose the description that matches the input."},
+            {"role": "user", "content": "库存周转率"},
+        ], [{"type": "choice", "name": "probe", "choices": [
+            {"value": "A", "description": "库存指标"},
+            {"value": "B", "description": "天气预报"},
+        ]}])
+    elif account == "anthropic":
         from common.llm_anthropic import to_messages_request
         url = base.rstrip("/") + "/v1/messages"
         payload = to_messages_request(
@@ -124,7 +140,10 @@ async def _probe(client: httpx.AsyncClient, account: str, model: str,
             if account == "anthropic":
                 from common.llm_anthropic import to_chat_completion
                 parsed = to_chat_completion(parsed)
-            content = (parsed["choices"][0]["message"].get("content") or "")
+            if native_decision:
+                content = "choice" if r._choice_distribution(parsed, "probe", ["A", "B"]) else ""
+            else:
+                content = parsed["choices"][0]["message"].get("content") or ""
         except Exception:  # noqa: BLE001
             content = ""
     return classify_probe_result(resp.status_code, body, content), f"{resp.status_code}"
@@ -150,11 +169,22 @@ async def _run(pairs) -> Dict[Tuple[str, str], Tuple[str, str]]:
     sem = asyncio.Semaphore(8)
     results: Dict[Tuple[str, str], Tuple[str, str]] = {}
 
-    async with httpx.AsyncClient() as client:
+    async with AsyncExitStack() as stack:
+        client = await stack.enter_async_context(httpx.AsyncClient())
+        proxy_client = None
+        if (any(r._paid_provider_enabled(a) and skip_reason(a, m) is None for a, m in pairs)
+                and llm_egress_health.sync_active_egress()):
+            proxy = r.egress_proxy_url()
+            if proxy:
+                # Synthetic prompts only. Match the router's active proxy and provider URL.
+                proxy_client = await stack.enter_async_context(httpx.AsyncClient(proxy=proxy))
+
         async def one(pair: Tuple[str, str]) -> None:
             async with sem:
-                verdicts = [await _probe(client, pair[0], pair[1], s)
-                            for s in _slots_for(pair)]
+                account, model = pair
+                transport = proxy_client if account in r._EGRESS_PROXY_ACCOUNTS else client
+                slots = [r.SLOT.DECISION] if pair == r.DECISION_CHOICE_PAIR else _slots_for(pair)
+                verdicts = [await _probe(transport, account, model, slot) for slot in slots]
             results[pair] = _aggregate_verdicts(verdicts)
 
         await asyncio.gather(*(one(p) for p in pairs))
@@ -177,9 +207,11 @@ def main(account: Optional[str] = None) -> int:
     dead: List[str] = []
     expired: List[str] = []
     skipped: List[str] = []
-    probed = [p for p, v in results.items() if v[0] != "skipped"]
+    instrument_errors = [f"{a}/{m}: {detail}" for (a, m), (status, detail) in results.items()
+                         if status == "instrument"]
+    probed = [p for p, v in results.items() if v[0] not in {"skipped", "instrument"}]
     for (a, m), v in sorted(results.items()):
-        if v[0] == "ok":
+        if v[0] in {"ok", "instrument"}:
             continue
         line = f"{a}/{m}  ({v[0]} {v[1]})"
         if v[0] == "skipped" and v[1] != "expired":
@@ -201,6 +233,8 @@ def main(account: Optional[str] = None) -> int:
     print(f"[probe] {today} 共探 {len(probed)} 个 (账号,模型)")
     if missing_a:
         print("[probe] instrument=missing-a-key: A 账号缺少凭证")
+    for error in sorted(instrument_errors):
+        print(f"[probe] instrument=missing-paid-egress: {error}")
     print(f"\n⚠ 注册表说活、实测不可用 ({len(dead)}):")
     for line in dead:
         print(f"   {line}")
@@ -227,7 +261,7 @@ def main(account: Optional[str] = None) -> int:
     # 不是需要立刻处理的现实漂移。soon/expired 仍然打印, 只是不占用
     # "需要立刻处理"的信号位。
     # 全部跳过 = 一条没探, 是「没量到」, 不能报成没问题。
-    if missing_a or not probed:
+    if missing_a or instrument_errors or not probed:
         return 2
     return 1 if dead else 0
 

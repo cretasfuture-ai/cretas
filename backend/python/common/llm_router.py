@@ -991,7 +991,13 @@ class DirectCallRefused(RuntimeError):
     """不经路由器、自己直连阿里云的调用, 型号或账号不在允许范围 ⇒ 不发请求。"""
 
 
-def direct_call_refusal(api_key: str, model: str, base_url: str) -> Optional[str]:
+# Rerank uses a separate DashScope API and quota. June's historical probe does
+# not establish a current free grant, so no rerank pair is authorized today.
+_DIRECT_RERANK_FREE_GRANTS: Dict[Tuple[str, str], datetime.date] = {}
+_DASHSCOPE_RERANK_PATH = "/api/v1/services/rerank/text-rerank/text-rerank"
+
+
+def direct_call_refusal(api_key: str, model: str, base_url: str, *, rerank: bool = False) -> Optional[str]:
     """Only send to the configured HTTPS endpoint for the identified A/C account."""
     key = (api_key or "").strip()
     if not key:
@@ -1009,23 +1015,33 @@ def direct_call_refusal(api_key: str, model: str, base_url: str) -> Optional[str
         return "ambiguous_api_key"
     account, configured_url = matches[0]
     url = str(base_url or "").rstrip("/")
-    if not url or url != configured_url.rstrip("/"):
-        return "base_url_mismatch"
     try:
         endpoint = urlsplit(url)
         if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
                 or "?" in url or "#" in url):
             return "base_url_mismatch"
+        configured_endpoint = urlsplit(configured_url)
+        expected = (configured_endpoint._replace(path=_DASHSCOPE_RERANK_PATH).geturl()
+                    if rerank else configured_url.rstrip("/"))
+        if url != expected:
+            return "base_url_mismatch"
     except ValueError:
         return "base_url_mismatch"
+    if rerank:
+        expiry = _DIRECT_RERANK_FREE_GRANTS.get((account, model))
+        if account in _DISABLED_ACCOUNTS or is_paid_denied(model):
+            return "provider_or_model_disabled"
+        if expiry is None:
+            return "not_allowlisted"
+        return "expired" if _today() >= expiry else None
     if (account, model) not in _SAFE_MODELS:
         return "not_allowlisted"
     return _refuse_reason(account, model)
 
 
-def require_direct_call_allowed(api_key: str, model: str, base_url: str) -> None:
+def require_direct_call_allowed(api_key: str, model: str, base_url: str, *, rerank: bool = False) -> None:
     """不允许就抛 DirectCallRefused。调用方必须放在发送前, 且不要放进会吞异常的 try 里。"""
-    reason = direct_call_refusal(api_key, model, base_url)
+    reason = direct_call_refusal(api_key, model, base_url, rerank=rerank)
     if reason is not None:
         logger.warning("Aliyun direct call refused: %s", reason)
         raise DirectCallRefused(f"模型请求已拒绝: {reason} (只允许阿里云 A、C 账号还有免费额度的模型)")
@@ -3173,6 +3189,12 @@ DECISION_CHOICE_PAIR: Tuple[str, str] = ("openai", "gpt-6-luna")
 _decisions_guard = DecisionsGuard()
 
 
+def _decisions_payload(model, messages, questions):
+    system = "\n".join(str(m.get("content") or "") for m in messages if m.get("role") == "system")
+    user = "\n".join(str(m.get("content") or "") for m in messages if m.get("role") == "user")
+    return {"model": model, "input": user, "questions": [dict(q, instructions=system) for q in questions]}
+
+
 def _choice_distribution(body: Dict[str, Any], name: str, values: List[str]) -> Optional[Dict[str, float]]:
     """Decisions 响应 -> {选项值: 概率}; 形状不对 / 概率非法 / 选项集合对不上 -> None (⛔ 不补、不归一化)。"""
     import math
@@ -3259,10 +3281,8 @@ async def _post_decisions(
             client = get_decision_http_client(slot_label, proxy_url)
             clean = [m for m in messages if not (isinstance(m, dict) and m.get("partial"))]
             redacted, _tokens = await client.redact_chat_payload({"model": model, "messages": clean})
-            system = "\n".join(str(m.get("content") or "") for m in redacted["messages"] if m.get("role") == "system")
-            user = "\n".join(str(m.get("content") or "") for m in redacted["messages"] if m.get("role") == "user")
             questions = question if isinstance(question, list) else [question]
-            body = {"model": model, "input": user, "questions": [dict(q, instructions=system) for q in questions]}
+            body = _decisions_payload(model, redacted["messages"], questions)
             network_started = True
             return await client.post(url, headers=_auth_headers(account, api_key), json=body,
                                      timeout=httpx.Timeout(timeout, pool=min(timeout, DECISIONS_POOL_WAIT_SECONDS)))

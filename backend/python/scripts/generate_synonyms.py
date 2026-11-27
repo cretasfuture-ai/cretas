@@ -15,7 +15,6 @@ DashScope 批量同义短语生成脚本
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -29,7 +28,7 @@ except ImportError:
     print("需要安装 openai: pip install openai")
     sys.exit(1)
 
-from common.llm_router import require_direct_call_allowed  # noqa: E402
+from common.llm_router import _provider_config, require_direct_call_allowed  # noqa: E402
 
 MODEL = "deepseek-v4.1-flash-1017"  # 2026-11-25 Steve 定: 阿里云只用 A、C 账号免费额度模型
 
@@ -184,33 +183,18 @@ def output_sql(intent_code: str, synonyms: list[str]) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description="DashScope 批量同义短语生成")
+    parser.add_argument("--account", choices=("aliyun_a_vl", "aliyun_c_vl"), default="aliyun_a_vl")
     parser.add_argument("--dry-run", action="store_true", help="仅显示种子短语，不调用 API")
     parser.add_argument("--limit", type=int, default=0, help="限制处理的意图数量 (0=全部)")
     parser.add_argument("--count", type=int, default=20, help="每个意图生成的变体数量")
     parser.add_argument("--output", type=str, default="synonyms_output", help="输出文件前缀")
     args = parser.parse_args()
 
-    # DashScope API setup
-    api_key = os.environ.get("DASHSCOPE_API_KEY")
-    if not api_key and not args.dry_run:
-        # Try loading from .env
-        env_path = Path(__file__).parent.parent / ".env"
-        if env_path.exists():
-            for line in env_path.read_text().splitlines():
-                if line.startswith("DASHSCOPE_API_KEY="):
-                    api_key = line.split("=", 1)[1].strip().strip('"')
-                    break
-
-    if not api_key and not args.dry_run:
-        print("❌ 需要设置 DASHSCOPE_API_KEY 环境变量或在 .env 中配置")
-        sys.exit(1)
-
     client = None
     if not args.dry_run:
-        client = OpenAI(
-            api_key=api_key,
-            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-        )
+        base_url, api_key = _provider_config(args.account)
+        require_direct_call_allowed(api_key, MODEL, base_url)
+        client = OpenAI(api_key=api_key, base_url=base_url)
 
     intents = list(SEED_PHRASES.items())
     if args.limit > 0:

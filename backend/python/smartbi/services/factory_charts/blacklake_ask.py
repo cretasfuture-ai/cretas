@@ -7,7 +7,7 @@ from functools import partial
 from common.ai_output_language import _GLOSSARY, DEFAULT_AI_LOCALE
 from smartbi.services.external_production import FINISHED_PROCESS, SOURCE_KEY, UNAVAILABLE_MESSAGE, defect_rate
 
-from .planner_catalog import _UNIT_SCOPE, _unit
+from .planner_catalog import _unit
 
 UNIT_COST_LIMIT = "黑湖成本不含制造费用"
 
@@ -83,38 +83,6 @@ class ReportQuestion:
         ]
 
 
-def recognize(question):
-    unit_match = _UNIT_SCOPE.search(question)
-    unit = _unit(unit_match[1]) if unit_match else ""
-    finished = FINISHED_PROCESS in question
-    stages = bool(re.search(r"各工序|每道工序|按工序", question))
-    if re.search(r"应收|应付|利润|营收|收入|毛利|销售|库存|投入量.*出成率", question):
-        return None
-    if "单位成本" in question:
-        return ReportQuestion("cost") if finished else None
-    if "出成率" in question:
-        return ReportQuestion("yield") if not stages else None
-    if "成本" in question:
-        return None
-    metric = ("defect_rate" if "不良率" in question else "defects" if "不良" in question
-              else "good" if re.search(r"良品|入库量", question) else "")
-    if not metric:
-        return None
-    if re.search(r"出料.{0,16}比成品入库", question) and metric == "good":
-        return ReportQuestion("compare", metric, unit)
-    if stages and not finished:
-        return ReportQuestion("process", metric, unit)
-    if not finished or stages:
-        return None
-    if metric == "good" and re.search(r"最多的产品|产品排行|产品排名", question):
-        return ReportQuestion("finished", "ranking", unit)
-    if re.search(r"每日|每天|逐日|哪天|趋势", question) or (
-        metric == "defect_rate" and re.search(r"累计|整月|总不良率", question)
-    ):
-        return ReportQuestion("finished", metric, unit)
-    return None
-
-
 def explicit_code(question):
     match = _CODE.search(question)
     return match[1] if match else None
@@ -139,18 +107,6 @@ _WRITTEN_DATE = re.compile(
 
 def has_written_date(question):
     return bool(_WRITTEN_DATE.search(question)) or has_day_range(question)
-
-
-def day_range_notice(question, locale):
-    if not has_day_range(question):
-        return None
-    return localized_text(
-        locale,
-        "黑湖问数按整月统计。提问中的起止日未参与筛选，以下以报表期间为准。",
-        "Blacklake totals cover whole months. The requested days were not used to filter the report period below.",
-        "I totali di Blacklake si riferiscono a mesi interi. I giorni richiesti non sono stati usati "
-        "per filtrare il periodo del report qui sotto.",
-    )
 
 
 def period_name(period, locale=DEFAULT_AI_LOCALE, *, exact_dates=False):
@@ -261,10 +217,7 @@ def _value(value, unit, metric, locale):
     return f"{number} {unit_label(unit, locale, singular=displayed == 1)}"
 
 
-def render(question, intent, selected, catalog, period, locale=DEFAULT_AI_LOCALE, *, overall=None):
-    """overall: whole-period finished defect rate; None = read from the question (legacy ask path)."""
-    if overall is None:
-        overall = bool(re.search(r"累计|整月|总不良率", question))
+def render(intent, selected, catalog, period, locale=DEFAULT_AI_LOCALE, *, overall=False, peak=False):
     tr = partial(localized_text, locale)
     value_text = partial(_value, locale=locale)
     shown = partial(unit_label, locale=locale)
@@ -299,7 +252,7 @@ def render(question, intent, selected, catalog, period, locale=DEFAULT_AI_LOCALE
             f"{period}the two stages have no common unit, so their good quantities cannot be compared.",
             f"{period}le due fasi non hanno un'unità comune, quindi le quantità conformi non sono confrontabili.",
         )
-    if "哪天" in question and "最多" in question:
+    if peak:
         readings = []
         for unit, points in rows.items():
             value = max(row["value"] for row in points)

@@ -23,7 +23,7 @@ from smartbi.api import factory_etl_admin, factory_production_gold, financial_da
 from smartbi.gold.external_cost_etl import sync_external_cost
 from smartbi.gold.external_production_etl import sync_external_production
 from smartbi.gold import factory_production_etl
-from smartbi.services.factory_charts import conversation, conversation_store, cost_scope
+from smartbi.services.factory_charts import blacklake_decision, conversation, conversation_store, cost_scope
 
 DSN = os.environ.get("CBI_PG_TEST_DSN") or os.environ.get("SMARTBI_PG_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="Require disposable local or Python Gate PostgreSQL")
@@ -848,6 +848,22 @@ async def test_factory_recommendation_entry_uses_only_configured_blacklake(store
 
 @pytest.mark.asyncio
 async def test_configured_ask_uses_exact_natural_week_and_keeps_missing_week_empty(stores, monkeypatch, full_cost_access):
+    async def decide(question, *, today, pending_question, **_context):
+        selected = {
+            "上周各产品产量多少": ("good", "products"), "上周产品不存在的产量": ("good", "summary"),
+            "选这个产品": ("good", "products"), "上周工单数多少": ("orders", "summary"),
+            "上周生产总成本": ("total_cost", "summary"), "上周成品入库单位成本": ("unit_cost", "summary"),
+            "再看销售额": ("other", "summary"),
+        }
+        if question in {"最近一周各产品产量多少", "各产品产量多少"}:
+            return blacklake_decision.Plan(metric="good", needs_period=True)
+        metric, view = selected[pending_question if question == "重试" else question]
+        if metric == "other":
+            return blacklake_decision.Plan(metric=metric)
+        start = date(2026, 11, 16) if today.month == 11 else date(2026, 11, 30)
+        return blacklake_decision.Plan(metric=metric, view=view, start=start, end=start + timedelta(days=6))
+
+    monkeypatch.setattr(blacklake_decision, "decide", decide)
     from unittest.mock import AsyncMock
     from smartbi.services import external_production
 
@@ -921,11 +937,11 @@ async def test_configured_ask_uses_exact_natural_week_and_keeps_missing_week_emp
         empty = (await client.post(ASK_ROUTE, headers=_headers(tenant), json=question)).json()["data"]
         assert empty["status"] == "unavailable" and empty["sourceLabel"] == "黑湖"
         assert (empty["period"]["startDate"], empty["period"]["endDate"]) == ("2026-11-30", "2026-12-06")
-        assert "没有可用于回答本问题的黑湖记录" in empty["answer"] and "采集于" in empty["answer"]
+        assert "黑湖没有可用于回答本问题的报工数据" in empty["answer"] and "采集于" in empty["answer"]
         invalid = (await client.post(ASK_ROUTE, headers=_headers(tenant),
                                      json={**question, "question": "最近一周各产品产量多少"})).json()["data"]
         assert invalid["status"] == "clarification"
-        assert invalid["period"]["label"] == "日期待确认" and invalid["period"]["periodType"] == "all"
+        assert invalid["period"]["label"] == "日期待确认" and invalid["period"]["periodType"] is None
         followup = (await client.post(ASK_ROUTE, headers=_headers(tenant),
                                       json={"contextId": invalid["contextId"], "question": "各产品产量多少"})).json()["data"]
         assert followup["status"] == "clarification"
@@ -950,6 +966,25 @@ async def test_configured_ask_uses_exact_natural_week_and_keeps_missing_week_emp
 
 @pytest.mark.asyncio
 async def test_configured_blacklake_ask_filters_both_day_range_endpoints(stores, monkeypatch):
+    periods = {
+        "2026年11月13日至11月19日期间": ("2026-11-13", "2026-11-19"),
+        "2026-11-13 至 2026-11-19": ("2026-11-13", "2026-11-19"),
+        "2026年12月31日至2027年1月1日": ("2026-12-31", "2027-01-01"),
+        "2026年11月13日至11月19日": ("2026-11-13", "2026-11-19"),
+        "2026年11月19日至11月13日": (None, None),
+        "2026年11月13日至11月31日": (None, None),
+        "11月13日到19日": (None, None),
+    }
+    decisions = {
+        period + "各产品产量多少？": blacklake_decision.Plan(
+            metric="good", view="products", start=start, end=end, needs_period=start is None)
+        for period, (start, end) in periods.items()
+    }
+
+    async def decide(question, **_context):
+        return decisions[question]
+
+    monkeypatch.setattr(blacklake_decision, "decide", decide)
     bronze, source, target = stores
     tenant = "FACTORY-EXTERNAL-FIXTURE"
     monkeypatch.setattr(conversation_store, "_STORE", conversation_store.MemoryConversationStore())
@@ -995,6 +1030,20 @@ async def test_configured_blacklake_ask_filters_both_day_range_endpoints(stores,
 @pytest.mark.asyncio
 async def test_configured_blacklake_ask_localizes_production_and_cost_access(stores, monkeypatch, full_cost_access):
     from smartbi.services import external_production
+
+    decisions = {
+        "上周生产总成本": blacklake_decision.Plan(metric="total_cost", start="2026-11-16", end="2026-11-22"),
+        "上周各产品产量多少": blacklake_decision.Plan(
+            metric="good", view="products", start="2026-11-16", end="2026-11-22"),
+        "本周各产品产量多少": blacklake_decision.Plan(
+            metric="good", view="products", start="2026-11-23", end="2026-11-29"),
+        "最近一周各产品产量多少": blacklake_decision.Plan(metric="good", needs_period=True),
+    }
+
+    async def decide(question, **_context):
+        return decisions[question]
+
+    monkeypatch.setattr(blacklake_decision, "decide", decide)
 
     bronze, source, target = stores
     tenant = "FACTORY-EXTERNAL-FIXTURE"
@@ -1042,15 +1091,27 @@ async def test_configured_blacklake_ask_localizes_production_and_cost_access(sto
             assert "CNY" not in denied["answer"] and "元" not in denied["answer"]
 
         missing = await ask("本周各产品产量多少", "it-IT")
-        assert missing["status"] == "unavailable" and "non dispone di registrazioni" in missing["answer"]
+        assert missing["status"] == "unavailable" and "non dispone di registrazioni di produzione" in missing["answer"]
         assert "12.5" not in missing["answer"] and "Rilevazione del" in missing["answer"]
         clarify = await ask("最近一周各产品产量多少", "it-IT")
         assert clarify["status"] == "clarification" and clarify["period"]["label"] == "Date da confermare"
-        assert "Indica la settimana scorsa" in clarify["answer"]
+        assert "YYYY-MM-DD" in clarify["answer"]
 
 
 @pytest.mark.asyncio
 async def test_factory_ask_data_uses_blacklake_facts_without_upload_or_remote_llm(stores, monkeypatch, full_cost_access):
+    quantity = f"产品 {CODE} 的成品入库良品数量趋势"
+    decisions = {
+        quantity: blacklake_decision.Plan(metric="good", scope="finished", view="daily"),
+        f"{quantity}，按 KG 计量": blacklake_decision.Plan(metric="good", scope="finished", view="daily", unit="KG"),
+        "请画黑湖每日工单总成本趋势": blacklake_decision.Plan(metric="total_cost_trend"),
+        "工单总成本授权对照": blacklake_decision.Plan(metric="total_cost"),
+    }
+
+    async def decide(question, **_context):
+        return decisions[question]
+
+    monkeypatch.setattr(blacklake_decision, "decide", decide)
     from types import SimpleNamespace
     from smartbi.services.factory_charts import (
         blacklake_cost, blacklake_production, captured_sources, detail_store, finance_sources, operational_sources,

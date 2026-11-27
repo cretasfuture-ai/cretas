@@ -75,6 +75,8 @@ mkdir -p "$(dirname "$LOG")"
   case "$out" in
     *"[probe] instrument=missing-a-key:"*) cron_dead "$ALERTS" "$PFX" "missing-a-key" \
       "A 账号缺少凭证，见 $LOG" ;;
+    *"[probe] instrument=missing-paid-egress:"*) cron_dead "$ALERTS" "$PFX" "missing-paid-egress" \
+      "付费供应商缺少生产出口配置，见 $LOG" ;;
   esac
   probed=$(printf '%s\n' "$out" | grep -oE '共探 [0-9]+ 个' | head -1 | grep -oE '[0-9]+')
   [ "${probed:-0}" -gt 0 ] || cron_dead "$ALERTS" "$PFX" "no-samples" \

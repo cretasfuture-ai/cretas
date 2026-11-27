@@ -16,9 +16,9 @@ from pandas.api.types import is_numeric_dtype
 
 from smartbi.api import financial_dashboard as api
 from smartbi.services import external_production
-from smartbi.services.external_production import ExternalProduction
+from smartbi.services.external_production import ExternalCost, ExternalProduction
 from . import (
-    blacklake_production, captured_sources, conversation, conversation_store,
+    blacklake_decision, blacklake_production, captured_sources, conversation, conversation_store,
     detail_store, finance_sources, operational_sources, sources, trusted_business_sources,
 )
 from .engine import Dataset
@@ -39,7 +39,23 @@ REPORTS = [
 
 
 @pytest.fixture
-def blacklake_app(monkeypatch):
+def blacklake_plans(monkeypatch):
+    decisions = {
+        question: blacklake_decision.Plan(metric=metric, scope=scope, view=view, unit=unit,
+                                          start=date(2026, 11, 1), end=date(2026, 11, 30))
+        for question, (metric, scope, view, unit) in zip(_QUESTIONS, _REPORT_PLANS, strict=True)
+    }
+
+    async def decide(question, **_context):
+        return decisions[question]
+
+    model = AsyncMock(side_effect=decide)
+    monkeypatch.setattr(blacklake_decision, "decide", model)
+    return decisions, model
+
+
+@pytest.fixture
+def blacklake_app(monkeypatch, blacklake_plans):
     rows = [
         {"report_date": date(2026, 11, day), "product_code": code, "product_name": name,
          "process_name": process, "unit": unit, "good_qty": Decimal(good), "defect_qty": Decimal(defect)}
@@ -47,6 +63,9 @@ def blacklake_app(monkeypatch):
     ]
     source_calls = []
     cretas_pool = FakePool([
+        ("external_cost_integration", "factory_external_integrations", [
+            {"factory_id": FACTORY, "external_system": "blacklake", "status": "ACTIVE"},
+        ]),
         ("external_snapshot_metadata", "external_source_snapshots", [{"factory_id": FACTORY, "status": "ACTIVE"}]),
         ("sales", "sales_orders so", []),
         ("purchase", "purchase_receive_records pr", []),
@@ -71,6 +90,13 @@ def blacklake_app(monkeypatch):
 
     read = AsyncMock(side_effect=read_period)
     monkeypatch.setattr(blacklake_production, "load_external_production", read)
+
+    async def read_configured(factory_id, start, end, *, configured_source):
+        assert configured_source
+        return await read(factory_id, start, end)
+
+    monkeypatch.setattr(external_production, "load_external_production", read_configured)
+    monkeypatch.setattr(external_production, "load_external_cost", AsyncMock(return_value=ExternalCost({}, [], [])))
     for adapter in (finance_sources, captured_sources, operational_sources, trusted_business_sources, sources.settled_sources):
         monkeypatch.setattr(adapter, "load", AsyncMock(return_value=([], [], [])))
 
@@ -95,11 +121,11 @@ def blacklake_app(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("question", "opening"), [
     ("11 月每天成品入库的良品量是多少？", "11 月成品入库每日良品量"),
-    ("11 月出成率是多少？", "黑湖数据不含投入量，无法计算出成率。"),
+    ("11 月出成率是多少？", "当前身份没有查看成本数据的权限"),
     ("11 月成品入库单位成本是多少？", "11 月没有可按成品入库报工量核算的单位成本。"),
 ])
-async def test_blacklake_rule_plan_reaches_factory_analysis_response(blacklake_app, monkeypatch,
-                                                                   question, opening):
+async def test_blacklake_decision_reaches_factory_analysis_response(blacklake_app, monkeypatch, blacklake_plans,
+                                                                  question, opening):
     app, _, _, _ = blacklake_app
     conversation.clear_contexts()
     provider = AsyncMock(side_effect=AssertionError("explicit report metrics must not call a model"))
@@ -109,8 +135,10 @@ async def test_blacklake_rule_plan_reaches_factory_analysis_response(blacklake_a
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
-    provider.assert_not_awaited()
-    assert data["status"] == "answered" and data["plannerMode"]["mode"] == "rule"
+    provider.assert_not_awaited()  # the generic chart planner must not override a metric decision
+    blacklake_plans[1].assert_awaited_once()
+    assert data["status"] == ("unavailable" if "出成率" in question else "answered")
+    assert data["plannerMode"]["mode"] == "ai"
     assert "授权图表目录" not in data["answer"]
     assert data["answer"].startswith(opening)
     if "良品量" in opening:
@@ -126,7 +154,6 @@ async def test_blacklake_rule_plan_reaches_factory_analysis_response(blacklake_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configured", (False, True), ids=("legacy", "configured"))
 @pytest.mark.parametrize(("locale", "notice", "short_ranges"), [
     ("zh-CN", "黑湖问数按整月统计。提问中的起止日未参与筛选", ("11月1–15日", "11月1-15日", "11月1至15日", "11/1-11/15")),
     ("en-US", "Blacklake totals cover whole months. The requested days were not used",
@@ -134,11 +161,11 @@ async def test_blacklake_rule_plan_reaches_factory_analysis_response(blacklake_a
     ("it-IT", "I totali di Blacklake si riferiscono a mesi interi. I giorni richiesti non sono stati usati",
      ("1–15 novembre", "1 al 15 nov.", "1/11-15/11")),
 ])
-async def test_postdeploy_blacklake_day_range_scope(blacklake_app, monkeypatch, locale, notice, short_ranges, configured):
+async def test_postdeploy_blacklake_day_range_scope(blacklake_app, monkeypatch, locale, notice, short_ranges, blacklake_plans):
     app, rows, read, _ = blacklake_app
     rows[:] = [_report(f"2026-11-{day:02d}", "A", "甲", "成品入库", "KG", day, 0)
                for day in (1, 15, 16, 17)]
-    probe = AsyncMock(return_value=configured)
+    probe = AsyncMock(return_value=True)
     monkeypatch.setattr(external_production, "has_configured_blacklake", probe)
 
     async def read_configured(factory_id, start, end, *, configured_source):
@@ -154,13 +181,22 @@ async def test_postdeploy_blacklake_day_range_scope(blacklake_app, monkeypatch, 
         for period in (*short_ranges, *exact_ranges, "2026年11月"):
             read.reset_mock()
             probe.reset_mock()
+            question = f"{period}，成品入库每日良品量是多少？"
+            plan = dict(metric="good", scope="finished", view="daily")
+            if period in short_ranges:
+                plan["needs_period"] = True
+            elif period in exact_ranges:
+                plan.update(start=date(2026, 11, 1), end=date(2026, 11, 15))
+            else:
+                plan.update(start=date(2026, 11, 1), end=date(2026, 11, 30))
+            blacklake_plans[0][question] = blacklake_decision.Plan(**plan)
             response = await client.post(f"{PREFIX}/factory-analysis", headers=auth, json={
                 **PERIOD, "question": f"{period}，成品入库每日良品量是多少？",
             })
             assert response.status_code == 200, response.text
             result = response.json()["data"]
             probe.assert_awaited_once_with(FACTORY)
-            if configured and period in short_ranges:
+            if period in short_ranges:
                 assert result["status"] == "clarification", (period, result["answer"])
                 assert "YYYY-MM-DD" in result["answer"] and notice not in result["answer"]
                 assert all(not item.startswith(notice) for item in result["limitations"])
@@ -168,14 +204,10 @@ async def test_postdeploy_blacklake_day_range_scope(blacklake_app, monkeypatch, 
                 read.assert_not_awaited()
                 continue
 
-            assert result["status"] == "answered" and result["plannerMode"]["mode"] == "rule"
-            exact = configured and period in exact_ranges
-            if configured or period == "2026年11月":
-                assert notice not in result["answer"]
-                assert all(not item.startswith(notice) for item in result["limitations"])
-            else:
-                assert result["answer"].startswith(notice), (period, result["answer"])
-                assert result["limitations"][0] == result["answer"].splitlines()[0]
+            assert result["status"] == "answered" and result["plannerMode"]["mode"] == "ai"
+            exact = period in exact_ranges
+            assert notice not in result["answer"]
+            assert all(not item.startswith(notice) for item in result["limitations"])
             assert "2026-11-01" in result["answer"]
             assert ("2026-11-17" in result["answer"]) is not exact
             chart, = result["recommendations"]
@@ -190,10 +222,13 @@ async def test_postdeploy_blacklake_day_range_scope(blacklake_app, monkeypatch, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_finished", [True, False], ids=["mixed-stages", "no-finished"])
-async def test_blacklake_decimal_quantities_through_both_routes(blacklake_app, monkeypatch, with_finished):
+async def test_blacklake_decimal_quantities_through_both_routes(blacklake_app, monkeypatch, with_finished, blacklake_plans):
     app, rows, read, source_calls = blacklake_app
     if not with_finished:
         rows[:] = [row for row in rows if row["process_name"] != "成品入库"]
+    blacklake_plans[0]["良品数量是多少？"] = blacklake_decision.Plan(
+        metric="good", scope="finished" if with_finished else "process",
+        view="daily" if with_finished else "stage_totals", unit="KG")
     metric = "finished.good" if with_finished else "process.good"
     observed_dtypes = []
     original_build = blacklake_production.build
@@ -232,15 +267,14 @@ async def test_blacklake_decimal_quantities_through_both_routes(blacklake_app, m
     assert observed_dtypes and all(is_numeric_dtype(dtype) for pair in observed_dtypes for dtype in pair), observed_dtypes
     assert read.await_count >= 2
     assert all(call.args == (FACTORY, date(2026, 11, 1), date(2026, 11, 30)) for call in read.await_args_list)
-    assert [call[3] for call in source_calls if call[:2] == ("fetchval", "external_snapshot_metadata")] == (
-        [(FACTORY,)] * read.await_count
-    )
+    assert not any(call[:2] == ("fetchval", "external_snapshot_metadata") for call in source_calls)
     assert [call[3] for call in source_calls if call[:2] == ("fetchval", "external_cost_integration")] == [(FACTORY,)] * 2
 
 
 @pytest.mark.asyncio
 async def test_factory_recommendations_isolates_a_source_build_failure(blacklake_app, monkeypatch, caplog):
-    app, _, _, _ = blacklake_app
+    app, _, _, source_calls = blacklake_app
+    monkeypatch.setattr(external_production, "has_configured_blacklake", AsyncMock(return_value=False))
 
     def fail_blacklake(_dataset):
         raise RuntimeError("fixture source build failure")
@@ -253,6 +287,7 @@ async def test_factory_recommendations_isolates_a_source_build_failure(blacklake
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     assert any(item["id"].startswith("production.") for item in data["recommendations"])
+    assert [call[3] for call in source_calls if call[:2] == ("fetchval", "external_snapshot_metadata")] == [(FACTORY,)]
     assert all(not item["id"].startswith("blacklake-production.") for item in data["recommendations"])
     gap, = [item for item in data["unavailable"] if item["id"].startswith("blacklake-production.dataset-build:")]
     assert gap["error"] is True and "图表生成失败" in gap["missing"][0]
@@ -318,9 +353,19 @@ async def _ask(client, question, **scope):
     return response.json()["data"]
 
 
+_REPORT_PLANS = (
+    ("good", "finished", "daily", ""), ("good", "finished", "ranking", ""),
+    ("good", "finished", "daily", ""), ("good", "process", "stage_totals", ""),
+    ("defects", "process", "summary", ""), ("defect_rate", "process", "summary", ""),
+    ("defect_rate", "finished", "daily", ""), ("good", "process", "compare", ""),
+    ("defects", "finished", "peak", "盒"), ("defect_rate", "finished", "summary", "KG"),
+    ("yield", None, "summary", ""), ("receipt_unit_cost", None, "summary", ""),
+)
+
+
 def _check_answer(data, n):
     answer = data["answer"]
-    assert data["status"] == "answered", answer
+    assert data["status"] == ("unavailable" if n == 11 else "answered"), answer
     assert _METRICS[n - 1] in answer.splitlines()[0].split("。")[0], answer
     assert not any(term in answer for term in ("累计口径", "分子", "分母", "授权图表目录", "**", "核对批次、报工记录"))
     assert [chart["id"] for chart in data["recommendations"]] == data["selectedIds"]
@@ -334,7 +379,7 @@ def _check_answer(data, n):
             assert any(item["id"] == data["analysisSubject"] and item["label"] == "C P2026100002"
                        for item in data["subjects"])
     if n == 11:
-        assert answer == "黑湖数据不含投入量，无法计算出成率。"
+        assert "当前身份没有查看成本数据的权限" in answer and "%" not in answer
     if n == 12:
         assert "黑湖成本不含制造费用" in answer and "工单单位成本" in answer
         assert not data["facts"]
@@ -405,7 +450,7 @@ async def test_missing_records_requires_a_successful_source_read(blacklake_app, 
         read.side_effect = RuntimeError("fixture source failure")
         failed = await _ask(client, _QUESTIONS[2], **PERIOD)
     _check_answer(empty, 3)
-    assert failed["sourceErrors"]
+    assert failed["status"] == "unavailable" and "黑湖快照读取失败" in failed["answer"]
     assert "黑湖快照里没有" not in failed["answer"]
 
 
@@ -421,8 +466,8 @@ async def test_product_questions_use_current_rows_and_only_compare_matching_unit
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         daily, comparison, rate = [await _ask(client, _QUESTIONS[n - 1]) for n in (3, 8, 10)]
     assert "2026-11-12 9.00 KG；2026-11-13 30.00 KG" in daily["answer"]
-    assert comparison["answer"] == "按 KG 计，出料良品量比成品入库多报 10.00 KG。"
-    assert rate["answer"] == "11 月成品入库总体不良率：按 KG 计为 2.5%。"
+    assert comparison["answer"].startswith("按 KG 计，出料良品量比成品入库多报 10.00 KG。")
+    assert rate["answer"].startswith("11 月成品入库总体不良率：按 KG 计为 2.5%。")
 
 
 def _replay_snapshot(expected):
@@ -538,7 +583,7 @@ def _numbers(lines):
      "Prodotti finiti conformi ricevuti: 116 kg dal 2026-11-18 al 2026-11-24."),
 ])
 async def test_configured_production_relative_period(blacklake_app, monkeypatch, locale, question,
-                                                     period_start, period_end, opening):
+                                                     period_start, period_end, opening, blacklake_plans):
     app, rows, read, _ = blacklake_app
     monkeypatch.setattr(ExternalProduction, "stale", property(lambda _: True))
     rows.extend(_report(f"2026-11-{day}", "A", "甲", "成品入库", "KG", good, 7)
@@ -552,6 +597,8 @@ async def test_configured_production_relative_period(blacklake_app, monkeypatch,
         return await read(factory_id, start, end)
 
     monkeypatch.setattr(external_production, "load_external_production", read_configured)
+    blacklake_plans[0][question] = blacklake_decision.Plan(
+        metric="good", start=date(2026, 11, period_start), end=date(2026, 11, period_end))
     provider = AsyncMock(return_value=None)
     monkeypatch.setattr("common.llm_router.call_chain", provider)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -572,9 +619,7 @@ async def test_configured_production_relative_period(blacklake_app, monkeypatch,
     assert data["recommendations"] == data["selectedIds"] == []
     if question == "上周产量多少？":
         assert data["answer"] == opening + " 来源：黑湖 · 数据未更新 · 采集于 2026-11-20 08:00 北京时间。"
-        assert period["periodType"] == "all"  # Existing Chinese week response retains its metadata.
-    else:
-        assert period["periodType"] == "month_range"
+    assert period["periodType"] == "month_range"
 
 
 @pytest.mark.parametrize(("locale", "question", "correction", "prompt"), [
@@ -585,7 +630,7 @@ async def test_configured_production_relative_period(blacklake_app, monkeypatch,
      "Usa la settimana scorsa"),
 ])
 async def test_configured_production_unknown_period_asks_for_rephrasing(blacklake_app, monkeypatch, locale, question,
-                                                                        correction, prompt):
+                                                                        correction, prompt, blacklake_plans):
     app, _, read, _ = blacklake_app
     monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 11, 24))
     monkeypatch.setattr(external_production, "has_configured_blacklake", AsyncMock(return_value=True))
@@ -595,6 +640,12 @@ async def test_configured_production_unknown_period_asks_for_rephrasing(blacklak
         return await read(factory_id, start, end)
 
     monkeypatch.setattr(external_production, "load_external_production", read_configured)
+    exact = (date(2026, 11, 18), date(2026, 11, 24)) if correction == "the past 7 days" else (
+        date(2026, 11, 16), date(2026, 11, 22))
+    blacklake_plans[0].update({
+        question: blacklake_decision.Plan(metric="good", needs_period=True),
+        correction: blacklake_decision.Plan(metric="good", start=exact[0], end=exact[1]),
+    })
     headers = {"Accept-Language": locale}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(f"{PREFIX}/factory-analysis", json={"question": question}, headers=headers)
@@ -654,7 +705,7 @@ async def _localized_ask(client, question, locale):
     ("it-IT", "Mostra la produzione {}{}.", ("", "del", "il", "al", "in data"), ("verso", "prima del", "circa")),
 ])
 async def test_configured_production_date_never_becomes_all_history(configured_totals, locale, template,
-                                                                    supported, unsupported):
+                                                                    supported, unsupported, blacklake_plans):
     app, read = configured_totals
     rng = random.Random(2111)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -666,6 +717,11 @@ async def test_configured_production_date_never_becomes_all_history(configured_t
             period_phrase = f"{prefix} {day}".strip()
             for question in (template.format("", period_phrase), f"{period_phrase}, {template.format('', '').strip(' .')}."):
                 read.reset_mock()
+                bound = date.fromisoformat(day)
+                exact = blacklake_decision.Plan(metric="good", start=bound, end=bound)
+                blacklake_plans[0][template.format("", day)] = exact
+                blacklake_plans[0][question] = exact if prefix in supported else blacklake_decision.Plan(
+                    metric="good", needs_period=True)
                 actual = await _localized_ask(client, question, locale)
                 assert actual["period"]["periodType"] != "all", (question, actual["period"], actual["answer"])
                 assert actual["recommendations"] == actual["selectedIds"] == []
@@ -689,9 +745,11 @@ async def test_configured_production_date_never_becomes_all_history(configured_t
     ("it-IT", "Mostra la produzione.", "产量多少？", None, None, 111),
 ])
 async def test_configured_production_month_and_no_period_match_chinese(configured_totals, locale, question,
-                                                                     chinese, start, end, amount):
+                                                                     chinese, start, end, amount, blacklake_plans):
     app, read = configured_totals
     dates = tuple(date.fromisoformat(day) if day else None for day in (start, end))
+    plan = blacklake_decision.Plan(metric="good", start=dates[0], end=dates[1])
+    blacklake_plans[0].update({chinese: plan, question: plan})
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         baseline = await _localized_ask(client, chinese, "zh-CN")
         read.assert_awaited_once_with(FACTORY, *dates)
@@ -711,8 +769,12 @@ async def test_configured_production_month_and_no_period_match_chinese(configure
     ("en-US", "Show production on 2026-02-30.", "from 2025-12-30 to 2026-01-02"),
     ("it-IT", "Mostra la produzione il 18 novembre.", "dal 2025-12-30 al 2026-01-02"),
 ])
-async def test_configured_production_unresolved_date_can_be_corrected(configured_totals, locale, bad_question, correction):
+async def test_configured_production_unresolved_date_can_be_corrected(configured_totals, locale, bad_question, correction, blacklake_plans):
     app, read = configured_totals
+    blacklake_plans[0].update({
+        bad_question: blacklake_decision.Plan(metric="good", needs_period=True),
+        correction: blacklake_decision.Plan(metric="good", start=date(2025, 12, 30), end=date(2026, 1, 2)),
+    })
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         result = await _localized_ask(client, bad_question, locale)
         assert result["status"] == "clarification" and result["period"]["periodType"] is None
@@ -765,17 +827,22 @@ def _assert_period_guard(data, read, locale):
     for template in templates
     for day in ("2026-11-18", "2026-11-24")
 ])
-async def test_configured_period_guard_paraphrases(configured_totals, locale, question, day):
+async def test_configured_period_guard_paraphrases(configured_totals, locale, question, day, blacklake_plans):
     app, read = configured_totals
+    blacklake_plans[0][question] = blacklake_decision.Plan(metric="good", start=day, end=day)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         data = await _localized_ask(client, question, locale)
     assert data["period"]["periodType"] != "all", (question, data["answer"])
     if data["status"] == "clarification":
         _assert_period_guard(data, read, locale)
     else:
-        assert data["status"] == "answered"
         assert data["period"]["startDate"] == data["period"]["endDate"] == day
         read.assert_awaited_once_with(FACTORY, date.fromisoformat(day), date.fromisoformat(day))
+        if day == "2026-11-24":
+            # The snapshot has no records on the requested date.
+            assert data["status"] == "unavailable" and not data["facts"]
+        else:
+            assert data["status"] == "answered"
 
 
 @pytest.mark.parametrize(("question", "language"), [
@@ -792,8 +859,9 @@ async def test_configured_period_guard_paraphrases(configured_totals, locale, qu
     ("请给我过去四季度的销售概况。", "zh-CN"),
     ("明天产量多少？", "zh-CN"),
 ])
-async def test_configured_period_guard_uses_question_language(configured_totals, question, language):
+async def test_configured_period_guard_uses_question_language(configured_totals, question, language, blacklake_plans):
     app, read = configured_totals
+    blacklake_plans[0][question] = blacklake_decision.Plan(metric="good", needs_period=True)
     other = "en-US" if language != "en-US" else "it-IT"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         data = await _localized_ask(client, question, other)
@@ -819,8 +887,9 @@ async def test_configured_period_guard_uses_question_language(configured_totals,
     ("it-IT", "Mostra la produzione della settimana passata.", "settimana passata"),
     ("it-IT", "Mostra la produzione di quest’anno.", "quest’anno"),
 ])
-async def test_configured_exit_guard_quotes_unconsumed_period(configured_totals, locale, question, phrase):
+async def test_configured_exit_guard_quotes_unconsumed_period(configured_totals, locale, question, phrase, blacklake_plans):
     app, read = configured_totals
+    blacklake_plans[0][question] = blacklake_decision.Plan(metric="good", needs_period=True, period_issue=phrase)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         data = await _localized_ask(client, question, locale)
     assert data["status"] == "clarification" and phrase in data["answer"], data
@@ -834,8 +903,9 @@ async def test_configured_exit_guard_quotes_unconsumed_period(configured_totals,
     ("zh-CN", "最近两个星期产量", "2026-11-11"),
     ("en-US", "Show production in the current month.", "2026-11-01"),
 ])
-async def test_configured_exit_guard_keeps_recognized_window(configured_totals, locale, question, first_day):
+async def test_configured_exit_guard_keeps_recognized_window(configured_totals, locale, question, first_day, blacklake_plans):
     app, read = configured_totals
+    blacklake_plans[0][question] = blacklake_decision.Plan(metric="good", start=first_day, end="2026-11-24")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         data = await _localized_ask(client, question, locale)
     assert data["status"] != "clarification", data
@@ -844,11 +914,12 @@ async def test_configured_exit_guard_keeps_recognized_window(configured_totals, 
 
 
 @pytest.mark.parametrize("can_view_cost", [False, True])
-async def test_configured_period_guard_respects_cost_access(configured_totals, monkeypatch, can_view_cost):
+async def test_configured_period_guard_respects_cost_access(configured_totals, monkeypatch, can_view_cost, blacklake_plans):
     from smartbi.api import factory_production_gold
     from .cost_scope import FULL, CostScope
 
     app, _ = configured_totals
+    blacklake_plans[0]["明天生产总成本"] = blacklake_decision.Plan(metric="total_cost", needs_period=True)
     cost_read = AsyncMock()
     access = AsyncMock(return_value=CostScope(FULL))
     monkeypatch.setattr(factory_production_gold, "_can_view_cost", lambda _: can_view_cost)
@@ -880,7 +951,11 @@ async def test_blacklake_foreign_answers_translate_generic_units_and_stages(blac
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     model.assert_not_awaited()
-    lines = data["answer"].splitlines()
+    source_suffix = {"zh-CN": " 来源：黑湖", "en-US": " Source: Blacklake", "it-IT": " Fonte: Blacklake"}[locale]
+    lines = data["answer"].split(source_suffix, 1)[0].splitlines()
+    if n == 11:
+        assert data["status"] == "unavailable" and "%" not in data["answer"]
+        return
     if locale == "zh-CN":
         assert lines == _ZH_ANSWERS[n]  # Chinese answers stay verbatim.
         return
