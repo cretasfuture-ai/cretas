@@ -310,7 +310,9 @@ const audioPreview = ref<InstanceType<typeof PrivateFilePreview>>();
 
 function hasTranscript(row: CallRecord): boolean {
   const text = row.transcriptText?.trim();
-  return !!text && !text.startsWith('[Sprint 6 W2-C-2 转写 stub]');
+  // Historical uploads stored this marker instead of a transcript. Keep it out of the UI.
+  const legacyMarker = text?.match(/^\[Sprint (\d+) W2-C-2 转写 stub\]/);
+  return !!text && legacyMarker?.[1] !== '6';
 }
 
 function openRecording(row: CallRecord) {
