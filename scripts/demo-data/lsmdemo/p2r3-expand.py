@@ -1,6 +1,7 @@
 """Build and reconcile the approved LSMDEMO production chains by business month."""
 
 import argparse
+import hashlib
 import json
 import runpy
 import time
@@ -469,6 +470,47 @@ class Expansion(Pilot):
                 and rows[0]["defects"] == defects and rows[0]["quantity"] == packs + defects,
                 "Product good-quantity or defect-count readback did not reconcile")
         return str(Decimal(packs) * 100 / Decimal(packs + defects))
+
+    def mutation(self, step, path, body, **options):
+        entry = self.chain.get(step)
+        if step == "settlement" and entry and entry["status"] == "pending":
+            return self.recover_committed_settlement(entry, path, body)
+        return super().mutation(step, path, body, **options)
+
+    def recover_committed_settlement(self, entry, path, body):
+        plan = self.chain["plan"]["returned_id"]
+        require(path == f"/production-plans/{plan}/settle", "Pending settlement route differs from registered plan")
+        fingerprint = hashlib.sha256(json.dumps(["POST", path, body], sort_keys=True).encode("utf-8")).hexdigest()
+        require(entry["fingerprint"] == fingerprint, "Pending settlement input changed")
+        rows = self.query("""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+            SELECT jsonb_build_object('id', s.id, 'quantity', s.actual_finished_quantity, 'unit', s.quantity_unit,
+                       'defect_quantity', s.defect_quantity, 'defect_outcome', s.defect_count_outcome,
+                       'plan_status', p.status, 'settlement_status', s.plan_status_after,
+                       'posting_status', s.posting_status)
+            FROM public.production_settlements s
+            JOIN public.production_plans p ON p.id = s.production_plan_id AND p.factory_id = s.factory_id
+                AND p.deleted_at IS NULL
+            WHERE s.factory_id = 'LSMDEMO' AND s.production_plan_id = :'plan'
+              AND s.idempotency_key = :'step_key' AND s.settled_by = 1765 AND s.deleted_at IS NULL
+              AND s.created_at >= to_timestamp(:'started'::bigint)::timestamp;
+            ROLLBACK;""", {"plan": plan, "step_key": body["idempotencyKey"], "started": self.started})
+        require(len(rows) == 1, "Pending settlement has no unique committed result. Do not replay.")
+        stored = rows[0]
+        require(stored["quantity"] == body["actualFinishedQuantity"] and stored["unit"] == body["quantityUnit"]
+                and (stored["defect_quantity"] or 0) == body.get("defectQuantity", 0)
+                and stored["defect_outcome"] == body["defectCountOutcome"]
+                and stored["plan_status"] == stored["settlement_status"] == "COMPLETED"
+                and stored["posting_status"] == "PENDING_WAREHOUSE_RECEIPT",
+                "Committed settlement differs from the authorized input or state")
+        live = self.get(f"/production-plans/{plan}/settlement")
+        require(live["settled"] is True and live["settlementId"] == stored["id"] and live["productionPlanId"] == plan
+                and live["postingStatus"] == stored["posting_status"]
+                and live["actualFinishedQuantity"] == body["actualFinishedQuantity"],
+                "Pending settlement database and product readbacks differ")
+        entry.update(status="confirmed", result=live)
+        save(self.manifest, self.state)
+        self.log("settlement_readback_recovered", id=stored["id"], plan=plan)
+        return live
 
     def finance(self, packs):
         chain = self.read_chain("before-dates")

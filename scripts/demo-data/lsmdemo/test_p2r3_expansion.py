@@ -1,3 +1,4 @@
+import hashlib
 import json
 import runpy
 import unittest
@@ -78,3 +79,47 @@ class ExpansionScheduleTest(unittest.TestCase):
         gateway.send = Mock(side_effect=[OSError("interrupted"), response])
         self.assertIs(response, gateway.open(Request("https://example.test/read"), timeout=2))
         self.assertEqual(2, gateway.send.call_count)
+
+    def test_only_the_exact_settlement_post_gets_extra_time(self):
+        gateway = ScopedHttp("https://example.test", None)
+        gateway.send = Mock(return_value=SimpleNamespace(status=200))
+        plan = "78a367d5-2cd8-4626-b171-131c0a45bc39"
+        endpoint = f"https://example.test/api/mobile/LSMDEMO/production-plans/{plan}/settle"
+        for method, url, expected in (("POST", endpoint, 180), ("GET", endpoint, 30),
+                                      ("POST", endpoint.replace("LSMDEMO", "F006"), 30)):
+            with self.subTest(method=method, url=url):
+                gateway.open(Request(url, method=method), timeout=30)
+                self.assertEqual(expected, gateway.connection.timeout)
+
+    def test_pending_settlement_recovers_only_committed_exact_input(self):
+        cases = [[], [{"quantity": 89}], [{"quantity": 90}]]
+        for matches in cases:
+            with self.subTest(matches=matches), TemporaryDirectory(prefix="lsmdemo-") as directory:
+                actor = EXPANSION["Expansion"].__new__(EXPANSION["Expansion"])
+                actor.started = 1795750838
+                actor.manifest = Path(directory) / "manifest.json"
+                actor.log = Mock()
+                actor.request = Mock()
+                route = "/production-plans/test-plan/settle"
+                input_data = {"idempotencyKey": "test-settle", "actualFinishedQuantity": 90,
+                              "quantityUnit": "盒", "defectCountOutcome": "COUNTED", "defectQuantity": 5}
+                digest = hashlib.sha256(json.dumps(["POST", route, input_data], sort_keys=True).encode()).hexdigest()
+                entry = {"status": "pending", "fingerprint": digest}
+                actor.chain = {"plan": {"returned_id": "test-plan"}, "settlement": entry}
+                actor.state = {"chains": actor.chain}
+                database_state = {"id": "test-settlement", "unit": "盒", "defect_outcome": "COUNTED",
+                                  "defect_quantity": 5, "plan_status": "COMPLETED", "settlement_status": "COMPLETED",
+                                  "posting_status": "PENDING_WAREHOUSE_RECEIPT"}
+                actor.query = Mock(return_value=[{**database_state, **match} for match in matches])
+                live = {"settled": True, "settlementId": database_state["id"], "productionPlanId": "test-plan",
+                        "postingStatus": database_state["posting_status"], "actualFinishedQuantity": 90}
+                actor.get = Mock(return_value=live)
+                if matches == [{"quantity": 90}]:
+                    self.assertEqual(live, actor.mutation("settlement", route, input_data))
+                    self.assertEqual("confirmed", entry["status"])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Pending settlement|Committed settlement"):
+                        actor.mutation("settlement", route, input_data)
+                    self.assertEqual("pending", entry["status"])
+                    actor.get.assert_not_called()
+                actor.request.assert_not_called()

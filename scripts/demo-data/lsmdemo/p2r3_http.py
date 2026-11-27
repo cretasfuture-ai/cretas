@@ -1,8 +1,12 @@
 """Keep the demo runner's authenticated API connection open across a chain."""
 
+import re
 from http.client import HTTPException, HTTPSConnection
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
+
+
+SETTLE_PATH = re.compile(r"/api/mobile/LSMDEMO/production-plans/[0-9a-f-]{36}/settle")
 
 
 class ScopedHttp:
@@ -18,10 +22,13 @@ class ScopedHttp:
         url = urlsplit(request.full_url)
         if url.scheme != "https" or url.netloc != self.origin:
             return self.fallback.open(request, timeout=timeout)
+        method = request.get_method()
+        if method == "POST" and url.query == "" and SETTLE_PATH.fullmatch(url.path):
+            # The product calculates yield suggestions after the settlement commits.
+            timeout = max(timeout, 180)
         self.connection.timeout = timeout
         if self.connection.sock is not None:
             self.connection.sock.settimeout(timeout)
-        method = request.get_method()
         path = url.path + ("?" + url.query if url.query else "")
         headers = dict(request.header_items())
         try:
