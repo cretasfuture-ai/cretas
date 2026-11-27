@@ -1,4 +1,5 @@
 {
+  "common.materialAliases.far02": "Flour (FAR02)",
   "common.dashboard.analysisNeedsUpload": "Upload data with the required fields to view this analysis.",
   "common.chartInsightStatus.emptyPie": "There are no values to calculate shares from.",
   "common.chartInsightStatus.INSUFFICIENT_DATA": "There are fewer than two comparable records. Try expanding the date range or loosening the chart filters.",

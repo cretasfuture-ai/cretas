@@ -1,4 +1,5 @@
 {
+  "common.materialAliases.far02": "Farina (FAR02)",
   "common.dashboard.analysisNeedsUpload": "Carica i dati con i campi richiesti per visualizzare questa analisi.",
   "common.chartInsightStatus.emptyPie": "Non ci sono valori da cui calcolare le quote.",
   "common.chartInsightStatus.INSUFFICIENT_DATA": "Ci sono meno di due record confrontabili. Prova ad ampliare il periodo o ad allentare i filtri del grafico.",
