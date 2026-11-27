@@ -11,6 +11,7 @@ import com.cretas.aims.controller.finance.FinanceReportController;
 import com.cretas.aims.dto.FactorySettingsDTO;
 import com.cretas.aims.dto.finance.report.ShippedGrossProfitDTO;
 import com.cretas.aims.dto.finance.report.ShippedRevenueBasis;
+import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.dto.smartbi.DateRange;
 import com.cretas.aims.dto.smartbi.IntentResult;
 import com.cretas.aims.entity.Customer;
@@ -18,6 +19,7 @@ import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.FactorySettings;
 import com.cretas.aims.entity.ProductType;
 import com.cretas.aims.entity.User;
+import com.cretas.aims.entity.config.AIIntentConfig;
 import com.cretas.aims.entity.enums.ReturnOrderStatus;
 import com.cretas.aims.entity.enums.ReturnType;
 import com.cretas.aims.entity.enums.SalesDeliveryStatus;
@@ -47,6 +49,7 @@ import com.cretas.aims.security.BusinessRowScope;
 import com.cretas.aims.security.InsightPriceAccess;
 import com.cretas.aims.security.PriceVisibility;
 import com.cretas.aims.service.ConversationMemoryService;
+import com.cretas.aims.service.LlmIntentFallbackClient;
 import com.cretas.aims.security.PriceFieldResponseAdvice;
 import com.cretas.aims.security.PriceSensitiveContext;
 import com.cretas.aims.service.PermissionService;
@@ -96,7 +99,9 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -201,6 +206,11 @@ class ShippedGrossProfitPostgresContractTest {
 
         profitQuery(mvc, actor).andExpect(jsonPath("$.data.responseText", containsString("发货收入 50.00")))
                 .andExpect(jsonPath("$.data.responseText", containsString("毛利 38.00")));
+        query(mvc, actor, "超期毛利").andExpect(jsonPath("$.data.responseText", containsString("请选择一年以内")));
+        var foreignActor = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, own.user().getId(),
+                OTHER, "finance_manager");
+        profitQuery(mvc, foreignActor).andExpect(jsonPath("$.data.responseText",
+                org.hamcrest.Matchers.not(containsString("50.00"))));
 
         when(permissions.hasConfiguredPermission(any(User.class), eq("finance:read"), anySet())).thenReturn(false);
         profitQuery(mvc, actor).andExpect(jsonPath("$.data.responseText", containsString("无法查看全厂发货毛利")));
@@ -227,8 +237,19 @@ class ShippedGrossProfitPostgresContractTest {
         var intent = mock(SmartBIIntentService.class);
         when(intent.recognizeIntent("本期毛利")).thenAnswer(call -> IntentResult.builder()
                 .intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS)
-                .parameters(new java.util.HashMap<>(Map.of("metric", "毛利")))
+                .needsLLMFallback(true).confidence(0.5)
                 .timeRange(DateRange.builder().startDate(START).endDate(END).build()).build());
+        when(intent.extractParameters("本期毛利", SmartBIIntent.QUERY_PROFIT_ANALYSIS))
+                .thenAnswer(call -> new java.util.HashMap<>(Map.of("metric", "毛利")));
+        when(intent.recognizeIntent("超期毛利")).thenAnswer(call -> IntentResult.builder()
+                .intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS)
+                .parameters(new java.util.HashMap<>(Map.of("metric", "毛利")))
+                .timeRange(DateRange.builder().startDate(START).endDate(START.plusYears(1)).build()).build());
+        var classifier = mock(LlmIntentFallbackClient.class);
+        var profitIntent = new AIIntentConfig();
+        profitIntent.setIntentCode(SmartBIIntent.QUERY_PROFIT_ANALYSIS.getCode());
+        when(classifier.classifyIntent(eq("本期毛利"), anyList(), eq(F), isNull(), isNull()))
+                .thenReturn(IntentMatchResult.builder().bestMatch(profitIntent).confidence(0.95).build());
         var mapper = new ObjectMapper().findAndRegisterModules();
         var query = new ShippedGrossProfitChatQuery(service, prices, rowScope, secrets);
         var smartBi = new SmartBIServiceImpl(null, null, null, legacyFinances, intent, null, null,
@@ -239,6 +260,8 @@ class ShippedGrossProfitPostgresContractTest {
         ReflectionTestUtils.setField(smartBi, "conversationEnabled", true);
         ReflectionTestUtils.setField(smartBi, "pythonLLMClient", model);
         ReflectionTestUtils.setField(smartBi, "llmEnabled", true);
+        ReflectionTestUtils.setField(smartBi, "llmInsightEnabled", true);
+        ReflectionTestUtils.setField(smartBi, "llmFallbackClient", classifier);
         var controller = new SmartBIAnalysisController(null, null, null, legacyFinances, intent, null, null, smartBi);
         ReflectionTestUtils.setField(controller, "insightPrices", prices);
         ReflectionTestUtils.setField(controller, "shippedGrossProfitChatQuery", query);
@@ -247,10 +270,15 @@ class ShippedGrossProfitPostgresContractTest {
     }
 
     private ResultActions profitQuery(MockMvc mvc, AuthenticatedActor actor) throws Exception {
+        return query(mvc, actor, "本期毛利");
+    }
+
+    private ResultActions query(MockMvc mvc, AuthenticatedActor actor, String question) throws Exception {
         return mvc.perform(post("/api/mobile/" + F + "/smart-bi/query")
                         .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor)
                         .contentType(MediaType.APPLICATION_JSON).header("Accept-Language", "zh-CN")
-                        .content("{\"query\":\"本期毛利\",\"sessionId\":\"shipment-profit-contract\"}"))
+                        .content(new ObjectMapper().writeValueAsString(Map.of(
+                                "query", question, "sessionId", "shipment-profit-contract"))))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.success").value(true));
     }
 

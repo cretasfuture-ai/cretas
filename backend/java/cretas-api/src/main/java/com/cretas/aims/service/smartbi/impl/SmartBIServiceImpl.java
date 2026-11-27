@@ -602,7 +602,12 @@ public class SmartBIServiceImpl implements SmartBIService {
 
                 // 如果 LLM 置信度更高，使用 LLM 结果
                 if (llmResult.getConfidence() > ruleResult.getConfidence()) {
-                    return convertToSmartBIIntentResult(llmResult, query);
+                    IntentResult resolved = convertToSmartBIIntentResult(llmResult, query);
+                    if (resolved.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS) {
+                        resolved.setParameters(intentService.extractParameters(query, resolved.getIntent()));
+                        resolved.setTimeRange(ruleResult.getTimeRange());
+                    }
+                    return resolved;
                 }
             }
         } catch (Exception e) {

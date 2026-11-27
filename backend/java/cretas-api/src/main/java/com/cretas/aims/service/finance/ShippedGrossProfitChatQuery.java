@@ -4,7 +4,6 @@ import com.cretas.aims.dto.finance.report.ShippedGrossProfitDTO;
 import com.cretas.aims.dto.finance.report.ShippedRevenueBasis;
 import com.cretas.aims.dto.smartbi.IntentResult;
 import com.cretas.aims.entity.smartbi.enums.SmartBIIntent;
-import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.i18n.ChatReadMessages;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.BusinessRowScope;
@@ -21,6 +20,7 @@ import java.time.LocalDate;
 @Service
 @RequiredArgsConstructor
 public class ShippedGrossProfitChatQuery {
+    private static final String INVALID_PERIOD = "INVALID_PERIOD";
     private final ShipmentSkuMarginService shipments;
     private final InsightPriceAccess priceAccess;
     private final BusinessRowScope rowScope;
@@ -39,8 +39,7 @@ public class ShippedGrossProfitChatQuery {
             return null;
         }
         if (start == null || end == null || end.isBefore(start) || !end.isBefore(start.plusYears(1))) {
-            throw new BusinessException(400, ChatReadMessages.text("period.invalid"))
-                    .withHint(ChatReadMessages.text("shippedProfit.periodLimit"));
+            return ShippedGrossProfitDTO.builder().status(INVALID_PERIOD).build();
         }
         return shipments.summarize(factoryId, start, end);
     }
@@ -48,6 +47,9 @@ public class ShippedGrossProfitChatQuery {
     public String answer(ShippedGrossProfitDTO result) {
         if (result == null) {
             return ChatReadMessages.text("shippedProfit.hidden");
+        }
+        if (INVALID_PERIOD.equals(result.getStatus())) {
+            return ChatReadMessages.text("shippedProfit.periodLimit");
         }
         return ChatReadMessages.text("shippedProfit.answer", result.getPeriodStart(), result.getPeriodEnd(),
                 ChatReadMessages.text(result.getBasis() == ShippedRevenueBasis.NET
