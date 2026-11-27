@@ -2,10 +2,11 @@ import request, { get } from './request';
 
 export const laborReviewStatuses = [
   'MATCHED', 'UNMATCHED_RULE', 'MISSING_HOURS', 'MISSING_UNIT',
-  'INCOMPARABLE_UNIT', 'RULE_DISABLED', 'NO_EXTERNAL_DATA',
+  'INCOMPARABLE_UNIT', 'MISSING_QUANTITY', 'INVALID_QUANTITY', 'RULE_DISABLED',
 ] as const;
 
 export type LaborReviewStatus = typeof laborReviewStatuses[number];
+export type LaborReviewExternalStatus = 'NO_EXTERNAL_DATA';
 
 export interface LaborReviewFilter {
   startDate: string;
@@ -32,7 +33,7 @@ export interface LaborReviewRow {
   workMinutes: number | null;
   personHours: number | null;
   ruleStatus: LaborReviewStatus;
-  externalStatus: LaborReviewStatus;
+  externalStatus: LaborReviewExternalStatus;
   ruleAmount: number | null;
   externalAmount: number | null;
   difference: number | null;
@@ -45,6 +46,7 @@ export interface LaborReviewResult {
   amountsMasked: boolean;
   protectedReportsExcluded: boolean;
   statusCounts: Record<LaborReviewStatus, number>;
+  externalStatusCounts: Record<LaborReviewExternalStatus, number>;
   ruleTotal: number | null;
   externalTotal: number | null;
   differenceTotal: number | null;

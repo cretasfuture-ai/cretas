@@ -101,7 +101,9 @@ public class CostLaborReviewExport {
             workMinutes = row.workMinutes();
             personHours = row.personHours();
             ruleStatus = label(row.ruleStatus());
-            externalStatus = label(row.externalStatus());
+            externalStatus = switch (row.externalStatus()) {
+                case NO_EXTERNAL_DATA -> "无外部数据";
+            };
             ruleAmount = row.ruleAmount();
             externalAmount = row.externalAmount();
             difference = row.difference();
@@ -114,8 +116,9 @@ public class CostLaborReviewExport {
                 case MISSING_HOURS -> "缺工时";
                 case MISSING_UNIT -> "缺单位";
                 case INCOMPARABLE_UNIT -> "单位不可比";
+                case MISSING_QUANTITY -> "缺数量";
+                case INVALID_QUANTITY -> "数量无效";
                 case RULE_DISABLED -> "规则已停用";
-                case NO_EXTERNAL_DATA -> "无外部数据";
             };
         }
     }

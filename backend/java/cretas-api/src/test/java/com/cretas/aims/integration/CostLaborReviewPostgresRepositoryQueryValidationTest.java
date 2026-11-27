@@ -12,6 +12,7 @@ import com.cretas.aims.entity.ProductionPlan;
 import com.cretas.aims.entity.ProductionReport;
 import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.WorkProcess;
+import com.cretas.aims.entity.WorkType;
 import com.cretas.aims.entity.config.FactoryCostSettings;
 import com.cretas.aims.entity.enums.WorkProcessOutputMaterialKind;
 import com.cretas.aims.entity.workprocess.WorkProcessTask;
@@ -210,33 +211,76 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
         String json = request(FACTORY, "", 31, Map.of()).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.amountsMasked").value(false))
                 .andExpect(jsonPath("$.data.currency").value("CNY"))
-                .andExpect(jsonPath("$.data.ruleTotal").value(171.0))
+                .andExpect(jsonPath("$.data.ruleTotal").value(138.0))
                 .andExpect(jsonPath("$.data.externalTotal").isEmpty())
                 .andExpect(jsonPath("$.data.differenceTotal").isEmpty())
-                .andExpect(jsonPath("$.data.statusCounts.MATCHED").value(3))
+                .andExpect(jsonPath("$.data.statusCounts.MATCHED").value(5))
                 .andExpect(jsonPath("$.data.statusCounts.MISSING_HOURS").value(1))
                 .andExpect(jsonPath("$.data.statusCounts.MISSING_UNIT").value(1))
-                .andExpect(jsonPath("$.data.statusCounts.RULE_DISABLED").value(1))
-                .andExpect(jsonPath("$.data.statusCounts.UNMATCHED_RULE").value(1))
+                .andExpect(jsonPath("$.data.statusCounts.RULE_DISABLED").value(0))
+                .andExpect(jsonPath("$.data.statusCounts.UNMATCHED_RULE").value(0))
                 .andExpect(jsonPath("$.data.statusCounts.INCOMPARABLE_UNIT").value(5))
-                .andExpect(jsonPath("$.data.statusCounts.NO_EXTERNAL_DATA").value(12))
+                .andExpect(jsonPath("$.data.statusCounts.NO_EXTERNAL_DATA").doesNotExist())
+                .andExpect(jsonPath("$.data.externalStatusCounts.NO_EXTERNAL_DATA").value(12))
                 .andReturn().getResponse().getContentAsString();
-        var rows = JSON.readTree(json).path("data").path("rows");
+        var data = JSON.readTree(json).path("data");
+        var rows = data.path("rows");
         assertThat(rows).hasSize(12);
+        long ruleStatusTotal = 0;
+        for (var count : data.path("statusCounts")) ruleStatusTotal += count.asLong();
+        assertThat(ruleStatusTotal).isEqualTo(rows.size());
         for (var row : rows) {
             assertThat(row.path("externalStatus").asText()).isEqualTo("NO_EXTERNAL_DATA");
             assertThat(row.path("externalAmount").isNull()).isTrue();
             assertThat(row.path("difference").isNull()).isTrue();
             long id = row.path("reportId").asLong();
-            if (id == pieceId) assertThat(row.path("ruleAmount").decimalValue()).isEqualByComparingTo("51");
+            if (id == pieceId) assertThat(row.path("ruleAmount").decimalValue()).isEqualByComparingTo("6");
             if (id == hourlyId) assertThat(row.path("ruleAmount").decimalValue()).isEqualByComparingTo("75");
             if (id == segmentId) {
                 assertThat(row.path("personHours").decimalValue()).isEqualByComparingTo("0.9");
                 assertThat(row.path("ruleAmount").decimalValue()).isEqualByComparingTo("45");
             }
-            if (id == idFor("expired")) assertThat(row.path("ruleStatus").asText()).isEqualTo("UNMATCHED_RULE");
         }
         assertThat(tableCounts()).isEqualTo(before);
+    }
+
+    @Test
+    void higherPriorityGenericRuleWinsOverProductSpecificRule() throws Exception {
+        request(FACTORY, "", 31, Map.of("productId", "S6A-SKU", "process", "Packing"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.rows[1].reportId").value(pieceId))
+                .andExpect(jsonPath("$.data.rows[1].ruleStatus").value("MATCHED"))
+                .andExpect(jsonPath("$.data.rows[1].ruleAmount").value(6.0));
+    }
+
+    @Test
+    void fallsBackToFactoryRulesWhenNeitherProductNorProcessMatches() throws Exception {
+        request(FACTORY, "", 31, Map.of("productId", "S6A-SKU", "process", "expired"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.rows.length()").value(1))
+                .andExpect(jsonPath("$.data.rows[0].ruleStatus").value("MATCHED"))
+                .andExpect(jsonPath("$.data.rows[0].ruleAmount").value(6.0));
+    }
+
+    @Test
+    void classifiesMissingAndInvalidPieceQuantitiesAndUnavailableRules() throws Exception {
+        LocalDate laterDate = DATE.plusDays(1);
+        request(FACTORY, "", 31, Map.of(), laterDate)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.rows.length()").value(5))
+                .andExpect(jsonPath("$.data.statusCounts.MISSING_QUANTITY").value(1))
+                .andExpect(jsonPath("$.data.statusCounts.INVALID_QUANTITY").value(2))
+                .andExpect(jsonPath("$.data.statusCounts.RULE_DISABLED").value(1))
+                .andExpect(jsonPath("$.data.statusCounts.UNMATCHED_RULE").value(1))
+                .andExpect(jsonPath("$.data.externalStatusCounts.NO_EXTERNAL_DATA").value(5));
+        var expectedStatuses = Map.of("missing-quantity", "MISSING_QUANTITY", "fractional", "INVALID_QUANTITY",
+                "negative", "INVALID_QUANTITY", "disabled-later", "RULE_DISABLED", "expired-later", "UNMATCHED_RULE");
+        for (var expected : expectedStatuses.entrySet()) {
+            request(FACTORY, "", 31, Map.of("process", expected.getKey()), laterDate)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.rows[0].ruleStatus").value(expected.getValue()))
+                    .andExpect(jsonPath("$.data.rows[0].ruleAmount").isEmpty());
+        }
     }
 
     @Test
@@ -270,7 +314,7 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
             assertThat(List.of(first.getLastRowNum(), second.getLastRowNum())).containsExactly(1, 1);
             assertThat(first.getRow(1).getCell(0).getStringCellValue()).isEqualTo(Long.toString(idFor("packing")));
             assertThat(second.getRow(1).getCell(0).getStringCellValue()).isEqualTo(Long.toString(pieceId));
-            assertThat(second.getRow(1).getCell(14).getNumericCellValue()).isEqualTo(51);
+            assertThat(second.getRow(1).getCell(14).getNumericCellValue()).isEqualTo(6);
         }
     }
 
@@ -326,9 +370,14 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
     }
 
     private ResultActions request(String factory, String suffix, long user, Map<String, String> filters) throws Exception {
+        return request(factory, suffix, user, filters, DATE);
+    }
+
+    private ResultActions request(String factory, String suffix, long user, Map<String, String> filters, LocalDate date)
+            throws Exception {
         var request = get("/api/mobile/{factoryId}/production/cost-labor-review" + suffix, factory)
                 .header("Authorization", "Bearer " + token(user))
-                .param("startDate", DATE.toString()).param("endDate", DATE.toString());
+                .param("startDate", date.toString()).param("endDate", date.toString());
         filters.forEach(request::param);
         return mvc.perform(request);
     }
@@ -409,8 +458,15 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
         task.setProcessOrder(1);
         em.persist(task);
 
+        var workType = WorkType.builder().id("S6A-WORK-TYPE").factoryId(FACTORY)
+                .name("Packing work").typeCode("PACKING").typeName("Packing work").build();
+        em.persist(workType);
+        em.flush();
         addRule("packing", product.getId(), true, DATE, new BigDecimal("17"));
-        addRule("packing", null, true, DATE, new BigDecimal("2"));
+        em.persist(PieceRateRule.builder().factoryId(FACTORY).name("generic packing")
+                .processStageType("packing").workTypeId(workType.getId()).priority(10)
+                .effectiveFrom(DATE.minusDays(10)).effectiveTo(DATE).isActive(true)
+                .tier1Rate(new BigDecimal("2")).build());
         addRule("disabled", null, false, DATE, BigDecimal.ONE);
         addRule("expired", null, true, DATE.minusDays(1), BigDecimal.ONE);
         var piece = report("piece", "YIELD", "件", 31L);
@@ -433,7 +489,9 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
         segmentId = segment.getId();
         em.persist(report("no-hours", "HOURS", null, 32L));
         em.persist(report("disabled", "YIELD", "pcs", 32L));
-        em.persist(report("expired", "YIELD", "pcs", 31L));
+        var expired = report("expired", "YIELD", "pcs", 31L);
+        expired.setProductTypeId(product.getId());
+        em.persist(expired);
         var historical = report("grams", "YIELD", "g", 31L);
         historical.setCustomFields(Map.of("processEntryProcessName", "Legacy mixing"));
         em.persist(historical);
@@ -454,6 +512,20 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
         var rejected = report("rejected", "YIELD", "pcs", 31L);
         rejected.setStatus(ProductionReport.Status.REJECTED);
         em.persist(rejected);
+
+        addRule("disabled-later", null, false, DATE.plusDays(1), BigDecimal.ONE);
+        addRule("expired-later", null, true, DATE, BigDecimal.ONE);
+        for (String stage : List.of("missing-quantity", "fractional", "negative", "disabled-later", "expired-later")) {
+            var later = report(stage, "YIELD", "pcs", 31L);
+            later.setReportDate(DATE.plusDays(1));
+            switch (stage) {
+                case "missing-quantity" -> later.setGoodQuantity(null);
+                case "fractional" -> later.setGoodQuantity(new BigDecimal("0.50"));
+                case "negative" -> later.setGoodQuantity(BigDecimal.ONE.negate());
+                default -> { }
+            }
+            em.persist(later);
+        }
     }
 
     private void addRule(String stage, String product, boolean active, LocalDate until, BigDecimal rate) {
