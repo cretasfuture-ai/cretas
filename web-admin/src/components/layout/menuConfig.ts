@@ -1,4 +1,4 @@
-import navZh from '@/locales/zh-CN/nav.json';
+import { useT } from '@/i18n-pilot/useT';
 import type { ModuleName } from '@/store/modules/permission';
 import { digitalSpecialistTitles } from '@/components/workdesk/digitalSpecialistRoles';
 import { processChecksRoles, processChecksTitle } from '@/router/processChecks';
@@ -972,14 +972,14 @@ export function projectSmartBiMenu(visible: readonly MenuItem[], trial: boolean,
   const dataChildren = smartBiDataMenuOrder.flatMap<MenuItem>(path => {
     if (trial && !trialDataPaths.some(allowed => allowed === path)) return [];
     const child = leaves.get(path);
-    return child ? [{ ...child, title: path === '/smart-bi/upload' ? navZh['nav.menu.smartbi_file_import'] : child.title, groupLabel: undefined }] : [];
+    return child ? [{ ...child, title: path === '/smart-bi/upload' ? useT().zh('nav.menu.smartbi_file_import') : child.title, groupLabel: undefined }] : [];
   });
   const entries = [
-    ...entry(smartBiPaths.overview, navZh['nav.menu.smartbi_overview'], overviewMenuPaths, 'Monitor'),
-    ...entry(smartBiPaths.production, navZh['nav.menu.smartbi_production_cost'], productionMenuPaths, 'Histogram'),
-    ...entry(smartBiPaths.inventory, navZh['nav.menu.smartbi_inventory_material'], inventoryMenuPaths, 'Box'),
+    ...entry(smartBiPaths.overview, useT().zh('nav.menu.smartbi_overview'), overviewMenuPaths, 'Monitor'),
+    ...entry(smartBiPaths.production, useT().zh('nav.menu.smartbi_production_cost'), productionMenuPaths, 'Histogram'),
+    ...entry(smartBiPaths.inventory, useT().zh('nav.menu.smartbi_inventory_material'), inventoryMenuPaths, 'Box'),
     ...entry(smartBiPaths.business, '经营分析', [smartBiPaths.business], 'TrendCharts'),
-    ...entry(smartBiPaths.ask, navZh['nav.menu.smartbi_ask'], askMenuPaths, 'DataAnalysis'),
+    ...entry(smartBiPaths.ask, useT().zh('nav.menu.smartbi_ask'), askMenuPaths, 'DataAnalysis'),
     ...(dataChildren.length ? [container(smartBiPaths.data, '数据管理', 'Tickets', dataChildren)] : []),
   ];
   if (trial) return entries;

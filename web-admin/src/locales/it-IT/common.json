@@ -1,7 +1,7 @@
 {
   "common.smartBiNav.productionAnalysis": "Analisi dei dati di produzione",
   "common.smartBiNav.bomComparison": "Confronto consumi distinta base",
-  "common.smartBiNav.processIo": "Input e output di processo",
+  "common.smartBiNav.processIo": "Quantità in ingresso e quantità prodotta per fase di produzione",
   "common.smartBiNav.qualityAnalysis": "Analisi qualità",
   "common.smartBiNav.laborEfficiency": "Efficienza del lavoro",
   "common.smartBiNav.costSummary": "Riepilogo costi",
