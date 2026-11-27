@@ -18,7 +18,7 @@ import { ref, computed, watch, onMounted } from 'vue';
 import { useAuthStore } from '@/store/modules/auth';
 import { get } from '@/api/request';
 import { ElMessage } from 'element-plus';
-import { Search, Refresh } from '@element-plus/icons-vue';
+import { Download, Search, Refresh } from '@element-plus/icons-vue';
 // 2026-07-02 fix: warehouseDisplayName now shows the warehouse's real DB
 // `name` (customer-configured) instead of a hardcoded WH-WKS/WH-LOG label —
 // see utils/warehouse.ts for the LIUSHANMEN "同仓库多名字" incident.
@@ -571,13 +571,15 @@ onMounted(async () => {
 
     <el-card class="result-card" shadow="never">
       <el-alert v-if="inventoryError" :title="inventoryError" type="error" :closable="false" show-icon />
-      <el-radio-group v-if="activeTab !== 'overview'" v-model="viewMode" aria-label="库存展示方式" style="margin-bottom: 12px">
-        <el-radio-button value="summary">按物品汇总</el-radio-button>
-        <el-radio-button value="batches">批次明细</el-radio-button>
-      </el-radio-group>
-      <el-button v-if="activeTab === 'products' && viewMode === 'summary'"
-        data-testid="finished-summary-export" :disabled="!canExportFinishedSummary" :loading="exporting"
-        @click="exportFinishedSummary">{{ t('warehouse.finishedSummaryExport.action') }}</el-button>
+      <div v-if="activeTab !== 'overview'" class="view-controls">
+        <el-radio-group v-model="viewMode" aria-label="库存展示方式">
+          <el-radio-button value="summary">按物品汇总</el-radio-button>
+          <el-radio-button value="batches">批次明细</el-radio-button>
+        </el-radio-group>
+        <el-button v-if="activeTab === 'products' && viewMode === 'summary'" :icon="Download"
+          data-testid="finished-summary-export" :disabled="!canExportFinishedSummary" :loading="exporting"
+          @click="exportFinishedSummary">{{ t('warehouse.finishedSummaryExport.action') }}</el-button>
+      </div>
       <template v-if="viewMode === 'summary' && activeTab !== 'overview' && data">
         <p class="hint">当前仓库全部批次，按筛选结果汇总；不同物品、单位与状态分别列出。原料余量扣除在途消耗，成品余量扣除预留；余量不代表质量放行。未提供的成本估值显示“—”。</p>
         <el-table :data="aggregateRows" :empty-text="activeTab === 'products' ? productEmptyText : materialEmptyText" border stripe data-testid="inventory-aggregate">
@@ -757,6 +759,13 @@ onMounted(async () => {
 </template>
 
 <style lang="scss" scoped>
+.view-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
 .page-wrapper {
   height: 100%;
   display: flex;
