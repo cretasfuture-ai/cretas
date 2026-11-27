@@ -52,6 +52,20 @@ const snapshots = computed(() => {
   ].filter((item): item is { label: string; at: string } => item.at !== null);
 });
 const materialCreditDays = computed(() => props.data.daily.filter(row => row.hasMaterialCredit));
+const creditOrdersByDate = computed(() => {
+  const groups = new Map<string, string[]>();
+  for (const row of props.data.workOrders) {
+    if ((row.materialCost ?? 0) < 0) {
+      const codes = groups.get(row.costDate) ?? [];
+      codes.push(row.workOrderCode);
+      groups.set(row.costDate, codes);
+    }
+  }
+  return [...groups].sort(([a], [b]) => a.localeCompare(b));
+});
+const isBlacklakeTestOrder = (code: string | null) => code === 'GD202611040010';
+const testOrdersLast = <T extends { workOrderCode: string | null }>(rows: T[]) =>
+  [...rows].sort((a, b) => Number(isBlacklakeTestOrder(a.workOrderCode)) - Number(isBlacklakeTestOrder(b.workOrderCode)));
 const basis = '采用黑湖工单汇总，不含制费。缺价和待核行不计入领料金额。有产出的零单价工单按缺失处理，未计入平均单位成本。';
 const negativeOrders = computed(() => props.data.workOrders
   .filter(row => (row.materialCost ?? 0) < 0 || (row.totalCost ?? 0) < 0));
@@ -90,14 +104,14 @@ const products = computed(() => sortBlacklakeRows(props.data.products, productSo
   productName: row => row.productName || row.productCode,
   unitCosts: row => row.unitCosts.length ? row.unitCosts.flatMap(item => [item.unit, item.cost]) : null,
 }));
-const orders = computed(() => sortBlacklakeRows(props.data.workOrders, orderSort.value, {
+const orders = computed(() => testOrdersLast(sortBlacklakeRows(props.data.workOrders, orderSort.value, {
   ...costKeys,
   costDate: row => row.costDate,
   workOrderCode: row => row.workOrderCode,
   productName: row => row.productName || row.productCode,
   outputQty: row => row.outputQty === null ? null : [row.outputUnit ?? '未提供单位', row.outputQty],
   unitCost: row => row.unitCost === null ? null : [row.outputUnit ?? '未提供单位', row.unitCost],
-}).slice((orderPage.value - 1) * pageSize, orderPage.value * pageSize));
+})).slice((orderPage.value - 1) * pageSize, orderPage.value * pageSize));
 const orderCards = computed(() => orders.value.map(row => ({
   code: row.workOrderCode, name: row.productName || row.productCode,
   fields: [
@@ -111,7 +125,7 @@ const orderCards = computed(() => orders.value.map(row => ({
 })));
 const issueUnitKey = (row: ExternalMaterialIssue, value: number | null) =>
   value === null ? null : [row.unit ?? '未提供单位', value];
-const issues = computed(() => sortBlacklakeRows(props.data.materialIssues, issueSort.value, {
+const issues = computed(() => testOrdersLast(sortBlacklakeRows(props.data.materialIssues, issueSort.value, {
   issueDate: row => row.issueDate,
   workOrderCode: row => row.workOrderCode,
   materialName: row => row.materialName || row.materialCode,
@@ -119,7 +133,7 @@ const issues = computed(() => sortBlacklakeRows(props.data.materialIssues, issue
   effectiveUnitPrice: row => issueUnitKey(row, row.effectiveUnitPrice),
   issueCost: row => row.issueCost,
   priceSource: row => priceSources[row.priceSource],
-}).slice((issuePage.value - 1) * pageSize, issuePage.value * pageSize));
+})).slice((issuePage.value - 1) * pageSize, issuePage.value * pageSize));
 
 function sortOrders(sort: BlacklakeSort) {
   orderSort.value = sort;
@@ -242,6 +256,9 @@ onBeforeUnmount(() => {
           {{ materialCreditLabel }}：{{ materialCreditDays.map(row => row.costDate).join('、') }}。
           这些日期的工单含黑湖材料负账，趋势按原始金额汇总。
         </p>
+        <p v-for="[date, codes] in creditOrdersByDate" :key="date" class="basis">
+          {{ date }} 含黑湖冲销工单：{{ codes.join('、') }}。
+        </p>
         <BlacklakeChartAnalysis :chart="trendInsight" :factory-id="factoryId" metric="每日工单总成本"
           :basis="`${basis} 含冲销或负成本工单的日期保留在图上，未纳入分析。`"
           :data-version="dataVersion" can-view-finance />
@@ -325,7 +342,7 @@ onBeforeUnmount(() => {
         <ul v-if="orderCards.length" class="mobile-cost-details" data-testid="blacklake-mobile-work-orders">
           <li v-for="order in orderCards" :key="order.code" class="cost-detail">
             <strong>{{ order.name }}</strong>
-            <div class="basis">{{ order.code }}</div>
+            <div class="basis">{{ order.code }} <el-tag v-if="isBlacklakeTestOrder(order.code)" type="warning">黑湖测试单</el-tag></div>
             <dl>
               <div v-for="field in order.fields" :key="field.label">
                 <dt>{{ field.label }}</dt>
@@ -338,7 +355,9 @@ onBeforeUnmount(() => {
           :class="{ 'desktop-cost-details': orderCards.length }"
           :empty-text="t('common.blacklakeCost.detail.empty')" @sort-change="sortOrders">
           <el-table-column prop="costDate" label="日期" width="105" sortable="custom" />
-          <el-table-column prop="workOrderCode" label="工单号" min-width="132" sortable="custom" />
+          <el-table-column prop="workOrderCode" label="工单号" min-width="132" sortable="custom">
+            <template #default="{ row }">{{ row.workOrderCode }} <el-tag v-if="isBlacklakeTestOrder(row.workOrderCode)" type="warning">黑湖测试单</el-tag></template>
+          </el-table-column>
           <el-table-column prop="productName" label="产品" min-width="154" sortable="custom">
             <template #default="{ row }">{{ row.productName || row.productCode }}<br><small>{{ row.productCode }}</small></template>
           </el-table-column>
@@ -369,7 +388,7 @@ onBeforeUnmount(() => {
           empty-text="所选期间及相关工单暂无生产领料" @sort-change="sortIssues">
           <el-table-column prop="issueDate" label="领料日" width="112" sortable="custom" />
           <el-table-column prop="workOrderCode" label="工单号" min-width="140" sortable="custom">
-            <template #default="{ row }">{{ row.workOrderCode || '未关联' }}</template>
+            <template #default="{ row }">{{ row.workOrderCode || '未关联' }} <el-tag v-if="isBlacklakeTestOrder(row.workOrderCode)" type="warning">黑湖测试单</el-tag></template>
           </el-table-column>
           <el-table-column prop="materialName" label="物料" min-width="195" sortable="custom">
             <template #default="{ row }">{{ row.materialName || row.materialCode }}<br><small>{{ row.materialCode }}</small></template>

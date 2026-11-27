@@ -112,6 +112,30 @@ afterEach(() => {
 });
 
 describe('黑湖生产分析页面', () => {
+  it('冲销工单按原日期列出，测试工单排在末尾并标识', async () => {
+    const normal = costSnapshot.workOrders[0];
+    const credit = { ...normal, costDate: '2026-11-04', workOrderCode: 'GD202611040009', materialCost: -263784.13 };
+    const test = { ...normal, workOrderCode: 'GD202611040010', totalCost: 21430 };
+    const page = mount(BlacklakeCostAnalysis, {
+      ...mountOptions(), props: { factoryId: 'LIUSHANMEN', canViewPrice: true, data: {
+        ...costSnapshot, workOrders: [test, credit, normal],
+        materialIssues: [
+          { ...costSnapshot.materialIssues[0], workOrderCode: test.workOrderCode },
+          { ...costSnapshot.materialIssues[1], workOrderCode: normal.workOrderCode },
+        ],
+      } },
+    });
+    await flushPromises();
+    expect(page.text()).toContain('2026-11-04 含黑湖冲销工单：GD202611040009');
+    const tables = page.findAll('.el-table');
+    const orderRows = tables[1].findAll('tbody tr');
+    expect(orderRows.at(-1)?.text()).toContain('GD202611040010');
+    expect(orderRows.at(-1)?.text()).toContain('黑湖测试单');
+    const issueRows = tables[2].findAll('tbody tr');
+    expect(issueRows.at(-1)?.text()).toContain('黑湖测试单');
+    expect(page.text()).toContain('1,234.56');
+    page.unmount();
+  });
   it.each([true, false])('成本两图与生产排行逐张使用图表分析接口，接口可用=%s', async (available) => {
     const request = vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
