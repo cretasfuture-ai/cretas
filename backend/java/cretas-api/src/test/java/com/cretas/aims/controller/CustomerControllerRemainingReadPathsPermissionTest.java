@@ -291,8 +291,7 @@ class CustomerControllerRemainingReadPathsPermissionTest {
                 .andExpect(jsonPath("$.meta.requiredPermissions[2].action").value("read_write"))
                 .andExpect(jsonPath("$.meta.requiredPermissions[3].module").value("finance"))
                 .andExpect(jsonPath("$.meta.requiredPermissions[3].action").value("read"))
-                .andExpect(jsonPath("$.actionHint").value(
-                        org.hamcrest.Matchers.containsString("模块权限")));
+                .andExpect(jsonPath("$.actionHint").value("请联系工厂管理员开通权限。"));
 
         // 「403」还不够 —— 必须证明 service 一次都没被叫到 (⛔ 不许算出名单再扔掉)。
         verifyNoInteractions(customerService);
