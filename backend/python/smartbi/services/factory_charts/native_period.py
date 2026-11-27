@@ -126,7 +126,7 @@ _INBOUND = re.compile(
     r"入库|收货|\b(?:inbound|incoming|receipts?|receiving|received|unloaded|"
     r"entrate|ricezion\w*|scaricat[oaie]|ricevut[oaie])\b", re.I)
 _OUTBOUND = re.compile(
-    r"出库|发货|\b(?:outbound|outgoing|shipments?|shipping|goods issue|dispatched|shipped|"
+    r"出库|发货|领料|\b(?:outbound|outgoing|shipments?|shipping|goods issue|dispatched|shipped|"
     r"uscite|spedizion\w*|preliev\w*|spedit[oaie])\b", re.I)
 _STOCK_FLOW = re.compile(
     rf"{_INBOUND.pattern}|{_OUTBOUND.pattern}|退料|盘点|"
@@ -200,7 +200,7 @@ _OBJECT_SOURCES = {
     "inventory": STOCK_EVIDENCE_SOURCES,
     "purchase": {"purchase", "purchase-batch-lineage"},
     "inbound": {"purchase", "purchase-batch-lineage", "finished-goods-inbound"},
-    "outbound": {"finished-goods-shipment", "commerce-joint"},
+    "outbound": {"finished-goods-shipment", "commerce-joint", "blacklake-material-issue"},
     "sales": {"sales", "customer-source-sales", "commerce-joint", "finished-goods-shipment"},
     "cost": {"financial", "finance", "blacklake-cost", "external-cost"},
     "production": {"production"},
