@@ -318,11 +318,11 @@ def _products(rows) -> list[dict]:
 
 
 def _production_answer(rows, question: str, tr, *, localized_period=None, locale="zh-CN") -> str | None:
-    stages = bool(re.search(r"工序|各道|每道", question)) and snapshots.FINISHED_PROCESS not in question
     by_product = bool(re.search(r"各产品|每种|每个产品|按产品|产品.*(?:产量|产出)|产品排行|产品排名", question))
     unit_match = blacklake_ask._UNIT_SCOPE.search(question)
     unit_scope = blacklake_ask._unit(unit_match[1]) if unit_match else ""
     metric = "defect_rate" if "不良率" in question else "defects" if "不良" in question else "good"
+    stages = (metric == "defects" or bool(re.search(r"工序|各道|每道", question))) and snapshots.FINISHED_PROCESS not in question
     return production_totals(rows, tr, stages=stages, by_product=by_product, unit_scope=unit_scope, metric=metric,
                              localized_period=localized_period, locale=locale)
 
@@ -349,7 +349,13 @@ def production_totals(rows, tr, *, stages: bool, by_product: bool = False, unit_
     if len(totals) > 100:
         raise ValueError("产品和单位分组超过100项，请缩小日期或指定产品")
     values = []
+    nonzero_stages = {stage for ((stage, _), _), (_, defects) in totals.items() if defects != 0}
+    zero_stages = set()
     for ((stage, product), unit), (good, defects) in sorted(totals.items()):
+        if metric == "defects" and stages and not by_product and defects == 0:
+            if stage not in nonzero_stages:
+                zero_stages.add(stage)
+            continue
         if stage in blacklake_ask.STAGE_LABELS:
             stage = tr(*blacklake_ask.STAGE_LABELS[stage])
         label = " / ".join(filter(None, (stage, product)))
@@ -382,6 +388,9 @@ def production_totals(rows, tr, *, stages: bool, by_product: bool = False, unit_
                  f"{metric_label.capitalize()} per fase di produzione") if stages else tr(
         f"成品入库{metric_label}", f"{metric_label.capitalize()} at finished goods receipt",
         f"{metric_label.capitalize()} al carico dei prodotti finiti")
+    if zero_stages:
+        count = len(zero_stages)
+        values.append(tr(f"其余 {count} 道工序为 0", f"{count} other stages are zero", f"altre {count} fasi sono a zero"))
     return heading + tr("：", ": ", ": ") + tr("；", "; ", "; ").join(values) + tr("。", ".", ".")
 
 
