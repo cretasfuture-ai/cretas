@@ -6,21 +6,30 @@ import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.CounterpartyType;
 import com.cretas.aims.entity.finance.ArApTransaction;
 import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.entity.canvas.FactoryThreshold;
+import com.cretas.aims.repository.canvas.FactoryThresholdRepository;
 import com.cretas.aims.security.PriceFieldResponseAdvice;
 import com.cretas.aims.security.ArApAmountAccess;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.security.AuthenticatedActorType;
+import com.cretas.aims.security.DataScopeResolver;
 import com.cretas.aims.security.PriceSensitiveContext;
+import com.cretas.aims.security.PriceVisibility;
 import com.cretas.aims.service.MobileService;
 import com.cretas.aims.service.PermissionService;
 import com.cretas.aims.service.config.FactoryConfigService;
+import com.cretas.aims.service.canvas.ThresholdKeys;
+import com.cretas.aims.service.canvas.impl.ThresholdResolverServiceImpl;
 import com.cretas.aims.service.finance.ArApService;
+import com.cretas.aims.service.impl.PermissionServiceImpl;
 import com.cretas.aims.service.inventory.OpeningInventoryService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -48,12 +57,18 @@ class ArApQueryMoneyContractTest {
     void cleanup() { PriceSensitiveContext.clear(); }
 
     private MockMvc mvc(boolean canViewPrice, boolean canReadWriteFinance) {
+        return mvc(canViewPrice, canReadWriteFinance, canViewPrice ? "finance_manager" : "");
+    }
+
+    private MockMvc mvc(boolean canViewPrice, boolean canReadWriteFinance, String amountRoles) {
         PriceSensitiveContext.clear();
         PermissionService permissions = mock(PermissionService.class);
         UserRepository users = mock(UserRepository.class);
         User actor = new User();
         actor.setId(9L);
         actor.setFactoryId("F006");
+        actor.setRoleCode(ACTOR.role());
+        actor.setIsActive(true);
         when(users.findByIdAndFactoryId(9L, "F006")).thenReturn(Optional.of(actor));
         when(permissions.hasPermission(actor, PriceFieldResponseAdvice.PRICE_VIEW_PERMISSION)).thenReturn(canViewPrice);
         when(permissions.hasPermission(actor, PriceFieldResponseAdvice.FINANCE_READ_PERMISSION)).thenReturn(canReadWriteFinance);
@@ -64,13 +79,33 @@ class ArApQueryMoneyContractTest {
                 .registerModule(new PriceSensitiveJacksonConfig().priceSensitiveJacksonModule());
         ArApController controller = new ArApController(service, mapper, mock(MobileService.class),
                 mock(FactoryConfigService.class), mock(OpeningInventoryService.class));
-        var access = mock(ArApAmountAccess.class);
-        when(access.current("F006")).thenReturn(new ArApAmountAccess.Decision("F006", ACTOR,
-                canViewPrice ? ArApAmountAccess.Scope.FACTORY : ArApAmountAccess.Scope.DENIED, List.of()));
+        var threshold = new FactoryThreshold();
+        threshold.setEnabled(true);
+        threshold.setThresholdValue(amountRoles);
+        var thresholds = mock(FactoryThresholdRepository.class);
+        when(thresholds.findByFactoryIdAndThresholdKey("F006", ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW))
+                .thenReturn(Optional.of(threshold));
+        var rolePermissions = new PermissionServiceImpl();
+        ReflectionTestUtils.setField(rolePermissions, "thresholdResolver", new ThresholdResolverServiceImpl(thresholds));
+        var scopes = mock(JdbcTemplate.class);
+        when(scopes.queryForObject(anyString(), eq(String.class), eq("F006"), eq(ACTOR.role()))).thenReturn("ALL");
+        var access = new ArApAmountAccess(new PriceVisibility(rolePermissions), users,
+                new DataScopeResolver(users, null, scopes));
         ReflectionTestUtils.setField(controller, "amountAccess", access);
         return MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(advice,
                         new com.cretas.aims.exception.GlobalExceptionHandler())
                 .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
+    }
+
+    @Test
+    void factoryRoleConfigurationCanHideAmountsFromAFinanceManagerWithPriceAccess() throws Exception {
+        mvc(true, true, "").perform(get("/api/mobile/F006/finance/overview")
+                        .requestAttr("userId", 9L).requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, ACTOR))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.arApAmountNotice").value(ArApAmountAccess.deniedMessage()))
+                .andExpect(jsonPath("$.data.totalReceivable").isEmpty())
+                .andExpect(jsonPath("$.data.totalPayable").isEmpty());
+        verifyNoInteractions(service);
     }
 
     @ParameterizedTest(name = "overview price={0}, finance write={1}")

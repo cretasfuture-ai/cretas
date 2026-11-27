@@ -275,6 +275,7 @@ class ArApAmountScopePostgresContractTest {
     @Autowired private ObjectMapper mapper;
     @Autowired private com.cretas.aims.service.canvas.ThresholdResolverService thresholds;
     private static final String AMOUNT_KEY = com.cretas.aims.service.canvas.ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW;
+    private static final String DEFAULT_AMOUNT_ROLES = "finance_manager,dispatcher,department_admin,sales_manager,procurement_manager";
     private AuthenticatedActor finance;
     private AuthenticatedActor priceHidden;
     private AuthenticatedActor platform;
@@ -494,6 +495,52 @@ class ArApAmountScopePostgresContractTest {
     }
 
     @Test
+    void migratedDefaultsPreserveFinanceReadersWithoutGrantingSalesFinance() throws Exception {
+        var dispatcher = user("dispatcher");
+        var departmentAdmin = user("department_admin");
+        var sales = user("sales_manager");
+        grants.setRoleModuleOverride(Map.of());
+        configs.save(grants);
+        jdbc.update("DELETE FROM factory_thresholds WHERE threshold_key=?", AMOUNT_KEY);
+        for (var entry : Map.of("finance_manager", "rw", "dispatcher", "r",
+                "department_admin", "r", "sales_manager", "-").entrySet()) {
+            jdbc.update("INSERT INTO platform_role_permissions (role_code,module_code,permission_level,created_at,updated_at) "
+                    + "VALUES (?,'finance',?,NOW(),NOW())", entry.getKey(), entry.getValue());
+        }
+        try {
+            permissions.invalidateCache();
+            thresholds.invalidateAll();
+            for (var actor : List.of(finance, dispatcher, departmentAdmin)) {
+                assertFinanceOverviewAmounts(actor, "Java fallback");
+            }
+
+            try (var connection = java.util.Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
+                runMigration(connection, "V20261127_381__ar_ap_amount_permission.sql");
+            }
+            thresholds.invalidateAll();
+            for (var actor : List.of(finance, dispatcher, departmentAdmin)) {
+                assertFinanceOverviewAmounts(actor, "migrated default");
+            }
+            http.perform(get("/api/mobile/{factoryId}/finance/overview", FACTORY)
+                            .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, sales).requestAttr("userId", sales.id()))
+                    .andExpect(status().isForbidden());
+        } finally {
+            jdbc.update("DELETE FROM platform_role_permissions WHERE module_code='finance' "
+                    + "AND role_code IN ('finance_manager','dispatcher','department_admin','sales_manager')");
+            permissions.invalidateCache();
+        }
+    }
+
+    private void assertFinanceOverviewAmounts(AuthenticatedActor actor, String source) throws Exception {
+        JsonNode overview = getData(actor, "finance/overview");
+        assertThat(overview.path("totalReceivable").decimalValue())
+                .as("%s %s totalReceivable", source, actor.role()).isEqualByComparingTo("12302.11");
+        assertThat(overview.path("totalPayable").decimalValue())
+                .as("%s %s totalPayable", source, actor.role()).isEqualByComparingTo("5378.30");
+        assertThat(overview.has("arApAmountNotice")).as("%s %s notice", source, actor.role()).isFalse();
+    }
+
+    @Test
     void counterpartyJsonAndAiFollowMigratedDefaultsAndFactoryRevocation() throws Exception {
         var sales = user("sales_manager");
         var buyer = user("procurement_manager");
@@ -553,7 +600,7 @@ class ArApAmountScopePostgresContractTest {
                     + "WHERE module_code='finance' AND role_code IN ('sales_manager','procurement_manager')", String.class))
                     .containsExactlyInAnyOrder("-", "-");
             assertThat(jdbc.queryForList("SELECT threshold_value FROM factory_thresholds WHERE factory_id='*' AND threshold_key=?",
-                    String.class, AMOUNT_KEY)).containsExactly("sales_manager,procurement_manager");
+                    String.class, AMOUNT_KEY)).containsExactly(DEFAULT_AMOUNT_ROLES);
 
             for (boolean visible : List.of(true, false)) {
                 if (!visible) {
@@ -1275,7 +1322,7 @@ class ArApAmountScopePostgresContractTest {
                 VALUES (?,?,'FINANCE','STRING',?,?)
                 ON CONFLICT (factory_id,threshold_key) WHERE deleted_at IS NULL
                 DO UPDATE SET threshold_value=excluded.threshold_value
-                """, FACTORY, AMOUNT_KEY, roles, "sales_manager,procurement_manager");
+                """, FACTORY, AMOUNT_KEY, roles, DEFAULT_AMOUNT_ROLES);
         thresholds.invalidate(FACTORY, AMOUNT_KEY);
     }
 
