@@ -180,6 +180,17 @@ describe('生产分析 hub —— 6 个视角逐一挂载真实子页面 (LIUSHA
     wrapper.unmount();
   });
 
+  it('FACTORY 有外部来源时，无页签参数默认显示黑湖生产分析', async () => {
+    mockFactoryType = 'FACTORY';
+    mockRoute.query = {};
+    pythonFetch.mockResolvedValue(externalSource);
+    const wrapper = mountHub();
+    await flushPromises();
+    expect(wrapper.get('#tab-data-analysis').attributes('aria-selected')).toBe('true');
+    expect(wrapper.getComponent(BlacklakeProductionAnalysis).text()).toContain('黑湖');
+    wrapper.unmount();
+  });
+
   it('FACTORY 有外部生产来源时，深链在核实后打开生产数据分析并显示黑湖区块', async () => {
     mockFactoryType = 'FACTORY';
     mockRoute.query = { tab: 'data-analysis' };
