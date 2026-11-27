@@ -33,6 +33,12 @@ describe('Blacklake board module rendering', () => {
     const w = await show(module);
     expect(w.get('.test-cost').text()).toBe('full');
     expect(w.findAll('.test-chart')).toHaveLength(0);
+    expect(w.get('[data-testid="blacklake-synthesis"]').text()).not.toContain('未采到快照');
+    w.unmount();
+  });
+  it('finance uses production snapshot for gap analysis', async () => {
+    const w = await show('finance');
+    expect(w.get('[data-testid="blacklake-synthesis"]').text()).not.toContain('未采到快照');
     w.unmount();
   });
   it.each<FixedBiModule>(['kpi', 'indicator'])('%s shows missing-data cards, no chart wall', async module => {

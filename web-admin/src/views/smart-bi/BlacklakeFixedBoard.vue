@@ -32,7 +32,8 @@ const module = computed(() => BLACKLAKE_MODULES[props.module]);
 const selection = computed(() => dateRange.value?.[0] && dateRange.value?.[1] ? dateRange.value : props.defaultPeriod);
 const metrics = computed<readonly string[]>(() => module.value.metrics);
 const costMetrics = ['cost', 'materials', 'issuePrice'];
-const needsProduction = computed(() => metrics.value.some(metric => !costMetrics.includes(metric)));
+const needsProduction = computed(() => metrics.value.some(metric => !costMetrics.includes(metric)) ||
+  ['finance', 'cost', 'costVariance', 'costExceptions'].includes(props.module));
 const needsCost = computed(() => metrics.value.some(metric => costMetrics.includes(metric)) || ['kpi', 'indicator', 'trend'].includes(props.module));
 const snapshot = computed(() => fixedBiSnapshot(props.module === 'dashboard' ? 'factory' : props.module, current.value,
   conciseSynthesis.value.incomplete ? { production: null, cost: null } : prior.value));

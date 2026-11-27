@@ -16,7 +16,10 @@ const overview = { earliestActivityDate: '2026-10-15', stale: false } as Paramet
 describe('六膳门真实快照综合分析', () => {
   it('有报工但数值为零不当成缺报，快照缺失明确标记', () => {
     const rows = [{ reportDate: '2026-11-10', reportCount: 1, goodQty: 0 }] as Parameters<typeof detectBlacklakeDataGaps>[0];
-    expect(detectBlacklakeDataGaps(rows, ['2026-11-10', '2026-11-10'], null, null).missing).toEqual([]);
+    expect(detectBlacklakeDataGaps(rows, ['2026-11-10', '2026-11-10'], '2026-11-10T00:00:00Z', null).missing).toEqual([]);
+    for (const timestamp of [null, 'invalid']) {
+      expect(detectBlacklakeDataGaps([], ['2026-11-10', '2026-11-12'], timestamp, null)).toEqual({ missing: [], low: [], unavailable: true, stale: false });
+    }
     const result = blacklakeSynthesis({ period: ['2026-11-10', '2026-11-10'], production: null, cost: null }, overview, null, t);
     expect(result.findings.join(' ')).toContain(t('common.blacklakeFixed.synthesis.gapUnavailable'));
   });
