@@ -1,4 +1,4 @@
--- generated-from dd9510fba818-dirty 2026-11-27 05:28:49Z
+-- generated-from 2787b4023304 2026-11-27 05:47:03Z
 -- 关联 62 对 = 注解扫描 60 + 手工登记新增 2
 -- ⛔ 这个文件是生成物。改它请改 scripts/check-soft-delete-orphans.sh 后跑 --write。
 --

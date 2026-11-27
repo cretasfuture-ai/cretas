@@ -25,7 +25,7 @@ public class CostLaborReviewExport {
             "reportId", "reportDate", "process", "product", "order", "reporterId", "reporter",
             "basis", "goodQuantity", "outputUnit", "workMinutes", "personHours", "ruleStatus",
             "externalStatus", "ruleAmount", "externalAmount", "difference",
-            "ruleSource", "costRuleId", "costRuleVersion");
+            "ruleSource", "costRuleId", "costRuleVersion", "revocationReason", "revocationDetail");
 
     public byte[] workbook(String factoryId, Result result) {
         var labels = ResourceBundle.getBundle("i18n.cost_labor_workbook",
@@ -92,7 +92,9 @@ public class CostLaborReviewExport {
                 labels.getString("status." + row.externalStatus().name()),
                 row.ruleAmount(), row.externalAmount(), row.difference(),
                 labels.getString("ruleSource." + row.ruleSource().name()),
-                row.costRuleId() == null ? null : row.costRuleId().toString(), row.costRuleVersion());
+                row.costRuleId() == null ? null : row.costRuleId().toString(), row.costRuleVersion(),
+                row.revocationReason() == null ? null : labels.getString("revocation." + row.revocationReason().name()),
+                row.revocationDetail());
     }
 
     private record Reporter(Long id, String nameWithoutId) {}

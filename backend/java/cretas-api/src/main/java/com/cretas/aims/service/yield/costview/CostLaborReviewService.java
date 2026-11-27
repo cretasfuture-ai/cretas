@@ -58,7 +58,7 @@ public class CostLaborReviewService {
 
     public enum Status {
         MATCHED, UNMATCHED_RULE, MISSING_HOURS, MISSING_UNIT, INCOMPARABLE_UNIT, MISSING_QUANTITY,
-        INVALID_QUANTITY, RULE_DISABLED
+        INVALID_QUANTITY, RULE_DISABLED, RULE_REVOKED
     }
 
     public enum ExternalStatus { NO_EXTERNAL_DATA }
@@ -83,7 +83,8 @@ public class CostLaborReviewService {
                       Long reporterId, String reporterName, Basis basis, BigDecimal goodQuantity,
                       String outputUnit, Integer workMinutes, BigDecimal personHours, Status ruleStatus,
                       ExternalStatus externalStatus, BigDecimal ruleAmount, BigDecimal externalAmount,
-                      BigDecimal difference, RuleSource ruleSource, UUID costRuleId, Integer costRuleVersion) {}
+                      BigDecimal difference, RuleSource ruleSource, UUID costRuleId, Integer costRuleVersion,
+                      CostLaborRateRule.RevocationReason revocationReason, String revocationDetail) {}
 
     public record Result(Filter filter, Instant dataAsOf, String currency, boolean amountsMasked,
                          boolean protectedReportsExcluded, Map<Status, Long> statusCounts,
@@ -93,18 +94,31 @@ public class CostLaborReviewService {
     private record RuleKey(String stage, String productId, LocalDate date) {}
 
     private record CostRuleKey(String processId, String stage, String productId, LocalDate date, Basis basis) {
-        private int specificity(CostLaborRateRule rule) {
+        private int selectionStep(CostLaborRateRule rule) {
             boolean hasProcess = rule.getProcessId() != null || rule.getProcessStageType() != null;
-            if ((rule.getProcessId() != null && !rule.getProcessId().equals(processId))
-                    || (rule.getProcessStageType() != null && !rule.getProcessStageType().equals(stage))
-                    || (rule.getProductTypeId() != null && !rule.getProductTypeId().equals(productId))) {
-                return -1;
-            }
-            return (hasProcess ? 2 : 0) + (rule.getProductTypeId() == null ? 0 : 1);
+            boolean compatibleProcess = (rule.getProcessId() == null || rule.getProcessId().equals(processId))
+                    && (rule.getProcessStageType() == null || rule.getProcessStageType().equals(stage));
+            if ((processId != null || stage != null) && productId != null && compatibleProcess
+                    && (rule.getProductTypeId() == null || rule.getProductTypeId().equals(productId))) return 0;
+            if (hasProcess && compatibleProcess) return 1;
+            return 2;
+        }
+
+        private boolean coversScope(CostLaborRateRule rule) {
+            return (rule.getProcessId() == null || rule.getProcessId().equals(processId))
+                    && (rule.getProcessStageType() == null || rule.getProcessStageType().equals(stage))
+                    && (rule.getProductTypeId() == null || rule.getProductTypeId().equals(productId));
         }
     }
 
-    private record CostSelection(CostLaborRateRule rule, boolean disabled) {}
+    private record CostSelection(CostLaborRateRule applicable, CostLaborRateRule inactive) {
+        private Status unavailableStatus() {
+            if (inactive == null) return Status.UNMATCHED_RULE;
+            return inactive.getStatus() == CostLaborRateRule.Status.REVOKED ? Status.RULE_REVOKED : Status.RULE_DISABLED;
+        }
+    }
+
+    private record EffectiveCostRules(List<CostLaborRateRule> versions, boolean hasActiveTimeRule) {}
 
     private record UnitPair(String reportUnit, String ruleUnit) {}
 
@@ -142,8 +156,9 @@ public class CostLaborReviewService {
                 ? List.of() : rules.findByFactoryIdAndIsActive(factoryId, false);
         Map<RuleKey, Optional<PieceRateRule>> selectedRules = new HashMap<>();
         Map<CostRuleKey, CostSelection> selectedCostRules = new HashMap<>();
+        Map<LocalDate, EffectiveCostRules> costRulesByDate = new HashMap<>();
         Map<UnitPair, Boolean> equivalentUnits = new HashMap<>();
-        BigDecimal hourlyRate = hasCostRules ? null : settings.findByFactoryId(factoryId)
+        BigDecimal hourlyRate = settings.findByFactoryId(factoryId)
                 .map(FactoryCostSettings::getLaborHourlyRate).orElse(null);
 
         EnumMap<Status, Long> counts = new EnumMap<>(Status.class);
@@ -159,21 +174,25 @@ public class CostLaborReviewService {
             Calculation rule;
             RuleSource ruleSource;
             CostLaborRateRule costRule = null;
-            if (hasCostRules) {
-                var key = new CostRuleKey(report.processId(), stage(report), report.productId(), report.reportDate(), basis);
-                var selected = selectedCostRules.computeIfAbsent(key, lookup -> selectCostRule(versionsByRule, lookup));
-                costRule = selected.rule();
-                ruleSource = RuleSource.COST_RULE;
-                rule = costRule == null
-                        ? Calculation.unavailable(selected.disabled() ? Status.RULE_DISABLED : Status.UNMATCHED_RULE)
-                        : basis == Basis.PIECE ? costPiece(factoryId, report, costRule, equivalentUnits)
-                                : hourly(personMinutes, costRule.getRate());
-            } else if (basis == Basis.PIECE) {
-                rule = piece(factoryId, report, selectedRules, disabledRules);
-                ruleSource = RuleSource.PAYROLL_FALLBACK;
-            } else {
+            CostLaborRateRule revokedRule = null;
+            var effective = costRulesByDate.computeIfAbsent(report.reportDate(),
+                    date -> effectiveCostRules(versionsByRule, date));
+            if (basis == Basis.TIME && !effective.hasActiveTimeRule()) {
                 rule = hourly(personMinutes, hourlyRate);
                 ruleSource = RuleSource.FACTORY_HOURLY_SETTINGS;
+            } else if (hasCostRules) {
+                var key = new CostRuleKey(report.processId(), stage(report), report.productId(), report.reportDate(), basis);
+                var selected = selectedCostRules.computeIfAbsent(key, lookup -> selectCostRule(effective.versions(), lookup));
+                costRule = selected.applicable();
+                ruleSource = RuleSource.COST_RULE;
+                rule = costRule == null
+                        ? Calculation.unavailable(selected.unavailableStatus())
+                        : basis == Basis.PIECE ? costPiece(factoryId, report, costRule, equivalentUnits)
+                                : hourly(personMinutes, costRule.getRate());
+                if (rule.status() == Status.RULE_REVOKED) revokedRule = selected.inactive();
+            } else {
+                rule = piece(factoryId, report, selectedRules, disabledRules);
+                ruleSource = RuleSource.PAYROLL_FALLBACK;
             }
             counts.merge(rule.status(), 1L, Long::sum);
             // Blacklake's existing evidence is keyed by external project/task and has no verified
@@ -186,7 +205,9 @@ public class CostLaborReviewService {
                     report.reporterId(), report.reporterName(), basis, report.goodQuantity(), report.outputUnit(),
                     report.workMinutes(), hours, rule.status(), externalStatus, amount, null, null,
                     ruleSource, costRule == null ? null : costRule.getRuleId(),
-                    costRule == null ? null : costRule.getRevision()));
+                    costRule == null ? null : costRule.getRevision(),
+                    revokedRule == null ? null : revokedRule.getRevocationReason(),
+                    revokedRule == null ? null : revokedRule.getRevocationDetail()));
         }
         return new Result(filter, dataAsOf, "CNY", maskAmounts, !protectedIds.isEmpty(), counts,
                 Map.of(ExternalStatus.NO_EXTERNAL_DATA, (long) rows.size()), ruleTotal,
@@ -246,30 +267,34 @@ public class CostLaborReviewService {
         return report.processCategory() == null ? report.processId() : report.processCategory();
     }
 
-    private static CostSelection selectCostRule(Map<UUID, List<CostLaborRateRule>> versionsByRule, CostRuleKey key) {
-        var ranking = Comparator.comparingInt(key::specificity)
-                .thenComparing(CostLaborRateRule::getPriority, Comparator.nullsFirst(Comparator.naturalOrder()))
-                .thenComparing(CostLaborRateRule::getId, Comparator.reverseOrder());
-        CostLaborRateRule selected = null;
-        boolean disabled = false;
-        for (var history : versionsByRule.values()) {
-            // Resolve the version before filtering by scope or end date. A later version
-            // that changes scope, expires or revokes the rule must not revive its predecessor.
-            var version = history.stream().filter(rule -> rule.getEffectiveFrom() == null
-                    || !key.date().isBefore(rule.getEffectiveFrom())).findFirst();
-            if (version.isEmpty()) continue;
-            var rule = version.get();
-            if (rule.getBasis() != key.basis() || key.specificity(rule) < 0
-                    || (rule.getEffectiveTo() != null && key.date().isAfter(rule.getEffectiveTo()))) {
-                continue;
-            }
-            if (rule.getStatus() != CostLaborRateRule.Status.ACTIVE) {
-                disabled = true;
-            } else if (selected == null || ranking.compare(rule, selected) > 0) {
-                selected = rule;
+    private static EffectiveCostRules effectiveCostRules(Map<UUID, List<CostLaborRateRule>> versionsByRule, LocalDate date) {
+        // Resolve the version before checking the end date to avoid reviving superseded versions.
+        var versions = versionsByRule.values().stream()
+                .flatMap(history -> history.stream()
+                        .filter(rule -> rule.getEffectiveFrom() == null || !date.isBefore(rule.getEffectiveFrom()))
+                        .findFirst().stream())
+                .filter(rule -> rule.getEffectiveTo() == null || !date.isAfter(rule.getEffectiveTo()))
+                .toList();
+        return new EffectiveCostRules(versions, versions.stream().anyMatch(rule ->
+                rule.getBasis() == Basis.TIME && rule.getStatus() == CostLaborRateRule.Status.ACTIVE));
+    }
+
+    private static CostSelection selectCostRule(List<CostLaborRateRule> versions, CostRuleKey key) {
+        // Match the three payroll query steps and PostgreSQL's default NULLS FIRST for DESC.
+        var ranking = Comparator.comparingInt(key::selectionStep)
+                .thenComparing(CostLaborRateRule::getPriority, Comparator.nullsFirst(Comparator.reverseOrder()))
+                .thenComparing(CostLaborRateRule::getId);
+        CostLaborRateRule applicable = null;
+        CostLaborRateRule inactive = null;
+        for (var rule : versions) {
+            if (rule.getBasis() != key.basis()) continue;
+            if (rule.getStatus() == CostLaborRateRule.Status.ACTIVE) {
+                if (applicable == null || ranking.compare(rule, applicable) < 0) applicable = rule;
+            } else if (key.coversScope(rule) && (inactive == null || ranking.compare(rule, inactive) < 0)) {
+                inactive = rule;
             }
         }
-        return new CostSelection(selected, disabled);
+        return new CostSelection(applicable, inactive);
     }
 
     private Calculation costPiece(String factoryId, CostLaborReport report, CostLaborRateRule rule,
@@ -277,8 +302,11 @@ public class CostLaborReviewService {
         if (report.outputUnit() == null || report.outputUnit().isBlank()) {
             return Calculation.unavailable(Status.MISSING_UNIT);
         }
-        if (!equivalentUnits.computeIfAbsent(new UnitPair(report.outputUnit(), rule.getUnit()),
-                pair -> units.areEquivalent(factoryId, pair.reportUnit(), pair.ruleUnit()))) {
+        boolean comparable = rule.getSource() == CostLaborRateRule.Source.COPIED_FROM_PAYROLL
+                ? UnitContractServiceImpl.describeBuiltIn(report.outputUnit()).filter(PIECE_UNIT::equals).isPresent()
+                : equivalentUnits.computeIfAbsent(new UnitPair(report.outputUnit(), rule.getUnit()),
+                        pair -> units.areEquivalent(factoryId, pair.reportUnit(), pair.ruleUnit()));
+        if (!comparable) {
             return Calculation.unavailable(Status.INCOMPARABLE_UNIT);
         }
         if (report.goodQuantity() == null) return Calculation.unavailable(Status.MISSING_QUANTITY);

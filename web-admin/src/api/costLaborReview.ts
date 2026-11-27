@@ -2,7 +2,7 @@ import request, { get, post, put } from './request';
 
 export const laborReviewStatuses = [
   'MATCHED', 'UNMATCHED_RULE', 'MISSING_HOURS', 'MISSING_UNIT',
-  'INCOMPARABLE_UNIT', 'MISSING_QUANTITY', 'INVALID_QUANTITY', 'RULE_DISABLED',
+  'INCOMPARABLE_UNIT', 'MISSING_QUANTITY', 'INVALID_QUANTITY', 'RULE_DISABLED', 'RULE_REVOKED',
 ] as const;
 
 export type LaborReviewStatus = typeof laborReviewStatuses[number];
@@ -42,6 +42,8 @@ export interface LaborReviewRow {
   ruleSource?: LaborRuleSource;
   costRuleId?: string | null;
   costRuleVersion?: number | null;
+  revocationReason?: LaborRuleRevocationReason | null;
+  revocationDetail?: string | null;
 }
 
 export interface LaborReviewResult {

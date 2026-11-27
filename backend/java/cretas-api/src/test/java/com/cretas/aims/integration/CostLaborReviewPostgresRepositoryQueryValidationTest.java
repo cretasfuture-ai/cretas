@@ -11,6 +11,7 @@ import com.cretas.aims.audit.RequestAuditInterceptor;
 import com.cretas.aims.audit.RequestAuditSupport;
 import com.cretas.aims.dto.user.UserDTO;
 import com.cretas.aims.dto.yield.OrderCostBreakdownDTO;
+import com.cretas.aims.entity.CostLaborRateRule;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.PieceRateRule;
 import com.cretas.aims.entity.ProductType;
@@ -444,27 +445,137 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
     }
 
     @Test
-    void reviewPrefersProcessProductThenPriorityAndSupportsHourlyAndLegacyUnits() throws Exception {
-        var factoryRule = costRules.create(FACTORY, 31L, ruleEdit(null, "90", DATE));
-        costRules.create(FACTORY, 31L, new CostLaborRateRuleService.Edit(null, "Packing generic", "S6A-WP",
+    void reviewUsesPayrollPriorityAndSupportsHourlyAndLegacyUnits() throws Exception {
+        costRules.create(FACTORY, 31L, ruleEdit(null, "90", DATE));
+        var selected = costRules.create(FACTORY, 31L, new CostLaborRateRuleService.Edit(null, "Packing generic", "S6A-WP",
                 null, null, CostLaborReviewService.Basis.PIECE, new BigDecimal("80"), "pcs", 80, DATE, null));
         costRules.create(FACTORY, 31L, new CostLaborRateRuleService.Edit(null, "Packing product lower priority", "S6A-WP",
                 null, "S6A-SKU", CostLaborReviewService.Basis.PIECE, BigDecimal.ONE, "piece", 1, DATE, null));
-        var selected = costRules.create(FACTORY, 31L, new CostLaborRateRuleService.Edit(null, "Packing product", "S6A-WP",
+        costRules.create(FACTORY, 31L, new CostLaborRateRuleService.Edit(null, "Packing product", "S6A-WP",
                 null, "S6A-SKU", CostLaborReviewService.Basis.PIECE, new BigDecimal("4"), "pcs", 2, DATE, null));
         var hourly = costRules.create(FACTORY, 31L, new CostLaborRateRuleService.Edit(null, "Hourly", null,
                 null, null, CostLaborReviewService.Basis.TIME, new BigDecimal("40"), "h", 0, DATE, null));
         request(FACTORY, "", 31, Map.of("productId", "S6A-SKU", "order", "S6A-ORDER-1"))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.rows[1].ruleAmount").value(12))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.rows[1].ruleAmount").value(240))
                 .andExpect(jsonPath("$.data.rows[1].costRuleId").value(selected.getRuleId().toString()));
         request(FACTORY, "", 31, Map.of("process", "time")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.rows[0].costRuleId").value(hourly.getRuleId().toString()))
                 .andExpect(jsonPath("$.data.rows[0].ruleAmount").value(60));
         for (String process : List.of("grams", "individual", "animal-count", "box", "case")) {
             request(FACTORY, "", 31, Map.of("process", process)).andExpect(status().isOk())
-                    .andExpect(jsonPath("$.data.rows[0].costRuleId").value(factoryRule.getRuleId().toString()))
+                    .andExpect(jsonPath("$.data.rows[0].costRuleId").value(selected.getRuleId().toString()))
                     .andExpect(jsonPath("$.data.rows[0].ruleStatus").value("INCOMPARABLE_UNIT"))
                     .andExpect(jsonPath("$.data.rows[0].ruleAmount").isEmpty());
+        }
+    }
+
+    @Test
+    void copyingPayrollPreservesEveryReportAmount() throws Exception {
+        LocalDate date = DATE.plusDays(2);
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            em.persist(PieceRateRule.builder().factoryId(FACTORY).name("s6c-parity-generic")
+                    .effectiveFrom(date).effectiveTo(date).priority(10).tier1Rate(new BigDecimal("2")).build());
+            em.persist(PieceRateRule.builder().factoryId(FACTORY).name("s6c-parity-product")
+                    .processStageType("s6c-parity-packing").productTypeId("S6A-SKU")
+                    .effectiveFrom(date).priority(5).tier1Rate(new BigDecimal("4")).build());
+            em.persist(PieceRateRule.builder().factoryId(FACTORY).name("s6c-parity-null")
+                    .processStageType("s6c-parity-null").effectiveFrom(date)
+                    .priority(null).tier1Rate(new BigDecimal("7")).build());
+            for (String process : List.of("packing", "null", "process-only", "factory-only", "time", "segment")) {
+                String stage = switch (process) {
+                    case "process-only" -> "s6c-parity-packing";
+                    default -> "s6c-parity-" + process;
+                };
+                var report = report(stage, "time".equals(process) ? "HOURS" : "YIELD", "pcs", 31L);
+                report.setReportDate("factory-only".equals(process) ? date.plusDays(1) : date);
+                if (List.of("packing", "null", "factory-only").contains(process)) report.setProductTypeId("S6A-SKU");
+                if ("time".equals(process)) report.setTotalWorkMinutes(90);
+                if ("segment".equals(process)) {
+                    report.setReportKind("SEGMENT");
+                    report.setLaborSegments(List.of(Map.of("startTime", "23:42", "endTime", "00:00", "headcount", 3)));
+                }
+                em.persist(report);
+            }
+        });
+        try {
+            var filter = new CostLaborReviewService.Filter(date, date.plusDays(1), null, null, null);
+            var before = service.review(FACTORY, filter, false);
+            assertThat(before.rows()).hasSize(6);
+            assertThat(before.rows()).extracting(row -> row.ruleAmount().intValueExact())
+                    .containsExactlyInAnyOrder(6, 21, 12, 21, 75, 45);
+            mvc.perform(post("/api/mobile/{factoryId}/production/cost-labor-review/rules/copy-from-payroll", FACTORY)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + token(31)))
+                    .andExpect(status().isOk());
+            var after = service.review(FACTORY, filter, false);
+            assertThat(after.rows()).hasSameSizeAs(before.rows());
+            for (int index = 0; index < before.rows().size(); index++) {
+                var original = before.rows().get(index);
+                var copy = after.rows().get(index);
+                assertThat(copy.reportId()).isEqualTo(original.reportId());
+                assertThat(copy.ruleAmount()).as("复制金额 %s #%s", original.basis(), original.reportId())
+                        .isEqualByComparingTo(original.ruleAmount());
+                assertThat(copy.ruleStatus()).isEqualTo(original.ruleStatus());
+                if (original.basis() == CostLaborReviewService.Basis.PIECE) {
+                    assertThat(original.ruleSource()).isEqualTo(CostLaborReviewService.RuleSource.PAYROLL_FALLBACK);
+                    assertThat(copy.ruleSource()).isEqualTo(CostLaborReviewService.RuleSource.COST_RULE);
+                } else {
+                    assertThat(original.ruleSource()).isEqualTo(CostLaborReviewService.RuleSource.FACTORY_HOURLY_SETTINGS);
+                    assertThat(copy.ruleSource()).isEqualTo(original.ruleSource());
+                }
+            }
+            assertThat(after.ruleTotal()).isEqualByComparingTo(before.ruleTotal());
+            costRules.create(FACTORY, 31L, new CostLaborRateRuleService.Edit(null, "Future hourly", null, null,
+                    null, CostLaborReviewService.Basis.TIME, new BigDecimal("40"), "h", 0, date.plusDays(1), null));
+            assertThat(service.review(FACTORY, filter, false).rows()).isEqualTo(after.rows());
+        } finally {
+            jdbc.update("DELETE FROM production_reports WHERE process_category LIKE 's6c-parity-%'");
+            jdbc.update("DELETE FROM piece_rate_rules WHERE name LIKE 's6c-parity-%'");
+        }
+    }
+
+    @Test
+    void reCopyReactivatesRevokedPayrollCopyWithoutDuplicatingItsRule() throws Exception {
+        LocalDate today = LocalDate.now(WeighingEntryRules.FACTORY_ZONE);
+        LocalDate previous = today.minusDays(1);
+        new TransactionTemplate(transactions).executeWithoutResult(tx ->
+                em.persist(PieceRateRule.builder().factoryId(FACTORY).name("s6c-recopy")
+                        .processStageType("s6c-probe").effectiveFrom(previous).priority(10)
+                        .tier1Rate(new BigDecimal("2")).build()));
+        seedCostProbe(previous, today);
+        try {
+            String path = "/api/mobile/{factoryId}/production/cost-labor-review/rules";
+            costRules.copyFromPayroll(FACTORY, 31L);
+            var copies = costRuleRepository.findByFactoryIdOrderByRuleIdAscRevisionDesc(FACTORY);
+            var copied = copies.stream()
+                    .filter(rule -> "s6c-recopy".equals(rule.getName())).findFirst().orElseThrow();
+            for (var copy : copies) {
+                if (copy.getStatus() == CostLaborRateRule.Status.ACTIVE) {
+                    mvc.perform(post(path + "/{ruleId}/revoke", FACTORY, copy.getRuleId())
+                                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + token(31))
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .content("""
+                                            {"expectedVersion":1,"reason":"NO_LONGER_APPLIES"}
+                                            """))
+                            .andExpect(status().isOk());
+                }
+            }
+            var filters = Map.of("process", "s6c-probe");
+            request(FACTORY, "", 31, filters, today).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.rows[0].ruleStatus").value("RULE_REVOKED"));
+            var eligible = copies.stream().filter(copy -> copy.getStatus() == CostLaborRateRule.Status.ACTIVE
+                    && (copy.getEffectiveTo() == null || !copy.getEffectiveTo().isBefore(today))).count();
+            assertThat(costRules.copyFromPayroll(FACTORY, 31L).copied()).isEqualTo(Math.toIntExact(eligible));
+            assertThat(costRules.copyFromPayroll(FACTORY, 31L).copied()).isZero();
+            request(FACTORY, "", 31, filters, today).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.rows[0].costRuleId").value(copied.getRuleId().toString()))
+                    .andExpect(jsonPath("$.data.rows[0].costRuleVersion").value(3))
+                    .andExpect(jsonPath("$.data.rows[0].ruleAmount").value(6));
+            request(FACTORY, "", 31, filters, previous).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.rows[0].costRuleVersion").value(1))
+                    .andExpect(jsonPath("$.data.rows[0].ruleAmount").value(6));
+        } finally {
+            jdbc.update("DELETE FROM production_reports WHERE process_category = 's6c-probe'");
+            jdbc.update("DELETE FROM piece_rate_rules WHERE name = 's6c-recopy'");
         }
     }
 
@@ -495,7 +606,9 @@ class CostLaborReviewPostgresRepositoryQueryValidationTest {
                     .andExpect(jsonPath("$.data.rows[0].ruleAmount").value(6));
             for (var date : List.of(today, future)) {
                 request(FACTORY, "", 31, filters, date).andExpect(status().isOk())
-                        .andExpect(jsonPath("$.data.rows[0].ruleStatus").value("RULE_DISABLED"))
+                        .andExpect(jsonPath("$.data.rows[0].ruleStatus").value("RULE_REVOKED"))
+                        .andExpect(jsonPath("$.data.rows[0].revocationReason").value("OTHER"))
+                        .andExpect(jsonPath("$.data.rows[0].revocationDetail").value("Confirmed duplicate cost basis"))
                         .andExpect(jsonPath("$.data.rows[0].ruleAmount").isEmpty())
                         .andExpect(jsonPath("$.data.rows[0].costRuleId").isEmpty());
             }

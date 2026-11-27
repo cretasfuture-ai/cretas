@@ -222,6 +222,7 @@ onBeforeUnmount(() => controller.abort());
         </div>
       </div>
     </template>
+    <p>{{ tx('payrollFallbackPolicy') }}</p>
     <el-alert v-if="notice" :title="notice" type="success" show-icon @close="notice = ''" />
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false">
       <el-button link type="primary" @click="load">{{ tx('refresh') }}</el-button>

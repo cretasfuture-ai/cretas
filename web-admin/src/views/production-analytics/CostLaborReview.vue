@@ -294,6 +294,10 @@ onBeforeUnmount(() => {
           <template #default="{ row }">
             <div>{{ amount(row.ruleAmount) }}</div>
             <small>{{ statusLabel(row.ruleStatus) }}</small>
+            <small v-if="row.revocationReason" class="revocation-reason">
+              {{ t('production.costLaborRules.reason') }} · {{ t(`production.costLaborRules.${row.revocationReason}`) }}<span
+                v-if="row.revocationDetail"> · {{ row.revocationDetail }}</span>
+            </small>
           </template>
         </el-table-column>
         <el-table-column :label="tx('ruleSource')" min-width="205">
@@ -392,6 +396,7 @@ onBeforeUnmount(() => {
 .review-totals { display: flex; flex-wrap: wrap; gap: 12px 24px; margin-block: 14px; }
 .review-totals div { display: flex; gap: 8px; align-items: baseline; }
 .review-totals dd { margin: 0; font-weight: 600; }
+.revocation-reason { display: block; }
 .review-pagination { justify-content: end; margin-block: 12px; }
 .import-file { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-block: 16px; }
 :deep(.import-invalid-row) { --el-table-tr-bg-color: var(--el-color-danger-light-9); }

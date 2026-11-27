@@ -24,6 +24,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -123,23 +124,39 @@ public class CostLaborRateRuleService {
     public CopyReceipt copyFromPayroll(String factoryId, long actor) {
         lockFactory(factoryId);
         var copiedIds = new HashSet<>(rules.findCopiedPayrollIds(factoryId));
+        var latestCopies = new HashMap<Long, CostLaborRateRule>();
+        for (var version : rules.findByFactoryIdOrderByRuleIdAscRevisionDesc(factoryId)) {
+            if (version.getSourcePayrollRuleId() != null) {
+                latestCopies.putIfAbsent(version.getSourcePayrollRuleId(), version);
+            }
+        }
         var originals = payroll.findByFactoryId(factoryId);
+        LocalDate copyDate = today();
         int copied = 0;
         for (var original : originals) {
-            if (copiedIds.add(original.getId())) {
-                rules.save(CostLaborRateRule.builder().factoryId(factoryId).ruleId(UUID.randomUUID()).revision(1)
-                        .name(original.getName()).description(original.getDescription())
-                        .processStageType(original.getProcessStageType()).productTypeId(original.getProductTypeId())
-                        .payrollWorkTypeId(original.getWorkTypeId()).basis(Basis.PIECE).unit(PAYROLL_UNIT)
-                        .rate(original.getTier1Rate()).tier1Threshold(original.getTier1Threshold())
-                        .tier2Threshold(original.getTier2Threshold()).tier2Rate(original.getTier2Rate())
-                        .tier3Rate(original.getTier3Rate()).maxTierCount(original.getMaxTierCount())
-                        .priority(original.getPriority()).effectiveFrom(original.getEffectiveFrom())
-                        .effectiveTo(original.getEffectiveTo())
-                        .status(Boolean.TRUE.equals(original.getIsActive()) ? Status.ACTIVE : Status.DISABLED)
-                        .source(Source.COPIED_FROM_PAYROLL).sourcePayrollRuleId(original.getId()).createdBy(actor).build());
-                copied++;
+            var latest = latestCopies.get(original.getId());
+            boolean firstCopy = copiedIds.add(original.getId());
+            if (!firstCopy && (latest == null || latest.getStatus() != Status.REVOKED
+                    || !Boolean.TRUE.equals(original.getIsActive())
+                    || (original.getEffectiveTo() != null && original.getEffectiveTo().isBefore(copyDate)))) {
+                continue;
             }
+            LocalDate from = original.getEffectiveFrom();
+            if (!firstCopy && (from == null || from.isBefore(copyDate))) from = copyDate;
+            rules.save(CostLaborRateRule.builder().factoryId(factoryId)
+                    .ruleId(firstCopy ? UUID.randomUUID() : latest.getRuleId())
+                    .revision(firstCopy ? 1 : latest.getRevision() + 1)
+                    .name(original.getName()).description(original.getDescription())
+                    .processStageType(original.getProcessStageType()).productTypeId(original.getProductTypeId())
+                    .payrollWorkTypeId(original.getWorkTypeId()).basis(Basis.PIECE).unit(PAYROLL_UNIT)
+                    .rate(original.getTier1Rate()).tier1Threshold(original.getTier1Threshold())
+                    .tier2Threshold(original.getTier2Threshold()).tier2Rate(original.getTier2Rate())
+                    .tier3Rate(original.getTier3Rate()).maxTierCount(original.getMaxTierCount())
+                    .priority(original.getPriority()).effectiveFrom(from)
+                    .effectiveTo(original.getEffectiveTo())
+                    .status(Boolean.TRUE.equals(original.getIsActive()) ? Status.ACTIVE : Status.DISABLED)
+                    .source(Source.COPIED_FROM_PAYROLL).sourcePayrollRuleId(original.getId()).createdBy(actor).build());
+            copied++;
         }
         return new CopyReceipt(factoryId, List.of("factoryId", "sourcePayrollRuleId"), copied, originals.size() - copied);
     }
