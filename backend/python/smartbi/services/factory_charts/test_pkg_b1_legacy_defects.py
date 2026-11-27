@@ -1,5 +1,8 @@
 from .configured_blacklake_ask import _metric, _production_answer
 from .test_blacklake_metric_contract import _rows
+from . import blacklake_production
+from types import SimpleNamespace
+from datetime import datetime, timezone
 
 
 def test_legacy_ask_defects_cover_all_stages():
@@ -15,3 +18,17 @@ def test_legacy_ask_defects_cover_all_stages():
 def test_explicit_finished_scope_is_retained():
     answer = _production_answer(_rows(), "成品入库不良", lambda zh, en, it: zh)
     assert "成品入库不良数量：0 KG" in answer
+
+
+def test_zero_defect_rate_is_not_flagged_as_attention():
+    rows = [{**row, "defect_qty": 0} for row in _rows()]
+    dataset = blacklake_production.dataset_for(SimpleNamespace(
+        collected_at=datetime(2026, 11, 27, tzinfo=timezone.utc), stale=False), rows)
+    charts, _ = blacklake_production.build(dataset)
+    rates = [chart for chart in charts if ".defect_rate@" in chart["id"]]
+    assert rates
+    assert all(not chart["findings"]["attention"] and not chart["findings"]["suggestions"] for chart in rates)
+    positive = blacklake_production.dataset_for(SimpleNamespace(
+        collected_at=datetime(2026, 11, 27, tzinfo=timezone.utc), stale=False), _rows())
+    charts, _ = blacklake_production.build(positive)
+    assert any(chart["findings"]["attention"] for chart in charts if ".defect_rate@" in chart["id"])
