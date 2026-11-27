@@ -178,7 +178,7 @@ def observe_get(probe, bearer):
     return data if status == 200 and result != "api_failure" else None
 
 
-def read_api(password):
+def read_api(password, peripherals=False):
     status, body = request_json("/api/mobile/auth/unified-login", login_body={"username": USER, "password": password})
     login = payload(body)
     if status != 200 or not isinstance(body, dict) or body.get("success") is not True or not isinstance(login, dict):
@@ -214,6 +214,21 @@ def read_api(password):
         ("smartbi_query_templates", TENANT + "/smart-bi/query-templates", ()),
         ("smartbi_uploads", f"/api/smartbi/{FACTORY}/uploads/list?days=90&limit=2", ("uploads",)),
     ]
+    if peripherals:
+        probes.extend([
+            ("recalls", TENANT + "/quality-recalls", page),
+            ("departments", TENANT + "/departments/active", page),
+            ("shifts", TENANT + "/hr/attendance-shifts", page),
+            ("attendance", TENANT + "/timeclock/admin/history?page=1&size=1&" + RANGE, page),
+            ("attendance_exceptions", TENANT + "/hr/attendance-exceptions?page=0&size=1&" + RANGE, page),
+            ("equipment", TENANT + "/equipment?page=1&size=1", page),
+            ("equipment_alerts", TENANT + "/equipment-alerts?page=1&size=1&status=RESOLVED", page),
+            ("equipment_maintenance", TENANT + "/equipment/922/maintenance-history", page),
+            ("cold_equipment", TENANT + "/cold-chain/equipment", page),
+            ("cold_alerts", TENANT + "/cold-chain/alerts?days=180", page),
+            ("labels", TENANT + "/labels?page=1&size=1", page),
+            ("cost_settings", TENANT + "/config/cost-settings", ()),
+        ])
     for month in range(6, 12):
         data = observe_get((f"period_{month:02}", TENANT + f"/finance/accounting-periods/status?year=2026&month={month}", ()), bearer)
         emit("period_status", month=month, status=data.get("status") if isinstance(data, dict) else None)
@@ -224,6 +239,7 @@ def read_api(password):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("check", choices=["live-jar", "api"])
+    parser.add_argument("--peripherals", action="store_true", help="Include the peripheral module GET entry points")
     args = parser.parse_args()
     if args.check == "live-jar":
         inspect_live_jar()
@@ -231,7 +247,7 @@ def main():
         password = os.environ.get("LSMDEMO_PREFLIGHT_PASSWORD")
         if not password:
             parser.error("LSMDEMO_PREFLIGHT_PASSWORD is required")
-        read_api(password)
+        read_api(password, args.peripherals)
 
 
 if __name__ == "__main__":
