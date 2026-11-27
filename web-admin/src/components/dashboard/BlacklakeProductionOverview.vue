@@ -20,6 +20,13 @@ const quantity = (value: number | string) => localeNumber(Number(value), { maxim
 function displayOutput(rows: ExternalProductionOverview['latestOutput']) {
   return rows.map(row => `${quantity(row.quantity)} ${row.unit}`).join(t('common.dashboard.blacklake.unitSeparator'));
 }
+
+function outputIsOutdated(reportDate: string | null, today: string): boolean {
+  if (!reportDate) return false;
+  const report = Date.parse(`${reportDate}T00:00:00Z`);
+  const current = Date.parse(`${today}T00:00:00Z`);
+  return Number.isFinite(report) && Number.isFinite(current) && current - report > 86400000;
+}
 </script>
 
 <template>
@@ -52,6 +59,7 @@ function displayOutput(rows: ExternalProductionOverview['latestOutput']) {
       <dl class="production-metrics">
         <div>
           <dt>{{ t('common.dashboard.blacklake.latestOutput') }}<span v-if="data.latestReportDate"> · {{ data.latestReportDate }}</span></dt>
+          <span v-if="outputIsOutdated(data.latestReportDate, data.weekEnd)" class="snapshot stale" role="status">{{ t('common.dashboard.blacklake.stale') }}</span>
           <dd>{{ displayOutput(data.latestOutput) || t('common.dashboard.blacklake.emptyOutput') }}</dd>
         </div>
         <div>

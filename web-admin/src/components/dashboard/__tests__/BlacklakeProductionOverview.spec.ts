@@ -44,6 +44,16 @@ describe('BlacklakeProductionOverview finished goods reports', () => {
     i18n.global.locale.value = 'zh-CN';
   });
 
+  it('warns on an old business date even when the snapshot and current week are fresh', () => {
+    const card = mountCard({ latestReportDate: '2026-11-24', weekEnd: '2026-11-27', weekOutput: output });
+    expect(card.get('[role="status"]').text()).toBe('数据未更新');
+  });
+
+  it('does not warn for yesterday or a missing report date', () => {
+    expect(mountCard({ latestReportDate: '2026-11-26', weekEnd: '2026-11-27' }).find('[role="status"]').exists()).toBe(false);
+    expect(mountCard({ latestReportDate: null }).find('[role="status"]').exists()).toBe(false);
+  });
+
   it('does not show a note when the weekly rollup contains finished goods receipts', () => {
     const card = mountCard({ weekOutput: output, stale: true });
 
@@ -58,7 +68,7 @@ describe('BlacklakeProductionOverview finished goods reports', () => {
 
     expect(note.text()).toBe(noReportsThisWeek);
     expect(note.attributes('role')).toBeUndefined();
-    expect(card.find('.snapshot.stale').exists()).toBe(false);
+    expect(card.find('p.snapshot.stale').exists()).toBe(false);
   });
 
   it('shows the undated message when the last report date is missing', () => {
