@@ -114,6 +114,7 @@ async def post(client, body, *, factory="F006", stream=True, status=200):
 @pytest.mark.parametrize("decision", ["table_1", "none", "tie", "unavailable"])
 async def test_auto_upload_sse_obeys_source_decision(route, monkeypatch, decision):
     from common import llm_router
+    from common.process_secret_harness import PROCESS_SECRET_HARNESS
 
     client, state, synthesize, legacy_pick, legacy_cache = route
     catalogs = AsyncMock(return_value=[
@@ -123,8 +124,6 @@ async def test_auto_upload_sse_obeys_source_decision(route, monkeypatch, decisio
     monkeypatch.setattr(upload_auto_select, "load_candidates", catalogs)
 
     async def choose(messages, choices, *, name):
-        from common.process_secret_harness import PROCESS_SECRET_HARNESS
-
         assert name == "upload_table"
         assert messages[0]["content"].startswith(PROCESS_SECRET_HARNESS)
         context = json.loads(messages[-1]["content"])
@@ -139,9 +138,10 @@ async def test_auto_upload_sse_obeys_source_decision(route, monkeypatch, decisio
         return {key: 0.98 if key == decision else 0.01 for key, _ in choices}
 
     monkeypatch.setattr(llm_router, "call_decision_choice", choose)
-    monkeypatch.setattr(llm_router, "call_aliyun_decision_choice", AsyncMock(
+    fallback_choice = AsyncMock(
         side_effect=llm_router.LLMChainExhausted("upload_table", ["fixture unavailable"]),
-    ))
+    )
+    monkeypatch.setattr(llm_router, "call_aliyun_decision_choice", fallback_choice)
     response = await client.post("/api/chat/general-analysis-stream", json={"query": QUESTION, "auto_select_upload": True},
                                  headers=headers("F006", stream=True))
     assert response.status_code == 200
@@ -151,6 +151,16 @@ async def test_auto_upload_sse_obeys_source_decision(route, monkeypatch, decisio
     synthesize.assert_not_awaited()
     legacy_pick.assert_not_awaited()
     legacy_cache.assert_not_awaited()
+    if decision == "unavailable":
+        fallback_choice.assert_awaited_once()
+        prompt, choices = fallback_choice.await_args.args
+        assert fallback_choice.await_args.kwargs == {"name": "upload_table"}
+        assert prompt.startswith(PROCESS_SECRET_HARNESS)
+        context = json.loads(prompt.rsplit("\n", 1)[1])
+        assert context["question"] == QUESTION and set(context["tables"]) == {"table_1", "table_2"}
+        assert [key for key, _ in choices] == ["table_1", "table_2", "none"]
+    else:
+        fallback_choice.assert_not_awaited()
     if decision == "table_1":
         assert events["data_source"] == {"uploadId": UPLOAD, "label": "产品经营", "autoSelected": True}
         assert events["done"]["success"] and "酱牛肉" in events["done"]["answer"]
