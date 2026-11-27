@@ -44,6 +44,11 @@ describe('BlacklakeProductionOverview finished goods reports', () => {
     i18n.global.locale.value = 'zh-CN';
   });
 
+  it('warns when consecutive daily snapshot payloads are identical', () => {
+    expect(mountCard({ repeatedSnapshot: true, latestReportDate: '2026-11-24' }).text()).toContain('连续两天快照内容相同');
+    expect(mountCard({ repeatedSnapshot: false, latestReportDate: '2026-11-24' }).text()).not.toContain('连续两天快照内容相同');
+  });
+
   it('reports missing and sparse days from actual counts and leaves complete periods quiet', () => {
     const history = Array.from({ length: 14 }, (_, i) => ({ date: `2026-11-${String(i + 1).padStart(2, '0')}`, count: 20 }));
     const counts = [...history, ...[15, 16, 17, 18, 19, 20, 21].map(day => ({ date: `2026-11-${day}`, count: 20 }))];

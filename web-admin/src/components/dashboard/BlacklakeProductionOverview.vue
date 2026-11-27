@@ -71,6 +71,7 @@ function gapMessage(data: ExternalProductionOverview): string {
         <time :datetime="data.snapshotCollectedAt">{{ dateTime(data.snapshotCollectedAt) }}</time> {{ t('common.dashboard.blacklake.timezone') }}
       </p>
       <p v-else class="snapshot">{{ t('common.dashboard.blacklake.notSynced') }}</p>
+      <p v-if="data.repeatedSnapshot" class="snapshot stale" role="status">{{ t('common.dashboard.blacklake.repeatedSnapshot') }}</p>
       <p v-if="!data.latestReportDate" class="report-note">
         {{ t('common.dashboard.blacklake.noFinishedGoodsReports') }}
       </p>

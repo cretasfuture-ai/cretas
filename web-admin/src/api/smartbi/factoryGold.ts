@@ -245,6 +245,7 @@ export interface ExternalProductionOverview {
   sourceLabel: string;
   snapshotCollectedAt: string | null;
   stale: boolean;
+  repeatedSnapshot?: boolean;
   latestReportDate: string | null;
   earliestActivityDate?: string | null;
   latestActivityDate?: string | null;
