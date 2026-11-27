@@ -76,3 +76,17 @@ python3 p2r2-pilot.py /private/task-directory
 python3 p2r2-pilot.py /private/task-directory --read-chain
 python3 -m unittest discover -s . -p test_p2r2_dates.py
 ```
+
+## P2R3 修正试点与按月执行
+
+本轮已复核 6 月 2 日试点的消耗 `5337`。`p2r3-pilot-repair.sql` 默认回滚。它校验快照原值，在同一事务内改归属、同步已用量、报工与分配、直接血缘及投递记录，并移除只由这笔误扣产生的三个派生闭包。`p2r3-pilot-stock-readback.sql` 和 `p2r3-verify-pilot.py` 分别核对逐批库存和完整业务链。试点复核保留两张已过账凭证和四条原分录，按 31 个业务表口径比较其他租户行数。
+
+扩量基于工单批准的租户和窗口。先登录核对账户并取得分批 ID。每笔收货后先回填新批业务日期，再领用实际需求数量，超出需求的采购储备保留在原料仓。生产包材按到期日排序，逐道核对实际来源。出现同材质、同价、同仓的两批分摊时，在扣库前用本批新建的消耗 ID 同步报工分配和血缘，之后由产品结单完成库存扣减。
+
+```bash
+python3 p2r3-verify-pilot.py /private/task-directory
+python3 p2r3-expand.py /private/task-directory
+python3 p2r3-expand.py /private/task-directory --start 2026-06-01 --end 2026-06-30 --limit 1 --execute LSMDEMO-P2R3
+```
+
+扩量脚本不带 `--execute` 时只计算日历。带执行参数时一次处理一月。`--finalize-month` 要求该月的完整日历和全部对账证据，然后走产品结账和指定租户的 ETL。每笔链的目录保留单独的创建 ID、写入意向、确认结果、日期前值和财务读回。实际执行、已通过的月份及待续项目以私有任务回执为准。

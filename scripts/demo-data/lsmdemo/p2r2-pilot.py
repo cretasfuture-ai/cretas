@@ -135,6 +135,7 @@ class Pilot:
         self.master = read_master(directory / "master-sample.json")
         self.session = build_opener(PREFLIGHT["NoRedirects"]())
         self.bearer = None
+        self.query = sql_rows
 
     def log(self, kind, **values):
         event = {"kind": kind, "key": self.key, "at": datetime.now(timezone.utc).isoformat(), **values}
@@ -232,7 +233,7 @@ class Pilot:
         return result
 
     def preflight(self):
-        rows = sql_rows((HERE / "p2r2-pilot-preflight.sql").read_text(encoding="utf-8"),
+        rows = self.query((HERE / "p2r2-pilot-preflight.sql").read_text(encoding="utf-8"),
                         {key: self.master[value] for key, value in MASTER_VARS.items()})
         scoped_masters = {row["type"]: row["id"] for row in rows if row["kind"] == "master"}
         require(scoped_masters == {key: self.master[value] for key, value in MASTER_VARS.items()
@@ -303,7 +304,7 @@ class Pilot:
         require(not any(item["status"] == "pending" for item in self.chain.values()) and not self.chain,
                 "Cannot create a historical baseline after a write")
         query = (HERE / "p2-preflight.sql").read_text(encoding="utf-8")
-        result = sql_rows(query)
+        result = self.query(query)
         require(any(row.get("kind") == "snapshot" and row.get("read_only") == "on" for row in result),
                 "Missing read-only baseline")
         atomically_write(path, json.loads(json.dumps(result, default=str)))
@@ -463,7 +464,7 @@ class Pilot:
         time_path = f"/production-plans/by-sales-order/{sales_id}"
         related = [plan for plan in self.get(time_path) if plan["status"] != "CANCELLED"]
         if "plan" not in self.chain:
-            require(not related, "Sales auto-planning already allocated a plan. Reconcile its source and quantities.")
+            self.reconcile_plan_before_creation(sale, related, packs)
         plan = self.mutation("plan", "/production-plans/batch-from-so", {
             "sourceOrderId": sales_id, "itemIds": [str(lines[0]["id"])],
             "clientRequestId": self.key + "-PLAN", "plannedDate": self.business_date,
@@ -482,7 +483,10 @@ class Pilot:
                  batch_number=batch["batchNumber"], config_keys=list(config))
         return plan, batch, config
 
-    def get_requisition(self, plan, receipt, purchases):
+    def reconcile_plan_before_creation(self, sale, related, packs):
+        require(not related, "Sales auto-planning already allocated a plan. Reconcile its source and quantities.")
+
+    def get_requisition(self, plan, receipt, purchases, issue_quantities=None):
         receipt_lines = {item["materialTypeId"]: item for item in receipt["items"]}
         quantities = {line["materialTypeId"]: line["quantity"] for line in purchases}
         require(receipt_lines.keys() == quantities.keys(), "Receipt material set changed")
@@ -496,13 +500,17 @@ class Pilot:
             fresh[material] = raw_batch
         self.record_ids("purchase_receipt_item", [line["id"] for line in receipt["items"]])
         self.record_ids("material_batch_receipt", [row["id"] for row in fresh.values()])
+        issue_quantities = issue_quantities if issue_quantities is not None else quantities
+        require(issue_quantities.keys() == quantities.keys()
+                and all(0 < value <= quantities[material] for material, value in issue_quantities.items()),
+                "Issued quantities exceed the identified receipt")
 
         root = "/material-requisitions"
         existing = self.get(root + f"/by-plan/{plan['id']}")
         if "requisition" not in self.chain:
             require(not existing, "An existing requisition for the new plan requires readback")
         request = self.mutation("requisition", root + "/generate", {
-            "productionPlanId": plan["id"], "plannedRawInputKg": quantities[self.master["materialId"]],
+            "productionPlanId": plan["id"], "plannedRawInputKg": issue_quantities[self.master["materialId"]],
         }, entity="material_requisition")
         require(request["productionPlanId"] == plan["id"] and request["sourceWarehouseId"] == self.master["rawWarehouseId"],
                 "Requisition targets an unexpected plan or warehouse")
@@ -515,12 +523,13 @@ class Pilot:
                 "id": fresh[material]["id"], "material_id": material, "qty": quantities[material],
             } for material in sorted(unused)])
         self.record_ids("material_requisition_item", [row["id"] for row in request["items"]])
-        picks = [{"itemId": line["id"], "pickedQty": quantities[line["materialTypeId"]], "batchNumbers": [{
-            "batchNo": fresh[line["materialTypeId"]]["batchNumber"], "qty": quantities[line["materialTypeId"]],
+        picks = [{"itemId": line["id"], "pickedQty": issue_quantities[line["materialTypeId"]], "batchNumbers": [{
+            "batchId": fresh[line["materialTypeId"]]["id"], "batchNo": fresh[line["materialTypeId"]]["batchNumber"],
+            "qty": issue_quantities[line["materialTypeId"]],
         }]} for line in request["items"]]
         path = root + f"/{request['id']}"
         self.mutation("requisition-start-picking", path + "/start-picking", {}, method="PUT")
-        self.mutation("requisition-confirm-picking", path + "/confirm-picking", {"items": picks}, method="PUT")
+        self.confirm_batch_picks(request["id"], plan["id"], picks)
         self.mutation("requisition-transfer", path + "/transfer", {}, method="PUT")
         self.mutation("requisition-receive", path + "/receive", {}, method="PUT")
         results = [result for result in self.get(root + f"/by-plan/{plan['id']}") if result["id"] == request["id"]]
@@ -528,7 +537,7 @@ class Pilot:
         issued = {item["materialTypeId"]: item for item in results[0]["items"]}
         workshop = {}
         for material, item in issued.items():
-            require(item["issuedQty"] == quantities[material] and len(item["batchNumbers"]) == 1,
+            require(item["issuedQty"] == issue_quantities[material] and len(item["batchNumbers"]) == 1,
                     "Issued material quantity or batch count changed")
             allocation = item["batchNumbers"][0]
             require(allocation["batchNo"] == fresh[material]["batchNumber"]
@@ -542,6 +551,10 @@ class Pilot:
         self.log("requisition_readback", id=request["id"], status="ISSUED", workshop=workshop)
         return request, workshop
 
+    def confirm_batch_picks(self, requisition_id, plan_id, picks):
+        self.mutation("requisition-confirm-picking", f"/material-requisitions/{requisition_id}/confirm-picking",
+                      {"items": picks}, method="PUT")
+
     def report_processes(self, plan, config, workshop, packs):
         path = f"/production-plans/{plan['id']}/process-sheet"
         processes = sorted(config["processes"], key=lambda process: process["processOrder"])
@@ -549,7 +562,7 @@ class Pilot:
         require(config["productTypeId"] == self.master["productId"], "Workflow product changed")
         raw = workshop[self.master["materialId"]]
         issued_ids = {row["id"] for row in workshop.values()}
-        quantities = [raw["qty"], 24.50, 24.50, 23.75, packs / 4, packs, packs]
+        quantities = [raw["qty"], 24.50, 24.50, max(23.75, packs / 4 + 0.25), packs / 4, packs, packs]
         codes = ["xiuyou", "shuzhi", "shuzhi", "shuzhi", "chaoshui", "qidiao"]
         previous = None
         previous_sku = None
@@ -600,6 +613,8 @@ class Pilot:
             self.log("process_readback", order=order, row_id=row_id, batch_id=report["batchId"],
                      batch_number=report["batchNumber"], output=quantities[index + 1], output_unit=out["unit"],
                      allocations=report.get("inputAllocations"), warnings=report.get("warnings"))
+            if finished:
+                report = self.reconcile_report_sources(report, plan, workshop)
             require(all(row["materialBatchId"] in issued_ids for row in report.get("inputAllocations") or []),
                     f"Process {order} allocated a material lot outside the pilot requisition")
             if order == 1:
@@ -615,16 +630,22 @@ class Pilot:
             previous, previous_sku = report, out["skuId"]
         return previous
 
-    def finish_production(self, plan, last_report, packs):
+    def reconcile_report_sources(self, report, plan, workshop):
+        return report
+
+    def finish_production(self, plan, last_report, packs, defect_quantity=0):
         root = f"/production-plans/{plan['id']}"
         if "settlement" not in self.chain:
             prefill = self.get(root + "/settlement-prefill")
             atomically_write(self.directory / "p2r2-settlement-prefill.json", prefill)
             self.log("settlement_prefill", keys=list(prefill), plan_id=plan["id"])
-        settlement = self.mutation("settlement", root + "/settle", {
+        settlement_input = {
             "idempotencyKey": self.key + "-SETTLE", "confirm": True, "actualFinishedQuantity": packs,
-            "quantityUnit": "盒", "defectCountOutcome": "NONE_CONFIRMED",
-        })
+            "quantityUnit": "盒", "defectCountOutcome": "COUNTED" if defect_quantity else "NONE_CONFIRMED",
+        }
+        if defect_quantity:
+            settlement_input["defectQuantity"] = defect_quantity
+        settlement = self.mutation("settlement", root + "/settle", settlement_input)
         self.log("settlement_response", plan_id=plan["id"], keys=list(settlement))
         received = self.mutation("warehouse-in", root + "/warehouse-receipt", {
             "idempotencyKey": self.key + "-RECEIVE", "outputLines": [{
@@ -685,13 +706,13 @@ class Pilot:
                 and fg["warehouseId"] == self.warehouse["id"], "Finished lot does not match shipment input")
         root = "/sales/deliveries"
         order_item = sale["items"][0]
-        delivery = self.mutation("delivery", root, {
+        delivery = self.create_primary_delivery(root, {
             "salesOrderId": sale["id"], "customerId": self.master["customerId"], "deliveryDate": self.business_date,
             "remark": self.key, "idempotencyKey": self.key + "-DELIVERY", "deliveryAddress": "LSMDEMO 演示自提",
             "items": [{"salesOrderItemId": order_item["id"], "productTypeId": self.master["productId"],
                        "deliveredQuantity": packs, "unit": "盒", "unitPrice": unit_price,
                        "sourceWarehouseCode": self.warehouse["code"]}],
-        }, entity="sales_delivery", readback=root + "/{id}")
+        })
         require(delivery["salesOrderId"] == sale["id"] and len(delivery["items"]) == 1, "Parent delivery linkage changed")
         child = self.mutation("shipment", f"{root}/{delivery['id']}/shipments", {
             "idempotencyKey": self.key + "-SHIP", "plannedShipmentDate": self.business_date,
@@ -728,6 +749,9 @@ class Pilot:
                  delivery_status=confirmed["status"], amount=confirmed.get("totalAmount"), signed_at=signed["signedAt"])
         return delivery, confirmed
 
+    def create_primary_delivery(self, path, payload):
+        return self.mutation("delivery", path, payload, entity="sales_delivery", readback=path + "/{id}")
+
     def chain_ids(self):
         steps = {"sale": "sales-order", "purchase": "purchase-order", "receipt": "receipt",
                  "parent": "delivery", "child": "shipment", "plan": "plan"}
@@ -742,7 +766,7 @@ class Pilot:
 
     def read_chain(self, name):
         params = self.chain_ids()
-        rows = sql_rows((HERE / "p2r2-chain-readback.sql").read_text(encoding="utf-8"), params)
+        rows = self.query((HERE / "p2r2-chain-readback.sql").read_text(encoding="utf-8"), params)
         atomically_write(self.directory / f"p2r2-chain-{name}.json", json.loads(json.dumps(rows, default=str)))
         self.log("chain_readback", name=name, counts={kind: sum(row["kind"] == kind for row in rows)
                                                     for kind in sorted({row["kind"] for row in rows})})
@@ -814,12 +838,12 @@ class Pilot:
         if changes:
             require("historical-dates" not in self.chain, "Historical date transaction outcome must be reconciled")
             atomically_write(plan_file, changes)
-            dry = sql_rows(render_transaction(changes, self.business_date, commit=False))
+            dry = self.query(render_transaction(changes, self.business_date, commit=False))
             require(len(dry) == len(changes), "Historical date transaction dry run did not cover each scoped row")
             self.log("historical_date_dry_run", changed_rows=len(dry), rolled_back=True)
             self.chain["historical-dates"] = {"status": "pending", "plan": plan_file.name}
             atomically_write(self.manifest, self.state)
-            applied = sql_rows(render_transaction(changes, self.business_date, commit=True))
+            applied = self.query(render_transaction(changes, self.business_date, commit=True))
             require(applied == dry, "Historical date transaction differs from dry-run evidence")
             adjusted = self.read_chain("after-dates")
             index = {(row["kind"], str(row.get("id"))): row for row in adjusted}

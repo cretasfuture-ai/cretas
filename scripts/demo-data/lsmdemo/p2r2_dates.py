@@ -19,6 +19,8 @@ DATE_FIELDS = {
     "workshop_lot": ("material_batches", {"inbound_date": None}),
     "consumption": ("material_consumptions", {"consumption_time": "09:43", "consumed_at": "09:43"}),
 }
+UPDATE_TIMESTAMP_TABLES = {"production_plans", "production_batches", "quality_inspections",
+                           "material_consumptions", "material_batches"}
 
 
 def verify_balances(rows, ids, date_text, packs, raw_id, packaging_id):
@@ -123,7 +125,7 @@ def escape(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def render_transaction(changes, business_date, commit):
+def render_transaction(changes, business_date, commit, allow_trigger_times=False):
     day = date.fromisoformat(business_date)
     sql = [r"\set ON_ERROR_STOP on", "BEGIN ISOLATION LEVEL SERIALIZABLE;", "SET LOCAL lock_timeout = '5s';",
            "SET LOCAL statement_timeout = '20s';", "SET LOCAL standard_conforming_strings = on;",
@@ -140,12 +142,16 @@ def render_transaction(changes, business_date, commit):
         guards = " AND ".join(f"{field} IS NOT DISTINCT FROM {escape(value)}"
                               for field, value in {**change["before"], "created_at": change["created_at"],
                                                    "updated_at": change["updated_at"]}.items())
+        previous_update = escape(change["updated_at"])
+        update_check = f"updated_at IS NOT DISTINCT FROM {previous_update}"
+        if allow_trigger_times and table in UPDATE_TIMESTAMP_TABLES:
+            update_check = f"({update_check} OR updated_at >= {previous_update})"
         sql.extend([f"WITH changed AS (UPDATE public.{table} SET {assignments} "
                     f"WHERE factory_id = 'LSMDEMO' AND id = ANY (ARRAY[{row_id}::"
                     f"{'bigint' if isinstance(change['id'], int) else 'varchar'}]) AND deleted_at IS NULL AND {guards} "
                     "RETURNING id, created_at, updated_at) SELECT count(*) = 1 AND bool_and("
                     f"created_at IS NOT DISTINCT FROM {escape(change['created_at'])} AND "
-                    f"updated_at IS NOT DISTINCT FROM {escape(change['updated_at'])}) AS changed_one FROM changed \\gset",
+                    f"{update_check}) AS changed_one FROM changed \\gset",
                     r"\if :changed_one", r"\else", "SELECT 1 / 0;", r"\endif",
                     f"SELECT jsonb_build_object('kind', 'date_update', 'table', '{table}', 'id', {row_id}, "
                     f"'fields', {len(change['after'])});"])

@@ -43,3 +43,17 @@ class HistoricalInventoryGateTest(unittest.TestCase):
         self.assertIn("factory_id = 'LSMDEMO' AND id = ANY (ARRAY['new-ar'::varchar])", query)
         self.assertIn("RETURNING id, created_at, updated_at) SELECT count(*) = 1 AND bool_and(", query)
         self.assertTrue(query.endswith("ROLLBACK;\n"))
+
+    def test_p2r3_only_allows_trigger_update_on_known_tables(self):
+        stamp = "2026-11-27T11:00:00"
+        rows = [
+            {"kind": "workshop_lot", "id": "new-lot", "inbound_date": "2026-11-27", "created_at": stamp, "updated_at": stamp},
+            {"kind": "delivery", "id": "new-delivery", "signed_at": stamp, "created_at": stamp, "updated_at": stamp},
+        ]
+        day = "2026-06-02"
+        changes = build_changes(rows, day, {"workshop_lot": {"new-lot"}, "delivery": {"new-delivery"}})
+        transaction = render_transaction(changes, day, commit=False, allow_trigger_times=True)
+        self.assertEqual(1, transaction.count("OR updated_at >= "))
+        self.assertNotIn("SET created_at", transaction)
+        self.assertNotIn("SET updated_at", transaction)
+        self.assertEqual(2, transaction.count("SELECT count(*) = 1 AND bool_and(created_at IS NOT DISTINCT FROM"))
