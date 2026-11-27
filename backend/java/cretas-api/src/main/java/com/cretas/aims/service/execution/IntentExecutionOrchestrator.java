@@ -528,15 +528,10 @@ public class IntentExecutionOrchestrator {
 
         AIIntentConfig intent = intentOpt.get();
 
-        // The exemption applies only to a declared module write grant. Read grants and
-        // legacy role requirements still use the ordinary permission gate.
-        boolean maySkipWriteGrant = evaluationPreview && IntentPermissionGate.splitCodes(intent.getRequiredPermission())
-                .stream().anyMatch(code -> code.matches("[a-z][a-z0-9_-]*:read_write"));
-        if (!maySkipWriteGrant) {
-            IntentExecuteResponse permissionDenied = checkIntentPermission(intent, factoryId, userId, userRole);
-            if (permissionDenied != null) {
-                return permissionDenied;
-            }
+        IntentExecuteResponse permissionDenied =
+                checkIntentPermission(intent, factoryId, userId, userRole, evaluationPreview);
+        if (permissionDenied != null) {
+            return permissionDenied;
         }
 
         IntentExecuteResponse factoryPackDecision = applyFactoryPackDecision(
@@ -1733,6 +1728,11 @@ public class IntentExecutionOrchestrator {
      */
     private IntentExecuteResponse checkIntentPermission(AIIntentConfig intent, String factoryId,
                                                         Long userId, String userRole) {
+        return checkIntentPermission(intent, factoryId, userId, userRole, false);
+    }
+
+    private IntentExecuteResponse checkIntentPermission(AIIntentConfig intent, String factoryId,
+                                                        Long userId, String userRole, boolean evaluationPreview) {
         if (SupplierComparisonReadIntent.CODE.equals(intent.getIntentCode())
                 && !hasBoundSupplierFactoryActor(factoryId, userId)) {
             return buildNoPermissionResponse(intent);
@@ -1741,10 +1741,14 @@ public class IntentExecutionOrchestrator {
             return buildNoPermissionResponse(intent);
         }
         String requiredPermission = intent.getRequiredPermission();
+        if (evaluationPreview && intentPermissionGate == null) {
+            return buildNoPermissionResponse(intent);
+        }
         // intentPermissionGate 为 Spring 常驻 @Component; null 仅出现在裸构造的单测, 回落旧逻辑
         if (requiredPermission != null && !requiredPermission.isBlank() && intentPermissionGate != null) {
             IntentPermissionGate.PermissionCheck check =
-                    intentPermissionGate.check(intent, userId, userRole);
+                    evaluationPreview ? intentPermissionGate.check(intent, userId, userRole, true)
+                            : intentPermissionGate.check(intent, userId, userRole);
             if (check.isDenied()) {
                 IntentExecuteResponse denied = buildNoPermissionResponse(intent);
                 denied.setRequiredPermission(check.requiredPermission());

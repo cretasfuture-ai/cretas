@@ -1467,7 +1467,21 @@ public class ToolDispatchService {
 
     IntentExecuteResponse executeEvaluationPreview(ToolExecutor tool, String factoryId, IntentExecuteRequest request,
                                                      AIIntentConfig intent, Long userId, String userRole) {
-        return executeToolPreviewInScope(tool, factoryId, request, intent, userId, userRole, true);
+        IntentExecuteResponse response = executeToolPreviewInScope(tool, factoryId, request, intent, userId, userRole, true);
+        if ("PREVIEW".equals(response.getStatus())) {
+            return response;
+        }
+        // Choice labels, validation errors and blocked results can contain raw business values.
+        String summary = switch (response.getStatus()) {
+            case "NEED_MORE_INFO" -> "请补全操作对象及所需参数后重新预览。";
+            case "NO_PERMISSION", "PERMISSION_DENIED" -> "当前账号的权限或数据范围不足，无法生成预览。";
+            case "PREVIEW_BLOCKED", "VALIDATION_FAILED" -> "这项操作当前不符合预览条件。";
+            default -> "这项操作当前无法生成预览。";
+        };
+        return IntentExecuteResponse.builder()
+                .intentRecognized(true).intentCode(intent.getIntentCode()).intentName(intent.getIntentName())
+                .intentCategory(intent.getIntentCategory()).status(response.getStatus()).aiMode("WRITE")
+                .message(summary).formattedText(summary).executedAt(LocalDateTime.now()).build();
     }
 
     /**
@@ -1490,6 +1504,10 @@ public class ToolDispatchService {
         IntentExecuteResponse legacyRoleRefused = legacyRoleDeniedResponse(tool, intent, userRole);
         if (legacyRoleRefused != null) {
             return legacyRoleRefused;
+        }
+        if (evaluationPreview && (toolRbacEnforcer == null || !toolRbacEnforcer.checkEvaluationPreviewPermissions(
+                tool, TrustedExecutionContext.merge(null, factoryId, userId, userRole)).isAllowed())) {
+            return IntentExecuteResponse.builder().status("NO_PERMISSION").build();
         }
         return executeToolPreviewBody(tool, factoryId, request, intent, userId, userRole, evaluationPreview);
     }
@@ -1583,6 +1601,9 @@ public class ToolDispatchService {
                 try {
                     previewData = objectMapper.readValue(resultJson, Map.class);
                 } catch (Exception ignore) {
+                    if (evaluationPreview) {
+                        return IntentExecuteResponse.builder().status("FAILED").build();
+                    }
                     // 预览体非 JSON 对象时 previewData 留空, 前端渲染 message 原文
                 }
                 // 🔴 预览自己说了「不行」(success=false / canDo=false) 就**不铸 token**。
@@ -1592,8 +1613,8 @@ public class ToolDispatchService {
                 //    「能不能确认」由产出端说了算: 没有票就没有确认按钮。
                 IntentExecuteResponse blocked = blockedPreviewResponse(previewData, intent);
                 if (blocked != null) {
-                    log.info("预览未通过, 不铸确认 token: tool={}, status={}, reason={}",
-                            tool.getToolName(), blocked.getStatus(), blocked.getMessage());
+                    log.info("预览未通过, 不铸确认 token: tool={}, status={}",
+                            tool.getToolName(), blocked.getStatus());
                     if (!evaluationPreview && "NEED_MORE_INFO".equals(blocked.getStatus())) {
                         openPreviewQuestionSession(tool, factoryId, userId, intent, params, previewData, blocked);
                     }
@@ -1604,12 +1625,15 @@ public class ToolDispatchService {
                 Map<String, Object> tokenNewValues = extractPreviewSection(
                         previewData, "newValues", "newValue", "proposed");
                 if (evaluationPreview) {
+                    String actionType = String.valueOf(tool.getActionType());
+                    String impactSummary = buildImpactSummary(actionType, intent.getIntentName(), null, null);
+                    previewResponse.setMessage(impactSummary);
+                    previewResponse.setFormattedText(impactSummary);
                     previewResponse.setAiMode("WRITE");
                     previewResponse.setResultData(Map.of(
                             "evaluationPreviewOnly", true,
-                            "impactSummary", buildImpactSummary(String.valueOf(tool.getActionType()),
-                                    intent.getIntentName(), tokenCurrentValues, tokenNewValues),
-                            "actionType", String.valueOf(tool.getActionType())));
+                            "impactSummary", impactSummary,
+                            "actionType", actionType));
                     return previewResponse;
                 }
                 try {
@@ -1666,6 +1690,10 @@ public class ToolDispatchService {
             return previewResponse;
 
         } catch (Exception e) {
+            if (evaluationPreview) {
+                log.warn("评测工具预览失败: tool={}, errorType={}", tool.getToolName(), e.getClass().getSimpleName());
+                return IntentExecuteResponse.builder().status("FAILED").build();
+            }
             log.error("Tool preview 失败: tool={}, error={}", tool.getToolName(), e.getMessage(), e);
             String errorMsg = "预览失败: " + ErrorSanitizer.sanitize(e);
             return IntentExecuteResponse.builder()
@@ -1783,8 +1811,7 @@ public class ToolDispatchService {
                     return null;
                 }
                 params.put(param, resolution.choices().get(0).value());
-                log.info("缺 {} 且本人只有一个可选, 直接带出: tool={}, value={}", param, tool.getToolName(),
-                        resolution.choices().get(0).value());
+                log.info("缺 {} 且本人只有一个可选, 直接带出: tool={}", param, tool.getToolName());
                 return null;
             }
             case NONE:

@@ -21,7 +21,7 @@ import string
 import sys
 import time
 
-from smartbi.scripts.factory_eval_auth import factory_login
+from smartbi.scripts.factory_eval_auth import execute_preview_with_relogin, factory_login
 from smartbi.scripts.factory_ai_eval import _choice_code
 from smartbi.scripts.factory_eval_http import Unmeasured, business_problems, execute, post_json as _post_json
 
@@ -183,7 +183,8 @@ def run_eval(base: str) -> int:
             actor = preview_auth if needs_preview_role else auth
             if actor is None:
                 raise Unmeasured("需要独立 F006 预览评测账号")
-            envelope = execute(base, actor, payload, _post_json)
+            envelope = (execute_preview_with_relogin(base, actor, payload, _post_json, login=factory_login)
+                        if needs_preview_role else execute(base, actor, payload, _post_json))
             data = envelope["data"]
             problems = validate(data)
             if validate is _purchase_denial_problems:

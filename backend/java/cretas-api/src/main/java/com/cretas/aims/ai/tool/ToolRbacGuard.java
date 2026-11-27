@@ -13,6 +13,9 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.RequestContextHolder;
 
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -71,6 +74,24 @@ public class ToolRbacGuard {
             log.warn("AI tool RBAC 解析失败, fail-closed 拒绝: {}", e.getMessage());
             return false;
         }
+    }
+
+    /** Relax only module read/write grants to same-module read for evaluation previews. */
+    public boolean hasEvaluationPreviewPermissions(Map<String, Object> context, Collection<String> codes) {
+        List<String> moduleReads = new ArrayList<>();
+        List<String> unchanged = new ArrayList<>();
+        for (String code : codes) {
+            if (code.matches("[a-z][a-z0-9_-]*:read_write")) {
+                moduleReads.add(code.substring(0, code.indexOf(':')) + ":read");
+            } else {
+                unchanged.add(code);
+            }
+        }
+        // Preserve any-of within alternative modules and within existing permission codes.
+        // In a mixed declaration, a module read cannot replace a separate permission.
+        return !codes.isEmpty()
+                && (moduleReads.isEmpty() || hasAnyPermission(context, moduleReads.toArray(String[]::new)))
+                && (unchanged.isEmpty() || hasAnyPermission(context, unchanged.toArray(String[]::new)));
     }
 
     /**

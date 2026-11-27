@@ -23,7 +23,7 @@ import string
 import urllib.error
 from typing import Any, Callable, Dict, Optional
 
-from smartbi.scripts.factory_eval_http import FACTORY_ID, Unmeasured
+from smartbi.scripts.factory_eval_http import FACTORY_ID, HttpFailure, Unmeasured, execute
 
 
 def factory_login(base: str, post_json: Callable[..., Dict[str, Any]], *,
@@ -85,3 +85,19 @@ def factory_login(base: str, post_json: Callable[..., Dict[str, Any]], *,
         print("NOT-MEASURED: F006 基础评测账号必须为 viewer")
         return None
     return {"Authorization": f"Bearer {token}"}
+
+
+def execute_preview_with_relogin(base, auth, payload, post, *, login=factory_login):
+    """On expiry, sign in again once. Scoped accounts may receive 403 on refresh/logout."""
+    if payload.get("previewOnly") is not True:
+        raise Unmeasured("仅预览请求可在登录过期后重试")
+    try:
+        return execute(base, auth, payload, post)
+    except HttpFailure as failure:
+        if failure.status != 401:
+            raise
+        renewed = login(base, post, preview=True)
+        if renewed is None:
+            raise Unmeasured("F006 预览评测账号重新登录失败") from failure
+        auth.update(renewed)
+        return execute(base, auth, payload, post)
