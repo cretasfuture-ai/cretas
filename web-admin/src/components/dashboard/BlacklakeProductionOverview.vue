@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { toUtcDateString } from '@/utils/dateFormat';
 import type { ExternalCostData, ExternalProductionOverview } from '@/api/smartbi/factoryGold';
 import { i18n } from '@/i18n';
 import { localeDate, localeNumber } from '@/i18n/format';
@@ -37,7 +38,7 @@ function gapMessage(data: ExternalProductionOverview): string {
   const missing: string[] = [];
   const low: string[] = [];
   for (let offset = 6; offset >= 0; offset--) {
-    const date = new Date(end - offset * 86400000).toISOString().slice(0, 10);
+    const date = toUtcDateString(new Date(end - offset * 86400000));
     if (data.earliestActivityDate && date < data.earliestActivityDate) continue;
     const count = counts.find(row => row.date === date)?.count ?? 0;
     const prior = counts.filter(row => row.date < date && row.count > 0).slice(-14);

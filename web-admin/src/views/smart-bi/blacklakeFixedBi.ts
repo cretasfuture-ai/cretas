@@ -229,7 +229,7 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
           charts.push(...chart({ key: 'cost-product', title: bi('chart.costProduct'), unit: bi('chart.yuan'), kind: 'bar',
             points: productCosts(cost), basis: bi('chart.costProductBasis') }, productCosts(previous.cost)));
         }
-        const testOrders = cost?.workOrders.filter(row => row.productName?.includes('测试')) ?? [];
+        const testOrders = cost?.workOrders?.filter(row => row.productName?.includes('测试')) ?? [];
         const testCost = testOrders.reduce((sum, row) => sum + (row.totalCost ?? 0), 0);
         if (testOrders.length && testOrders.every(row => row.totalCost !== null)) {
           const productChart = charts.find(item => item.key === 'cost-product');
@@ -239,7 +239,7 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
         if (summary?.costMissingOrders) notices.push(bi('chart.missingCost', { count: summary.costMissingOrders }));
         if (summary?.overheadMissingCount) notices.push(bi('chart.missingOverhead', { count: summary.overheadMissingCount }));
         for (const day of cost?.daily ?? []) {
-          const count = cost?.workOrders.filter(row => row.costDate === day.costDate && row.materialCost !== null && row.materialCost < 0).length ?? 0;
+          const count = cost?.workOrders?.filter(row => row.costDate === day.costDate && row.materialCost !== null && row.materialCost < 0).length ?? 0;
           if (!count && !day.hasMaterialCredit) continue;
           const warning = count ? bi('chart.creditCount', { date: day.costDate, count }) : bi('chart.materialCredit', { date: day.costDate });
           notices.push(warning);

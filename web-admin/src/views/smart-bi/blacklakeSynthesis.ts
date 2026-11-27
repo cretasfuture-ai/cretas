@@ -1,5 +1,6 @@
 import type { ExternalProductionOverview, ExternalProductionRow } from '@/api/smartbi/factoryGold';
 import type { Period, Snapshot } from './blacklakeFixedBi';
+import { toUtcDateString } from '@/utils/dateFormat';
 
 type Translate = (key: string, values?: Record<string, string | number>) => string;
 
@@ -12,7 +13,7 @@ export function detectBlacklakeDataGaps(rows: ExternalProductionRow[], period: P
   const missing: string[] = [], low: string[] = [];
   const days = [...counts.keys()].sort();
   for (let time = Date.parse(`${period[0]}T00:00:00Z`); time <= Date.parse(`${period[1]}T00:00:00Z`); time += 86400000) {
-    const day = new Date(time).toISOString().slice(0, 10);
+    const day = toUtcDateString(new Date(time));
     const count = counts.get(day);
     if (!count) { missing.push(day); continue; }
     const history = days.filter(d => d < day && (counts.get(d) ?? 0) > 0).slice(-14).map(d => counts.get(d) ?? 0);

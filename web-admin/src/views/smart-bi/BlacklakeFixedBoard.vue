@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, ref, shallowRef, watch } from 'vue';
 import { getExternalCost, getExternalProduction, type ExternalProductionOverview } from '@/api/smartbi/factoryGold';
 import { getReportComparison } from '@/api/externalIntegrations';
-import { recentCalendarRange } from '@/utils/dateFormat';
+import { recentCalendarRange, toUtcDateString } from '@/utils/dateFormat';
 import { localeDate } from '@/i18n/format';
 import { useT } from '@/i18n-pilot/useT';
 import BlacklakeFixedChart from './BlacklakeFixedChart.vue';
@@ -123,7 +123,7 @@ watch([() => props.factoryId, selection, comparisonPeriod, needsProduction, need
     historyStart.setUTCDate(historyStart.getUTCDate() - 90);
     const [now, previous, historical] = await Promise.all([
       load(period, 'common.blacklakeFixed.board.current'), load(before, 'common.blacklakeFixed.board.previous'),
-      production ? getExternalProduction({ factoryId, startDate: historyStart.toISOString().slice(0, 10), endDate: period[1] }, false, true).catch((): null => null) : null,
+      production ? getExternalProduction({ factoryId, startDate: toUtcDateString(historyStart), endDate: period[1] }, false, true).catch((): null => null) : null,
     ]);
     if (!active) return;
     current.value = now;

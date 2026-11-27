@@ -186,7 +186,7 @@ describe('生产分析 hub —— 6 个视角逐一挂载真实子页面 (LIUSHA
     pythonFetch.mockResolvedValue(externalSource);
     const wrapper = mountHub();
     await flushPromises();
-    expect(wrapper.get('#tab-data-analysis').attributes('aria-selected')).toBe('true');
+    expect(wrapper.get('[role="tab"][data-value="data-analysis"]').attributes('aria-selected')).toBe('true');
     expect(wrapper.getComponent(BlacklakeProductionAnalysis).text()).toContain('黑湖');
     wrapper.unmount();
   });

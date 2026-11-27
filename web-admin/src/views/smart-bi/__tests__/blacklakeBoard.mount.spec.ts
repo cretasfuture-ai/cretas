@@ -8,10 +8,10 @@ vi.mock('@/views/production-analytics/BlacklakeCostAnalysis.vue', () => ({ defau
 vi.mock('@/views/production-analytics/CostLaborReview.vue', () => ({ default: { name: 'CostLaborReview', template: '<div />' } }));
 vi.mock('@/api/smartbi/factoryGold', () => ({
   getExternalProduction: vi.fn(async () => ({ success: true, data: { rows: [
-    { reportDate: '2026-11-10', processName: '成品入库', unit: 'KG', goodQty: 100, defectQty: 0, reportCount: 20 },
-    { reportDate: '2026-11-10', processName: '砍排修油', unit: 'KG', goodQty: 90, defectQty: 10, reportCount: 20 },
+    { reportDate: '2026-11-10', processName: '成品入库', productCode: 'CP1', productName: '牛腩', unit: 'KG', goodQty: 100, defectQty: 0, reportCount: 20 },
+    { reportDate: '2026-11-10', processName: '砍排修油', productCode: 'BCP1', productName: '牛腩半成品', unit: 'KG', goodQty: 90, defectQty: 10, reportCount: 20 },
   ], snapshotCollectedAt: '2026-11-27T00:00:00Z' } })),
-  getExternalCost: vi.fn(async () => ({ success: true, data: { permissionMessage: null, summary: { totalCost: 120, issuedMaterialCost: 40, unitCosts: [] }, products: [{ productName: 'A', productCode: 'A', totalCost: 120 }], daily: [{ costDate: '2026-11-10', totalCost: 120 }], materialIssues: [{ issueDate: '2026-11-10', materialName: 'A', materialCode: 'A', issueCost: 40, unit: 'KG', quantity: 1 }] } })),
+  getExternalCost: vi.fn(async () => ({ success: true, data: { permissionMessage: null, summary: { totalCost: 120, issuedMaterialCost: 40, unitCosts: [] }, products: [{ productName: 'A', productCode: 'A', totalCost: 120 }], daily: [{ costDate: '2026-11-10', totalCost: 120 }], workOrders: [], materialIssues: [{ issueDate: '2026-11-10', materialName: 'A', materialCode: 'A', issueCost: 40, unit: 'KG', quantity: 1 }] } })),
   getReportComparison: vi.fn(),
 }));
 import Board from '../BlacklakeFixedBoard.vue';
