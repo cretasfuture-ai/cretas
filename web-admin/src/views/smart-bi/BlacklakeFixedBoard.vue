@@ -19,6 +19,7 @@ const aiPanelOpen = ref(false);
 const synthesisOpen = ref(false);
 const expanded = ref<string[]>([]);
 const history = shallowRef<NonNullable<Snapshot['production']>['rows']>([]);
+const historyAvailable = ref(true);
 const costTab = ref<'summary' | 'labor'>('summary');
 const initialReviewPeriod = recentCalendarRange(30);
 const dateRange = ref<Period | null>(null);
@@ -82,7 +83,12 @@ const comparisonPeriod = computed<Period | null>(() => {
   start.setDate(start.getDate() - 1);
   return recentCalendarRange(days, start);
 });
-const conciseSynthesis = computed(() => blacklakeSynthesis(current.value, props.overview, comparisonPeriod.value, t, history.value));
+const conciseSynthesis = computed(() => blacklakeSynthesis(current.value, props.overview, comparisonPeriod.value, t, history.value, historyAvailable.value));
+const displayedFindings = computed(() => {
+  const { findings, warning } = conciseSynthesis.value;
+  if (!isCost.value || !warning) return isCost.value ? findings.slice(0, 2) : findings;
+  return [...findings.filter(finding => finding !== warning).slice(0, 1), warning];
+});
 
 watch(() => props.factoryId, () => {
   dateRange.value = null;
@@ -96,6 +102,7 @@ watch([() => props.factoryId, selection, comparisonPeriod, needsProduction, need
     onCleanup(() => { active = false; });
     current.value = { production: null, cost: null };
     history.value = [];
+    historyAvailable.value = true;
     prior.value = { production: null, cost: null };
     errors.value = [];
     loaded.value = !period || !before || (!production && !cost);
@@ -128,6 +135,7 @@ watch([() => props.factoryId, selection, comparisonPeriod, needsProduction, need
     if (!active) return;
     current.value = now;
     history.value = historical?.success && historical.data ? historical.data.rows : now.production?.rows ?? [];
+    historyAvailable.value = !production || !!(historical?.success && historical.data);
     prior.value = previous;
     errors.value = [...now.errors, ...previous.errors];
     loaded.value = true;
@@ -180,10 +188,9 @@ const collectedAt = computed(() => {
     <template v-else>
       <section class="synthesis" data-testid="blacklake-synthesis" :aria-label="t('common.blacklakeFixed.board.summary')">
         <h3>{{ t('common.blacklakeFixed.board.summary') }}</h3>
-        <template>
           <p v-if="selection">{{ selection[0] }} – {{ selection[1] }}</p>
           <ul v-if="conciseSynthesis.findings.length">
-            <li v-for="finding in (isCost ? conciseSynthesis.findings.slice(0, 2) : conciseSynthesis.findings)" :key="finding">{{ finding }}</li>
+            <li v-for="finding in displayedFindings" :key="finding">{{ finding }}</li>
           </ul>
           <p v-else>{{ t('common.blacklakeFixed.board.noSnapshot') }}</p>
           <el-button link type="primary" :aria-expanded="synthesisOpen" @click="synthesisOpen = !synthesisOpen">{{ t(synthesisOpen ? 'common.blacklakeFixed.synthesis.collapse' : 'common.blacklakeFixed.synthesis.expand') }}</el-button>
@@ -193,7 +200,6 @@ const collectedAt = computed(() => {
           </template>
           <ul v-if="errors.length"><li v-for="error in errors" :key="error.key + error.period">{{ t(error.key, { period: t(error.period) }) }}</li></ul>
           <el-button v-if="errors.length" @click="revision++">{{ t('common.blacklakeFixed.board.retry') }}</el-button>
-        </template>
       </section>
       <p v-if="props.module === 'finance'">{{ t('common.blacklakeFixed.synthesis.noRevenue') }}</p>
       <div v-if="isKpi" class="cards" data-testid="blacklake-kpis">
