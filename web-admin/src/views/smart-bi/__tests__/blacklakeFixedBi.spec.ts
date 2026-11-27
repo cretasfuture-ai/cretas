@@ -172,6 +172,19 @@ describe('fixed Blacklake metrics match their original measures', () => {
     expect(result.charts.find(chart => chart.unit === '元/KG')?.total).toBe(4);
     expect(result.charts.find(chart => chart.unit === '元/包')?.total).toBe(11);
   });
+
+  it('均价图按领料金额挑前 3 个物料，不按领料条数', () => {
+    const issue = { ...cost.materialIssues[0], priceSource: 'reported' as const, issueDate: '2026-11-12', quantity: 1, effectiveUnitPrice: 1 };
+    const many = (code: string, n: number, issueCost: number) => Array.from({ length: n }, () => ({ ...issue, materialCode: code, materialName: code, issueCost }));
+    const priced = { ...cost, materialIssues: [
+      ...many('BOX', 9, 1), ...many('LID', 8, 1), ...many('BAG', 7, 1),
+      ...many('BEEF-A', 1, 5000), ...many('BEEF-B', 1, 4000), ...many('BEEF-C', 1, 3000),
+    ] };
+    const result = fixedBiSnapshot('price', { production, cost: priced, period: ['2026-11-11', '2026-11-24'] }, before);
+    const titles = result.charts.map(chart => chart.title).join(' ');
+    for (const code of ['BEEF-A', 'BEEF-B', 'BEEF-C']) expect(titles).toContain(code);
+    for (const code of ['BOX', 'LID', 'BAG']) expect(titles).not.toContain(code);
+  });
 });
 
 describe('图下分析数字', () => {
