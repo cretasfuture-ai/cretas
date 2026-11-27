@@ -43,3 +43,10 @@ CREATE TABLE public.attendance_shifts (id text PRIMARY KEY DEFAULT gen_random_uu
 INSERT INTO public.attendance_shifts (id,factory_id,shift_code,shift_name,start_time,end_time,is_overnight,is_active)
 VALUES ('EXISTING-LSM-DAY','LSMDEMO','LSM-DAY','白班',TIME '07:00',TIME '15:00',false,true),
        ('UNRELATED-DAY','F006','LSM-DAY','白班',TIME '07:00',TIME '15:00',false,true);
+
+CREATE TABLE public.accounting_periods (id text PRIMARY KEY, factory_id text NOT NULL, year int NOT NULL,
+    month int NOT NULL, status text NOT NULL, approval_workflow_instance_id text, closing_posted_at timestamp,
+    deleted_at timestamp, created_at timestamp DEFAULT statement_timestamp(), updated_at timestamp DEFAULT statement_timestamp());
+INSERT INTO public.accounting_periods (id,factory_id,year,month,status,approval_workflow_instance_id)
+VALUES ('lsm-sep','LSMDEMO',2026,9,'PENDING_CLOSE',NULL), ('lsm-oct','LSMDEMO',2026,10,'PENDING_CLOSE','active-approval'),
+       ('f006-sep','F006',2026,9,'PENDING_CLOSE',NULL);

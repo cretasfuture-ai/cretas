@@ -102,51 +102,40 @@ class Expansion(Pilot):
         pending = self.chain.get("open-pending-period")
         if pending and pending["status"] == "pending":
             require(after["id"] == pending["id"], "Pending period transition has a different period ID")
+            baseline = json.loads((self.directory / "p2r3-pending-period-before.json").read_text(encoding="utf-8"))[0]["changes"][0]
+            actual, = self.query("""BEGIN READ ONLY;
+                SELECT to_jsonb(p) FROM public.accounting_periods p WHERE p.factory_id = 'LSMDEMO'
+                  AND p.id = :'id' AND p.year = 2026 AND p.month = :'month'::int AND p.deleted_at IS NULL;
+                ROLLBACK;""", {"id": pending["id"], "month": month})
+            actual = json.loads(json.dumps(actual, default=str))
+            require(actual["updated_at"] >= baseline["before"]["updated_at"]
+                    and {key: value for key, value in actual.items() if key != "updated_at"}
+                    == {key: value for key, value in baseline["after"].items() if key != "updated_at"},
+                    "Accounting-period readback differs from the approved transition")
+            save(self.directory / "p2r3-pending-period-after.json", actual)
             pending["status"] = "confirmed"
             save(self.manifest, self.state)
         self.log("accounting_period", month=month, before=current, after=after)
 
     def open_pending_period(self, period_id, month):
-        statement = """BEGIN ISOLATION LEVEL SERIALIZABLE;
-            SELECT current_database() = 'cretas_prod_db' AND :'month'::int IN (9,10) AS verified_target \\gset
-            \\if :verified_target
-            \\else
-                SELECT 1 / 0;
-            \\endif
-            WITH before AS (
-                SELECT id, to_jsonb(p) AS source FROM public.accounting_periods p WHERE factory_id = 'LSMDEMO'
-                  AND id = :'period' AND year = 2026 AND month = :'month'::int AND status = 'PENDING_CLOSE'
-                  AND approval_workflow_instance_id IS NULL AND closing_posted_at IS NULL AND deleted_at IS NULL
-                  AND (NOT :'apply'::boolean OR md5(to_jsonb(p)::text) = :'expected')
-                FOR UPDATE
-            ), changed AS (
-                UPDATE public.accounting_periods p SET status = 'OPEN' FROM before b
-                WHERE p.factory_id = 'LSMDEMO' AND p.id = b.id AND p.status = 'PENDING_CLOSE'
-                RETURNING b.source, to_jsonb(p) AS current
-            ) SELECT count(*) = 1 AND bool_and(source->'created_at' = current->'created_at') AS transitioned,
-                coalesce(jsonb_agg(jsonb_build_object('before', source, 'after', current,
-                    'source_hash', md5(source::text))), '[]')::text AS changes FROM changed \\gset
-            \\if :transitioned
-                SELECT jsonb_build_object('kind', 'opened_pending_period', 'changes', :'changes'::jsonb);
-            \\else
-                SELECT 1 / 0;
-            \\endif
-            \\if :apply
-                COMMIT;
-            \\else
-                ROLLBACK;
-            \\endif"""
+        statement = (HERE / "p2r3-period-open.sql").read_text(encoding="utf-8")
         params = {"period": period_id, "month": month}
         preflight = self.query(statement, {**params, "apply": "false", "expected": "none"})
         require(len(preflight) == 1 and len(preflight[0]["changes"]) == 1, "Pending-period dry run did not match one row")
-        save(self.directory / "p2r3-pending-period-before.json", json.loads(json.dumps(preflight, default=str)))
-        ledger = self.chain["open-pending-period"] = {"status": "pending", "id": period_id}
-        save(self.manifest, self.state)
+        before_file = self.directory / "p2r3-pending-period-before.json"
+        ledger = self.chain.get("open-pending-period")
+        if ledger:
+            original = json.loads(before_file.read_text(encoding="utf-8"))[0]["changes"][0]
+            require(ledger["status"] == "pending" and ledger["id"] == period_id
+                    and original["source_hash"] == preflight[0]["changes"][0]["source_hash"],
+                    "Pending-period transaction no longer has its original before-state")
+        else:
+            save(before_file, json.loads(json.dumps(preflight, default=str)))
+            self.chain["open-pending-period"] = {"status": "pending", "id": period_id}
+            save(self.manifest, self.state)
         readback = self.query(statement, {**params, "apply": "true", "expected": preflight[0]["changes"][0]["source_hash"]})
         require(len(readback) == 1 and readback[0]["changes"][0]["before"] == preflight[0]["changes"][0]["before"],
                 "Accounting period's guarded before-state changed")
-        ledger["status"] = "confirmed"
-        save(self.manifest, self.state)
 
     def close_period(self):
         route = "/finance/accounting-periods"

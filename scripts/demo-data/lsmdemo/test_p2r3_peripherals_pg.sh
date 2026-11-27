@@ -30,3 +30,22 @@ if psql -XqAt -d cretas_prod_db -v commit_history=true -f p2r3-device-history.sq
   exit 1
 fi
 echo 'PERIPHERAL_SQL_PASS device IDs, repeatability, collision guard, shifts, outside-tenant preservation'
+
+period_after_dry="$(psql -XqAt -d cretas_prod_db -v period=lsm-sep -v month=9 -v expected=none -f p2r3-period-open.sql)"
+[[ "$period_after_dry" == *opened_pending_period* ]]
+[[ "$(psql -XqAt -d cretas_prod_db -c "SELECT status FROM accounting_periods WHERE id='lsm-sep'")" == PENDING_CLOSE ]]
+for target in 'lsm-sep:9' 'lsm-oct:10' 'f006-sep:9'; do
+  IFS=: read -r period month <<< "$target"
+  expected="$(psql -XqAt -d cretas_prod_db -c "SELECT md5(to_jsonb(p)::text) FROM accounting_periods p WHERE id='$period'")"
+  if [[ "$period" == lsm-sep ]]; then
+    expected=obsolete-hash
+  fi
+  if psql -XqAt -d cretas_prod_db -v apply=true -v period="$period" -v month="$month" -v expected="$expected" -f p2r3-period-open.sql >/dev/null 2>&1; then
+    echo "FAIL: an invalid period transition was accepted for $period"
+    exit 1
+  fi
+done
+before_hash="$(psql -XqAt -d cretas_prod_db -c "SELECT md5(to_jsonb(p)::text) FROM accounting_periods p WHERE id='lsm-sep'")"
+psql -XqAt -d cretas_prod_db -v apply=true -v period=lsm-sep -v month=9 -v expected="$before_hash" -f p2r3-period-open.sql >/dev/null
+[[ "$(psql -XqAt -d cretas_prod_db -c "SELECT string_agg(status,',' ORDER BY id) FROM accounting_periods")" == 'PENDING_CLOSE,PENDING_CLOSE,OPEN' ]]
+echo 'PERIOD_PREDICATE_PASS exact before hash, tenant isolation, active approval refusal'
