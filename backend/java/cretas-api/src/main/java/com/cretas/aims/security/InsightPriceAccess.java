@@ -21,19 +21,32 @@ public class InsightPriceAccess {
     }
 
     public boolean current(String factoryId) {
+        return current(factoryId, PriceSensitive.SALES_OR_FINANCE);
+    }
+
+    public boolean currentFinance(String factoryId) {
+        return current(factoryId, PriceSensitive.FINANCE);
+    }
+
+    private boolean current(String factoryId, String permission) {
         try {
             var identity = PythonAnalysisIdentity.forFactory(factoryId);
-            return identity.userId() != null && check(factoryId, Long.valueOf(identity.userId()), identity.role());
+            return identity.userId() != null
+                    && check(factoryId, Long.valueOf(identity.userId()), identity.role(), permission);
         } catch (IOException denied) {
             return false;
         }
     }
 
     public boolean check(String factoryId, Long userId, String role) {
+        return check(factoryId, userId, role, PriceSensitive.SALES_OR_FINANCE);
+    }
+
+    private boolean check(String factoryId, Long userId, String role, String permission) {
         try {
             return users.findByIdAndFactoryId(userId, factoryId)
                     .filter(user -> Boolean.TRUE.equals(user.getIsActive()) && role.equalsIgnoreCase(user.getRoleCode()))
-                    .map(user -> prices.canView(user, PriceSensitive.SALES_OR_FINANCE))
+                    .map(user -> prices.canView(user, permission))
                     .orElse(false);
         } catch (RuntimeException denied) {
             return false;

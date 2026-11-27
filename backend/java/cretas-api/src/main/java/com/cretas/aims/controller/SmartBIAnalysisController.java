@@ -4,6 +4,7 @@ import com.cretas.aims.dto.common.ApiResponse;
 import com.cretas.aims.annotation.RequirePermission;
 import com.cretas.aims.dto.smartbi.*;
 import com.cretas.aims.security.InsightPriceAccess;
+import com.cretas.aims.service.finance.ShippedGrossProfitChatQuery;
 import com.cretas.aims.service.smartbi.*;
 import com.cretas.aims.util.DateRangeUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -55,6 +56,9 @@ public class SmartBIAnalysisController {
 
     @Autowired
     private InsightPriceAccess insightPrices;
+
+    @Autowired
+    private ShippedGrossProfitChatQuery shippedGrossProfitChatQuery;
     @Autowired
     private ObjectMapper objectMapper;
 
@@ -230,6 +234,10 @@ public class SmartBIAnalysisController {
             com.cretas.aims.dto.smartbi.DateRange dateRange = intentService.parseTimeRange(request.getEffectiveQuery());
             LocalDate startDate = dateRange != null ? dateRange.getStartDate() : DateRangeUtils.getStartDateOrDefault(null);
             LocalDate endDate = dateRange != null ? dateRange.getEndDate() : DateRangeUtils.getEndDateOrDefault(null);
+
+            if (ShippedGrossProfitChatQuery.handles(intentResult)) {
+                return shippedGrossProfitChatQuery.answer(shippedGrossProfitChatQuery.load(factoryId, startDate, endDate));
+            }
 
             switch (intentResult.getIntent()) {
                 case QUERY_SALES_OVERVIEW:

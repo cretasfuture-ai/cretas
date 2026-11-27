@@ -1,14 +1,18 @@
 package com.cretas.aims.service.finance;
 
 import com.cretas.aims.security.AuthenticatedActorType;
+import com.cretas.aims.ai.client.PythonLLMClient;
 import com.cretas.aims.security.AuthenticatedActor;
 import com.cretas.aims.config.PriceSensitiveJacksonConfig;
 import com.cretas.aims.controller.CanvasFactoryConfigController;
 import com.cretas.aims.controller.FactorySettingsController;
+import com.cretas.aims.controller.SmartBIAnalysisController;
 import com.cretas.aims.controller.finance.FinanceReportController;
 import com.cretas.aims.dto.FactorySettingsDTO;
 import com.cretas.aims.dto.finance.report.ShippedGrossProfitDTO;
 import com.cretas.aims.dto.finance.report.ShippedRevenueBasis;
+import com.cretas.aims.dto.smartbi.DateRange;
+import com.cretas.aims.dto.smartbi.IntentResult;
 import com.cretas.aims.entity.Customer;
 import com.cretas.aims.entity.Factory;
 import com.cretas.aims.entity.FactorySettings;
@@ -20,6 +24,7 @@ import com.cretas.aims.entity.enums.SalesDeliveryStatus;
 import com.cretas.aims.entity.enums.SalesOrderStatus;
 import com.cretas.aims.entity.enums.VoucherStatus;
 import com.cretas.aims.entity.enums.VoucherType;
+import com.cretas.aims.entity.smartbi.enums.SmartBIIntent;
 import com.cretas.aims.entity.factory.FactoryWarehouse;
 import com.cretas.aims.entity.finance.Voucher;
 import com.cretas.aims.entity.inventory.FinishedGoodsBatch;
@@ -35,11 +40,22 @@ import com.cretas.aims.integration.DisposablePostgresTargetGuard;
 import com.cretas.aims.repository.FactorySettingsRepository;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.repository.smartbi.SmartBiBillingConfigRepository;
+import com.cretas.aims.repository.smartbi.SmartBiQueryHistoryRepository;
+import com.cretas.aims.repository.smartbi.SmartBiUsageRecordRepository;
+import com.cretas.aims.security.BusinessRowScope;
+import com.cretas.aims.security.InsightPriceAccess;
+import com.cretas.aims.security.PriceVisibility;
+import com.cretas.aims.service.ConversationMemoryService;
 import com.cretas.aims.security.PriceFieldResponseAdvice;
 import com.cretas.aims.security.PriceSensitiveContext;
 import com.cretas.aims.service.PermissionService;
 import com.cretas.aims.service.impl.FactorySettingsServiceImpl;
 import com.cretas.aims.service.inventory.ReturnedGoodsCostResolver;
+import com.cretas.aims.service.processsecret.ProcessSecretLlmCostScope;
+import com.cretas.aims.service.smartbi.FinanceAnalysisService;
+import com.cretas.aims.service.smartbi.SmartBIIntentService;
+import com.cretas.aims.service.smartbi.impl.SmartBIServiceImpl;
 import com.cretas.aims.service.unit.impl.UnitContractServiceImpl;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
@@ -71,15 +87,23 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Map;
 import java.util.Optional;
+import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -118,6 +142,7 @@ class ShippedGrossProfitPostgresContractTest {
     @Autowired EntityManager em;
     @Autowired JdbcTemplate jdbc;
     @Autowired FactorySettingsRepository settings;
+    @Autowired UserRepository users;
     @Autowired ShipmentSkuMarginService service;
     @MockBean IncomeStatementService incomeStatements;
 
@@ -129,6 +154,104 @@ class ShippedGrossProfitPostgresContractTest {
     @AfterEach
     void clearPriceContext() {
         PriceSensitiveContext.clear();
+    }
+
+    @Test
+    void deliveryProjectsTheOperatorsNameOnlyFromTheSameFactory() {
+        Tenant own = tenant(F);
+        Tenant other = tenant(OTHER);
+        own.user().setFullName("Warehouse Operator");
+        other.user().setFullName("Unrelated Operator");
+        SalesOrder order = order(own, "operator", "50", "0");
+        SalesOrderItem item = orderItem(own, order, "1", "50");
+        SalesDeliveryRecord delivery = shipment(own, order, "operator", START, item, "1", "50");
+        String id = delivery.getId();
+        flush();
+
+        assertThat(em.find(SalesDeliveryRecord.class, id).getShippedByName()).isEqualTo("Warehouse Operator");
+
+        // Legacy/inconsistent data can still refer to a valid user ID from another tenant.
+        em.find(SalesDeliveryRecord.class, id).setShippedBy(other.user().getId());
+        flush();
+        assertThat(em.find(SalesDeliveryRecord.class, id).getShippedByName()).isNull();
+    }
+
+    @Test
+    void javaProfitQueryUsesConfirmedShipmentsAndReportsIncompleteData() throws Exception {
+        Tenant own = tenant(F);
+        SalesOrder order = order(own, "chat-basis", "9000", "0");
+        SalesOrderItem item = orderItem(own, order, "8", "25");
+        SalesDeliveryRecord delivery = shipment(own, order, "chat-basis", START, item, "2", "25");
+        String deliveryId = delivery.getId();
+        flush();
+        var permissions = mock(PermissionService.class);
+        when(permissions.hasConfiguredPermission(any(User.class), eq("sales:read"), anySet())).thenReturn(true);
+        when(permissions.hasConfiguredPermission(any(User.class), eq("finance:read"), anySet())).thenReturn(true);
+        var prices = new InsightPriceAccess(users, new PriceVisibility(permissions));
+        var actor = new AuthenticatedActor(AuthenticatedActorType.FACTORY_USER, own.user().getId(), F, "finance_manager");
+        var rowScope = mock(BusinessRowScope.class);
+        when(rowScope.recordCreatorIds(F)).thenReturn(null);
+        var history = mock(SmartBiQueryHistoryRepository.class);
+        var legacyOrderFinances = mock(FinanceAnalysisService.class);
+        var secrets = mock(ProcessSecretLlmCostScope.class);
+        when(secrets.forCurrentCaller(F)).thenReturn(ProcessSecretLlmCostScope.Excluded.NONE);
+        var memory = mock(ConversationMemoryService.class);
+        var model = mock(PythonLLMClient.class);
+        MockMvc mvc = chatEntry(prices, rowScope, secrets, history, legacyOrderFinances, memory, model);
+
+        profitQuery(mvc, actor).andExpect(jsonPath("$.data.responseText", containsString("发货收入 50.00")))
+                .andExpect(jsonPath("$.data.responseText", containsString("毛利 38.00")));
+
+        when(permissions.hasConfiguredPermission(any(User.class), eq("finance:read"), anySet())).thenReturn(false);
+        profitQuery(mvc, actor).andExpect(jsonPath("$.data.responseText", containsString("无法查看全厂发货毛利")));
+        when(permissions.hasConfiguredPermission(any(User.class), eq("finance:read"), anySet())).thenReturn(true);
+        when(secrets.forCurrentCaller(F)).thenReturn(new ProcessSecretLlmCostScope.Excluded(
+                Set.of(own.product()), Set.of(), Set.of(own.product()), Map.of(), Set.of()));
+        profitQuery(mvc, actor).andExpect(jsonPath("$.data.responseText", containsString("无法查看全厂发货毛利")));
+        when(secrets.forCurrentCaller(F)).thenReturn(ProcessSecretLlmCostScope.Excluded.NONE);
+
+        em.find(SalesDeliveryRecord.class, deliveryId).setStatus(SalesDeliveryStatus.DRAFT);
+        flush();
+        profitQuery(mvc, actor).andExpect(jsonPath("$.data.responseText", containsString("毛利 未知")))
+                .andExpect(jsonPath("$.data.responseText", containsString("没有确认发货")));
+
+        when(rowScope.recordCreatorIds(F)).thenReturn(List.of(1L));
+        profitQuery(mvc, actor).andExpect(jsonPath("$.data.responseText", containsString("无法查看全厂发货毛利")));
+        verifyNoInteractions(history, legacyOrderFinances, model);
+        verify(memory, never()).addMessage(anyString(), any());
+    }
+
+    private MockMvc chatEntry(InsightPriceAccess prices, BusinessRowScope rowScope,
+                              ProcessSecretLlmCostScope secrets, SmartBiQueryHistoryRepository history,
+                              FinanceAnalysisService legacyFinances, ConversationMemoryService memory, PythonLLMClient model) {
+        var intent = mock(SmartBIIntentService.class);
+        when(intent.recognizeIntent("本期毛利")).thenAnswer(call -> IntentResult.builder()
+                .intent(SmartBIIntent.QUERY_PROFIT_ANALYSIS)
+                .parameters(new java.util.HashMap<>(Map.of("metric", "毛利")))
+                .timeRange(DateRange.builder().startDate(START).endDate(END).build()).build());
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        var query = new ShippedGrossProfitChatQuery(service, prices, rowScope, secrets);
+        var smartBi = new SmartBIServiceImpl(null, null, null, legacyFinances, intent, null, null,
+                null, mock(SmartBiUsageRecordRepository.class), mock(SmartBiBillingConfigRepository.class),
+                history, null, mapper);
+        ReflectionTestUtils.setField(smartBi, "shippedGrossProfitChatQuery", query);
+        ReflectionTestUtils.setField(smartBi, "conversationMemoryService", memory);
+        ReflectionTestUtils.setField(smartBi, "conversationEnabled", true);
+        ReflectionTestUtils.setField(smartBi, "pythonLLMClient", model);
+        ReflectionTestUtils.setField(smartBi, "llmEnabled", true);
+        var controller = new SmartBIAnalysisController(null, null, null, legacyFinances, intent, null, null, smartBi);
+        ReflectionTestUtils.setField(controller, "insightPrices", prices);
+        ReflectionTestUtils.setField(controller, "shippedGrossProfitChatQuery", query);
+        ReflectionTestUtils.setField(controller, "objectMapper", mapper);
+        return standaloneSetup(controller).setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
+    }
+
+    private ResultActions profitQuery(MockMvc mvc, AuthenticatedActor actor) throws Exception {
+        return mvc.perform(post("/api/mobile/" + F + "/smart-bi/query")
+                        .requestAttr(AuthenticatedActor.REQUEST_ATTRIBUTE, actor)
+                        .contentType(MediaType.APPLICATION_JSON).header("Accept-Language", "zh-CN")
+                        .content("{\"query\":\"本期毛利\",\"sessionId\":\"shipment-profit-contract\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.success").value(true));
     }
 
     @Test

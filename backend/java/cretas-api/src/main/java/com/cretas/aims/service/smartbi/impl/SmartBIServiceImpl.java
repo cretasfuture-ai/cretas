@@ -9,6 +9,7 @@ import com.cretas.aims.ai.dto.ChatMessage;
 import com.cretas.aims.client.PythonAnalysisIdentity;
 import com.cretas.aims.security.InsightPriceAccess;
 import com.cretas.aims.dto.conversation.ConversationMessage;
+import com.cretas.aims.dto.finance.report.ShippedGrossProfitDTO;
 import com.cretas.aims.dto.intent.IntentMatchResult;
 import com.cretas.aims.dto.smartbi.*;
 import com.cretas.aims.dto.smartbi.ForecastResult;
@@ -21,6 +22,7 @@ import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.repository.smartbi.*;
 import com.cretas.aims.service.ConversationMemoryService;
 import com.cretas.aims.service.LlmIntentFallbackClient;
+import com.cretas.aims.service.finance.ShippedGrossProfitChatQuery;
 import com.cretas.aims.service.smartbi.*;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -119,6 +121,9 @@ public class SmartBIServiceImpl implements SmartBIService {
 
     @Autowired
     private InsightPriceAccess insightPrices;
+
+    @Autowired
+    private ShippedGrossProfitChatQuery shippedGrossProfitChatQuery;
 
     /** LLM 洞察发给模型前脱敏; 单测直接 new 本类时用默认实例。 */
     @Autowired
@@ -471,11 +476,17 @@ public class SmartBIServiceImpl implements SmartBIService {
         }
 
         // 5. 根据意图执行查询
-        Object data = executeIntent(factoryId, intentResult);
+        boolean shipmentProfit = ShippedGrossProfitChatQuery.handles(intentResult);
+        DateRange range = intentResult.getTimeRange() != null ? intentResult.getTimeRange() : DateRange.thisMonth();
+        Object data = shipmentProfit
+                ? shippedGrossProfitChatQuery.load(factoryId, range.getStartDate(), range.getEndDate())
+                : executeIntent(factoryId, intentResult);
 
         // 6. 生成响应文本
         // FIX BUG #5 (Apr 15 2026): try LLM-summarized analysis first; fall back to template only if LLM fails
-        String responseText = generateLLMResponseText(factoryId, request.getEffectiveQuery(), intentResult, data);
+        String responseText = shipmentProfit
+                ? shippedGrossProfitChatQuery.answer((ShippedGrossProfitDTO) data)
+                : generateLLMResponseText(factoryId, request.getEffectiveQuery(), intentResult, data);
         if (responseText == null || responseText.isBlank()) {
             responseText = generateResponseText(intentResult, data);
         }
@@ -487,11 +498,13 @@ public class SmartBIServiceImpl implements SmartBIService {
         List<String> followUpQuestions = generateFollowUpQuestions(intentResult);
 
         // 9. 更新对话记忆（复用 AI Chat 会话记忆能力）
-        updateConversationMemory(request.getSessionId(), request, intentResult, responseText);
+        if (!shipmentProfit) {
+            updateConversationMemory(request.getSessionId(), request, intentResult, responseText);
+        }
 
         // 10-11. 保存查询历史 + 记录使用 (transactional writes)
         long elapsed = System.currentTimeMillis() - startTime;
-        persistQueryRecord(factoryId, userId, request, intentResult, responseText, elapsed);
+        persistQueryRecord(factoryId, userId, request, intentResult, shipmentProfit ? null : responseText, elapsed);
 
         // 12. 构建响应
         Map<String, Object> parameters = intentResult.getParameters() != null ?
@@ -514,7 +527,9 @@ public class SmartBIServiceImpl implements SmartBIService {
     private void persistQueryRecord(String factoryId, Long userId, NLQueryRequest request,
                                        IntentResult intentResult, String responseText, long elapsed) {
         try {
-            saveQueryHistory(factoryId, userId, request, intentResult, responseText);
+            if (responseText != null) {
+                saveQueryHistory(factoryId, userId, request, intentResult, responseText);
+            }
             recordUsageWithQuery(factoryId, userId, request.getEffectiveQuery(), intentResult.getIntent().getCode(),
                     0, false, (int) elapsed);
         } catch (Exception e) {
@@ -1494,6 +1509,7 @@ public class SmartBIServiceImpl implements SmartBIService {
 
             case QUERY_PROFIT_ANALYSIS:
                 return String.format("以下是%s的利润分析：", periodDesc);
+
 
             case COMPARE_PERIOD:
                 return "以下是环比/同比对比分析结果：";
