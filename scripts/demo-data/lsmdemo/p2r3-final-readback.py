@@ -126,9 +126,13 @@ def main():
         SELECT jsonb_build_object('notification_rows', (SELECT count(*) FROM public.notify_logs
             WHERE factory_id = 'LSMDEMO' AND sent_at >= to_timestamp(:'started'::bigint)),
             'new_audit_rows', (SELECT count(*) FROM public.operation_logs
-            WHERE factory_id = 'LSMDEMO' AND created_at >= to_timestamp(:'started'::bigint)));
+            WHERE factory_id = 'LSMDEMO' AND created_at >= to_timestamp(:'started'::bigint)),
+            'task_actor_cross_tenant_audit_rows', (SELECT count(*) FROM public.operation_logs
+            WHERE factory_id IS DISTINCT FROM 'LSMDEMO' AND user_id IN (1765, 1778)
+                AND created_at >= to_timestamp(:'started'::bigint)));
         ROLLBACK;""", {"started": started})[0]
-    require(effects["notification_rows"] == 0 and effects["new_audit_rows"] > 0, "Notification or audit control failed")
+    require(effects["notification_rows"] == effects["task_actor_cross_tenant_audit_rows"] == 0
+            and effects["new_audit_rows"] > 0, "Notification, tenant audit or positive audit control failed")
     report = {"chain_count": len(entries), "shipped_boxes": sum(row["packs"] for row in entries),
               "monthly": [summarize_month(root, month, entries, actor) for month in range(6, 12)],
               "main_db": main_db, "smartbi": smartbi, "llm": llm, "effects": effects, "final_etl": full_etl,
