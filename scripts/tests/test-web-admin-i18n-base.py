@@ -39,8 +39,10 @@ def render(expression, event):
 
 
 def main(workflow):
-    steps = yaml.safe_load(workflow.read_text(encoding='utf-8'))['jobs']['vitest']['steps']
-    step = next(step for step in steps if step.get('name') == 'Check new hardcoded Chinese UI copy')
+    jobs = yaml.safe_load(workflow.read_text(encoding='utf-8'))['jobs']
+    [(job_name, step)] = [(name, step) for name, job in jobs.items() for step in job['steps']
+                          if step.get('name') == 'Check new hardcoded Chinese UI copy']
+    assert 'matrix' not in jobs[job_name].get('strategy', {})
     checker_path = shlex.quote((ROOT / CHECKER).as_posix())
     command = step['run'].replace(f'node {CHECKER} ', f'node {checker_path} ')
 

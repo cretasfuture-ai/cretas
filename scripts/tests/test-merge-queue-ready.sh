@@ -16,8 +16,7 @@
 #   2. 9 个原带 paths 的 workflow: pull_request 不再有 paths / paths-ignore; 有 changes 作业
 #      (托管 runner 字面量 + timeout + outputs.run + 调 changed-paths.py 读自己的清单);
 #      每个非 changes 作业 needs changes, if 带 `!cancelled()` 或 `always()`;
-#      `needs.changes.outputs.run != 'false'` 用在作业级，动态命名的四个必需检查在步骤级过滤，
-#      并先显式拒绝 changes 失败 (⛔ 不让仪器坏掉变成「跳过=通过」);
+#      工作作业按 paths 跳过；必需汇总仍报告结果并拒绝 changes 或下游作业失败；
 #      filter 步骤 BASE_SHA/HEAD_SHA 接 `pull_request.*.sha || merge_group.*_sha`;
 #      清单文件存在、含 changed-paths.py 与自身; 若 push 仍带 paths, 必须与清单 (去掉两条仪器行) 逐条相同 (形态 D);
 #   3. concurrency group 在 merge_group 下仍唯一 (含 github.ref), 否则队列运行互相取消;
@@ -66,7 +65,10 @@ STEP_FILTERED = {
     ("java-gate-pr", "fast-contracts"): ("always()", [PATH_GUARD, FULL_READY]),
     ("java-gate-pr", "postgres-reversal-concurrency"): ("always()", [PATH_GUARD]),
     ("rn-gate", "jest"): ("!cancelled()", [PATH_GUARD]),
-    ("web-admin-gate", "vitest"): ("!cancelled()", [PATH_GUARD]),
+}
+SHARDED = {
+    "web-admin-gate": ("vitest", ["vitest-shard", "web-typecheck", "web-build"]),
+    "python-gate": ("pytest", ["pytest-shard"]),
 }
 
 problems = []
@@ -126,6 +128,46 @@ def if_terms(condition):
     return sorted(term.strip() for term in expression.split("&&"))
 
 
+def shard_summary_problems(name, jobs):
+    summary, workers = SHARDED[name]
+    job = jobs.get(summary, {})
+    condition = ["always()", SKIPPED_CHANGES] if name == "web-admin-gate" else ["always()"]
+    if (set(needs_of(job)) != {"changes", *workers}
+            or if_terms(job.get("if")) != sorted(condition)
+            or job.get("continue-on-error", False) is not False):
+        return [f"{name}/{summary}: 汇总必须等待所有工作作业并报告失败"]
+
+    shard = jobs.get(workers[0], {}).get("strategy", {})
+    if shard.get("matrix") != {"shard": ["1/3", "2/3", "3/3"]} or shard.get("fail-fast") is not False:
+        return [f"{name}/{summary}: 缺少三个独立分片"]
+
+    steps = job.get("steps") or []
+    step = steps[0] if len(steps) == 1 else {}
+    worker_env = dict(zip(("SHARDS_RESULT", "TYPECHECK_RESULT", "BUILD_RESULT"), workers))
+    required_env = {"CHANGES_RESULT": "${{ needs.changes.result }}",
+                    "SHOULD_RUN": "${{ needs.changes.outputs.run }}",
+                    **{key: f"${{{{ needs.{worker}.result }}}}" for key, worker in worker_env.items()}}
+    if (step.get("env") != required_env or "if" in step
+            or step.get("continue-on-error", False) is not False):
+        return [f"{name}/{summary}: 汇总步骤必须检查所有依赖的实际结果"]
+
+    green = {"CHANGES_RESULT": "success", "SHOULD_RUN": "true", **dict.fromkeys(worker_env, "success")}
+    cases = [
+        (green, 0),
+        (green | {"SHOULD_RUN": "false"} | dict.fromkeys(worker_env, "skipped"), 0),
+        (green | {"SHOULD_RUN": ""}, 1),
+        (green | {"CHANGES_RESULT": "failure", "SHOULD_RUN": "false"}, 1),
+    ]
+    cases += [(green | {worker: result}, 1) for worker in worker_env
+              for result in ("failure", "cancelled", "skipped")]
+    for env, expected in cases:
+        result = subprocess.run(["bash", "-e", "-c", step.get("run", "")],
+                                env=os.environ | env, capture_output=True)
+        if result.returncode != expected:
+            return [f"{name}/{summary}: 汇总退出码 {result.returncode}, 期望 {expected}, 输入 {env}"]
+    return []
+
+
 def filtered_problems(name, doc, patterns_file_text=None):
     bad = []
     on = on_of(doc)
@@ -162,6 +204,8 @@ def filtered_problems(name, doc, patterns_file_text=None):
     for jn, job in jobs.items():
         if jn == "changes":
             continue
+        if name in SHARDED and jn == SHARDED[name][0]:
+            continue
         cond = str((job or {}).get("if", ""))
         if "changes" not in needs_of(job):
             bad.append("%s/%s: 没有 needs changes" % (name, jn))
@@ -182,6 +226,8 @@ def filtered_problems(name, doc, patterns_file_text=None):
             bad.append(f"{name}/{jn}: if 没用 fail-safe 判定 `{PATH_GUARD}` (实得 {cond!r})")
         if "!cancelled()" not in cond and "always()" not in cond:
             bad.append("%s/%s: if 缺 !cancelled()/always() —— changes 失败时下游会被跳过 (=必需检查通过)" % (name, jn))
+    if name in SHARDED:
+        bad += shard_summary_problems(name, jobs)
     if name == "java-gate-pr":
         job = jobs.get(CLI_JOB) or {}
         if job.get("name") != CLI_JOB or if_terms(job.get("if")) != sorted(["!cancelled()", SKIPPED_CHANGES, CLI_PATH_GUARD]):
@@ -286,7 +332,11 @@ d["jobs"]["jest"]["if"] = "${{ !cancelled() && needs.changes.result == 'success'
 neg += filtered_problems("rn-gate", d) == ["rn-gate/jest: 作业条件必须仅排除被跳过的 changes，并保留取消判定"]
 d = copy.deepcopy(docs["web-admin-gate"])
 d["jobs"]["vitest"]["steps"][0]["continue-on-error"] = True
-neg += filtered_problems("web-admin-gate", d) == ["web-admin-gate/vitest: 首个步骤必须显式拒绝 changes 失败"]
+neg += filtered_problems("web-admin-gate", d) == ["web-admin-gate/vitest: 汇总步骤必须检查所有依赖的实际结果"]
+d = copy.deepcopy(docs["python-gate"])
+step = d["jobs"]["pytest"]["steps"][0]
+step["run"] = step["run"].replace(' && "$SHARDS_RESULT" == success', '')
+neg += bool(filtered_problems("python-gate", d))
 d = copy.deepcopy(docs["java-gate-pr"])
 d["jobs"]["fast-contracts"]["steps"][-1]["if"] = "${{ " + PATH_GUARD + " || true }}"
 neg += filtered_problems("java-gate-pr", d) == ["java-gate-pr/fast-contracts: 工作步骤缺少 fail-safe 路径过滤"]
@@ -296,7 +346,7 @@ neg += filtered_problems("java-gate-pr", d) == [f"java-gate-pr/{CLI_JOB}: 作业
 d = copy.deepcopy(docs["java-gate-pr"])
 next(s for s in d["jobs"]["changes"]["steps"] if s.get("id") == "restore-paths")["continue-on-error"] = False
 neg += filtered_problems("java-gate-pr", d) == [f"java-gate-pr/{CLI_JOB}: 独立路径输出缺失或会影响原必需检查"]
-expected_neg = 12 + len(STEP_FILTERED)
+expected_neg = 13 + len(STEP_FILTERED)
 print(f"READING: negative_controls_red={neg}/{expected_neg}")
 if neg != expected_neg:
     problems.append(f"阴性对照只有 {neg}/{expected_neg} 判红")

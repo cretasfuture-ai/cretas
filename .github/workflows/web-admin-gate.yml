@@ -182,57 +182,93 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/web-admin-gate.txt
 
-  vitest:
-    # GitHub 不展开 skipped job 的 name 表达式。run=false 时仅跳过实际工作步骤。
-    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready') && 'vitest (ignored label)' || 'vitest' }}
+  vitest-shard:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.result != 'skipped' }}
-    # 2026-08-26: 组织 Actions 免费额度(2000 分钟/月)用尽后, 托管 runner 起不来
-    #   —— job 2~4 秒、0 个 step、无日志地失败。改用自建 runner(139, 4 核/7G)。
-    # ⚠️ 用具体标签 `cretas` 而不是裸 `self-hosted`: 将来多一台 runner 时
-    #    裸标签会被任意机器接走, 具名标签不会。
-    # 实测资源(vitest 3300+ 用例): 4分41秒 / 峰值内存 1.2G / CPU 350%。
-    # 服务侧已加 Nice=10 CPUWeight=50 MemoryMax=3G, 让它抢不过业务进程。
-    # CI runner 路由: **默认走托管**(快 1~2 倍、干净机器), 额度耗尽时切到自建。
-    #   切换: `python scripts/ci/switch_ci_runner.py self-hosted` (或 hosted) 然后提交。
-    #   ⛔ 别用组织变量 `${{ vars.X }}` —— 实测在 `runs-on` 里读到的是空。
-    #   详见 .claude/rules/ci-runner-routing.md (= .codex/rules/ 同名文件)
-    # ⚠️ 这里**不能**用 `${{ vars.X }}` 做路由 —— 实测 job 被派成 labels=ubuntu-latest,
-    #    即 vars 在 `runs-on` 求值时读到的是空(它在 job 编排阶段求值, 上下文比步骤里窄)。
-    #    配置本身没问题: 变量 visibility=all、组织变量对本仓可见、创建早于 run。
-    # ⇒ 改用**分支/文件**级切换: 平时保持 ubuntu-latest;
-    #    额度耗尽时执行 `python scripts/ci/switch_ci_runner.py self-hosted` 并提交,
-    #    额度恢复时 `... hosted`。一条命令改三个文件, 有闸钉着三处一致。
-    # 2026-11-19 (Steve「其他检查也上 mini」): 本仓库分支 PR / 合并队列且 changes 路由给了 cretas-mini 时跑 canada-mini
-    # 共用槽池 (macOS arm64; setup-node 装 darwin node), 否则托管; fork PR / ci-hosted 标签一律托管。表达式逐字登记在
-    # scripts/tests/test-public-repo-hosted-only.sh 的 SELF_HOSTED_ALLOWED。
-    runs-on: ${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'cretas-mini' && needs.changes.outputs.route_policy == 'v3' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'merge_group' && needs.changes.outputs.mini_group_verified == 'true')) && !contains(github.event.pull_request.labels.*.name, 'ci-hosted') && 'cretas-mini' || 'ubuntu-latest' }}
-    # 2026-09-15: 自托管 job 一律带超时 (正常 21–25 分钟含 npm ci + vue-tsc; 见 rn-gate.yml jest 的 20 小时事故)
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/3', '2/3', '3/3']
+    # Only one shard can use the shared mini pool. Other shards stay hosted.
+    runs-on: ${{ matrix.shard == '1/3' && github.run_attempt == '1' && needs.changes.outputs.runner == 'cretas-mini' && needs.changes.outputs.route_policy == 'v3' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'merge_group' && needs.changes.outputs.mini_group_verified == 'true')) && !contains(github.event.pull_request.labels.*.name, 'ci-hosted') && 'cretas-mini' || 'ubuntu-latest' }}
     timeout-minutes: 45
     defaults:
       run:
         working-directory: web-admin
     steps:
-      - name: Require change detection to succeed
-        if: ${{ needs.changes.result != 'success' }}
-        working-directory: .
-        run: |
-          echo '::error::Web Admin Gate change detection did not succeed'
-          exit 1
       - uses: actions/checkout@v7
-        if: ${{ needs.changes.outputs.run != 'false' }}
       - uses: actions/setup-node@v7
-        if: ${{ needs.changes.outputs.run != 'false' }}
         with:
           node-version: '20'
           # ⛔ mini 上不用 actions/cache 恢复 npm 缓存: 各槽共用 ~ghgate/.npm, 原地解压会撞别的槽 (同 Java Gate 的 .m2);
           #    npm 自己的缓存常驻在那里, 本来就是热的。
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           cache-dependency-path: web-admin/package-lock.json
-      - if: ${{ needs.changes.outputs.run != 'false' }}
-        run: npm ci --legacy-peer-deps
+      - run: npm ci --legacy-peer-deps
+      - name: Vitest unit tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          npm test -- --maxWorkers=2 --shard="$SHARD" --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/vitest.json"
+          node -e '
+            const report = require(process.argv[1]);
+            if (!(report.numPassedTests > 0)) throw new Error("Vitest shard ran no passing tests");
+            console.log("VITEST_SHARD=%s passed=%d skipped=%d todo=%d total=%d", process.env.SHARD,
+              report.numPassedTests, report.numPendingTests, report.numTodoTests, report.numTotalTests);
+          ' "$RUNNER_TEMP/vitest.json"
+
+  web-typecheck:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: web-admin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: web-admin/package-lock.json
+      - run: npm ci --legacy-peer-deps
+      # 2026-08-01 加入。此前「web-admin 有没有被检查」由**三处**决定:
+      #   ci.yml 的 full_audit (workflow_dispatch 手动) / 本 workflow (只跑 vitest) /
+      #   typecheck 无人负责。于是 #2086 带着一条 TS2322 进了 main 并躺了一整天,
+      #   是偶然跑了一次 vue-tsc 才发现的 —— 与 #2097 修的是同一个形状, 只是高一层。
+      #
+      # 加进来的前提是它在目标环境**已经是绿的**(上闸前实测 origin/main
+      # 30029ea43e: exit 0 无输出), 否则是把「不可信的绿」换成「挡所有人的红」。
+      - name: Type check (vue-tsc)
+        env:
+          # The full project requires more than Node's ~2 GiB default heap on
+          # GitHub-hosted runners. Keep the complete check; raise only V8's
+          # ceiling instead of weakening the TypeScript project or exclusions.
+          # 2026-10-27 4096 -> 6144: measured with --extendedDiagnostics under an 8 GiB cap,
+          # origin/main 6aeabba934 alone peaks at 4,639,419K ("Memory used") —— already above
+          # 4096 MiB, so passing depended on GC luck; PR #1224 (+0.2% types) OOMed twice.
+          # Hosted runners have 16 GB.
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: npx vue-tsc -b --force
+
+  web-build:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: web-admin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: web-admin/package-lock.json
+      - run: npm ci --legacy-peer-deps
       - name: Check new hardcoded Chinese UI copy
-        if: ${{ needs.changes.outputs.run != 'false' }}
         working-directory: .
         env:
           I18N_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
@@ -253,39 +289,34 @@ jobs:
           [[ "$I18N_BASE_SHA" =~ ^[a-f0-9]{40}$ ]]
           git fetch --no-tags --depth=1 origin "$I18N_BASE_SHA"
           node web-admin/scripts/check-hardcoded-chinese.mjs "$I18N_BASE_SHA" HEAD
-      - name: Vitest unit tests
-        if: ${{ needs.changes.outputs.run != 'false' }}
-        # WSL reports 16 CPUs while the isolated runner has a six-CPU cgroup quota.
-        # Bound worker contention without raising timeouts or excluding tests.
-        run: npm test -- --maxWorkers=2
-
-      # 2026-08-01 加入。此前「web-admin 有没有被检查」由**三处**决定:
-      #   ci.yml 的 full_audit (workflow_dispatch 手动) / 本 workflow (只跑 vitest) /
-      #   typecheck 无人负责。于是 #2086 带着一条 TS2322 进了 main 并躺了一整天,
-      #   是偶然跑了一次 vue-tsc 才发现的 —— 与 #2097 修的是同一个形状, 只是高一层。
-      #
-      # 加进来的前提是它在目标环境**已经是绿的**(上闸前实测 origin/main
-      # 30029ea43e: exit 0 无输出), 否则是把「不可信的绿」换成「挡所有人的红」。
-      - name: Type check (vue-tsc)
-        if: ${{ needs.changes.outputs.run != 'false' }}
-        env:
-          # The full project requires more than Node's ~2 GiB default heap on
-          # GitHub-hosted runners. Keep the complete check; raise only V8's
-          # ceiling instead of weakening the TypeScript project or exclusions.
-          # 2026-10-27 4096 -> 6144: measured with --extendedDiagnostics under an 8 GiB cap,
-          # origin/main 6aeabba934 alone peaks at 4,639,419K ("Memory used") —— already above
-          # 4096 MiB, so passing depended on GC luck; PR #1224 (+0.2% types) OOMed twice.
-          # Hosted runners have 16 GB and vitest has finished by this step.
-          NODE_OPTIONS: --max-old-space-size=6144
-        run: npx vue-tsc -b --force
       # Build the same checked-out merge commit before main's artifact workflow.
       - name: Build Web Admin
-        if: ${{ needs.changes.outputs.run != 'false' }}
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build
 
       # B054: 首屏入口静态闭包不得含 pdf-lib/非默认语言词条（退出码 0 通过 / 1 违反 / 2 没量到）
       - name: Check Web Admin entry closure
-        if: ${{ needs.changes.outputs.run != 'false' }}
         run: node scripts/check-entry-closure.mjs --assert
+
+  vitest:
+    # Preserve the required check and keep unrelated label events isolated.
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready') && 'vitest (ignored label)' || 'vitest' }}
+    needs: [changes, vitest-shard, web-typecheck, web-build]
+    if: ${{ always() && needs.changes.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all Web Admin checks
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          SHOULD_RUN: ${{ needs.changes.outputs.run }}
+          SHARDS_RESULT: ${{ needs.vitest-shard.result }}
+          TYPECHECK_RESULT: ${{ needs.web-typecheck.result }}
+          BUILD_RESULT: ${{ needs.web-build.result }}
+        run: |
+          echo "changes=$CHANGES_RESULT run=$SHOULD_RUN shards=$SHARDS_RESULT typecheck=$TYPECHECK_RESULT build=$BUILD_RESULT"
+          [[ "$CHANGES_RESULT" == success ]]
+          if [[ "$SHOULD_RUN" == false ]]; then exit 0; fi
+          [[ "$SHOULD_RUN" == true && "$SHARDS_RESULT" == success &&
+             "$TYPECHECK_RESULT" == success && "$BUILD_RESULT" == success ]]
