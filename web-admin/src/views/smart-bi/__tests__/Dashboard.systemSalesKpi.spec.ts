@@ -144,7 +144,7 @@ const globalStubs = {
   'el-link': { template: '<a><slot /></a>' },
   'el-tag': { template: '<span class="el-tag"><slot /></span>' },
   'el-tooltip': { template: '<div><slot /></div>' },
-  'el-alert': { props: ['title'], template: '<div class="el-alert">{{ title }}<slot /></div>' },
+  'el-alert': { props: ['title'], template: '<div class="el-alert"><slot name="title">{{ title }}</slot><slot /></div>' },
   'el-empty': { props: ['description'], template: '<div class="el-empty">{{ description }}<slot /></div>' },
   'el-skeleton': { template: '<div class="el-skeleton" />' },
   'el-radio-group': { template: '<div class="el-radio-group"><slot /></div>' },
@@ -182,6 +182,7 @@ const summary = {
 
 describe('Dashboard KPI — 无上传数据时回退系统销售订单', () => {
   beforeEach(() => {
+    i18n.global.locale.value = 'zh-CN';
     auth.factoryId = 'LSMDEMO';
     salesSummaryMock.mockReset();
     getMock.mockClear();
@@ -200,7 +201,9 @@ describe('Dashboard KPI — 无上传数据时回退系统销售订单', () => {
     expect(kpi).toContain('有效订单数36');
     expect(kpi).toContain('在途订单5');
     expect(kpi).toContain('在途订单');
-    expect(wrapper.find('[data-testid="system-sales-source-note"]').exists()).toBe(true);
+    const sourceNote = wrapper.get('[data-testid="system-sales-source-note"]');
+    expect(sourceNote.text()).toBe('以下 KPI 来自业务系统销售订单（全部历史，不含已取消、草稿、财务驳回）。销售图表与排行需要相应的销售报表，更多见 经营分析。');
+    expect(sourceNote.get('a').text()).toBe('经营分析');
     expect(wrapper.find('.empty-state-stub[data-type="no-data"]').exists()).toBe(false);
   });
 

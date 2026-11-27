@@ -672,7 +672,7 @@ onBeforeUnmount(() => {
 
     <!-- ── 全局空状态: 无任何 gold 数据 ────────────────────── -->
     <el-empty v-else-if="configuredSource" v-loading="loading"
-      :description="!loading && !external.error.value ? '所选期间暂无黑湖成本数据' : ''" />
+      :description="!loading && !external.error.value ? tx('common.blacklakeCost.periodEmpty') : ''" />
     <template v-else-if="!loading && !loadError && !hasAnyData">
       <div class="fca-empty-state">
         <el-icon class="fca-empty-icon"><i class="fca-empty-icon-char">📊</i></el-icon>

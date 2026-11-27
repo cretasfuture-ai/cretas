@@ -2,6 +2,7 @@
 import { computed, ref, watch, watchEffect, onBeforeUnmount } from 'vue';
 import echarts from '@/utils/echarts';
 import type { ExternalProductionData } from '@/api/smartbi/factoryGold';
+import { i18n } from '@/i18n';
 import BlacklakeProductionSource from './BlacklakeProductionSource.vue';
 import BlacklakeBarChart from './BlacklakeBarChart.vue';
 
@@ -137,7 +138,9 @@ onBeforeUnmount(() => {
         <p v-if="hasUnclassifiedRows" class="basis">缺少工序或单位的报工未计入汇总。</p>
         <div ref="chartElement" class="daily-chart" role="img" aria-label="每日良品与不良数量趋势图" />
         <p v-if="daily.length" class="basis">
-          所选范围内有 {{ daily.length }} 个报工日，良品合计 {{ quantity.format(dailyGoodTotal) }} {{ unit }}。
+          {{ i18n.global.t('common.blacklakeProduction.dailyGoodSummary', {
+            days: daily.length, quantity: quantity.format(dailyGoodTotal), unit,
+          }) }}
         </p>
         <el-table :data="daily" max-height="320" stripe empty-text="所选产品暂无报工">
           <el-table-column prop="day" label="日期" min-width="112" />

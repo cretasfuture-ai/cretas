@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { mount, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
+import { i18n } from '@/i18n';
 import { getVisiblePageCodes } from '../../composables/useTemplateMap';
 
 const getAnalysisResults = vi.fn();
@@ -63,6 +64,7 @@ describe('getVisiblePageCodes', () => {
 
 describe('TemplateGrid 真实组件按业务域过滤', () => {
   beforeEach(() => {
+    i18n.global.locale.value = 'zh-CN';
     getAnalysisResults.mockReset();
     getAnalysisResults.mockResolvedValue({ items: [], missingCodes: [], neverMaterializedCodes: [] });
   });
@@ -93,8 +95,8 @@ describe('TemplateGrid 真实组件按业务域过滤', () => {
     const w = mount(TemplateGrid, { props: { pageKey: 'dashboard', factoryId: 'FACTORY-FIXTURE' } });
     await flushPromises();
     expect(getAnalysisResults).toHaveBeenCalledWith('FACTORY-FIXTURE', expect.arrayContaining(['top_n_by_dim']), { dashboardFacts: true });
-    expect(w.text()).toContain('FIL20-C排名第一（52 卷），占该表合计 133 卷的 39.10%');
-    expect(w.text()).toContain('峰值 2026-10-28（90 次），谷值 2026-10-10（8 次）');
+    expect(w.text()).toContain('FIL20-C排名第一（52 卷），占该表合计 133 卷的 39.10%。');
+    expect(w.text()).toContain('峰值 2026-10-28（90 次），谷值 2026-10-10（8 次）。');
     expect(w.text()).not.toMatch(/¥|42\.28%|断供|没接到单|设备检修|原料没到/);
     w.unmount();
   });

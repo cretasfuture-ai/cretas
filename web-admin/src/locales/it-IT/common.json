@@ -1953,5 +1953,15 @@
   "common.blacklakeFixed.metric.cost": "costi degli ordini di produzione con importi registrati",
   "common.blacklakeFixed.metric.materials": "prelievi di materiali con unità di misura",
   "common.blacklakeFixed.metric.issuePrice": "prezzi unitari effettivi dei prelievi",
-  "common.emptyTable": "Nessun dato"
+  "common.emptyTable": "Nessun dato",
+  "common.analytics.qualityPassRateUnavailable": "Nessun dato",
+  "common.bizHub.indicator.periodRecent": "Ultimi 30 giorni",
+  "common.blacklakeProduction.dailyGoodSummary": "Giorni con registrazione della produzione nel periodo selezionato: {days}. Produzione conforme totale: {quantity} {unit}.",
+  "common.blacklakeCost.periodEmpty": "Nessun dato sui costi Blacklake per il periodo selezionato",
+  "common.blacklakeProduction.periodEmpty": "Nessun dato di registrazione della produzione in Blacklake per il periodo selezionato",
+  "common.dashboard.salesPeriodEmpty": "Nessun dato di vendita per il periodo selezionato",
+  "common.dashboard.systemSalesSourceNote": "I KPI qui sotto si basano sugli ordini di vendita del sistema gestionale (intero storico, esclusi gli ordini annullati, le bozze e gli ordini respinti dall’ufficio finanziario). I grafici e le classifiche delle vendite richiedono i relativi report. Per i dettagli, consulta {analysisLink}.",
+  "common.templateCard.peakAndTrough": "Picco: {peakPeriod} ({peakValue}). Minimo: {troughPeriod} ({troughValue}).",
+  "common.templateCard.topRank": "{label} è al primo posto ({value}).",
+  "common.templateCard.topRankWithShare": "{label} è al primo posto ({value}) e rappresenta il {share}% del totale della tabella ({total})."
 }

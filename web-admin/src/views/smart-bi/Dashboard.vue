@@ -10,6 +10,7 @@ import { useAuthStore } from '@/store/modules/auth';
 import { usePermissionStore } from '@/store/modules/permission';
 import { get } from '@/api/request';
 import { i18n } from '@/i18n';
+import { Translation } from 'vue-i18n';
 import { getGoldDataRange } from '@/api/smartbi/dataRange';
 import { getKpiSummary, getTrendBundle } from '@/api/smartbi/gold';
 import { getFactorySalesSummary } from '@/api/smartbi/factoryOverview';
@@ -1847,7 +1848,7 @@ onUnmounted(() => {
     <el-alert
       v-if="showSalesEmptyNotice"
       data-testid="dashboard-sales-empty"
-      title="所选期间没有销售类数据"
+      :title="t('common.dashboard.salesPeriodEmpty')"
       type="info"
       :closable="false"
       show-icon
@@ -1872,8 +1873,11 @@ onUnmounted(() => {
       data-testid="system-sales-source-note"
     >
       <template #title>
-        以下 KPI 来自业务系统销售订单（全部历史，不含已取消、草稿、财务驳回）。销售图表与排行需要相应的销售报表，更多见
-        <el-link type="primary" :underline="false" @click="router.push('/smart-bi/analysis-hub')">经营分析</el-link>。
+        <Translation keypath="common.dashboard.systemSalesSourceNote" :i18n="i18n.global">
+          <template #analysisLink>
+            <el-link type="primary" :underline="false" @click="router.push('/smart-bi/analysis-hub')">{{ t('nav.menu.business_analytics') }}</el-link>
+          </template>
+        </Translation>
       </template>
     </el-alert>
 

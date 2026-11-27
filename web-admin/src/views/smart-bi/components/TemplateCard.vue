@@ -79,6 +79,7 @@ import type { ECharts } from 'echarts';
 import type { AnalysisResultItem } from '@/api/smartbi/analysisResults';
 import { visibleKpiEntries, localizeKpiKey } from './templateKpis';
 import { usePermissionStore } from '@/store/modules/permission';
+import { i18n } from '@/i18n';
 import {
   getTemplateTitle,
   getRequiredFields,
@@ -461,13 +462,19 @@ const insightText = computed(() => {
     const fmt = (value: unknown, key: string) => formatKpiValue(value, key, kpiUnit(key)).text;
     if (props.code === 'monthly_trend' && typeof values.peakValue === 'number' && typeof values.troughValue === 'number'
       && typeof values.peakPeriod === 'string' && typeof values.troughPeriod === 'string') {
-      return `峰值 ${values.peakPeriod}（${fmt(values.peakValue, 'peakValue')}），谷值 ${values.troughPeriod}（${fmt(values.troughValue, 'troughValue')}）。`;
+      return i18n.global.t('common.templateCard.peakAndTrough', {
+        peakPeriod: values.peakPeriod, peakValue: fmt(values.peakValue, 'peakValue'),
+        troughPeriod: values.troughPeriod, troughValue: fmt(values.troughValue, 'troughValue'),
+      });
     }
     if (props.code === 'top_n_by_dim' && typeof values.topLabel === 'string' && typeof values.topValue === 'number') {
       const total = measureData.value?.fullTotal;
-      const share = typeof values.topSharePct === 'number' && typeof total === 'number'
-        ? `，占该表合计 ${fmt(total, 'topValue')}的 ${values.topSharePct.toFixed(2)}%` : '';
-      return `${values.topLabel}排名第一（${fmt(values.topValue, 'topValue')}）${share}。`;
+      const rank = { label: values.topLabel, value: fmt(values.topValue, 'topValue') };
+      return typeof values.topSharePct === 'number' && typeof total === 'number'
+        ? i18n.global.t('common.templateCard.topRankWithShare', {
+            ...rank, total: fmt(total, 'topValue'), share: values.topSharePct.toFixed(2),
+          })
+        : i18n.global.t('common.templateCard.topRank', rank);
     }
     return '';
   }

@@ -5,6 +5,7 @@ import { get } from '@/api/request';
 import { ElMessage } from 'element-plus';
 import { TrendCharts, DataAnalysis, Histogram, PieChart, Timer, Sunny, Goods, User } from '@element-plus/icons-vue';
 import { formatNumber } from '@/utils/format-number';
+import { i18n } from '@/i18n';
 
 const authStore = useAuthStore();
 const factoryId = computed(() => authStore.factoryId);
@@ -246,7 +247,7 @@ function formatPercent(num: Reading): string {
             <span>质量</span>
           </div>
           <div class="stat-value">{{ factoryReading('quality', overviewData.quality.totalInspections) === 0
-            ? '暂无' : formatPercent(factoryReading('quality', overviewData.quality.passRate)) }}</div>
+            ? i18n.global.t('common.analytics.qualityPassRateUnavailable') : formatPercent(factoryReading('quality', overviewData.quality.passRate)) }}</div>
           <div class="stat-label">合格率</div>
           <div class="stat-footer">
             <span>待检: {{ readingText(factoryReading('quality', overviewData.quality.pendingCount)) }}</span>

@@ -1953,5 +1953,15 @@
   "common.blacklakeFixed.metric.cost": "work order costs with recorded amounts",
   "common.blacklakeFixed.metric.materials": "material issues with a unit of measure",
   "common.blacklakeFixed.metric.issuePrice": "effective material issue prices",
-  "common.emptyTable": "No data"
+  "common.emptyTable": "No data",
+  "common.analytics.qualityPassRateUnavailable": "No data",
+  "common.bizHub.indicator.periodRecent": "Last 30 days",
+  "common.blacklakeProduction.dailyGoodSummary": "Days with production reporting in the selected period: {days}. Total good output: {quantity} {unit}.",
+  "common.blacklakeCost.periodEmpty": "No Blacklake cost data for the selected period",
+  "common.blacklakeProduction.periodEmpty": "No Blacklake production reporting for the selected period",
+  "common.dashboard.salesPeriodEmpty": "No sales data for the selected period",
+  "common.dashboard.systemSalesSourceNote": "The KPIs below use sales orders from the business system (all history, excluding cancelled orders, drafts, and orders rejected by Finance). Sales charts and rankings require the corresponding sales reports. See {analysisLink} for details.",
+  "common.templateCard.peakAndTrough": "Peak: {peakPeriod} ({peakValue}). Low: {troughPeriod} ({troughValue}).",
+  "common.templateCard.topRank": "{label} ranks first ({value}).",
+  "common.templateCard.topRankWithShare": "{label} ranks first ({value}), accounting for {share}% of the table total ({total})."
 }

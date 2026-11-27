@@ -33,7 +33,7 @@
         <el-radio-group v-model="periodPreset" size="small">
           <el-radio-button label="all">{{ i18n.global.t('common.bizHub.indicator.periodAll') }}</el-radio-button>
           <el-radio-button label="today">今天</el-radio-button>
-          <el-radio-button label="recent">近30天</el-radio-button>
+          <el-radio-button label="recent">{{ i18n.global.t('common.bizHub.indicator.periodRecent') }}</el-radio-button>
           <el-radio-button label="month">本月</el-radio-button>
           <el-radio-button label="custom">自定义</el-radio-button>
         </el-radio-group>

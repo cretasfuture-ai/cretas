@@ -455,7 +455,7 @@ onBeforeUnmount(() => {
     <BlacklakeProductionAnalysis v-if="external.data.value" :data="external.data.value"
       :factory-id="factoryId" :date-range="externalDateRange" />
     <el-empty v-else-if="configuredSource" v-loading="loading"
-      :description="!loading && !external.error.value ? '所选期间暂无黑湖生产报工' : ''" />
+      :description="!loading && !external.error.value ? t('common.blacklakeProduction.periodEmpty') : ''" />
     <template v-else>
     <!-- KPI 卡片 -->
     <div class="kpi-grid" v-if="dashboard?.kpis?.length">
