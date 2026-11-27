@@ -32,9 +32,9 @@ let pinia: ReturnType<typeof createPinia>;
 let disabledMenuPaths: string[] = [];
 let extraFeatures: Record<string, unknown>[] = [];
 
-function identity(role: string, onlyModules?: string[], factoryType = 'FACTORY', factoryId = 'P2-UNIT', actorId = 87) {
+function identity(role: string, onlyModules?: string[], factoryType = 'FACTORY', factoryId = 'P2-UNIT', actorId = 87, username = 'local-test') {
   const user: User = {
-    id: actorId, username: 'local-test', email: '', isActive: true, createdAt: '2026-11-13', updatedAt: '2026-11-13',
+    id: actorId, username, email: '', isActive: true, createdAt: '2026-11-13', updatedAt: '2026-11-13',
     userType: 'factory', factoryUser: { role, factoryId, factoryType, permissions: [] },
   } as User;
   useAuthStore().setUser(user);
@@ -258,7 +258,42 @@ describe('「全部铺开」按可见叶子数（审查 #1692 第 3 条，08-21 
  * 关的两档：只写 showInSidebar=false ⇒ 原 /smart-bi 组的叶子消失；
  * 平台「工厂菜单」页关 analytics（后端同时写 menuVisible=false + showInSidebar=false）⇒ 整组消失。
  */
-const SMART_BI_LEAVES = ['经营驾驶舱', 'AI 问答 / 数据分析', '经营分析'];
+const SMART_BI_LEAVES = ['总览', '生产与成本', '进销存与物料', '经营分析', '数据问答', '数据管理'];
+
+describe('B504 六膳门体验侧栏', () => {
+  it('真实租户和体验用户名只显示六个入口，数据管理有四个获准子项', async () => {
+    identity('factory_super_admin', undefined, 'FACTORY', 'LIUSHANMEN', 87, 'lsm_trial');
+    extraFeatures = [{ moduleId: 'integrations', enabled: true, integrations: { blacklake: { authorized: true } } }];
+    const wrapper = await mountSidebar();
+    const menu = wrapper.get('.sidebar-menu');
+    expect(Array.from(menu.element.children).filter(node => node.matches('.el-menu-item, .el-sub-menu'))
+      .map(node => node.querySelector('.menu-title-copy')?.textContent)).toEqual(SMART_BI_LEAVES);
+    const titles = menu.findAll('.menu-title-copy').map(node => node.text());
+    expect(titles).toEqual([...SMART_BI_LEAVES, '查询模板', '数据完整度', '字段映射复核', '外部软件对照']);
+    wrapper.unmount();
+  });
+
+  it('同名异租户照常投影，体验身份也不能恢复已撤销的模块叶子', async () => {
+    identity('factory_super_admin', undefined, 'FACTORY', 'P2-UNIT', 87, 'lsm_trial');
+    expect(await sidebarTitles()).toContain('生产管理');
+    identity('factory_super_admin', ['analytics'], 'FACTORY', 'LIUSHANMEN', 87, 'lsm_trial');
+    const titles = await sidebarTitles();
+    expect(titles).toContain('查询模板');
+    expect(titles).not.toContain('外部软件对照');
+    expect(titles).not.toContain('知识库反馈');
+  });
+
+  it('从侧栏数据问答进入问答页签', async () => {
+    identity('factory_super_admin', undefined, 'FACTORY', 'LIUSHANMEN', 87, 'lsm_trial');
+    const wrapper = await mountSidebar();
+    const ask = wrapper.findAll('.el-menu-item').find(item => item.text() === '数据问答');
+    expect(ask).toBeDefined();
+    await ask!.trigger('click');
+    await flushPromises();
+    expect(wrapper.vm.$router.currentRoute.value.fullPath).toBe('/smart-bi/analysis?tab=query');
+    wrapper.unmount();
+  });
+});
 
 describe('P2b「数据与分析」对工厂默认显示、按厂可关（真挂载）', () => {
   it('阳性：FACTORY 工厂超管，没有任何 analytics 配置时整组可见，含原 /smart-bi 的页', async () => {
@@ -288,10 +323,11 @@ describe('P2b「数据与分析」对工厂默认显示、按厂可关（真挂�
     expect(titles).toContain('主数据');
   });
 
-  it('P6 阳性：成本分析三项（D1）、物料均价趋势（D6）在「数据与分析」下，在制品挂在「仓储管理」下', async () => {
+  it('成本和物料分析集中在两个入口，在制品仍挂在仓储管理下', async () => {
     identity('factory_super_admin');
     const titles = await sidebarTitles();
-    for (const t of ['成本汇总', '成本损耗异常', '物料均价趋势', '在制品']) expect(titles, t).toContain(t);
+    for (const t of ['生产与成本', '进销存与物料', '在制品']) expect(titles, t).toContain(t);
+    for (const t of ['成本汇总', '成本损耗异常', '物料均价趋势']) expect(titles, t).not.toContain(t);
   });
 
   it('P6 阴性：该厂 showInSidebar=false ⇒ 搬进来的成本分析 / 物料均价跟着消失，在制品（仓储）不受影响', async () => {
@@ -299,7 +335,7 @@ describe('P2b「数据与分析」对工厂默认显示、按厂可关（真挂�
     extraFeatures = [{ moduleId: 'analytics', enabled: true, config: { showInSidebar: false } }];
     const titles = await sidebarTitles();
     expect(titles).not.toContain('数据与分析');
-    for (const t of ['成本汇总', '物料均价趋势']) expect(titles, t).not.toContain(t);
+    for (const t of ['生产与成本', '进销存与物料']) expect(titles, t).not.toContain(t);
     expect(titles).toContain('在制品');
     expect(titles).toContain('生产管理');
   });

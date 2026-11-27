@@ -1467,8 +1467,14 @@ export function branchesIn(file: string): Branch[] {
         const isPlainAlias = stringReader(body, env, 0) !== null;
         const callName = ts.isCallExpression(body) ? calleeName(body) : null;
         const knownWorkdeskComposable = callName === 'useWorkdeskIntent' || callName === 'useWorkdeskRequest';
-        // `withDefaults(defineProps<...>)` is a declaration, never a gate.
-        if (callName !== 'withDefaults' && (
+        // Vue declarations return configuration objects. The visitor still inspects
+        // conditions inside the component setup and render functions.
+        const vueDeclaration = callName === 'withDefaults' || callName === 'defineComponent';
+        // The ternary visitor already counts the condition used to initialize a ref.
+        const refInit = ts.isCallExpression(body) && callName === 'ref' && body.arguments.length === 1
+          ? body.arguments[0] : undefined;
+        const refWithConditionalInit = refInit && ts.isConditionalExpression(unwrap(refInit));
+        if (!vueDeclaration && !refWithConditionalInit && (
           isBooleanShaped(body, env) ||
           (couldHideADecision && !isPlainAlias && mentionsCarrier(body, env) &&
             (!ts.isCallExpression(body) || (!knownWorkdeskComposable && hasRoleDecision(body, env))))
@@ -1725,6 +1731,7 @@ export function buildHarness(): Promise<Harness> {
     // 截获**生产的**守卫：把 setupRouterGuards 挂到一个假 router 上。
     let captured: GuardFn | null = null;
     routerMod.setupRouterGuards({
+      resolve: routerMod.default.resolve.bind(routerMod.default),
       beforeEach: (cb: GuardFn) => {
         captured = cb;
       },

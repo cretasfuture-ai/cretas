@@ -5,6 +5,7 @@ import { getFactoryExternalAuthorizations, isExternalAuthorized } from '@/api/ex
 import { recentCalendarRange } from '@/utils/dateFormat';
 
 export const explicitNativeBiSource: InjectionKey<Readonly<Ref<boolean>>> = Symbol('explicitNativeBiSource');
+export const fixedBiHasExternalSource: InjectionKey<Readonly<Ref<boolean>>> = Symbol('fixedBiHasExternalSource');
 export const BLACKLAKE_DEFAULT_DAYS = 30;
 
 export function snapshotPeriod(latest: string, earliest?: string | null): [string, string] {

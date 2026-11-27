@@ -1,6 +1,6 @@
 <template>
   <el-tabs v-model="topTab" class="ai-explore-top-tabs">
-    <el-tab-pane :label="i18n.global.t('common.ask.uploadTab')" name="analysis">
+    <el-tab-pane v-if="!smartBiTrial" :label="i18n.global.t('common.ask.uploadTab')" name="analysis">
   <div ref="rootRef" class="smart-bi-analysis">
     <el-card class="upload-card">
       <template #header>
@@ -488,6 +488,7 @@ defineOptions({ name: 'SmartBIAnalysis' });
 import { ref, reactive, computed, onMounted, onBeforeUnmount, onDeactivated, onActivated, nextTick, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
+import { isSmartBiTrial } from '@/router/smartBiNavigation';
 import { useAppStore } from '@/store/modules/app';
 import { usePermissionStore } from '@/store/modules/permission';
 import { post } from '@/api/request';
@@ -573,6 +574,7 @@ import ChartInsightProvider from './components/ChartInsightProvider.vue';
 import { toDateString } from '@/utils/dateFormat';
 
 const authStore = useAuthStore();
+const smartBiTrial = computed(() => isSmartBiTrial(authStore.factoryId, authStore.user?.username));
 const { t } = useT();
 const factoryId = computed(() => authStore.factoryId);
 const appStore = useAppStore();
@@ -588,6 +590,7 @@ const goldMode = computed(() => false);
 const route = useRoute();
 const fixedSource = useFixedBiSource(computed(() => authStore.isFactoryViewReadOnly ? '' : factoryId.value || ''));
 function requestedTopTab() {
+  if (smartBiTrial.value) return 'query';
   if (fixedSource.state.value === 'blacklake' && route.query.tab == null && route.query.mode !== 'upload' && route.query.mode !== 'analysis') {
     return 'query';
   }
@@ -612,7 +615,7 @@ const enrichActiveSheetAnalysis = async (uploadId: number, forceRefresh = false,
 watch(() => [factoryId.value, authStore.user?.id, authStore.currentRole], invalidateEnrichmentWorkspace);
 const echartsThemeName = computed(() => appStore.theme === 'dark' ? 'cretas-dark' : 'cretas');
 const permissionStore = usePermissionStore();
-const canUpload = computed(() => permissionStore.canWrite('analytics'));
+const canUpload = computed(() => !smartBiTrial.value && permissionStore.canWrite('analytics'));
 const canViewPrice = computed(() => permissionStore.canViewPrice);
 
 const userPermissions = computed((): UserPermissions => ({

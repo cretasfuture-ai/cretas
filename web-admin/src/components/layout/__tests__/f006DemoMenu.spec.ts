@@ -37,7 +37,7 @@ describe('F006 administrator demo navigation', () => {
     }
     const sidebar = readFileSync(resolve(__dirname, '../AppSidebar.vue'), 'utf8');
     expect(sidebar).toContain('getF006DemoMenu(effectiveFactoryId.value, authStore.user?.id, roleCode.value)');
-    expect(sidebar).toContain('return [...demoMenu, ...sourceMenu]');
+    expect(sidebar).toContain('const visible = [...demoMenu, ...sourceMenu]');
     expect(sidebar).toContain('.map(item => filterMenuItem(item))');
   });
 });

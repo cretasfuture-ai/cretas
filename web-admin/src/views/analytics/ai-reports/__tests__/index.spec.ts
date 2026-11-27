@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 
-const route = { params: {} as Record<string, string> };
+const route = { params: {} as Record<string, string>, query: {} as Record<string, string> };
 const router = { push: vi.fn(), replace: vi.fn() };
 const auth = { factoryId: 'F006', factoryType: 'FACTORY', currentRole: 'factory_super_admin', user: { id: 1 } };
 const permission = { canViewPrice: true };
@@ -28,7 +28,7 @@ const globalOptions = { global: { plugins: [ElementPlus] } };
 const row = { id: 7, reportType: 'daily', periodStart: '2026-11-17', periodEnd: '2026-11-17', createdAt: '2026-11-17T20:00:00', generationStatus: 'SUCCESS' };
 
 describe('AI 经营报告页', () => {
-  beforeEach(() => { vi.clearAllMocks(); route.params = {}; });
+  beforeEach(() => { vi.clearAllMocks(); route.params = {}; route.query = {}; });
 
   it('首次读取列表还没回来时不显示「暂无报告」，回来后显示行', async () => {
     let resolveList: (value: unknown) => void = () => {};
@@ -67,6 +67,9 @@ describe('AI 经营报告页', () => {
     const wrapper = mount(ReportsView, { ...globalOptions, attachTo: document.body });
     await flushPromises();
     await wrapper.find('tbody tr').trigger('click');
+    expect(router.push).toHaveBeenCalledWith({
+      path: '/smart-bi/overview', query: { focus: 'report', reportId: 7 },
+    });
     await flushPromises();
     const body = document.querySelector('[data-testid="report-body"]');
     expect(body?.querySelector('br')).not.toBeNull();
