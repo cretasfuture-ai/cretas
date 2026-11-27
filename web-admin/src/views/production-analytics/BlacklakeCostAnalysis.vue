@@ -7,9 +7,17 @@ import { effectiveLocale } from '@/i18n/preferences';
 import { fmtMoney, fmtPercent, fmtQty } from './costAnalysisFormat';
 import BlacklakeBarChart from './BlacklakeBarChart.vue';
 import BlacklakeChartAnalysis from './BlacklakeChartAnalysis.vue';
+import CostLaborReview from './CostLaborReview.vue';
 import { blacklakeInsightChart, sortBlacklakeRows, type BlacklakeSort } from './blacklakeChartData';
 
-const props = defineProps<{ data: ExternalCostData; canViewPrice: boolean; factoryId: string; dateRange?: string }>();
+const props = defineProps<{
+  data: ExternalCostData;
+  canViewPrice: boolean;
+  factoryId: string;
+  dateRange?: string;
+  detailsOnly?: boolean;
+  laborReviewDates?: [string, string];
+}>();
 const dataVersion = computed(() => JSON.stringify([
   props.data.costCollectedAt, props.data.issueCollectedAt, props.dateRange,
 ]));
@@ -222,7 +230,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section aria-label="黑湖生产成本分析" class="blacklake-cost">
+  <CostLaborReview v-if="laborReviewDates" :factory-id="factoryId" :dates="laborReviewDates" />
+  <section v-else aria-label="黑湖生产成本分析" class="blacklake-cost">
     <div class="source-details">
       <strong>数据来源　{{ data.sourceLabel }}</strong>
       <span v-for="{ label, at } in snapshots" :key="label">
@@ -278,7 +287,7 @@ onBeforeUnmount(() => {
         材料成本按工单成本日期汇总。领料金额按明细计价，包括期间内领料（含未纳入成本汇总或未关联工单的记录）及所选工单的跨期领料。
       </p>
 
-      <el-card v-if="data.daily.length" shadow="never">
+      <el-card v-if="!detailsOnly && data.daily.length" shadow="never">
         <template #header><h3>每日成本趋势</h3></template>
         <div ref="trend" class="cost-chart" role="img" aria-label="每日总成本、材料成本与人工成本趋势" />
         <p v-if="materialCreditDays.length" class="basis">
@@ -303,7 +312,7 @@ onBeforeUnmount(() => {
         <p v-if="productPoints.some(point => point.labor)" class="basis">
           {{ t('common.blacklakeCost.laborOnlyNote', { mark: laborOnlyMark }) }}
         </p>
-        <BlacklakeBarChart :points="productPoints" :analysis-points="productAnalysisPoints"
+        <BlacklakeBarChart v-if="!detailsOnly" :points="productPoints" :analysis-points="productAnalysisPoints"
           :title="unitCostTitle" :unit-cost-unit="costUnit ?? undefined"
           :factory-id="factoryId"
           :basis="`${basis} ${unitBasis}`"
