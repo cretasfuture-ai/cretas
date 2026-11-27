@@ -1952,5 +1952,6 @@
   "common.blacklakeFixed.metric.stages": "带工序与单位的报工",
   "common.blacklakeFixed.metric.cost": "有金额的工单成本",
   "common.blacklakeFixed.metric.materials": "带计量单位的领料",
-  "common.blacklakeFixed.metric.issuePrice": "有效领料单价"
+  "common.blacklakeFixed.metric.issuePrice": "有效领料单价",
+  "common.emptyTable": "暂无数据"
 }
