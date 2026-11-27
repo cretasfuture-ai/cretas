@@ -57,14 +57,16 @@ function syncQuery(name: string | number) {
 
 <template>
   <div class="inventory-query-hub">
-    <el-tabs v-model="activeTab" class="hub-tabs" @tab-change="syncQuery">
-      <el-tab-pane label="分仓库存查询" name="by-warehouse" lazy>
+    <el-tabs data-tour="inventory.tabs" v-model="activeTab" class="hub-tabs" @tab-change="syncQuery">
+      <el-tab-pane name="by-warehouse" lazy>
+        <template #label><span data-tour="inventory.by-warehouse">分仓库存查询</span></template>
         <InventoryByWarehouse />
       </el-tab-pane>
       <el-tab-pane label="总库存查询" name="total" lazy>
         <WarehouseInventoryTotal />
       </el-tab-pane>
-      <el-tab-pane label="库存批次查询" name="batch" lazy>
+      <el-tab-pane name="batch" lazy>
+        <template #label><span data-tour="inventory.by-batch">库存批次查询</span></template>
         <WarehouseInventoryBatch />
       </el-tab-pane>
       <el-tab-pane label="半成品库存" name="semi-finished" lazy>

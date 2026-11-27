@@ -5,9 +5,11 @@ const fixture = vi.hoisted(() => ({
   get: vi.fn(),
   setWorkspaceScope: vi.fn(),
   openWorkspaceRoute: vi.fn(),
+  isTourFrame: vi.fn(() => false),
   auth: { factoryId: 'F006' as string | undefined, currentRole: 'factory_super_admin', user: { id: 1309 } as { id?: number } | undefined, isPlatform: false },
 }))
 vi.mock('@/api/request', () => ({ default: { get: fixture.get } }))
+vi.mock('@/demo/tour/frame', () => ({ isTourFrame: fixture.isTourFrame }))
 vi.mock('@/store/modules/auth', async () => {
   const { reactive } = await import('vue')
   fixture.auth = reactive(fixture.auth)
@@ -25,6 +27,25 @@ function capability(hasActiveSession = false) {
 }
 function create() { return mount(Layout, { shallow: true, global: { stubs: { 'router-view': RouterView } } }) }
 beforeEach(() => { sandboxSession.value = null; localStorage.clear(); fixture.auth.factoryId = 'F006'; fixture.auth.user = { id: 1309 }; fixture.get.mockReset(); fixture.get.mockImplementation((path: string) => path.endsWith('/capability') ? Promise.resolve(capability()) : Promise.resolve({ success: true, data: null })); fixture.setWorkspaceScope.mockClear(); fixture.openWorkspaceRoute.mockClear() })
+it.each([false, true])('skips capability lookup and recovery inside the module preview (cached session: %s)', async (hasSession) => {
+  fixture.isTourFrame.mockReturnValueOnce(true)
+  if (hasSession) {
+    sandboxSession.value = { sessionId: '8ba01349-0595-4fa2-892a-18ce2f99986f', actor: 1309, factoryId: 'F006', status: 'VERIFYING' }
+  }
+  const wrapper = create()
+  try {
+    await flushPromises()
+    expect(fixture.get).not.toHaveBeenCalled()
+    expect(fixture.openWorkspaceRoute).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-business-view]').exists()).toBe(!hasSession)
+    expect(wrapper.find('app-header-stub').exists()).toBe(false)
+    expect(wrapper.find('global-ai-control-stub').exists()).toBe(false)
+    expect(document.documentElement.dataset.tourRouteError).toBe(hasSession ? 'true' : undefined)
+  } finally {
+    wrapper.unmount()
+    delete document.documentElement.dataset.tourRouteError
+  }
+})
 it('blocks navigation and business content once capability confirms an active session', async () => {
   let resolve!: (value: unknown) => void
   fixture.get.mockImplementation((path: string) => path.endsWith('/capability') ? Promise.resolve(capability(true)) : new Promise(r => { resolve = r }))

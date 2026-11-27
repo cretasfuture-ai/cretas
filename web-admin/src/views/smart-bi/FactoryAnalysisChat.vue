@@ -676,7 +676,7 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
 
 <template>
   <section class="factory-analysis-chat" data-testid="factory-analysis-chat">
-    <header class="factory-analysis-chat__header">
+    <header class="factory-analysis-chat__header" data-tour="ask.examples" data-tour-data="empty">
       <div>
         <h2><el-icon><ChatDotRound /></el-icon> 工厂 AI 问答分析</h2>
         <p>可以按日期、产品、工序或计量单位提问。</p>
@@ -766,8 +766,8 @@ onBeforeUnmount(() => { requestVersion.value += 1; clearChartReadiness(); });
       <div v-if="catalogOpen"><el-input v-model="catalogSearch" clearable :prefix-icon="Search" placeholder="搜索分析主题、领域、画法或单位" aria-label="搜索授权图表目录" /><div class="catalog-list"><div v-for="item in filteredCatalog" :key="item.id" class="catalog-item"><strong>{{ item.familyLabel?.trim() || '分析主题未提供' }}</strong><span>{{ item.domain || '领域未提供' }} · {{ catalogChartTypeLabel(item.chartType) }} · {{ item.unit || '单位未提供' }}</span></div><el-empty v-if="!filteredCatalog.length" description="没有匹配的授权候选" :image-size="50" /></div></div>
     </el-card>
 
-    <form class="composer" @submit.prevent="sendQuestion()">
-      <el-input v-model="question" type="textarea" :rows="3" maxlength="1000" show-word-limit :disabled="pending" placeholder="例如：最近生产和质量表现有什么值得关注的变化？" data-testid="factory-analysis-input" />
+    <form class="composer" data-tour="ask.input" @submit.prevent="sendQuestion()">
+      <el-input data-tour="ask.question" data-tour-control="input" data-tour-action="type" v-model="question" type="textarea" :rows="3" maxlength="1000" show-word-limit :disabled="pending" placeholder="例如：最近生产和质量表现有什么值得关注的变化？" data-testid="factory-analysis-input" />
       <div class="composer__footer"><span>上下文：{{ contextId ? '已建立（仅限当前工厂、用户、角色和数据源）' : '新问题' }}</span><el-button type="primary" native-type="submit" :loading="pending" data-testid="factory-analysis-submit">发送问题</el-button></div>
     </form>
     <FactoryChartDetails v-if="detailsVisible" :key="detailsRenderKey" v-model="detailsVisible" :candidate="detailsCandidate" :point="detailsPoint" :refresh-scope="detailsScope" />

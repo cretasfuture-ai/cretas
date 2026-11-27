@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import VChart from 'vue-echarts';
 import '@/utils/echarts';
 import { formatBiValue, type FixedChart } from './blacklakeFixedBi';
 import { useT } from '@/i18n-pilot/useT';
+import { isTourFrame } from '@/demo/tour/frame';
+import TourChartPoint from '@/views/demo-tour/TourChartPoint.vue';
 
 const props = defineProps<{ chart: FixedChart; compact?: boolean }>();
 const { t } = useT();
+const plot = ref<InstanceType<typeof VChart>>();
 const option = computed(() => {
   const { title, kind, points, unit } = props.chart;
   return {
     animation: false,
-    tooltip: { trigger: 'axis', confine: true, renderMode: 'richText' },
+    tooltip: { trigger: 'axis', confine: true, renderMode: isTourFrame() ? 'html' : 'richText',
+      className: isTourFrame() ? 'tour-chart-tooltip' : undefined },
     grid: { top: 22, left: 20, right: 25, bottom: points.length > 10 ? 62 : 34, containLabel: true },
     xAxis: { type: 'category', data: points.map(point => point.label), axisLabel: { width: 130, overflow: 'truncate', hideOverlap: false } },
     yAxis: { type: 'value', name: unit, scale: unit === '%' },
@@ -28,14 +32,18 @@ const option = computed(() => {
 <template>
   <article class="blacklake-fixed-chart" data-testid="blacklake-fixed-chart">
     <h3>{{ chart.title }} <span>· {{ chart.unit }}</span></h3>
-    <VChart :option="option" class="plot" autoresize :aria-label="t('common.blacklakeFixed.chart.aria', { title: chart.title, unit: chart.unit })" role="img" />
+    <div class="relative" data-tour="dashboard.chart">
+      <VChart ref="plot" :option="option" class="plot" autoresize
+        :aria-label="t('common.blacklakeFixed.chart.aria', { title: chart.title, unit: chart.unit })" role="img" />
+      <TourChartPoint v-if="isTourFrame()" :chart="plot?.chart" />
+    </div>
     <section class="chart-analysis" data-testid="blacklake-chart-analysis" :aria-label="t('common.blacklakeFixed.chart.analysis')">
       <strong>{{ t('common.blacklakeFixed.chart.analysis') }}</strong>
       <p>{{ chart.finding }}</p>
       <p class="basis">{{ chart.basis }}</p>
     </section>
     <details>
-      <summary>{{ t('common.blacklakeFixed.chart.verify', { count: chart.points.length }) }}</summary>
+      <summary data-tour="dashboard.analysis" data-tour-action="click">{{ t('common.blacklakeFixed.chart.verify', { count: chart.points.length }) }}</summary>
       <table>
         <thead><tr><th scope="col">{{ t('common.blacklakeFixed.chart.item') }}</th><th scope="col">{{ t('common.blacklakeFixed.chart.value') }}</th></tr></thead>
         <tbody><tr v-for="point in chart.points" :key="point.label">
