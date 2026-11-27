@@ -225,6 +225,10 @@ for wf in MINI_WORKFLOWS:
             or not 0 <= changes.find('- id: route') < changes.find('- id: filter')):
         print(f'FAIL: {wf}/changes trusted hosted route wiring is incomplete')
         ok = False
+    route_step = changes.split('- id: route', 1)[-1].split('- id: filter', 1)[0]
+    if 'EVENT_NAME: ${{ github.event_name }}' not in route_step:
+        print(f'FAIL: {wf} router does not receive the actual GitHub event')
+        ok = False
     trigger = re.search(r'(?m)^  pull_request:\n    types: \[([^\n]+)\]', text)
     if not trigger or 'labeled' not in trigger.group(1).split(', '):
         print(f'FAIL: {wf} misses pull_request labeled recovery trigger')

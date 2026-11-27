@@ -32,11 +32,6 @@ name: RN Gate
 #    「套件绿」重新成为可信信号, 不是把整轮审计搬到每次 push。
 
 on:
-  workflow_call:
-    inputs:
-      train_sha:
-        type: string
-        required: true
   push:
     branches:
       - main
@@ -67,7 +62,7 @@ on:
 
 concurrency:
   # An unrelated label must never cancel a queued or running gate for this PR.
-  group: rn-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.ref }}-${{ inputs.train_sha || 'standard' }}
+  group: rn-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -94,7 +89,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.train_sha || '' }}
           # 三点 diff 要 merge-base; 只要提交与树, blob 按需取。
           fetch-depth: 0
           filter: blob:none
@@ -105,7 +99,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ (inputs.train_sha || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
+          EVENT_NAME: ${{ github.event_name }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
@@ -125,7 +119,7 @@ jobs:
           timeout 45s bash "$route_dir/scripts/ci/route-mini-or-hosted.sh"
       - id: filter
         env:
-          EVENT_NAME: ${{ (inputs.train_sha || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
+          EVENT_NAME: ${{ ((startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/rn-gate.txt
@@ -176,8 +170,6 @@ jobs:
           exit 1
       - uses: actions/checkout@v4
         if: ${{ needs.changes.outputs.run != 'false' }}
-        with:
-          ref: ${{ inputs.train_sha || '' }}
       - uses: actions/setup-node@v4
         if: ${{ needs.changes.outputs.run != 'false' }}
         with:

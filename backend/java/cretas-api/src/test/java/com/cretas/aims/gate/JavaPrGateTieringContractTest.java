@@ -41,6 +41,8 @@ class JavaPrGateTieringContractTest {
     private static final Path PR_GATE = REPO_ROOT.resolve(".github/workflows/java-gate-pr.yml");
     private static final Path FULL_GATE = REPO_ROOT.resolve(".github/workflows/java-full-nightly.yml");
     private static final String FULL_READY = "java-full-ready";
+    private static final String FULL_CI = "full-ci";
+    private static final String FAST_ONLY = "vars.RELEASE_TRAIN_FAST_ONLY";
     private static final String LABEL_NAMES = "github.event.pull_request.labelNames";
     private static final SpelExpressionParser EXPRESSIONS = new SpelExpressionParser();
 
@@ -141,7 +143,8 @@ class JavaPrGateTieringContractTest {
         var opened = pr("opened", "", 21, "101");
         String prGroup = groupKey(group, opened);
         for (var event : List.of(opened, pr("synchronize", "", 21, "102"), pr("reopened", "", 21, "103"),
-                pr("labeled", "ci-hosted", 21, "104"), pr("labeled", FULL_READY, 21, "105"))) {
+                pr("labeled", "ci-hosted", 21, "104"), pr("labeled", FULL_READY, 21, "105"),
+                pr("labeled", FULL_CI, 21, "115"))) {
             assertThat(groupKey(group, event)).as("same PR gate concurrency key for %s", event).isEqualTo(prGroup);
             assertThat(evaluate(cancel, event)).as("new PR runs must cancel superseded runs").isEqualTo(true);
             assertThat(evaluate(changes, event)).as("eligible PR events must run changes").isEqualTo(true);
@@ -193,6 +196,8 @@ class JavaPrGateTieringContractTest {
                 .as("the recovery label alone must not start the full suite").isEqualTo(false);
         assertThat(evaluate(condition, pr("labeled", FULL_READY, 21, "110")))
                 .as("adding the final-candidate label must run the full suite").isEqualTo(true);
+        assertThat(evaluate(condition, pr("labeled", FULL_CI, 21, "115")))
+                .as("the explicit full-ci label must run the full suite").isEqualTo(true);
         assertThat(evaluate(condition, candidate))
                 .as("a new head retaining the final-candidate label must run the full suite").isEqualTo(true);
         assertThat(evaluate(condition, mergeGroup("refs/heads/gh-readonly-queue/main/pr-21-a", "113")))
@@ -225,6 +230,8 @@ class JavaPrGateTieringContractTest {
             assertRequiredCheck(check, with(changed, LABEL_NAMES, List.of(FULL_READY)),
                     "new head retaining java-full-ready", !fast);
             assertRequiredCheck(check, hosted, "ci-hosted label event", true);
+            assertRequiredCheck(check, with(pr("labeled", FULL_CI, 21, "130"), FAST_ONLY, "1"),
+                    "full-ci opt-in", true);
             assertRequiredCheck(check, group, "changed merge group", true);
             assertRequiredCheck(check, unchangedGroup, "run=false merge group", false);
 
@@ -234,6 +241,21 @@ class JavaPrGateTieringContractTest {
             assertThat(evaluate(check.jobIf(), skipped)).as("%s skips unrelated labels", check.id())
                     .isEqualTo(false);
             assertThat(reportedName(check.jobIf(), check.name(), skipped)).isNotEqualTo(check.id());
+        }
+    }
+
+    @Test
+    @DisplayName("cutover opens full lanes only for the same-repository train or explicit full-ci PR")
+    void trainCutoverKeepsLegacyChecksOnTheTrainAndFullCiOptIn() throws IOException {
+        var normal = with(pr("synchronize", "", 21, "131"), FAST_ONLY, "1");
+        var train = with(normal, "github.head_ref", "train/20261127-1200");
+        var forkWithTrainName = with(train, "github.event.pull_request.head.repo.full_name", "outside/cretas");
+        var requested = with(with(normal, LABEL_NAMES, List.of(FULL_CI)), "github.head_ref", "codex/example");
+        for (RequiredCheck check : requiredChecks()) {
+            assertThat(evaluate(check.changesIf(), normal)).isEqualTo(false);
+            assertThat(evaluate(check.changesIf(), forkWithTrainName)).isEqualTo(false);
+            assertRequiredCheck(check, train, "same-repo train", true);
+            assertRequiredCheck(check, requested, "explicit full-ci", true);
         }
     }
 
@@ -341,7 +363,7 @@ class JavaPrGateTieringContractTest {
     }
 
     private static Map<String, Object> pr(String action, String label, int number, String runId) {
-        return Map.of(
+        var event = new HashMap<String, Object>(Map.of(
                 "github.event_name", "pull_request",
                 "github.event.action", action,
                 "github.event.label.name", action.equals("labeled") ? label : "",
@@ -351,7 +373,13 @@ class JavaPrGateTieringContractTest {
                 LABEL_NAMES, label.isEmpty() ? List.of() : List.of(label),
                 "needs.changes.result", "success",
                 "needs.changes.outputs.run", "true",
-                "cancelled", false);
+                "cancelled", false));
+        event.put("github.base_ref", "main");
+        event.put("github.head_ref", "codex/example");
+        event.put("github.repository", "cretasfuture-ai/cretas");
+        event.put("github.event.pull_request.head.repo.full_name", "cretasfuture-ai/cretas");
+        event.put(FAST_ONLY, "");
+        return event;
     }
 
     private static Map<String, Object> mergeGroup(String ref, String runId) {
@@ -423,6 +451,8 @@ class JavaPrGateTieringContractTest {
             }
             case "format" -> evaluate(method.getChild(0), context).toString()
                     .replace("{0}", evaluate(method.getChild(1), context).toString());
+            case "startsWith" -> evaluate(method.getChild(0), context).toString()
+                    .startsWith(evaluate(method.getChild(1), context).toString());
             default -> throw new AssertionError("Unsupported workflow function: " + method.getName());
         };
     }
@@ -445,8 +475,8 @@ class JavaPrGateTieringContractTest {
                 .contains("schedule:")
                 .contains("cron: '37 18 * * *'")
                 .contains("workflow_call:")
-                .contains("ref: ${{ github.event_name == 'pull_request'"
-                        + " && github.event.pull_request.head.sha || github.sha }}")
+                .contains("ref: ${{ inputs.train_sha || (github.event_name == 'pull_request'"
+                        + " && github.event.pull_request.head.sha) || github.sha }}")
                 .contains("java-test-ratchet.py")
                 .contains("maven.test.failure.ignore=true")
                 .contains("steps.ratchet.outputs.rc != '0'")

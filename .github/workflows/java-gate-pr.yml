@@ -14,11 +14,6 @@ name: Java Gate
 # `java-full-ready` 全量负责最终候选覆盖；两者缺一不可。
 
 on:
-  workflow_call:
-    inputs:
-      train_sha:
-        type: string
-        required: true
   # pull_request 不带 paths (合并队列/必需检查要求每个 PR 都报告结果); 触发路径清单在
   # scripts/ci/trigger-paths/java-gate-pr.txt, 由下面的 changes 作业判定原作业跑不跑。
   pull_request:
@@ -30,7 +25,7 @@ concurrency:
   # merge_group 下没有 pull_request.number: 若只用它, 所有队列运行同组互相取消 ⇒ 回落到 github.ref
   # (队列分支 gh-readonly-queue/... 每个合并组唯一)。
   # An unrelated label must never cancel a queued or running gate for this PR.
-  group: java-pr-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}-${{ inputs.train_sha || 'standard' }}
+  group: java-pr-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -68,7 +63,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.train_sha || '' }}
           # 三点 diff 要 merge-base; 只要提交与树, blob 按需取。
           fetch-depth: 0
           filter: blob:none
@@ -79,7 +73,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ (inputs.train_sha || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
+          EVENT_NAME: ${{ github.event_name }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
@@ -99,14 +93,14 @@ jobs:
           timeout 45s bash "$route_dir/scripts/ci/route-mini-or-hosted.sh"
       - id: filter
         env:
-          EVENT_NAME: ${{ (inputs.train_sha || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
+          EVENT_NAME: ${{ ((startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/java-gate-pr.txt
       - id: restore-paths
         continue-on-error: true # missing output fails only factory-restore-cli
         env:
-          EVENT_NAME: ${{ (inputs.train_sha || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
+          EVENT_NAME: ${{ ((startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/java-factory-restore-cli.txt
@@ -142,7 +136,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.train_sha || github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           # 合并 base 需要共同祖先; 浅克隆合不了。
           fetch-depth: 0
       # 闸要跑在【合并结果】上, 不是 PR 分支自己 (见该 action 的注释)。
@@ -320,7 +314,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.train_sha || github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           # 合并 base 需要共同祖先; 浅克隆合不了。
           fetch-depth: 0
           # 只要提交与树, 历史 blob 按需取: 共同祖先照样有, 拉取量大幅减少(慢 checkout 的缓解)。
@@ -474,14 +468,13 @@ jobs:
       - uses: actions/checkout@v4
         if: ${{ needs.changes.outputs.run != 'false' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || !contains(github.event.pull_request.labels.*.name, 'java-full-ready')) }}
         with:
-          ref: ${{ inputs.train_sha || '' }}
           sparse-checkout: scripts/ci/java-gate-shard-summary.sh
           sparse-checkout-cone-mode: false
       - name: Require every shard to succeed
         if: ${{ needs.changes.outputs.run != 'false' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || !contains(github.event.pull_request.labels.*.name, 'java-full-ready')) }}
         env:
           RESULT: ${{ needs.fast-contracts-shard.result }}
-          EVENT_NAME: ${{ (inputs.train_sha || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
+          EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/ci/java-gate-shard-summary.sh fast-contracts "$RESULT"
@@ -507,14 +500,13 @@ jobs:
       - uses: actions/checkout@v4
         if: ${{ needs.changes.outputs.run != 'false' }}
         with:
-          ref: ${{ inputs.train_sha || '' }}
           sparse-checkout: scripts/ci/java-gate-shard-summary.sh
           sparse-checkout-cone-mode: false
       - name: Require every shard to succeed
         if: ${{ needs.changes.outputs.run != 'false' }}
         env:
           RESULT: ${{ needs.postgres-reversal-concurrency-shard.result }}
-          EVENT_NAME: ${{ (inputs.train_sha || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
+          EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/ci/java-gate-shard-summary.sh postgres-reversal-concurrency "$RESULT"
@@ -534,7 +526,6 @@ jobs:
         run: exit 1
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.train_sha || '' }}
           # PR merge tree / merge group, with the legacy exporter revision in history.
           fetch-depth: 0
           persist-credentials: false
