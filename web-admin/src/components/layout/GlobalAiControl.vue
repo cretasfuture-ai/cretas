@@ -2,6 +2,7 @@
 import { canStartDemo } from '@/demo/demoCapability';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
+import { i18n } from '@/i18n';
 import { useAuthStore } from '@/store/modules/auth';
 import { usePermissionStore, type ModuleName } from '@/store/modules/permission';
 import { nativePlayback } from '@/demo/f006NativeRuntime';
@@ -13,6 +14,7 @@ import {
 
 const props = defineProps<{ bootstrapReady: boolean }>();
 const router = useRouter();
+const { t } = i18n.global;
 const auth = useAuthStore();
 const permissions = usePermissionStore();
 const open = ref(false);
@@ -110,8 +112,8 @@ onBeforeUnmount(() => { resize?.disconnect(); dispose?.(); document.body.classLi
       <div data-ai-page-agent>
         <p class="dialog-intro">说明本次要办的业务。AI 会跳转到原页面，逐项填写并提交；每次提交后停留展示，只有点击“下一模块”才继续。</p>
         <el-input v-model="prompt" type="textarea" :rows="5" :maxlength="3000" show-word-limit aria-label="全局AI操作任务" placeholder="例如：向指定供应商采购指定物料，填写数量、单价，保存采购草稿后停留。也可以说明后续的销售或生产操作。" :disabled="state.phase === 'preparing'" />
-        <el-checkbox v-if="canSandbox" v-model="sandbox" disabled>使用可清空的隔离演示数据</el-checkbox>
-        <p class="scope-hint">本轮业务数据位于当前工厂的隔离沙盒，结束演示后清空。</p>
+        <el-checkbox v-if="canSandbox" v-model="sandbox" disabled>{{ t('common.globalAiControl.sandboxLabel') }}</el-checkbox>
+        <p class="scope-hint">{{ t('common.globalAiControl.sandboxHint') }}</p>
         <el-alert v-if="localError" :title="localError" type="error" :closable="false" />
         <p v-if="state.phase === 'preparing'" role="status">{{ state.stage }}</p>
       </div>
