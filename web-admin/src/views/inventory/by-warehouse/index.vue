@@ -28,6 +28,7 @@ import { resolveWarehouseInventoryEmpty } from './warehouseInventoryEmptyState';
 import { aggregateInventory, isCompleteInventory, numericQuantity } from './inventoryAggregation';
 import { usePermissionStore } from '@/store/modules/permission';
 import { formatAmount, fmtQty } from '@/utils/tableFormatters';
+import { toUtcDateString } from '@/utils/dateFormat';
 import { relativeRange } from '@/utils/listFilters';
 import { i18n } from '@/i18n';
 
@@ -389,7 +390,7 @@ function getMaterialReceiptAge(receiptDate?: string | null): number | null {
   if (!receiptDate || !/^\d{4}-\d{2}-\d{2}$/.test(receiptDate)) return null;
   const receiptTime = Date.parse(receiptDate);
   const today = receiptAgeAsOf.value;
-  if (!Number.isFinite(receiptTime) || new Date(receiptTime).toISOString().slice(0, 10) !== receiptDate
+  if (!Number.isFinite(receiptTime) || toUtcDateString(new Date(receiptTime)) !== receiptDate
     || receiptTime > today) return null;
   return (today - receiptTime) / 86_400_000;
 }

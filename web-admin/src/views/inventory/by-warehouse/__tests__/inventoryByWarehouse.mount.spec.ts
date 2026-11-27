@@ -119,7 +119,7 @@ it('exports only the filtered finished goods summary and omits prices for a rest
 });
 
 describe('分仓库存查询 —— 缺陷 A: 账面/可用并排显示，各自标清口径', () => {
-  it('shows material receipt age by business date and preserves missing dates as unknown', async () => {
+  it('shows material receipt age by business date and leaves missing or invalid dates unknown', async () => {
     const receipt = { id: 'age-1', batchNumber: 'AGE-1', materialName: 'A' };
     apiGet.mockImplementation(async (url: string) => {
       if (url.includes('/factories/network')) return NETWORK_RESP;
@@ -128,13 +128,14 @@ describe('分仓库存查询 —— 缺陷 A: 账面/可用并排显示，各自
         { ...receipt, receiptDate: '2026-11-25' },
         { ...receipt, id: 'age-2' },
         { ...receipt, id: 'age-3', receiptDate: '2026-11-27' },
+        { ...receipt, id: 'age-4', receiptDate: '2026-02-30' },
       ]);
     });
     vi.setSystemTime(new Date('2026-11-26T16:01:00Z'));
     const wrapper = mountPage();
     try {
       await settle();
-      expect(wrapper.findAll('[data-testid="receipt-age"]').map(cell => cell.text())).toEqual(['2', '—', '0']);
+      expect(wrapper.findAll('[data-testid="receipt-age"]').map(cell => cell.text())).toEqual(['2', '—', '0', '—']);
     } finally {
       wrapper.unmount();
       vi.useRealTimers();
