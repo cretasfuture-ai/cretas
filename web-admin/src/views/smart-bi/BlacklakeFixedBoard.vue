@@ -38,14 +38,14 @@ const snapshot = computed(() => fixedBiSnapshot(props.module === 'dashboard' ? '
   conciseSynthesis.value.incomplete ? { production: null, cost: null } : prior.value));
 const visibleCharts = computed(() => {
   const charts = chartsForModule(snapshot.value.charts, props.module);
-  if (!['dashboard', 'trend'].includes(props.module)) return charts;
+  if (!['dashboard', 'factory', 'trend'].includes(props.module)) return charts;
   const daily = props.module === 'trend';
   const issues = (current.value.cost?.materialIssues ?? []).filter(row => !selection.value ||
     (row.issueDate >= selection.value[0] && row.issueDate <= selection.value[1]));
   const issue = issueValueChart(issues, daily,
     t(daily ? 'common.blacklakeFixed.synthesis.issueDaily' : 'common.blacklakeFixed.synthesis.issueTop'),
     t('common.blacklakeFixed.synthesis.issueBasis'));
-  return issue ? [...charts.filter(c => daily || chartGroup(c.key) !== 'issues'), issue] : charts;
+  return issue ? [...(props.module === 'dashboard' ? charts.filter(c => chartGroup(c.key) !== 'issues') : charts), issue] : charts;
 });
 const featured = computed(() => featuredCharts(visibleCharts.value, props.module));
 const isKpi = computed(() => ['kpi', 'indicator'].includes(props.module));
@@ -63,7 +63,7 @@ const cards = computed(() => {
     const good = same.reduce((n, r) => n + r.goodQty, 0), defect = same.reduce((n, r) => n + r.defectQty, 0);
     return good + defect ? `${unit}: ${(100 * defect / (good + defect)).toFixed(1)}%` : '';
   }).filter(Boolean).join(' / ');
-  const summary = current.value.cost?.summary;
+  const summary = current.value.cost?.permissionMessage ? null : current.value.cost?.summary;
   return [
     ['finished', perUnit(finished, 'goodQty')], ['good', perUnit(rows, 'goodQty')],
     ['defect', rates || '—'],

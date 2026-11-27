@@ -33,6 +33,6 @@ export function chartsForModule(charts: FixedChart[], module: FixedBiModule): Fi
 }
 export function featuredCharts(charts: FixedChart[], module: FixedBiModule): FixedChart[] {
   const groups = chartGroups.map(group => charts.filter(c => chartGroup(c.key) === group));
-  const preferred = groups.map((items, index) => items.find(c => index === 0 ? c.key === 'finished-KG' : index === 1 ? c.key === 'cost-product' : index === 2 ? c.key.includes('砍排修油') && c.total > 0 : index === 3 ? c.key.includes('出料') : c.key.startsWith('issues-')) ?? items[0]).filter((c): c is FixedChart => !!c);
+  const preferred = groups.map((items, index) => items.find(c => index === 0 ? c.key === 'finished-KG' : index === 1 ? c.key === 'cost-product' : index === 2 ? c.key.includes('砍排修油') && c.total > 0 : index === 3 ? c.key.includes('出料') : c.key === 'issues-value' || c.key === 'issues-daily') ?? items[0]).filter((c): c is FixedChart => !!c);
   return preferred.slice(0, module === 'report' ? 3 : 6);
 }
