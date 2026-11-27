@@ -84,13 +84,19 @@ function syncQuery(name: string | number) {
         <PAProduction />
       </el-tab-pane>
       <el-tab-pane :label="t('production.analysis_tabs.bom-achievement')" name="bom-achievement" lazy>
-        <BomAchievement />
+        <el-alert v-if="hasExternalSource" :title="t('common.blacklakeFixed.gap.bom')" type="warning" :closable="false" show-icon />
+        <BomAchievement v-else-if="showAnalyticsTabs || externalSource === 'native'" />
       </el-tab-pane>
       <el-tab-pane :label="t('production.analysis_tabs.process-io')" name="process-io" lazy>
-        <ProcessIOComparison />
+        <template v-if="hasExternalSource">
+          <el-alert :title="t('common.blacklakeFixed.gap.process')" type="warning" :closable="false" show-icon />
+          <PAProduction force-external-source />
+        </template>
+        <ProcessIOComparison v-else-if="showAnalyticsTabs || externalSource === 'native'" />
       </el-tab-pane>
       <el-tab-pane :label="t('production.analysis_tabs.labor-efficiency')" name="labor-efficiency" lazy>
-        <LaborEfficiency />
+        <el-alert v-if="hasExternalSource" :title="t('common.blacklakeFixed.gap.labor')" type="warning" :closable="false" show-icon />
+        <LaborEfficiency v-else-if="showAnalyticsTabs || externalSource === 'native'" />
       </el-tab-pane>
       <el-tab-pane v-if="showAnalyticsTabs" label="成品出厂核算" name="yield-cost" lazy>
         <PAYieldCost />
