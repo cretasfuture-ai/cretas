@@ -44,6 +44,24 @@ describe('BlacklakeProductionOverview finished goods reports', () => {
     i18n.global.locale.value = 'zh-CN';
   });
 
+  it('reports missing and sparse days from actual counts and leaves complete periods quiet', () => {
+    const history = Array.from({ length: 14 }, (_, i) => ({ date: `2026-11-${String(i + 1).padStart(2, '0')}`, count: 20 }));
+    const counts = [...history, ...[15, 16, 17, 18, 19, 20, 21].map(day => ({ date: `2026-11-${day}`, count: 20 }))];
+    expect(mountCard({ weekEnd: '2026-11-21', latestReportDate: '2026-11-21', dailyReportCounts: counts }).findAll('[role="status"]')).toHaveLength(0);
+    const card = mountCard({ weekEnd: '2026-11-21', latestReportDate: '2026-11-21', dailyReportCounts: counts.filter(row => row.date !== '2026-11-19').map(row => row.date === '2026-11-20' ? { ...row, count: 2 } : row) });
+    expect(card.get('[role="status"]').text()).toContain('2026-11-19 没有报工');
+    expect(card.get('[role="status"]').text()).toContain('2026-11-20 报工偏少');
+  });
+
+  it('warns for the observed November 21–27 Blacklake reporting gap', () => {
+    const observed = [41, 30, 45, 41, 43, 51, 28, 40, 23, 53, 34, 31, 24, 19];
+    const dailyReportCounts = observed.map((count, i) => ({ date: `2026-11-${String(i + 7).padStart(2, '0')}`, count }));
+    dailyReportCounts.push({ date: '2026-11-24', count: 4 }, { date: '2026-11-26', count: 2 });
+    const card = mountCard({ weekEnd: '2026-11-27', latestReportDate: '2026-11-26', dailyReportCounts });
+    const message = card.get('[role="status"]').text();
+    for (const day of ['2026-11-21', '2026-11-22', '2026-11-23', '2026-11-25', '2026-11-27', '2026-11-24', '2026-11-26']) expect(message).toContain(day);
+  });
+
   it('warns on an old business date even when the snapshot and current week are fresh', () => {
     const card = mountCard({ latestReportDate: '2026-11-24', weekEnd: '2026-11-27', weekOutput: output });
     expect(card.get('[role="status"]').text()).toBe('数据未更新');

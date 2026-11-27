@@ -138,6 +138,11 @@ async def load_external_production_overview(factory_id: str) -> dict | None:
                WHERE factory_id = $1 AND source_system = 'blacklake' AND report_date <= $2""",
             factory_id, today,
         ) if collected else None
+        daily_counts = await conn.fetch(
+            """SELECT report_date, COUNT(*) AS row_count FROM fact_external_production_daily
+               WHERE factory_id = $1 AND source_system = 'blacklake' AND report_date <= $2
+               GROUP BY report_date ORDER BY report_date""", factory_id, today,
+        ) if collected else []
         totals = await conn.fetch(
             """WITH finished AS (
                    SELECT report_date, unit, good_qty FROM fact_external_production_daily
@@ -163,6 +168,7 @@ async def load_external_production_overview(factory_id: str) -> dict | None:
         "latestReportDate": totals[0]["latest_date"] if totals else None,
         "earliestActivityDate": activity["first_day"] if activity else None,
         "latestActivityDate": activity["last_day"] if activity else None,
+        "dailyReportCounts": [{"date": row["report_date"], "count": row["row_count"]} for row in daily_counts],
         "latestOutput": quantities("latest_qty"), "weekOutput": quantities("week_qty"),
         "weekStart": monday, "weekEnd": today,
     }
