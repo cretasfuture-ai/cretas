@@ -4,8 +4,12 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock
+from urllib.request import Request
 
 from p2r3_db import ScopedDatabase
+from p2r3_http import ScopedHttp
 
 
 EXPANSION = runpy.run_path(str(Path(__file__).with_name("p2r3-expand.py")))
@@ -60,3 +64,17 @@ class ExpansionScheduleTest(unittest.TestCase):
                     actor.reconcile_delivery_collision(entry, route, payload)
                     self.assertNotIn("delivery", actor.chain)
                     self.assertEqual(409, actor.state["resolved_rejections"][0]["http_status"])
+
+    def test_reused_https_never_replays_an_interrupted_write(self):
+        gateway = ScopedHttp("https://example.test", None)
+        gateway.send = Mock(side_effect=OSError("interrupted"))
+        with self.assertRaisesRegex(OSError, "interrupted"):
+            gateway.open(Request("https://example.test/write", data=b"{}", method="POST"), timeout=2)
+        self.assertEqual(1, gateway.send.call_count)
+
+    def test_reused_https_can_refresh_a_read_only_connection(self):
+        gateway = ScopedHttp("https://example.test", None)
+        response = SimpleNamespace(status=200)
+        gateway.send = Mock(side_effect=[OSError("interrupted"), response])
+        self.assertIs(response, gateway.open(Request("https://example.test/read"), timeout=2))
+        self.assertEqual(2, gateway.send.call_count)

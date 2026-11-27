@@ -13,6 +13,7 @@ from urllib.request import Request
 from p2r2_dates import (UPDATE_TIMESTAMP_TABLES, build_changes, render_transaction, verify_balances,
                         verify_issued_lots)
 from p2r3_db import ScopedDatabase
+from p2r3_http import ScopedHttp
 
 
 HERE = Path(__file__).resolve().parent
@@ -70,6 +71,7 @@ class Expansion(Pilot):
             save(directory / "p2-created-ids.json", {"task": "LSMDEMO-DATA-1127-P2R3", "factory_id": "LSMDEMO",
                                                      "ids": [], "chains": {}})
         super().__init__(directory, day, ordinal, True)
+        self.session = ScopedHttp(PILOT["ORIGIN"], self.session)
         self.db = db
         if db is not None:
             self.query = db.rows
@@ -578,7 +580,10 @@ def execute_month(args, schedule, db):
         if not outside_file.exists():
             require(not runner.chain, "No outside-tenant baseline exists for a chain with writes")
             save(outside_file, outside_counts(db.rows))
-        result = runner.run()
+        try:
+            result = runner.run()
+        finally:
+            runner.session.close()
         if "other_factory_modules" not in result:
             outside = {key: tuple(value) for key, value in json.loads(outside_file.read_text(encoding="utf-8")).items()}
             result["other_factory_modules"] = verify_outside_counts(outside, db.rows)
@@ -597,13 +602,16 @@ def execute_month(args, schedule, db):
                             "ap": pilot["transactions"]["AP_INVOICE"]["amount"], "vouchers": pilot["vouchers"]})
         require(len(results) == len(schedule) and all(len(row["vouchers"]) == 2 for row in results),
                 "The full month's chains must reconcile before closing")
-        runner.login()
-        before, after = runner.close_period()
-        result = {"month": args.start.strftime("%Y-%m"), "chains": len(results), "period_before": before,
-                  "period_after": after, "packs": sum(row["packs"] for row in results),
-                  "ar": str(sum(Decimal(row["ar"]) for row in results)),
-                  "ap": str(sum(Decimal(row["ap"]) for row in results)),
-                  "posted_vouchers": sum(len(row["vouchers"]) for row in results), "etl": runner.refresh_etl("month-etl")}
+        try:
+            runner.login()
+            before, after = runner.close_period()
+            result = {"month": args.start.strftime("%Y-%m"), "chains": len(results), "period_before": before,
+                      "period_after": after, "packs": sum(row["packs"] for row in results),
+                      "ar": str(sum(Decimal(row["ar"]) for row in results)),
+                      "ap": str(sum(Decimal(row["ap"]) for row in results)),
+                      "posted_vouchers": sum(len(row["vouchers"]) for row in results), "etl": runner.refresh_etl("month-etl")}
+        finally:
+            runner.session.close()
         facts = runpy.run_path(str(HERE / "p2r3-month-facts.py"))["read_month"](args.directory, args.start.month, db)
         result["facts"] = facts
         result["facts_complete"] = all(row["expected"] == row["matched"] and not row["missing"] for row in facts[:2]) and (
