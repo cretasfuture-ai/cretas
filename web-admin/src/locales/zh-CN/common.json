@@ -1977,6 +1977,7 @@
   "common.blacklakeFixed.synthesis.collapse": "收起",
   "common.blacklakeFixed.synthesis.missingDays": "{count} 天没有报工记录，最近为 {dates}",
   "common.blacklakeFixed.synthesis.gapUnavailable": "数据缺口：未采到快照",
+  "common.blacklakeFixed.synthesis.historyUnavailable": "历史报工读取失败，无法完整判断报工偏少",
   "common.blacklakeFixed.synthesis.gapMissing": "数据缺口：{dates} 黑湖没有报工；源头没有数据，不是产量为 0",
   "common.blacklakeFixed.synthesis.gapLow": "{dates} 报工偏少，期间数值可能偏小",
   "common.blacklakeFixed.synthesis.notProvided": "缺数据：黑湖未提供",

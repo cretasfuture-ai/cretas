@@ -24,7 +24,7 @@ export function detectBlacklakeDataGaps(rows: ExternalProductionRow[], period: P
 }
 
 export function blacklakeSynthesis(snapshot: Snapshot, overview: ExternalProductionOverview | null,
-  previous: Period | null, t: Translate, history: ExternalProductionRow[] = snapshot.production?.rows ?? []) {
+  previous: Period | null, t: Translate, history: ExternalProductionRow[] = snapshot.production?.rows ?? [], historyAvailable = true) {
   const rows = snapshot.production?.rows ?? [];
   const number = (n: number, digits: number) => n.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
   const findings: string[] = [];
@@ -77,11 +77,12 @@ export function blacklakeSynthesis(snapshot: Snapshot, overview: ExternalProduct
     else {
       if (gap.missing.length) warnings.push(t('common.blacklakeFixed.synthesis.gapMissing', { dates: gap.missing.join(', ') }));
       if (gap.low.length) warnings.push(t('common.blacklakeFixed.synthesis.gapLow', { dates: gap.low.join(', ') }));
+      if (!historyAvailable) warnings.push(t('common.blacklakeFixed.synthesis.historyUnavailable'));
       if (gap.stale) warnings.push(t('common.blacklakeFixed.synthesis.stale'));
     }
   }
   const incomplete = !!previous && (!overview?.earliestActivityDate || previous[0] < overview.earliestActivityDate);
   if (incomplete) warnings.push(t('common.blacklakeFixed.synthesis.incomplete'));
   if (warnings.length) findings.push(warnings.join('；'));
-  return { findings: findings.slice(0, 5), incomplete };
+  return { findings: findings.slice(0, 5), warning: warnings.join('；'), incomplete };
 }

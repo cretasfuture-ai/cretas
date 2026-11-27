@@ -15,6 +15,7 @@ vi.mock('@/api/smartbi/factoryGold', () => ({
   getReportComparison: vi.fn(),
 }));
 import Board from '../BlacklakeFixedBoard.vue';
+import { getExternalProduction } from '@/api/smartbi/factoryGold';
 
 const stubs = {
   BlacklakeFixedChart: { props: ['chart'], template: '<div class="test-chart">{{ chart.key }}</div>' },
@@ -23,12 +24,19 @@ const stubs = {
   ElButton: { template: '<button><slot /></button>' },
   ElTabs: { template: '<div><slot /></div>' }, ElTabPane: true, ElDatePicker: true, ElDrawer: true, ElEmpty: true,
 };
-async function show(module: FixedBiModule) {
-  const wrapper = mount(Board, { props: { factoryId: 'LIUSHANMEN', module, defaultPeriod: ['2026-11-10', '2026-11-10'], overview: { earliestActivityDate: '2026-10-15', snapshotCollectedAt: '2026-11-27T00:00:00Z', latestReportDate: '2026-11-10' } as never }, global: { stubs } });
+async function show(module: FixedBiModule, period: [string, string] = ['2026-11-10', '2026-11-10']) {
+  const wrapper = mount(Board, { props: { factoryId: 'LIUSHANMEN', module, defaultPeriod: period, overview: { earliestActivityDate: '2026-10-15', snapshotCollectedAt: '2026-11-27T00:00:00Z', latestReportDate: '2026-11-10' } as never }, global: { stubs } });
   await flushPromises();
   return wrapper;
 }
 describe('Blacklake board module rendering', () => {
+  it('renders synthesis findings as visible page content', async () => {
+    const w = await show('factory');
+    const synthesis = w.get('[data-testid="blacklake-synthesis"]');
+    expect(synthesis.find('template').exists()).toBe(false);
+    expect(synthesis.get('li').text()).toContain('成品入库');
+    w.unmount();
+  });
   it.each<FixedBiModule>(['cost', 'costVariance', 'costExceptions'])('%s shows full cost analysis', async module => {
     const w = await show(module);
     expect(w.get('.test-cost').text()).toBe('full');
@@ -40,6 +48,26 @@ describe('Blacklake board module rendering', () => {
     const w = await show('finance');
     expect(w.get('[data-testid="blacklake-synthesis"]').text()).not.toContain('未采到快照');
     w.unmount();
+  });
+  it('cost summary keeps data-gap warning within its two lines', async () => {
+    const w = await show('cost', ['2026-11-10', '2026-11-12']);
+    const findings = w.findAll('[data-testid="blacklake-synthesis"] li');
+    expect(findings.length).toBeLessThanOrEqual(2);
+    expect(findings.map(item => item.text()).join(' ')).toContain('2026-11-11, 2026-11-12 黑湖没有报工');
+    w.unmount();
+  });
+  it('warns when history needed for low-activity detection cannot be loaded', async () => {
+    const mock = vi.mocked(getExternalProduction);
+    const original = mock.getMockImplementation()!;
+    mock.mockImplementation(async (...args) => {
+      if (args[0].startDate === '2026-08-12') throw new Error('history unavailable');
+      return original(...args);
+    });
+    try {
+      const w = await show('factory');
+      expect(w.get('[data-testid="blacklake-synthesis"]').text()).toContain('历史报工读取失败');
+      w.unmount();
+    } finally { mock.mockImplementation(original); }
   });
   it.each<FixedBiModule>(['kpi', 'indicator'])('%s shows missing-data cards, no chart wall', async module => {
     const w = await show(module);
