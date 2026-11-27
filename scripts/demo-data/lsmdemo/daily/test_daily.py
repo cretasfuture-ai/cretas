@@ -97,9 +97,74 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(result, valid_plan())
         self.assertEqual([mark["tag"] for mark in audit], list(model.MODELS))
         self.assertEqual(audit[-1]["source"], "Aurora loopback Ollama")
+        self.assertEqual(audit[-1]["outcome"], "validated")
+        self.assertGreaterEqual(audit[-1]["elapsed_seconds"], 0)
+
+    def test_qwen38_is_never_selected(self):
+        inference = Mock()
+        with self.assertRaisesRegex(model.ModelUnavailable, "no approved local model"):
+            model.generate(FRIDAY, CATALOG, [], [],
+                           list_tags=lambda: {"pomelox-eval-qwen38-gsq-iq3s:20260910"}, infer=inference)
+        inference.assert_not_called()
 
 
 class SafetyTest(unittest.TestCase):
+    def test_tail_lot_blocks_entering_live_chain(self):
+        db = Mock()
+        control = Mock()
+        control.actor = 1765
+        control.supplier_inputs.return_value = (1, [{"materialTypeId": "pack", "quantity": 94}])
+        counters = {factory: {} for factory in ("LSMDEMO", *reads.OUTSIDE)}
+        evidence = {}
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(run, "DailyChain", return_value=control) as factory,
+              patch.dict(run.PILOT, {"read_master": Mock(return_value={"packagingId": "pack"})}),
+              patch.object(reads, "counts", return_value=counters),
+              patch.object(reads, "key_owners", return_value=[]),
+              patch.object(reads, "load_catalog", return_value=({"day": FRIDAY.isoformat()}, {}, {}, {}, [])),
+              patch.object(run, "verify_gateway"),
+              patch.object(reads, "workshop_packaging",
+                           return_value={"warehouse_id": "workshop", "competing_lots": 1,
+                                         "available_quantity": "0.814000"}),
+              patch.object(model, "generate") as generate):
+            with self.assertRaisesRegex(run.StockConflict, "Pre-existing workshop packaging"):
+                run.business_run(db, Path(directory), {"db_host": "fixture"}, FRIDAY, evidence, execute=True)
+        self.assertEqual(evidence["stage"], "read_only_preflight")
+        self.assertEqual(evidence["workshop_packaging_baseline"]["available_quantity"], "0.814000")
+        factory.assert_called_once()
+        generate.assert_not_called()
+        control.mutation.assert_not_called()
+
+    def test_pending_checkpoint_does_not_bypass_stock_recheck_after_model(self):
+        db = Mock()
+        control = Mock()
+        control.actor = 1765
+        control.supplier_inputs.return_value = (1, [{"materialTypeId": "pack", "quantity": 94}])
+        counters = {factory: {} for factory in ("LSMDEMO", *reads.OUTSIDE)}
+        clean = {"warehouse_id": "workshop", "competing_lots": 0, "available_quantity": "0"}
+        tail = {**clean, "competing_lots": 1, "available_quantity": "0.814000"}
+        evidence = {"model": []}
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(run, "DailyChain", return_value=control) as factory,
+              patch.dict(run.PILOT, {"read_master": Mock(return_value={"packagingId": "pack"})}),
+              patch.object(run, "known_documents", return_value=(set(), {("LSM-20261127-01", "purchase")})),
+              patch.object(reads, "counts", return_value=counters),
+              patch.object(reads, "key_owners", return_value=[]),
+              patch.object(reads, "load_catalog",
+                           return_value=({"day": FRIDAY.isoformat(), "started": 1}, {}, {}, {}, [])),
+              patch.object(run, "verify_gateway"),
+              patch.object(reads, "workshop_packaging", side_effect=[clean, tail]) as stock,
+              patch.object(model, "generate", return_value=valid_plan()) as generate):
+            (Path(directory) / FRIDAY.isoformat()).mkdir()
+            with self.assertRaisesRegex(run.StockConflict, "Pre-existing workshop packaging"):
+                run.business_run(db, Path(directory), {"db_host": "fixture"}, FRIDAY, evidence, execute=True)
+        self.assertEqual(evidence["stage"], "pre_write_stock_check")
+        self.assertEqual(evidence["workshop_packaging_baseline"], tail)
+        factory.assert_called_once()
+        generate.assert_called_once()
+        self.assertEqual(stock.call_count, 2)
+        control.mutation.assert_not_called()
+
     def test_bad_session_factory_clears_bearer(self):
         chain = DailyChain.__new__(DailyChain)
         chain.request = Mock(return_value={"username": "lsmdemo_admin", "factoryId": "F006", "role": "factory_super_admin"})
@@ -221,14 +286,29 @@ class SafetyTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "window closed"):
             transport.open(Request("https://example.invalid/object", method="PUT"), timeout=1)
 
-    def test_rc2_status_sink_writes_and_echoes_same_run_id(self):
-        with tempfile.TemporaryDirectory() as temp:
-            status_path = Path(temp) / "status.json"
-            status = {"factory_id": "LSMDEMO", "exit_code": 2, "run_id": "probe-receipt"}
-            result = subprocess.run([sys.executable, "-c", alerts.REMOTE, str(status_path)],
-                                    input=json.dumps(status).encode(), capture_output=True, check=True, timeout=15)
-            self.assertEqual(result.stdout.decode().strip(), status["run_id"])
-            self.assertEqual(json.loads(status_path.read_text()), status)
+    def test_alert_pull_requires_matching_ledger_status(self):
+        row = dict.fromkeys(alerts.LEDGER_FIELDS)
+        row.update(run_id="a" * 32, exit_code=2, mode="probe")
+        snapshot = {"ledger": [row], "status": {**row, "factory_id": "LSMDEMO"}}
+        self.assertEqual(alerts.verify(snapshot), 2)
+        snapshot["status"]["run_id"] = "b" * 32
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            alerts.verify(snapshot)
+
+    def test_alert_pull_keeps_daily_failure_visible_after_preflight(self):
+        row = dict.fromkeys(alerts.LEDGER_FIELDS)
+        now = datetime(2026, 11, 28, 3, tzinfo=timezone.utc)
+        daily = {**row, "run_id": "a" * 32, "exit_code": 2, "mode": "execute", "business_date": "2026-11-27"}
+        probe = {**row, "run_id": "b" * 32, "exit_code": 0, "mode": "preflight", "business_date": "2026-11-28"}
+        snapshot = {"ledger": [daily, probe], "status": {**probe, "factory_id": "LSMDEMO"}}
+        self.assertEqual(alerts.verify(snapshot, now=now), 2)
+        self.assertEqual(snapshot["daily_status"], daily)
+        self.assertFalse(snapshot["daily_sample_missing"])
+        daily.update(exit_code=0, business_date="2026-11-26")
+        self.assertEqual(alerts.verify(snapshot, now=now), 2)
+        self.assertTrue(snapshot["daily_sample_missing"])
+        daily.update(business_date="2026-11-27")
+        self.assertEqual(alerts.verify(snapshot, now=now), 0)
 
     def test_zero_or_wrong_fact_ids_are_rejected(self):
         db = Mock()
@@ -247,7 +327,7 @@ class SafetyTest(unittest.TestCase):
             reserved.bind(("127.0.0.1", 0))  # No listener accepts the connection.
             port = str(reserved.getsockname()[1])
             for _ in range(2):
-                result = subprocess.run([sys.executable, str(HERE / "run.py"), "probe", "--local-probe", "--state", temp,
+                result = subprocess.run([sys.executable, str(HERE / "run.py"), "probe", "--state", temp,
                                          "--probe-model-port", port], capture_output=True, check=False, timeout=15)
                 self.assertEqual(result.returncode, 2, result.stderr.decode(errors="replace"))
             records = [json.loads(line) for line in (Path(temp) / "ledger.jsonl").read_text().splitlines()]

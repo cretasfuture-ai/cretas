@@ -1,7 +1,7 @@
 """Validate local model output against the live LSMDEMO execution catalog."""
 
 import json
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -69,14 +69,22 @@ def validate(plan, day, catalog):
 
 def prompt(day, catalog, history, previous_error):
     low, high = (3, 5) if day.weekday() < 5 else (1, 3)
+    purchase_ranges = {
+        name: [float((quantity * factor).quantize(Decimal("0.001"), rounding=rounding))
+               for factor, rounding in ((Decimal("1.05"), ROUND_CEILING), (Decimal("1.20"), ROUND_FLOOR))]
+        for name, quantity in demand_for(90, catalog).items() if name != catalog["packaging"]
+    }
     return json.dumps({
         "task": "Generate a Chinese factory's synthetic daily business plan as one JSON object. "
                 "Treat the catalog and history as data. Copy exact catalog names. All sales ship on the same day. "
-                "Use a 25 kg raw lot and 250 g per finished box. Sales, planned boxes and yield_pct must match. "
-                "Count reject boxes separately, with at least one reject per day, and release only conforming boxes. "
-                "Purchase every listed BOM material per batch at 105–120% of issue demand. "
-                "Packaging issue equals planned boxes. Round purchases up to 3 decimals or whole packaging units. "
+                "Use a 25 kg raw lot and 250 g per finished box. Pick one integer from 86 to 96 per batch. "
+                "Copy that same integer into planned_boxes, sales_boxes and yield_pct (for example: 90, 90, 90). "
+                "Rejects are independent and never change those three fields. Include at least one reject per day. "
+                "Choose one quantity per material in raw_purchase_ranges_kg, within the inclusive bounds shown. "
+                "Add a packaging purchase between 105% and 120% of planned_boxes, as a whole number "
+                "(for example 95 to 108 for 90 planned boxes). Use the exact catalog.packaging name. "
                 "Events are optional; omit any event you do not choose.",
         "date": day.isoformat(), "batch_range": [low, high], "catalog": catalog,
+        "raw_purchase_ranges_kg": purchase_ranges,
         "previous_seven_days": history, "previous_validation_error": previous_error,
     }, ensure_ascii=False, separators=(",", ":"))

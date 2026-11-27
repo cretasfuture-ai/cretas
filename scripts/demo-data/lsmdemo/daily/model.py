@@ -11,7 +11,7 @@ from pathlib import Path
 from plan import InvalidPlan, SCHEMA, prompt, unique_json, validate
 
 
-MODELS = ("pomelox-eval-qwen38-gsq-iq3s:20260910", "qwen3:14b")  # 26.9B, 14.8B
+MODELS = ("qwen3.5:27b", "qwen3:14b")
 PORT = 11434
 GUARD_FILE = Path(__file__).resolve().parents[4] / "scripts/ops/aurora_chart_gateway.py"
 
@@ -109,9 +109,13 @@ def generate(day, catalog, history, audit, *, list_tags=tags, infer=query):
         raise ModelUnavailable("no approved local model installed")
     error = None
     for attempt in range(1, 4):
+        if attempt > 1:
+            # Ollama can still be unloading the previous keep_alive=0 request.
+            time.sleep(2)
         tag = candidates[0]
         record = {"source": "Aurora loopback Ollama", "tag": tag, "attempt": attempt}
         audit.append(record)
+        started = time.monotonic()
         try:
             content = infer(tag, prompt(day, catalog, history, error))
             plan = validate(unique_json(content), day, catalog)
@@ -124,5 +128,7 @@ def generate(day, catalog, history, audit, *, list_tags=tags, infer=query):
         else:
             record["outcome"] = "validated"
             return plan
+        finally:
+            record["elapsed_seconds"] = round(time.monotonic() - started, 3)
         record["outcome"] = error
     raise ModelUnavailable("no valid business plan after three local attempts")

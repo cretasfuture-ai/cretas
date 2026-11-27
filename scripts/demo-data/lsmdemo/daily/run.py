@@ -14,7 +14,6 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import alerts
 import model
 import reads
 from chain import DailyChain, LoginUnavailable, PILOT, require, save, verify_gateway
@@ -58,10 +57,9 @@ def private_file(path):
 
 def runtime(state):
     settings = json.loads(private_file(state / "runtime.json"))
-    if set(settings) != {"db_host", "status_host"} or not all(
-        isinstance(host, str) and SSH_DESTINATION.fullmatch(host) for host in settings.values()
-    ):
-        raise ConfigurationError("invalid database or status destination")
+    host = settings.get("db_host") if isinstance(settings, dict) else None
+    if not isinstance(host, str) or not SSH_DESTINATION.fullmatch(host) or settings.keys() != {"db_host"}:
+        raise ConfigurationError("invalid database destination")
     return settings
 
 
@@ -112,6 +110,7 @@ def check_keys(db, directory, day):
     pairs = {(key, entity) for key, entity, _ in unknown}
     require(known <= actual and len(unknown) == len(pairs) and pairs <= pending,
             "A daily sale or purchase key has no matching durable checkpoint")
+    return actual
 
 
 def check_prior_days(state, day):
@@ -128,6 +127,13 @@ def check_scope(before, after, evidence):
     if any(changes.values()):
         evidence["outside_changes"] = {factory: changes for factory, changes in changes.items() if changes}
         raise ScopeChanged("outside-tenant table counts changed")
+
+
+def check_workshop_packaging(db, master, evidence):
+    stock = reads.workshop_packaging(db, master["packagingId"])
+    evidence["workshop_packaging_baseline"] = stock
+    if not stock["warehouse_id"] or stock["competing_lots"]:
+        raise StockConflict("Pre-existing workshop packaging can compete with the new lot in FEFO")
 
 
 def peripherals(control, plan, event_targets):
@@ -165,7 +171,7 @@ def business_run(db, state, settings, day, evidence, *, execute):
         evidence["stage"] = "read_only_preflight"
         check_prior_days(state, day)
         before = reads.counts(db)
-        check_keys(db, directory, day)
+        existing_documents = check_keys(db, directory, day)
         control.preflight()
         price, purchases = control.supplier_inputs()
         require(price * 96 < 5000, "Sales approval threshold may be exceeded")
@@ -178,12 +184,8 @@ def business_run(db, state, settings, day, evidence, *, execute):
         control.login("lsmdemo_quality_insp", "quality_inspector", "LSMDEMO_QUALITY_PASSWORD")
         control.login()
         verify_gateway(settings["db_host"])
-        known, pending = known_documents(directory, day)
-        if not (known or pending):
-            stock = reads.workshop_packaging(db, master["packagingId"])
-            evidence["workshop_packaging_baseline"] = stock
-            if not stock["warehouse_id"] or stock["competing_lots"]:
-                raise StockConflict("Pre-existing workshop packaging can compete with the new lot in FEFO")
+        if not existing_documents:
+            check_workshop_packaging(db, master, evidence)
         if not execute:
             evidence["catalog_counts"] = {key: len(catalog[key]) for key in
                                           ("skus", "customers", "suppliers", "materials", "production_lines", "employees")}
@@ -206,6 +208,9 @@ def business_run(db, state, settings, day, evidence, *, execute):
             save(plan_file, {"plan": plan, "model": evidence["model"], "mapping": mapping,
                              "event_targets": event_targets, "started": clock["started"]})
         evidence["batch_count"] = len(plan["batches"])
+        evidence["stage"] = "pre_write_stock_check"
+        if not check_keys(db, directory, day):
+            check_workshop_packaging(db, master, evidence)
         evidence["stage"] = "run_daily_chains"
         for ordinal, item in enumerate(plan["batches"], 1):
             key = f"LSM-{day:%Y%m%d}-{ordinal:02d}"
@@ -242,26 +247,16 @@ def business_run(db, state, settings, day, evidence, *, execute):
         save(directory / "complete.json", {"run_id": evidence["run_id"], "facts": evidence["facts"]})
 
 
-def finish(state, evidence, started, rc, status_host):
+def finish(state, evidence, started, rc):
     evidence.update(exit_code=rc, elapsed_seconds=round(time.monotonic() - started, 3), chain_count=len(evidence["chains"]))
-    try:
-        if status_host:
-            alerts.publish(status_host, evidence)
-            evidence["status_47"] = "read_back"
-    except (OSError, RuntimeError, UnicodeError) as error:
-        evidence["status_47"] = type(error).__name__
-        if rc == 0:
-            rc = 2
-            evidence["exit_code"] = 2
-    finally:
-        save(state / f"status-{evidence['run_id']}.json", evidence)
-        line = {key: evidence[key] for key in ("run_id", "business_date", "batch_count", "chain_count", "elapsed_seconds",
-                                                "exit_code", "stage", "mode")}
-        with (state / "ledger.jsonl").open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(line, ensure_ascii=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        print(json.dumps(line, ensure_ascii=True), flush=True)
+    save(state / f"status-{evidence['run_id']}.json", evidence)
+    line = {key: evidence[key] for key in ("run_id", "business_date", "batch_count", "chain_count", "elapsed_seconds",
+                                            "exit_code", "stage", "mode")}
+    with (state / "ledger.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(line, ensure_ascii=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    print(json.dumps(line, ensure_ascii=True), flush=True)
     return rc
 
 
@@ -274,22 +269,16 @@ def run(args):
     evidence = {"run_id": uuid.uuid4().hex, "factory_id": "LSMDEMO", "business_date": day.isoformat(),
                 "mode": args.mode, "stage": "configuration", "started_at": datetime.now(timezone.utc).isoformat(),
                 "batch_count": 0, "chains": [], "model": []}
-    status_host = None
     rc = 2
     if os.name == "posix" and (state.stat().st_uid != os.getuid() or stat.S_IMODE(state.stat().st_mode) != 0o700):
         print(json.dumps({**evidence, "exit_code": rc, "reason": "state directory must be owner-only"}), flush=True)
         return rc
     try:
-        if args.mode == "probe" and args.local_probe:
-            evidence["stage"] = "forced_local_model_probe"
-            model.tags(args.probe_model_port)
-            raise NoSample("diagnostic endpoint unexpectedly answered; no write path exists")
-        settings = runtime(state)
-        status_host = settings["status_host"]
         if args.mode == "probe":
             evidence["stage"] = "forced_local_model_probe"
             model.tags(args.probe_model_port)
             raise NoSample("diagnostic endpoint unexpectedly answered; no write path exists")
+        settings = runtime(state)
         if args.mode == "execute" and (sys.platform != "darwin" or state != DEFAULT_STATE.resolve()):
             raise ConfigurationError("production execution requires the Aurora runtime and canonical state directory")
         if os.name != "posix":
@@ -307,12 +296,13 @@ def run(args):
     except (ConfigurationError, LoginUnavailable, model.ModelUnavailable, NoSample, reads.EmptyFacts) as error:
         evidence["reason"] = str(error)
     except Exception as error:
-        rc = 1 if evidence["stage"] in {"model_plan", "run_daily_chains", "optional_events", "smartbi_etl", "complete"} else 2
+        rc = 1 if evidence["stage"] in {"model_plan", "pre_write_stock_check", "run_daily_chains",
+                                       "optional_events", "smartbi_etl", "complete"} else 2
         evidence["reason"] = str(error) if isinstance(error, InvalidPlan) else type(error).__name__
     finally:
         for secret in SECRETS:
             os.environ.pop(secret, None)
-        rc = finish(state, evidence, start, rc, status_host)
+        finish(state, evidence, start, rc)
     return rc
 
 
@@ -322,10 +312,7 @@ def main():
     parser.add_argument("--date", type=date.fromisoformat)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     parser.add_argument("--probe-model-port", type=int, default=1)
-    parser.add_argument("--local-probe", action="store_true")
     args = parser.parse_args()
-    if args.mode != "probe" and args.local_probe:
-        parser.error("--local-probe is valid only for probe")
     if args.mode == "scheduled":
         if args.date or args.state != DEFAULT_STATE:
             parser.error("scheduled runs use the current day and canonical state")
