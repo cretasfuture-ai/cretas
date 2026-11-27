@@ -83,23 +83,29 @@ def record_methods(disassembly, name, calls, *, signature_contains):
     } for method in matches])
 
 
-def inspect_live_jar():
+def read_live_bytecode(classes, *, verbose=False):
     remote = "python3 -c " + shlex.quote(REMOTE_ARTIFACT_READER)
     result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                             "root@47.100.235.168", remote], input=json.dumps(CLASSES).encode("ascii"),
+                             "root@47.100.235.168", remote], input=json.dumps(classes).encode("ascii"),
                             capture_output=True, timeout=40)
     if result.returncode:
         raise RuntimeError(f"Live JAR read failed: {result.stderr.decode('utf-8', errors='replace').strip()}")
     artifact = json.loads(result.stdout)
-    classes = artifact.pop("classes")
+    encoded_classes = artifact.pop("classes")
     emit("running_artifact", **artifact)
     with tempfile.TemporaryDirectory(prefix="lsmdemo-p2-") as directory:
         disassembly = {}
-        for name, encoded_class in classes.items():
+        for name, encoded_class in encoded_classes.items():
             path = Path(directory) / f"{name}.class"
             path.write_bytes(base64.b64decode(encoded_class, validate=True))
-            disassembly[name] = subprocess.check_output(["javap", "-p", "-c", str(path)],
+            flags = ["-p", "-c", "-v"] if verbose else ["-p", "-c"]
+            disassembly[name] = subprocess.check_output(["javap", *flags, str(path)],
                                                          text=True, encoding="utf-8", errors="replace")
+    return disassembly
+
+
+def inspect_live_jar():
+    disassembly = read_live_bytecode(CLASSES)
     record_methods(disassembly["ArApServiceImpl"], "posting_writes_server_date",
                    ["java/time/LocalDate.now:", "ArApTransaction.setTransactionDate:"],
                    signature_contains=" buildTransaction(")
