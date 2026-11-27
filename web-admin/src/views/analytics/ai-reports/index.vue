@@ -63,7 +63,12 @@ async function load() {
     if (epoch === readEpoch && sequence === listSequence) {
       reports.value = response.data.reports; loaded.value = true;
       latestArchived.value = null; latestArchiveError.value = '';
-      const latest = response.data.reports.find(item => item.generationStatus !== 'FAILED');
+      const archiveList = factoryId.value === 'LIUSHANMEN' && filter.value
+        ? await listAIReports(factoryId.value)
+        : response;
+      if (!archiveList.success || !archiveList.data) throw new Error(archiveList.message || t('common.operatingReport.listFailed'));
+      if (epoch !== readEpoch || sequence !== listSequence) return;
+      const latest = archiveList.data.reports.find(item => item.generationStatus !== 'FAILED');
       if (factoryId.value === 'LIUSHANMEN' && latest) {
         try {
           const detail = await getAIReport(factoryId.value, latest.id);
