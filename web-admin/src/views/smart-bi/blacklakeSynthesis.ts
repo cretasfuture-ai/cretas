@@ -5,6 +5,8 @@ type Translate = (key: string, values?: Record<string, string | number>) => stri
 
 export function detectBlacklakeDataGaps(rows: ExternalProductionRow[], period: Period, collectedAt: string | null,
   latestReportDate: string | null, now = new Date()) {
+  const collectedTime = collectedAt ? Date.parse(collectedAt) : NaN;
+  if (!Number.isFinite(collectedTime)) return { missing: [], low: [], unavailable: true, stale: false };
   const counts = new Map<string, number>();
   for (const row of rows) counts.set(row.reportDate, (counts.get(row.reportDate) ?? 0) + (row.reportCount ?? 1));
   const missing: string[] = [], low: string[] = [];
@@ -16,9 +18,9 @@ export function detectBlacklakeDataGaps(rows: ExternalProductionRow[], period: P
     const history = days.filter(d => d < day && (counts.get(d) ?? 0) > 0).slice(-14).map(d => counts.get(d) ?? 0);
     if (history.length === 14 && count < history.reduce((a, b) => a + b, 0) / history.length * 0.2) low.push(day);
   }
-  const stale = !!collectedAt && (now.getTime() - Date.parse(collectedAt) > 36 * 3600000 ||
-    (!!latestReportDate && now.getTime() - Date.parse(`${latestReportDate}T23:59:59+08:00`) > 2 * 86400000));
-  return { missing, low, unavailable: !collectedAt, stale };
+  const stale = now.getTime() - collectedTime > 36 * 3600000 ||
+    (!!latestReportDate && now.getTime() - Date.parse(`${latestReportDate}T23:59:59+08:00`) > 2 * 86400000);
+  return { missing, low, unavailable: false, stale };
 }
 
 export function blacklakeSynthesis(snapshot: Snapshot, overview: ExternalProductionOverview | null,
