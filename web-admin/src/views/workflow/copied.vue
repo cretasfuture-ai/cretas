@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { CompatPagination, CompatTable, CompatTableColumn } from '@/components/compat';
+import { useCompatMessages } from '@/components/compat/messages';
+import { formatDateTime } from '@/utils/dateFormat';
 import { useWorkspaceListRefresh } from '@/composables/useWorkspaceListRefresh';
 import ListEmptyExplain from '@/components/common/ListEmptyExplain.vue';
 /** Personal OA "抄送我的": notify-node instances addressed to the current user or role. */
@@ -8,7 +11,6 @@ import { MODULE_LABELS } from './moduleLabels';
 import { useRouter } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
 import { get } from '@/api/request';
-import { ElMessage } from 'element-plus';
 import { currentNodeText } from './nodeLabel';
 
 interface WorkflowInstanceRow {
@@ -35,6 +37,7 @@ interface PageResp {
   size: number;
 }
 
+const { ElMessage } = useCompatMessages();
 const router = useRouter();
 const authStore = useAuthStore();
 const factoryId = computed(() => authStore.factoryId);
@@ -91,43 +94,34 @@ function goToDetail(row: WorkflowInstanceRow): void {
   }
 }
 
-function formatTime(iso: string | null): string {
-  if (!iso) return '-';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-
 useWorkspaceListRefresh(load);
 </script>
 
 <template>
   <div class="personal-workflow">
-    <el-card shadow="never">
+    <UCard :ui="{ body: 'min-w-0' }">
       <template #header>
         <div class="card-header">
           <div class="header-left">
             <h3>抄送我的</h3>
-            <el-tag size="small" type="info">{{ total }} 条记录</el-tag>
+            <UBadge variant="soft" size="sm" color="info">{{ total }} 条记录</UBadge>
           </div>
-          <el-button type="primary" :loading="loading" @click="load">刷新</el-button>
+          <UButton color="primary" :loading="loading" @click="load">刷新</UButton>
         </div>
       </template>
 
-      <el-table v-loading="loading" :data="instances" stripe>
+      <CompatTable v-loading="loading" :data="instances" row-key="instanceId" stripe>
         <template #empty><ListEmptyExplain empty-title="没有抄送给您的审批" empty-hint="别人发起审批时把您设为抄送人，单据会出现在这里。" /></template>
-        <el-table-column label="业务摘要" min-width="280">
+        <CompatTableColumn label="业务摘要" min-width="280">
           <template #default="{ row }"><span class="biz-summary">{{ row.businessSummary }}</span></template>
-        </el-table-column>
-        <el-table-column label="模块" width="120">
-          <template #default="{ row }"><el-tag size="small">{{ row.moduleLabel || enumLabel(row.moduleCode, MODULE_LABELS) }}</el-tag></template>
-        </el-table-column>
-        <el-table-column label="发起人" width="120">
+        </CompatTableColumn>
+        <CompatTableColumn label="模块" width="120">
+          <template #default="{ row }"><UBadge variant="soft" size="sm">{{ row.moduleLabel || enumLabel(row.moduleCode, MODULE_LABELS) }}</UBadge></template>
+        </CompatTableColumn>
+        <CompatTableColumn label="发起人" width="120">
           <template #default="{ row }">{{ row.initiatedByUsername || '-' }}</template>
-        </el-table-column>
-        <el-table-column label="当前节点" width="140">
+        </CompatTableColumn>
+        <CompatTableColumn label="当前节点" width="140">
           <template #default="{ row }">
             <!-- 缺陷 23 (2026-09-01, LIUSHANMEN 生产): 这里原来渲染裸的
                  `row.currentNodeLabel`, 而节点名在数据里**本来就是英文配置 key**
@@ -136,20 +130,20 @@ useWorkspaceListRefresh(load);
                  ⇒ 改用既有 helper: 英文名回退到授权角色中文名。
                  ⛔ 不新写第二份 —— `nodeLabel.ts` 是 PR #349 建的, 已有单测钉住,
                     6 个屏此前只有 pending.vue 接了它 (形态 B: 机制在、没接上)。 -->
-            <el-tag v-if="row.currentNodeLabel" size="small" type="warning">{{ currentNodeText(row) }}</el-tag>
+            <UBadge variant="soft" v-if="row.currentNodeLabel" size="sm" color="warning">{{ currentNodeText(row) }}</UBadge>
             <span v-else class="text-muted">已完成</span>
           </template>
-        </el-table-column>
-        <el-table-column label="发起时间" width="160">
-          <template #default="{ row }">{{ formatTime(row.initiatedAt) }}</template>
-        </el-table-column>
-        <el-table-column label="操作" width="100" fixed="right">
-          <template #default="{ row }"><el-button type="primary" link @click="goToDetail(row)">查看</el-button></template>
-        </el-table-column>
-      </el-table>
+        </CompatTableColumn>
+        <CompatTableColumn label="发起时间" width="160">
+          <template #default="{ row }">{{ formatDateTime(row.initiatedAt) }}</template>
+        </CompatTableColumn>
+        <CompatTableColumn label="操作" width="100" fixed="right">
+          <template #default="{ row }"><UButton color="primary" variant="link" @click="goToDetail(row)">查看</UButton></template>
+        </CompatTableColumn>
+      </CompatTable>
 
       <div class="pagination-wrapper">
-        <el-pagination
+        <CompatPagination
           v-model:current-page="currentPage"
           v-model:page-size="pageSize"
           :total="total"
@@ -159,7 +153,7 @@ useWorkspaceListRefresh(load);
           @size-change="handleSizeChange"
         />
       </div>
-    </el-card>
+    </UCard>
   </div>
 </template>
 
