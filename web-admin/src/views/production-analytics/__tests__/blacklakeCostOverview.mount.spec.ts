@@ -9,13 +9,14 @@ vi.mock('@/api/smartbi/factoryGold', () => api);
 beforeEach(() => api.getExternalCost.mockReset());
 it('uses all-time totals and divides monthly costs separately by output unit', async () => {
   api.getExternalCost.mockResolvedValue({ success: true, data: {
-    costCollectedAt: '2026-11-27T08:03:48+08:00', permissionMessage: null,
+    costCollectedAt: '2026-12-01T08:03:48+08:00', permissionMessage: null,
     summary: { totalCost: 7458221.97, workOrderCount: 300 },
     products: [{ productCode: 'P', productName: '牛肉', totalCost: 100 }, { productCode: 'T', productName: '测试产品', totalCost: 21430 }],
     workOrders: [
       { workOrderCode: 'GD202611040010', productCode: 'T', costDate: '2026-11-04', outputUnit: '箱', outputQty: 1000, totalCost: 21430 },
       { workOrderCode: 'A', productCode: 'P', costDate: '2026-11-10', outputUnit: 'KG', outputQty: 10, totalCost: 243.535 },
       { workOrderCode: 'B', productCode: 'P', costDate: '2026-10-01', outputUnit: 'KG', outputQty: 100, totalCost: 500 },
+      { workOrderCode: 'C', productCode: 'P', costDate: '2026-11-11', outputUnit: 'KG', outputQty: 100, totalCost: null },
     ],
   } });
   const page = mount(BlacklakeCostOverview, { props: { factoryId: 'LIUSHANMEN', canViewPrice: true }, global: { plugins: [ElementPlus] } });
@@ -23,6 +24,7 @@ it('uses all-time totals and divides monthly costs separately by output unit', a
   expect(api.getExternalCost).toHaveBeenCalledWith({ factoryId: 'LIUSHANMEN' }, true);
   expect(page.text()).toContain('7,458,221.97');
   expect(page.text()).toContain('工单 300');
+  expect(page.text()).toContain('2026-11');
   const units = page.get('[data-testid="blacklake-unit-summary"]').text();
   expect(units).toContain('24.3535');
   expect(units).toContain('21.4300');
