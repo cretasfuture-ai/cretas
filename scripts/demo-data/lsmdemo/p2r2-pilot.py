@@ -558,6 +558,9 @@ class Pilot:
         self.mutation("requisition-confirm-picking", f"/material-requisitions/{requisition_id}/confirm-picking",
                       {"items": picks}, method="PUT")
 
+    def process_row_id(self, order):
+        return f"{self.key}-P{order}"
+
     def report_processes(self, plan, config, workshop, packs):
         path = f"/production-plans/{plan['id']}/process-sheet"
         processes = sorted(config["processes"], key=lambda process: process["processOrder"])
@@ -577,7 +580,7 @@ class Pilot:
             finished = order == len(processes)
             require(bool(out["finished"]) == finished and in_port["skuResolved"] and out["skuResolved"],
                     "Unexpected or unresolved process port")
-            row_id = f"{self.key}-P{order}"
+            row_id = self.process_row_id(order)
             payload = {"clientRowId": row_id, "idempotencyKey": row_id, "processCode": codes[index],
                        "processOrder": order, "processDate": self.business_date, "processName": process["processName"],
                        "inputQuantity": quantities[index], "outputQuantity": quantities[index + 1],

@@ -29,6 +29,10 @@ LAST_DAY = date(2026, 11, 27)
 PILOT_DAY = PILOT["PILOT_DAY"]
 
 
+def request_fingerprint(path, body):
+    return hashlib.sha256(json.dumps(["POST", path, body], sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def lots(start, end):
     day = start
     while day <= end:
@@ -472,7 +476,21 @@ class Expansion(Pilot):
                 "Product good-quantity or defect-count readback did not reconcile")
         return str(Decimal(packs) * 100 / Decimal(packs + defects))
 
+    def process_row_id(self, order):
+        baseline = super().process_row_id(order)
+        replacement = self.state.get("process_row_id_substitutions", {}).get(baseline)
+        if replacement:
+            require(order < 6 and replacement == baseline + "-R1", "Invalid replacement process row key")
+        return replacement or baseline
+
     def mutation(self, step, path, body, **options):
+        if step.startswith("process-") and path.endswith("/process-sheet/row/submit") and not body["finished"]:
+            entry = self.chain.get(step)
+            if not entry or entry["fingerprint"] != request_fingerprint(path, body):
+                body = {**body, "batchNumber": f"LSMDEMO-WIP-{body['clientRowId']}"}
+                result = super().mutation(step, path, body, **options)
+                require(result["batchNumber"] == body["batchNumber"], "WIP batch number differs from the unique row key")
+                return result
         if step != "settlement":
             return super().mutation(step, path, body, **options)
         entry = self.chain.get(step)
@@ -492,7 +510,7 @@ class Expansion(Pilot):
     def recover_committed_settlement(self, entry, path, body):
         plan = self.chain["plan"]["returned_id"]
         require(path == f"/production-plans/{plan}/settle", "Pending settlement route differs from registered plan")
-        fingerprint = hashlib.sha256(json.dumps(["POST", path, body], sort_keys=True).encode("utf-8")).hexdigest()
+        fingerprint = request_fingerprint(path, body)
         require(entry["fingerprint"] == fingerprint, "Pending settlement input changed")
         rows = self.query("""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
             SELECT jsonb_build_object('id', s.id, 'quantity', s.actual_finished_quantity, 'unit', s.quantity_unit,

@@ -141,3 +141,31 @@ class ExpansionScheduleTest(unittest.TestCase):
             self.assertEqual({"settled": True}, actor.mutation("settlement", path, body))
             actor.request.assert_called_once_with("POST", EXPANSION["PILOT"]["TENANT"] + path, body)
             actor.recover_committed_settlement.assert_called_once_with(actor.chain["settlement"], path, body)
+
+    def test_wip_uses_a_unique_batch_number_and_keeps_old_checkpoints_readable(self):
+        with TemporaryDirectory(prefix="lsmdemo-") as directory:
+            actor = EXPANSION["Expansion"].__new__(EXPANSION["Expansion"])
+            actor.execute = True
+            actor.bearer = "test-bearer"
+            actor.key = "LSM-20260909-04"
+            actor.chain = {}
+            actor.state = {"chains": actor.chain}
+            actor.manifest = Path(directory) / "manifest.json"
+            actor.log = Mock()
+            path = "/production-plans/test-plan/process-sheet/row/submit"
+            original = {"clientRowId": actor.process_row_id(3), "finished": False}
+            old_batch = {"batchNumber": "CLK-OLD"}
+            actor.chain["process-3"] = {"status": "confirmed", "result": old_batch,
+                                        "fingerprint": EXPANSION["request_fingerprint"](path, original)}
+            actor.request = Mock()
+            self.assertEqual(old_batch, actor.mutation("process-3", path, original))
+            actor.request.assert_not_called()
+            actor.state["process_row_id_substitutions"] = {original["clientRowId"]: original["clientRowId"] + "-R1"}
+            del actor.chain["process-3"]
+            amended = {**original, "clientRowId": actor.process_row_id(3)}
+            expected = {"batchNumber": f"LSMDEMO-WIP-{amended['clientRowId']}"}
+            actor.request.return_value = expected
+            self.assertEqual(expected, actor.mutation("process-3", path, amended))
+            actor.request.assert_called_once_with("POST", EXPANSION["PILOT"]["TENANT"] + path, {**amended, **expected})
+            self.assertEqual(expected, actor.mutation("process-3", path, amended))
+            self.assertEqual(1, actor.request.call_count)
