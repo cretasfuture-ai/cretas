@@ -3,7 +3,7 @@ import type { ExternalCostData, ExternalCostMetrics, ExternalProductionRow } fro
 import { snapshotPeriod } from '@/composables/useFixedBiSource';
 import { whenLocaleReady } from '@/i18n';
 import { setExplicitLocale } from '@/i18n/preferences';
-import { BLACKLAKE_MODULES, fixedBiSnapshot, type FixedBiModule, type Snapshot } from '../blacklakeFixedBi';
+import { BLACKLAKE_MODULES, fixedBiSnapshot, formatBiValue, type FixedBiModule, type Snapshot } from '../blacklakeFixedBi';
 
 const row = (reportDate: string, goodQty: number, defectQty: number, unit = 'KG', processName = '成品入库'): ExternalProductionRow => ({
   reportDate, productCode: 'P1', productName: '产品 A', processName, unit, goodQty, defectQty, defectRate: null, reportCount: 2,
@@ -171,5 +171,13 @@ describe('fixed Blacklake metrics match their original measures', () => {
     const result = fixedBiSnapshot('price', { production, cost: priced, period: ['2026-11-11', '2026-11-24'] }, before);
     expect(result.charts.find(chart => chart.unit === '元/KG')?.total).toBe(4);
     expect(result.charts.find(chart => chart.unit === '元/包')?.total).toBe(11);
+  });
+});
+
+describe('图下分析数字', () => {
+  it('最多两位小数，不再出现 7,422,846.906003 这种读数', () => {
+    const text = formatBiValue(7422846.906003, 'X');
+    expect(text).toMatch(/^7.?422.?846[.,]91 X$/);
+    expect(formatBiValue(3.316768, '%')).toMatch(/^3[.,]32 %$/);
   });
 });

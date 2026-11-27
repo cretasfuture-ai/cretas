@@ -56,7 +56,7 @@ export interface FixedChart {
   finding: string;
 }
 
-export const formatBiValue = (value: number, unit: string) => `${localeNumber(value, { maximumFractionDigits: 6 })} ${unit}`;
+export const formatBiValue = (value: number, unit: string) => `${localeNumber(value, { maximumFractionDigits: 2 })} ${unit}`;
 const productLabel = (name: string | null, code: string) => {
   const label = name && name !== code ? `${name} · ${code}` : name || code || bi('chart.unknownProduct');
   return name?.includes('测试') ? `${label}${bi('chart.testOrderTag')}` : label;
