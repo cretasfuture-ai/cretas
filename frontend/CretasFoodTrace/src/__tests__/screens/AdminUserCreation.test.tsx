@@ -19,7 +19,10 @@ jest.mock('../../utils/permissionHelper', () => ({
   getPermissionDebugInfo: () => ({}),
 }));
 jest.mock('../../services/api/platformApiClient', () => ({
-  platformAPI: { getFactories: async () => ({ success: true, data: [] }) },
+  platformAPI: { getFactories: async () => ({
+    success: true,
+    data: [{ id: 'F006', factoryName: 'QA Factory' }, { id: 'F-OTHER', factoryName: 'Other Factory' }],
+  }) },
 }));
 jest.mock('../../services/api/departmentApiClient', () => ({
   departmentApiClient: { getDepartments: async () => ({ success: true, data: { content: [] } }) },
@@ -61,6 +64,8 @@ async function expectCreateRequest(url: string, fields: Record<string, unknown>)
   expect(request?.url).toBe(url);
   const payload: unknown = JSON.parse(request?.data ?? 'null');
   expect(payload).toEqual(expect.objectContaining(fields));
+  expect(payload).not.toHaveProperty('realName');
+  expect(payload).not.toHaveProperty('role');
   return payload;
 }
 
@@ -79,7 +84,9 @@ it('requests an enabled account from the factory user management screen', async 
   fireEvent.changeText(passwordInput, password);
   fireEvent.press(screen.getByText('common.create'));
 
-  await expectCreateRequest(managedUsersUrl, { username: 'factory_user', isActive: true });
+  await expectCreateRequest(managedUsersUrl, {
+    username: 'factory_user', fullName: 'Factory User', roleCode: 'operator', isActive: true,
+  });
 });
 
 it('requests an enabled account from the platform user creation screen', async () => {
@@ -105,20 +112,33 @@ it('requests an enabled account from the platform user creation screen', async (
   fireEvent.changeText(passwordInput, password);
   fireEvent.changeText(confirmInput, password);
   fireEvent.press(submit);
+  expect(mock.history.post).toHaveLength(0);
 
-  await expectCreateRequest(defaultUsersUrl, { username: 'platform_user', isActive: true });
+  fireEvent.press(screen.getAllByText('选择工厂')[0]!);
+  fireEvent.press(screen.getByText('Other Factory'));
+  fireEvent.press(screen.getByText('QA Factory'));
+  fireEvent.press(screen.getByTestId('confirm-factory-selection'));
+  fireEvent.press(submit);
+
+  await expectCreateRequest('/api/mobile/F006/users', {
+    username: 'platform_user', fullName: 'Platform User', roleCode: 'operator', isActive: true,
+  });
 });
 
 it.each([
-  ['zh-CN', '员工已添加。账号尚未启用，请到账号管理启用后再登录。'],
-  ['en-US', 'Employee added. The account is inactive. Enable it in Account Management before signing in.'],
-])('keeps the HR account inactive and shows the next step in %s', async (language, message) => {
+  ['zh-CN', 'operator', '员工已添加。账号尚未启用，请到账号管理启用后再登录。'],
+  ['en-US', 'warehouse_worker', 'Employee added. The account is inactive. Enable it in Account Management before signing in.'],
+])('keeps the HR account inactive and shows the next step in %s', async (language, roleCode, message) => {
   await i18n.changeLanguage(language);
   const t = i18n.getFixedT(language, 'hr');
   const screen = renderScreen(<StaffAddScreen />);
   fireEvent.changeText(screen.getByPlaceholderText(t('staff.add.fields.username')), 'hr_user');
   fireEvent.changeText(screen.getByPlaceholderText(t('staff.add.fields.fullName')), 'HR User');
   fireEvent.changeText(screen.getByPlaceholderText(t('staff.add.fields.phone')), '13800000000');
+  if (roleCode === 'warehouse_worker') {
+    fireEvent.press(screen.getByText(t('staff.add.roles.worker')));
+    fireEvent.press(screen.getByText(t('staff.add.roles.warehouseKeeper')));
+  }
   fireEvent.press(screen.getByText(t('staff.add.submit')));
   expect(screen.getByText(t('staff.add.validation.passwordRequired'))).toBeTruthy();
   expect(mock.history.post).toHaveLength(0);
@@ -133,7 +153,9 @@ it.each([
   fireEvent.changeText(passwordInput, password);
   fireEvent.press(screen.getByText(t('staff.add.submit')));
 
-  const payload = await expectCreateRequest(defaultUsersUrl, { username: 'hr_user', password });
+  const payload = await expectCreateRequest(defaultUsersUrl, {
+    username: 'hr_user', password, fullName: 'HR User', roleCode,
+  });
   expect(payload).not.toHaveProperty('isActive');
   await waitFor(() => expect(Alert.alert).toHaveBeenCalledWith(t('messages.success'), message, expect.any(Array)));
 });

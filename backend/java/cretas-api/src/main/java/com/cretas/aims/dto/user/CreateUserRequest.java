@@ -1,5 +1,6 @@
 package com.cretas.aims.dto.user;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.cretas.aims.entity.enums.FactoryUserRole;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
@@ -48,9 +49,11 @@ public class CreateUserRequest {
 
     @Schema(description = "全名")
     @Size(max = 100, message = "全名长度不能超过100个字符")
+    @JsonAlias("realName")
     private String fullName;
 
     @Schema(description = "角色代码", required = true)
+    @JsonAlias("role")
     private FactoryUserRole roleCode = FactoryUserRole.unactivated;
 
     /**
