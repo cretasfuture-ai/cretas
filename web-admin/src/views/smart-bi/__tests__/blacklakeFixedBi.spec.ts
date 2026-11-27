@@ -33,6 +33,24 @@ const production = {
 const before: Snapshot = { production: { ...production, rows: [row('2026-10-19', 80, 8)] }, cost: null };
 
 describe('fixed Blacklake metrics match their original measures', () => {
+  it('keeps all 101 factory charts for the observed snapshot shape, including zero-defect processes', () => {
+    // Anonymized shape: 43 process/unit pairs, 42 with report quantities,
+    // four finished-goods units and six material units; no customer rows are stored here.
+    const units = ['KG', 'u1', 'u2', 'u3', 'u4', 'u5'];
+    const sampleRows = Array.from({ length: 43 }, (_, i) => ({
+      ...row('2026-11-24', i === 42 ? 0 : 10, i === 1 ? 1 : 0,
+        units[i < 4 ? i : i % units.length], i < 4 ? '成品入库' : `process-${i}`),
+      productCode: 'CP1',
+    }));
+    const sampleCost = { ...cost, materialIssues: units.map((unit, i) => ({
+      ...cost.materialIssues[0], lineId: `line-${i}`, unit,
+    })) };
+    const result = fixedBiSnapshot('factory', { production: { ...production, rows: sampleRows }, cost: sampleCost }, before);
+    expect(result.charts).toHaveLength(101);
+    expect(result.charts.filter(item => item.key.startsWith('quality-'))).toHaveLength(42);
+    expect(result.charts.some(item => item.key.startsWith('quality-') && item.total === 0)).toBe(true);
+    expect(result.charts.some(item => item.key.startsWith('quality-') && item.total > 0)).toBe(true);
+  });
   it.each([
     ['en-US', 'Conforming finished product receipts'],
     ['it-IT', 'Prodotti finiti conformi a magazzino'],

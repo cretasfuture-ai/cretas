@@ -602,6 +602,7 @@
   "common.dashboard.blacklake.loading": "Loading…",
   "common.dashboard.blacklake.navigation": "Production analysis links",
   "common.dashboard.blacklake.notSynced": "Blacklake snapshot has not synced yet",
+  "common.dashboard.blacklake.repeatedSnapshot": "The snapshot is identical on two consecutive days; check whether the source has updated.",
   "common.dashboard.blacklake.noFinishedGoodsReports": "No production reporting for finished product receipts",
   "common.dashboard.blacklake.noFinishedGoodsReportsThisWeek": "No production reporting for finished product receipts this week. Last report: {date}",
   "common.dashboard.blacklake.orderCount": "{count} work orders",

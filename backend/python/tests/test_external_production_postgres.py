@@ -769,13 +769,15 @@ async def test_configured_overview_returns_latest_day_and_week_without_native_pr
     tenant = "FACTORY-EXTERNAL-FIXTURE"
     monkeypatch.setattr(external_production, "business_today", lambda: date(2026, 11, 24))
     await bronze.execute("INSERT INTO factory_external_integrations VALUES ($1, 'blacklake', 'ACTIVE')", tenant)
-    await _snapshot(bronze, tenant, COLLECTED, [
+    previous_id = await _snapshot(bronze, tenant, COLLECTED - timedelta(days=1), [])
+    current_id = await _snapshot(bronze, tenant, COLLECTED, [
         _line("KG", "20", "0", day="2026-11-22"),
         _line("KG", "9.5", "0", day="2026-11-23"),
         _line("KG", "1.5", "0", day="2026-11-24"),
         _line("盒", "2", "0", day="2026-11-24"),
         _line("KG", "500", "0", day="2026-11-24", process="出料"),
     ])
+    await bronze.execute("UPDATE external_source_snapshots SET payload_sha256 = 'same' WHERE id = ANY($1::bigint[])", [previous_id, current_id])
     assert await sync_external_production(source, target) == 1
     async with _tenant(target, tenant) as conn:
         await conn.execute("""INSERT INTO fact_production_report (factory_id, source_pk, report_date)
@@ -785,6 +787,9 @@ async def test_configured_overview_returns_latest_day_and_week_without_native_pr
         response = await client.get(f"{ROUTE}/overview", headers=_headers(tenant))
         assert response.status_code == 200, response.text
         overview = response.json()["data"]
+        assert overview["repeatedSnapshot"] is True
+        await bronze.execute("UPDATE external_source_snapshots SET payload_sha256 = 'different' WHERE id = $1", previous_id)
+        assert (await client.get(f"{ROUTE}/overview", headers=_headers(tenant))).json()["data"]["repeatedSnapshot"] is False
         assert overview["sourceLabel"] == "黑湖"
         assert overview["snapshotCollectedAt"] == COLLECTED.isoformat()
         assert overview["latestReportDate"] == "2026-11-24"

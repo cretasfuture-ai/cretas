@@ -48,6 +48,22 @@ describe('AI 经营报告页', () => {
     empty.unmount();
   });
 
+  it('筛选无结果时仍显示全类型的最新存档', async () => {
+    auth.factoryId = 'LIUSHANMEN';
+    api.listAIReports.mockImplementation(async (_factory, type) => ({ success: true, data: { reports: type ? [] : [row], total: type ? 0 : 1 } }));
+    api.getAIReport.mockResolvedValue({ success: true, data: { reportId: 7, success: true, analysis: '存档结论' } });
+    const wrapper = mount(ReportsView, globalOptions);
+    await flushPromises();
+    const select = wrapper.findComponent({ name: 'ElSelect' });
+    select.vm.$emit('update:modelValue', 'monthly');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="latest-archive"]').text()).toContain('存档结论');
+    expect(wrapper.get('[data-testid="latest-archive"]').text()).not.toContain('还没有生成');
+    expect(api.listAIReports).toHaveBeenCalledWith('LIUSHANMEN', 'monthly');
+    expect(api.generateAIReport).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
   it('首次读取列表还没回来时不显示「暂无报告」，回来后显示行', async () => {
     let resolveList: (value: unknown) => void = () => {};
     api.listAIReports.mockReturnValue(new Promise((resolve) => { resolveList = resolve; }));

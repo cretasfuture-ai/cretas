@@ -602,6 +602,7 @@
   "common.dashboard.blacklake.loading": "读取中…",
   "common.dashboard.blacklake.navigation": "生产分析入口",
   "common.dashboard.blacklake.notSynced": "黑湖快照尚未同步",
+  "common.dashboard.blacklake.repeatedSnapshot": "连续两天快照内容相同，请检查黑湖数据是否更新。",
   "common.dashboard.blacklake.noFinishedGoodsReports": "暂无成品入库报工",
   "common.dashboard.blacklake.noFinishedGoodsReportsThisWeek": "本周暂无成品入库报工，最近一次是 {date}",
   "common.dashboard.blacklake.orderCount": "{count} 单",
