@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import re
 import signal
 import stat
 import sys
@@ -16,16 +15,16 @@ from zoneinfo import ZoneInfo
 
 import model
 import reads
-from chain import DailyChain, LoginUnavailable, PILOT, require, save, verify_gateway
+from chain import DailyChain, LoginUnavailable, PILOT, require, save
 from plan import InvalidPlan, validate
-from p2r3_db import ScopedDatabase
+from relay import ReadbackUnavailable, WindowsReads
+from schedule import FIRST_BUSINESS_DAY
 
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_STATE = Path.home() / ".local/share/cretas-lsmdemo-daily"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SECRETS = {"LSMDEMO_PREFLIGHT_PASSWORD", "LSMDEMO_QUALITY_PASSWORD"}
-SSH_DESTINATION = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:@[a-zA-Z0-9][a-zA-Z0-9_.-]*)?")
 
 
 class NoSample(RuntimeError):
@@ -53,14 +52,6 @@ def private_file(path):
     if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
         raise ConfigurationError("private input must be an owner-only regular file")
     return path.read_text(encoding="utf-8")
-
-
-def runtime(state):
-    settings = json.loads(private_file(state / "runtime.json"))
-    host = settings.get("db_host") if isinstance(settings, dict) else None
-    if not isinstance(host, str) or not SSH_DESTINATION.fullmatch(host) or settings.keys() != {"db_host"}:
-        raise ConfigurationError("invalid database destination")
-    return settings
 
 
 def credentials(state):
@@ -129,16 +120,23 @@ def check_scope(before, after, evidence):
         raise ScopeChanged("outside-tenant table counts changed")
 
 
+def check_app_clock(db, clock, evidence):
+    live = db.gateway()
+    evidence["app_clock"] = live
+    require(live["app_business_date"] == clock["day"], "Application and database business dates differ")
+
+
 def check_workshop_packaging(db, master, evidence):
     stock = reads.workshop_packaging(db, master["packagingId"])
     evidence["workshop_packaging_baseline"] = stock
-    if not stock["warehouse_id"] or stock["competing_lots"]:
-        raise StockConflict("Pre-existing workshop packaging can compete with the new lot in FEFO")
+    if not stock["warehouse_id"]:
+        raise StockConflict("No scoped workshop warehouse for packaging")
 
 
 def peripherals(control, plan, event_targets):
     results = {}
     events = plan.get("events", {})
+    require(set(events) <= {"equipment"}, "Optional events require an authorized product write route")
     if "equipment" in events:
         require(reads.equipment_alerts_are_local(control.db), "Equipment alerts would send an external device push")
         equipment = int(event_targets["equipment"][events["equipment"]])
@@ -148,18 +146,10 @@ def peripherals(control, plan, event_targets):
         }, entity="equipment_alert", readback="/equipment-alerts/{id}")
         require(response["equipmentId"] == equipment, "Equipment alert exact ID readback failed")
         results["equipment_alert"] = response["id"]
-    if events.keys() & {"cold_chain", "attendance"}:
-        control.assert_write_day()
-        params = {"day": control.business_date, "actor": control.actor,
-                  "cold": event_targets["cold_chain"].get(events.get("cold_chain"), "none"),
-                  "employee": event_targets["attendance"].get(events.get("attendance"), "none")}
-        row, = control.db.rows((HERE / "events.sql").read_text(encoding="utf-8"), params)
-        results.update({key: ident for key, ident in row.items() if ident is not None})
-        require(len(results) == len(events), "Optional event readback count differs from the plan")
     return results
 
 
-def business_run(db, state, settings, day, evidence, *, execute):
+def business_run(db, state, day, evidence, *, execute):
     evidence["stage"] = "live_identity"
     directory = state / day.isoformat()
     master = PILOT["read_master"](state / "master-sample.json")
@@ -171,22 +161,23 @@ def business_run(db, state, settings, day, evidence, *, execute):
         evidence["stage"] = "read_only_preflight"
         check_prior_days(state, day)
         before = reads.counts(db)
-        existing_documents = check_keys(db, directory, day)
+        check_keys(db, directory, day)
         control.preflight()
         price, purchases = control.supplier_inputs()
         require(price * 96 < 5000, "Sales approval threshold may be exceeded")
         demands = {item["materialTypeId"]: item["quantity"] for item in purchases}
         clock, catalog, mapping, event_targets, history = reads.load_catalog(
             db, master, control.materials, demands, control.supplier_ids)
-        if clock["day"] != day.isoformat():
+        evidence["server_business_date"] = clock["day"]
+        if execute and clock["day"] != day.isoformat():
             raise NoSample("wait for the requested Shanghai business date before running it")
         control.period_open()
         control.login("lsmdemo_quality_insp", "quality_inspector", "LSMDEMO_QUALITY_PASSWORD")
         control.login()
-        verify_gateway(settings["db_host"])
-        if not existing_documents:
-            check_workshop_packaging(db, master, evidence)
+        check_app_clock(db, clock, evidence)
+        check_workshop_packaging(db, master, evidence)
         if not execute:
+            evidence["smartbi_status"] = control.smartbi()["lastStatus"]
             evidence["catalog_counts"] = {key: len(catalog[key]) for key in
                                           ("skus", "customers", "suppliers", "materials", "production_lines", "employees")}
             evidence["stage"] = "preflight_complete"
@@ -209,8 +200,9 @@ def business_run(db, state, settings, day, evidence, *, execute):
                              "event_targets": event_targets, "started": clock["started"]})
         evidence["batch_count"] = len(plan["batches"])
         evidence["stage"] = "pre_write_stock_check"
-        if not check_keys(db, directory, day):
-            check_workshop_packaging(db, master, evidence)
+        check_app_clock(db, clock, evidence)
+        check_keys(db, directory, day)
+        check_workshop_packaging(db, master, evidence)
         evidence["stage"] = "run_daily_chains"
         for ordinal, item in enumerate(plan["batches"], 1):
             key = f"LSM-{day:%Y%m%d}-{ordinal:02d}"
@@ -219,8 +211,9 @@ def business_run(db, state, settings, day, evidence, *, execute):
             runner = DailyChain(directory / key, day, ordinal, db, clock, pins)
             try:
                 result = runner.execute_plan(item, catalog, mapping)
-                evidence["chains"].append({key: result[key] for key in ("key", "batch", "packs", "ar", "ap", "counts",
-                                                                        "raw_to_net_yield_pct", "rejected_boxes", "good_box_yield_pct")})
+                evidence["chains"].append({key: result[key] for key in (
+                    "key", "batch", "packs", "ar", "ap", "counts", "ids", "vouchers", "packaging_sources",
+                    "raw_to_net_yield_pct", "rejected_boxes", "good_box_yield_pct")})
             finally:
                 runner.session.close()
             check_scope(before, reads.counts(db), evidence)
@@ -278,22 +271,24 @@ def run(args):
             evidence["stage"] = "forced_local_model_probe"
             model.tags(args.probe_model_port)
             raise NoSample("diagnostic endpoint unexpectedly answered; no write path exists")
-        settings = runtime(state)
         if args.mode == "execute" and (sys.platform != "darwin" or state != DEFAULT_STATE.resolve()):
             raise ConfigurationError("production execution requires the Aurora runtime and canonical state directory")
+        if args.mode == "execute" and (day < FIRST_BUSINESS_DAY or day != datetime.now(SHANGHAI).date()):
+            raise NoSample("execute requires an eligible current Shanghai business date")
         if os.name != "posix":
             raise ConfigurationError("live runner requires a POSIX runtime")
         os.environ["TZ"] = "Asia/Shanghai"
         time.tzset()
         with admission(state):
             credentials(state)
-            with ScopedDatabase(settings["db_host"]) as db:
-                business_run(db, state, settings, day, evidence, execute=args.mode == "execute")
+            with WindowsReads(state) as db:
+                business_run(db, state, day, evidence, execute=args.mode == "execute")
         rc = 0
     except (ScopeChanged, StockConflict, IncompleteDay) as error:
         rc = 1
         evidence["reason"] = str(error)
-    except (ConfigurationError, LoginUnavailable, model.ModelUnavailable, NoSample, reads.EmptyFacts) as error:
+    except (ConfigurationError, LoginUnavailable, model.ModelUnavailable, NoSample, reads.EmptyFacts,
+            ReadbackUnavailable) as error:
         evidence["reason"] = str(error)
     except Exception as error:
         rc = 1 if evidence["stage"] in {"model_plan", "pre_write_stock_check", "run_daily_chains",
@@ -316,7 +311,8 @@ def main():
     if args.mode == "scheduled":
         if args.date or args.state != DEFAULT_STATE:
             parser.error("scheduled runs use the current day and canonical state")
-        if datetime.now(SHANGHAI).hour != 23:
+        now = datetime.now(SHANGHAI)
+        if now.date() < FIRST_BUSINESS_DAY or now.hour != 23 or now.minute >= 56:
             return 0
         args.mode = "execute"
 

@@ -3,7 +3,7 @@
 import argparse
 import plistlib
 import sys
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -12,10 +12,11 @@ LABEL = "com.cretas.lsmdemo-daily"
 AURORA = ZoneInfo("America/Los_Angeles")
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DAILY_TIME = time(23)
+FIRST_BUSINESS_DAY = date(2026, 11, 28)
 
 
 def next_trigger(now):
-    day = now.astimezone(SHANGHAI).date()
+    day = max(FIRST_BUSINESS_DAY, now.astimezone(SHANGHAI).date())
     target = datetime.combine(day, DAILY_TIME, SHANGHAI)
     return target if target > now else target + timedelta(days=1)
 

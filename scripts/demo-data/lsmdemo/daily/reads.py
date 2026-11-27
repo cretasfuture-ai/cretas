@@ -14,23 +14,49 @@ TABLES = (
     "attendance_exceptions",
 )
 OUTSIDE = ("F006", "LIUSHANMEN", "FOOD_0000_001")
+COUNT_SQL = "SELECT to_jsonb(c) FROM (" + " UNION ALL ".join(
+    f"SELECT '{table}' AS name, factory_id, count(*) AS n FROM public.{table} "
+    "WHERE factory_id IN ('LSMDEMO','F006','LIUSHANMEN','FOOD_0000_001') GROUP BY factory_id"
+    for table in TABLES
+) + ") c;"
+PACKAGING_LOTS_SQL = """
+    SELECT jsonb_build_object('id', id, 'unit', quantity_unit, 'received', receipt_quantity,
+        'used', used_quantity, 'reserved', reserved_quantity, 'inbound', inbound_date)
+    FROM public.material_batches WHERE factory_id = 'LSMDEMO' AND deleted_at IS NULL
+      AND material_type_id = :'material' AND warehouse_id = :'warehouse'
+      AND (id = :'new_lot' OR CASE WHEN :'ids' = 'before' THEN
+        status = 'AVAILABLE' AND receipt_quantity > used_quantity + reserved_quantity
+        AND (expire_date IS NULL OR expire_date >= current_date)
+        AND source_doc_type IS DISTINCT FROM 'PRODUCTION_BATCH'
+        AND (ownership IS NULL OR ownership = 'COMPANY_OWNED')
+      ELSE id = ANY(string_to_array(:'ids', '_')) END)
+    ORDER BY id;
+"""
+PACKAGING_CONSUMPTION_SQL = """
+    SELECT jsonb_build_object('id', id, 'lot', batch_id, 'quantity', quantity,
+        'settled', interim_settled_at IS NOT NULL)
+    FROM public.material_consumptions WHERE factory_id = 'LSMDEMO' AND deleted_at IS NULL
+      AND production_plan_id = :'plan' AND production_batch_id = :'batch'::bigint
+      AND source_type = 'PACKAGING' ORDER BY id;
+"""
 
 
 class EmptyFacts(RuntimeError):
     pass
 
 
+def read_statement(sql):
+    return ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+            "SET LOCAL TIME ZONE 'Asia/Shanghai';\n" + sql + "\nROLLBACK;")
+
+
 def read(db, sql, params=None, *, database="cretas_prod_db"):
-    return db.rows("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
-                   "SET LOCAL TIME ZONE 'Asia/Shanghai';\n" + sql + "\nROLLBACK;", params, database=database)
+    return db.rows(read_statement(sql), params, database=database)
 
 
 def counts(db):
     factories = ("LSMDEMO", *OUTSIDE)
-    permitted = ",".join(f"'{value}'" for value in factories)
-    queries = [f"SELECT '{table}' AS name, factory_id, count(*) AS n FROM public.{table} "
-               f"WHERE factory_id IN ({permitted}) GROUP BY factory_id" for table in TABLES]
-    rows = read(db, "SELECT to_jsonb(c) FROM (" + " UNION ALL ".join(queries) + ") c;")
+    rows = read(db, COUNT_SQL)
     result = {value: dict.fromkeys(TABLES, 0) for value in factories}
     for row in rows:
         result[row["factory_id"]][row["name"]] = row["n"]
@@ -75,6 +101,15 @@ def workshop_packaging(db, material):
     return {**row, "available_quantity": str(row["available_quantity"])}
 
 
+def packaging_lots(db, material, warehouse, new_lot, ids="before"):
+    return {row["id"]: row for row in read(db, PACKAGING_LOTS_SQL,
+            {"material": material, "warehouse": warehouse, "new_lot": new_lot, "ids": ids})}
+
+
+def packaging_consumption(db, plan, batch):
+    return read(db, PACKAGING_CONSUMPTION_SQL, {"plan": plan, "batch": batch})
+
+
 def load_catalog(db, master, material_rows, demands, supplier_ids):
     rows = db.rows((HERE / "catalog.sql").read_text(encoding="utf-8"))
     groups = defaultdict(dict)
@@ -103,7 +138,7 @@ def load_catalog(db, master, material_rows, demands, supplier_ids):
         raise RuntimeError("required LSMDEMO master catalog is empty or ambiguous")
     packaging, = [name for name, ident in materials.items() if ident == master["packagingId"]]
     mapping = {"sku": skus, "supplier": suppliers, "customer": customers, "material": materials}
-    events = {key: groups[key] for key in ("equipment", "cold_chain", "attendance")}
+    events = {"equipment": groups["equipment"], "cold_chain": {}, "attendance": {}}
     if not equipment_alerts_are_local(db):
         events["equipment"] = {}
     catalog = {

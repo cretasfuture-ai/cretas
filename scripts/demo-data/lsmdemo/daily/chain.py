@@ -16,7 +16,9 @@ from urllib.request import Request, build_opener, ProxyHandler
 from zoneinfo import ZoneInfo
 
 from plan import demand_for
-from reads import key_owners, read
+import reads
+from reads import key_owners
+from schedule import FIRST_BUSINESS_DAY
 
 
 PARENT = Path(__file__).resolve().parent.parent
@@ -135,7 +137,7 @@ class DailyChain(EXPAND["Expansion"]):
 
     def assert_write_day(self):
         now = datetime.now(ZoneInfo("Asia/Shanghai"))
-        require(self.execute and now.date() == self.day and now.time() < time(23, 56),
+        require(self.execute and FIRST_BUSINESS_DAY <= self.day == now.date() and now.time() < time(23, 56),
                 "Same-day mutation window expired")
 
     def smartbi(self, trigger=False):
@@ -185,7 +187,7 @@ class DailyChain(EXPAND["Expansion"]):
     def mutation(self, step, path, body, **options):
         entry = self.chain.get(step)
         if step == "process-6" and not entry:
-            self.observe_packaging_candidate(self.workshop)
+            self.snapshot_packaging(self.workshop)
         if entry and entry["status"] == "pending":
             if step in {"sales-order", "purchase-order"}:
                 return self.recover_order(step, path, body, entry, options)
@@ -234,34 +236,48 @@ class DailyChain(EXPAND["Expansion"]):
         return live
 
     def reconcile_report_sources(self, report, plan, workshop):
-        # Parent method may repair historical wrong-lot allocations with SQL.
-        # Daily reports fail on that condition, leaving the source IDs for review.
         return report
 
-    def observe_packaging_candidate(self, workshop):
+    def snapshot_packaging(self, workshop):
         packaging = workshop[self.master["packagingId"]]
         lot = self.get(f"/material-batches/{packaging['id']}")
-        rows = read(self.db, """
-            SELECT jsonb_build_object('id', m.id, 'unit', m.quantity_unit,
-                'available', m.receipt_quantity - m.used_quantity - m.reserved_quantity - coalesce(pending.quantity, 0))
-            FROM public.material_batches m
-            LEFT JOIN LATERAL (
-                SELECT sum(a.quantity) AS quantity FROM public.production_input_allocations a
-                JOIN public.process_sheet_rows r ON r.id = a.process_sheet_row_id AND r.factory_id = a.factory_id
-                WHERE a.factory_id = 'LSMDEMO' AND a.material_batch_id = m.id AND a.deleted_at IS NULL
-                  AND r.deleted_at IS NULL AND r.submission_status = 'SUBMITTED' AND r.interim_settled_at IS NULL
-            ) pending ON true
-            WHERE m.factory_id = 'LSMDEMO' AND m.deleted_at IS NULL
-              AND material_type_id = :'material' AND warehouse_id = :'warehouse' AND status = 'AVAILABLE'
-              AND receipt_quantity > used_quantity + reserved_quantity
-              AND (expire_date IS NULL OR expire_date >= current_date)
-              AND source_doc_type IS DISTINCT FROM 'PRODUCTION_BATCH'
-              AND (ownership IS NULL OR ownership = 'COMPANY_OWNED')
-            ORDER BY expire_date NULLS LAST, created_at, m.id LIMIT 1;
-        """, {"material": self.master["packagingId"], "warehouse": lot["warehouseId"]})
-        require(len(rows) == 1 and rows[0]["id"] == packaging["id"] and rows[0]["unit"] == packaging["unit"]
-                and rows[0]["available"] >= packaging["qty"],
-                "FEFO would select packaging outside the new requisition. Stop before report.")
+        require(lot["id"] == packaging["id"] and lot["factoryId"] == FACTORY
+                and lot["materialTypeId"] == self.master["packagingId"], "Wrong packaging lot readback")
+        lots = reads.packaging_lots(self.db, self.master["packagingId"], lot["warehouseId"], packaging["id"])
+        require(packaging["id"] in lots and lots[packaging["id"]]["unit"] == packaging["unit"],
+                "Missing issued packaging source snapshot")
+        save(self.directory / "packaging-before.json",
+             json.loads(json.dumps({"warehouse": lot["warehouseId"], "new_lot": packaging["id"],
+                                    "unit": packaging["unit"], "lots": lots}, default=str)))
+
+    def verify_report_allocations(self, report, plan, workshop, order, finished):
+        if not finished:
+            return super().verify_report_allocations(report, plan, workshop, order, finished)
+        snapshot = json.loads((self.directory / "packaging-before.json").read_text(encoding="utf-8"))
+        packaging = workshop[self.master["packagingId"]]
+        allocated = defaultdict(Decimal)
+        for row in report.get("inputAllocations") or []:
+            lot = snapshot["lots"].get(row["materialBatchId"])
+            qty = Decimal(str(row["quantity"]))
+            require(lot and row["sourceType"] == "PACKAGING" and row["materialTypeId"] == self.master["packagingId"]
+                    and lot["unit"] == packaging["unit"] and lot["inbound"] <= self.business_date and qty > 0,
+                    "Unexpected packaging allocation or source lot")
+            allocated[lot["id"]] += qty
+        actual = packaging_totals(reads.packaging_consumption(self.db, plan["id"], report["batchId"]))
+        require(actual == allocated and sum(allocated.values()) == Decimal(str(packaging["qty"])),
+                "Packaging allocation readback does not conserve the planned requirement")
+
+    def verify_packaging_stock(self, plan_id, demand, consumed, prior=None):
+        snapshot = json.loads((self.directory / "packaging-before.json").read_text(encoding="utf-8"))
+        batch = self.chain["process-6"]["result"]["batchId"]
+        actual = packaging_totals(reads.packaging_consumption(self.db, plan_id, batch), settled=True)
+        require(actual == consumed and sum(actual.values()) == demand,
+                "Settled packaging allocation differs from the daily demand or chain consumption")
+        ids = set(actual) | {snapshot["new_lot"]}
+        require(ids <= snapshot["lots"].keys(), "Settled packaging source lacks a baseline")
+        live = reads.packaging_lots(self.db, self.master["packagingId"], snapshot["warehouse"], snapshot["new_lot"],
+                                    "_".join(sorted(ids)))
+        return reconcile_packaging_stock(snapshot, live, actual, ids, prior=prior)
 
     def chain_ids(self):
         steps = {"sale": "sales-order", "purchase": "purchase-order", "receipt": "receipt",
@@ -271,12 +287,13 @@ class DailyChain(EXPAND["Expansion"]):
         return dict(params, settlement=finished["settlementId"], finished=finished["finishedGoodsBatchId"],
                     quality=self.chain["quality-inspection"]["result"]["inspection"]["id"], started=self.started)
 
-    def verify_chain(self, packs, issue, purchased, *, posted):
+    def verify_chain(self, packs, issue, purchased, *, posted, prior=None):
         rows = self.read_chain("posted" if posted else "before-post")
         ids = self.chain_ids()
         vouchers, issued, balances = verify_balances(rows, ids, self.business_date, Decimal(packs),
                                                      self.master["materialId"], self.master["packagingId"])
-        verify_issued_lots(rows, self.business_date)
+        packaging_id = self.master["packagingId"]
+        verify_issued_lots([row for row in rows if row.get("material_id") != packaging_id], self.business_date)
         by_kind = {kind: [row for row in rows if row["kind"] == kind] for kind in {row["kind"] for row in rows}}
         dates = {"plan": "batch_date", "receipt": "date", "sale": "order_date", "quality": "inspection_date",
                  "process_sheet_row": "business_date", "finished": "production_date", "report": "report_date",
@@ -287,19 +304,26 @@ class DailyChain(EXPAND["Expansion"]):
         require(by_kind["quality"][0]["result"] == "PASS", "Finished quality lot did not pass")
         require(all(datetime.fromisoformat(row["start_time"]).date() == self.day for row in by_kind["batch"]),
                 "Production batch timestamp falls outside the daily plan")
-        require(all(issued[ident] == issue[ident] for ident in issued), "Workshop material quantity differs from plan")
+        require(issued.keys() <= issue.keys() and all(quantity == issue[ident] for ident, quantity in issued.items()),
+                "Workshop material quantity differs from plan")
         raw_lots = {row["material_id"]: row for row in by_kind["raw_lot"]}
         require(len(raw_lots) == len(by_kind["raw_lot"]) and raw_lots.keys() == purchased.keys(), "Wrong receipt lot set")
         require(all(row["received"] == purchased[ident] and row["used"] == issued.get(ident, 0) and row["reserved"] == 0
                     for ident, row in raw_lots.items()), "New receipt stock does not conserve")
         require(all(row["reserved"] == 0 for row in by_kind["workshop_lot"]), "Workshop issuance left reserved inventory")
+        packaging = defaultdict(Decimal)
+        for row in by_kind["consumption"]:
+            if row["material_id"] == packaging_id:
+                packaging[row["batch_id"]] += Decimal(row["quantity"])
+        source_lots = self.verify_packaging_stock(ids["plan"], issue[packaging_id], packaging, prior)
         require(not by_kind["side_effects"][0]["notifications_by_channel"], "Unexpected Cretas notification")
         if posted:
             require(all(row["status"] == "POSTED" for row in vouchers), "Finance vouchers were not posted")
         batch = self.chain["batch"]["returned_id"]
         return {"key": self.key, "batch": batch, "packs": packs, "ar": str(balances["AR_INVOICE"]["amount"]),
                 "ap": str(balances["AP_INVOICE"]["amount"]), "ids": ids,
-                "counts": {kind: len(items) for kind, items in by_kind.items()}, "vouchers": vouchers}
+                "counts": {kind: len(items) for kind, items in by_kind.items()}, "vouchers": vouchers,
+                "packaging_sources": source_lots}
 
     def execute_plan(self, plan, catalog, mapping):
         self.preflight()
@@ -317,14 +341,18 @@ class DailyChain(EXPAND["Expansion"]):
             item["quantity"] = float(ordered[item["materialTypeId"]])
         defects = plan["quality"]["rejected_boxes"]
         complete = self.directory / "reconciled.json"
-        if not complete.exists():
+        if complete.exists():
+            checkpoint = json.loads(complete.read_text(encoding="utf-8"))
+            require(checkpoint["key"] == self.key and checkpoint["packs"] == packs
+                    and checkpoint["batch"] == self.chain["batch"]["returned_id"]
+                    and checkpoint["ids"] == self.chain_ids(), "Reconciled chain checkpoint identity changed")
+            result = self.verify_chain(packs, issue, ordered, posted=True, prior=checkpoint["packaging_sources"])
+        else:
             self.purchase_contract(purchases)
             sale, _, receipt = self.sales_and_purchase(packs, price, purchases)
             production, _, workflow = self.plan_and_batch(sale, packs)
             _, workshop = self.get_requisition(production, receipt, purchases, {key: float(value) for key, value in issue.items()})
             self.workshop = workshop
-            if "process-6" not in self.chain:
-                self.observe_packaging_candidate(workshop)
             output = self.report_processes(production, workflow, workshop, packs)
             received, form = self.finish_production(production, output, packs, defects)
             self.inspect_quality(form)
@@ -333,18 +361,83 @@ class DailyChain(EXPAND["Expansion"]):
             for voucher in self.verify_chain(packs, issue, ordered, posted=False)["vouchers"]:
                 path = f"/finance/vouchers/{voucher['id']}"
                 self.mutation(f"post-{voucher['source_type']}", path + "/post", {})
-        result = self.verify_chain(packs, issue, ordered, posted=True)
+            result = self.verify_chain(packs, issue, ordered, posted=True)
         raw_to_net = Decimal(packs) * 25 / issue[self.master["materialId"]]
         require(raw_to_net == plan["yield_pct"], "Read-back raw-to-net yield differs from the validated plan")
         output_id = self.chain["process-6"]["result"]["batchId"]
         result.update(raw_to_net_yield_pct=str(raw_to_net), rejected_boxes=defects,
                       good_box_yield_pct=self.verify_yield(output_id, packs, defects))
-        save(complete, json.loads(json.dumps(result, default=str)))
+        result = json.loads(json.dumps(result, default=str))
+        if not complete.exists():
+            save(complete, result)
         return result
 
 
-def verify_gateway(host):
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, shlex.join(("python3", "-"))]
-    result = subprocess.run(command, input=PILOT["GATEWAY_CHECK"].encode(), capture_output=True, timeout=20)
-    require(result.returncode == 0 and json.loads(result.stdout)["gateway_logging"] is True,
+def packaging_totals(rows, *, settled=False):
+    totals = defaultdict(Decimal)
+    for row in rows:
+        qty = Decimal(str(row["quantity"]))
+        require(qty > 0 and (not settled or row["settled"]), "Packaging allocation was not fully settled")
+        totals[row["lot"]] += qty
+    return totals
+
+
+def reconcile_packaging_stock(snapshot, live, actual, ids, *, prior=None):
+    require(live.keys() == ids, "Missing exact source lot stock readback")
+    established = {row["id"]: row for row in prior} if prior is not None else None
+    if established is not None:
+        require(established.keys() == ids, "Settled packaging source IDs changed since reconciliation")
+    evidence = []
+    for ident in sorted(ids):
+        before, after = snapshot["lots"][ident], live[ident]
+        received, used, reserved = (Decimal(str(after[field])) for field in ("received", "used", "reserved"))
+        consumed = actual.get(ident, Decimal(0))
+        available = received - used - reserved
+        require(before["unit"] == after["unit"] == snapshot["unit"] and available >= 0
+                and received == Decimal(str(before["received"])) and reserved == Decimal(str(before["reserved"])),
+                "Packaging source lot stock does not conserve")
+        source = {"id": ident, "newly_issued": ident == snapshot["new_lot"], "consumed": str(consumed),
+                  "available": str(available), "unit": after["unit"]}
+        if established is None:
+            require(used - Decimal(str(before["used"])) == consumed, "Packaging source lot stock does not conserve")
+        else:
+            previous = established[ident]
+            require(Decimal(previous["consumed"]) == consumed and available <= Decimal(previous["available"]),
+                    "Settled packaging source changed or its spent quantity was restored")
+            source["available_at_reconciliation"] = previous["available"]
+        evidence.append(source)
+    return evidence
+
+
+def verify_gateway(host, *, ssh="ssh"):
+    command = [ssh, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+               host, shlex.join(("python3", "-"))]
+    clock_check = r"""
+import os, time
+from datetime import datetime, timedelta
+
+args = b" ".join([cmdline.replace(b"\0", b" "),
+                  *(env.get(key, b"") for key in (b"JAVA_TOOL_OPTIONS", b"JDK_JAVA_OPTIONS", b"_JAVA_OPTIONS"))])
+overrides = set(re.findall(rb"-Duser\.timezone=([A-Za-z0-9_+/-]+)(?=\s|$)", args))
+if len(overrides) > 1 or (b"user.timezone" in args and not overrides):
+    raise SystemExit("Unverifiable application time zone")
+configured = next(iter(overrides), env.get(b"TZ", b"")).decode("ascii").lstrip(":")
+if not configured:
+    configured = str(Path("/etc/localtime").resolve()).split("/zoneinfo/")[1]
+if not re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", configured):
+    raise SystemExit("Unrecognized application time zone")
+if not (Path("/usr/share/zoneinfo") / configured).is_file():
+    raise SystemExit("Unknown application time zone")
+os.environ["TZ"] = configured
+time.tzset()
+local = datetime.now().astimezone()
+if local.utcoffset() != timedelta(hours=8):
+    raise SystemExit("Application clock differs from Shanghai")
+print(json.dumps({"app_business_date": local.date().isoformat(), "app_timezone": configured}))
+"""
+    result = subprocess.run(command, input=(PILOT["GATEWAY_CHECK"] + clock_check).encode(), capture_output=True, timeout=20)
+    require(result.returncode == 0, "Cannot establish notification policy or application business date")
+    gateway, clock = map(json.loads, result.stdout.splitlines())
+    require(gateway["gateway_logging"] is True,
             "Live notification gateway is unknown or may emit external messages")
+    return clock

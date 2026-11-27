@@ -567,7 +567,6 @@ class Pilot:
         require([process["processOrder"] for process in processes] == list(range(1, 7)), "Workflow order changed")
         require(config["productTypeId"] == self.master["productId"], "Workflow product changed")
         raw = workshop[self.master["materialId"]]
-        issued_ids = {row["id"] for row in workshop.values()}
         quantities = [raw["qty"], 24.50, 24.50, max(23.75, packs / 4 + 0.25), packs / 4, packs, packs]
         codes = ["xiuyou", "shuzhi", "shuzhi", "shuzhi", "chaoshui", "qidiao"]
         previous = None
@@ -621,23 +620,28 @@ class Pilot:
                      allocations=report.get("inputAllocations"), warnings=report.get("warnings"))
             if finished:
                 report = self.reconcile_report_sources(report, plan, workshop)
-            require(all(row["materialBatchId"] in issued_ids for row in report.get("inputAllocations") or []),
-                    f"Process {order} allocated a material lot outside the pilot requisition")
+            self.verify_report_allocations(report, plan, workshop, order, finished)
             if order == 1:
                 raw_inputs = readback[0]["payload"]["rawMaterialInputs"]
                 require(len(raw_inputs) == 1 and raw_inputs[0]["materialBatchId"] == raw["id"]
                         and raw_inputs[0]["quantity"] == raw["qty"], "First process lacks exact raw lot consumption")
-            if finished:
-                packaging = workshop[self.master["packagingId"]]
-                allocations = [row for row in report.get("inputAllocations") or [] if row["sourceType"] == "PACKAGING"]
-                require(allocations and all(row["materialBatchId"] == packaging["id"] for row in allocations)
-                        and sum(Decimal(str(row["quantity"])) for row in allocations) == packaging["qty"],
-                        "Finished process lacks an exact issued packaging allocation")
             previous, previous_sku = report, out["skuId"]
         return previous
 
     def reconcile_report_sources(self, report, plan, workshop):
         return report
+
+    def verify_report_allocations(self, report, plan, workshop, order, finished):
+        issued_ids = {row["id"] for row in workshop.values()}
+        allocations = report.get("inputAllocations") or []
+        require(all(row["materialBatchId"] in issued_ids for row in allocations),
+                f"Process {order} allocated a material lot outside the pilot requisition")
+        if finished:
+            packaging = workshop[self.master["packagingId"]]
+            packaging_rows = [row for row in allocations if row["sourceType"] == "PACKAGING"]
+            require(packaging_rows and all(row["materialBatchId"] == packaging["id"] for row in packaging_rows)
+                    and sum(Decimal(str(row["quantity"])) for row in packaging_rows) == packaging["qty"],
+                    "Finished process lacks an exact issued packaging allocation")
 
     def finish_production(self, plan, last_report, packs, defect_quantity=0):
         root = f"/production-plans/{plan['id']}"
