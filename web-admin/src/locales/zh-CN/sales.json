@@ -1,4 +1,12 @@
 {
+  "sales.finishedGoods.adjustmentHistory": "调整历史",
+  "sales.finishedGoods.adjustmentHistoryFailed": "无法读取调整历史。请刷新后重试。",
+  "sales.finishedGoods.adjustmentHistoryEmpty": "暂无调整记录",
+  "sales.finishedGoods.adjustedAt": "调整时间",
+  "sales.finishedGoods.adjustmentQuantity": "调整数量",
+  "sales.finishedGoods.beforeAdjustment": "调整前数量",
+  "sales.finishedGoods.afterAdjustment": "调整后数量",
+  "sales.finishedGoods.adjustmentReason": "调整原因",
   "sales.orders_detail.cancelledWithBackgroundRelease": "订单已取消。如有成品预留，系统将在后台释放。",
   "sales.orders_detail.unlabeledBatch": "批次未标注",
   "sales.deliveryAllocation.batchNumber": "批次号",

@@ -1,4 +1,12 @@
 {
+  "sales.finishedGoods.adjustmentHistory": "Adjustment history",
+  "sales.finishedGoods.adjustmentHistoryFailed": "Could not load adjustment history. Refresh and try again.",
+  "sales.finishedGoods.adjustmentHistoryEmpty": "No adjustments",
+  "sales.finishedGoods.adjustedAt": "Adjusted at",
+  "sales.finishedGoods.adjustmentQuantity": "Adjustment quantity",
+  "sales.finishedGoods.beforeAdjustment": "Quantity before",
+  "sales.finishedGoods.afterAdjustment": "Quantity after",
+  "sales.finishedGoods.adjustmentReason": "Reason",
   "sales.orders_detail.cancelledWithBackgroundRelease": "Order cancelled. Stock reserved for finished product lines will be released in the background.",
   "sales.orders_detail.unlabeledBatch": "Unlabeled batch",
   "sales.deliveryAllocation.batchNumber": "Batch number",
