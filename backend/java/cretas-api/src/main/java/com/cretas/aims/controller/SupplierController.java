@@ -11,9 +11,10 @@ import com.cretas.aims.dto.supplier.UpdateSupplierRequest;
 import com.cretas.aims.dto.supplier.SupplierDTO;
 import com.cretas.aims.dto.supplier.SupplierStatusChangeRequest;
 import com.cretas.aims.exception.BusinessException;
-import com.cretas.aims.security.PriceMaskResolver;
+import com.cretas.aims.security.ArApAmountAccess;
 import com.cretas.aims.service.MobileService;
 import com.cretas.aims.service.SupplierService;
+import com.cretas.aims.service.report.CounterpartyAmountProjection;
 import com.cretas.aims.service.supplier.SupplierImportService;
 import com.cretas.aims.util.ErrorSanitizer;
 import com.cretas.aims.utils.TokenUtils;
@@ -55,7 +56,7 @@ public class SupplierController {
 
     private final SupplierService supplierService;
     private final MobileService mobileService;
-    private final PriceMaskResolver priceMaskResolver;
+    private final ArApAmountAccess amountAccess;
     private final SupplierImportService supplierImportService;
     private final com.fasterxml.jackson.databind.ObjectMapper objectMapper;
 
@@ -299,8 +300,10 @@ public class SupplierController {
             @PathVariable @NotBlank String factoryId,
             @Parameter(description = "供应商ID", example = "SUP-001", required = true)
             @PathVariable @NotBlank String supplierId) {
+        var statistics = supplierService.getSupplierStatistics(factoryId, supplierId);
+        boolean showAmounts = CounterpartyAmountProjection.visible(amountAccess, factoryId);
         return ApiResponse.success(CounterpartyStatisticsResponse.Supplier.from(
-                supplierService.getSupplierStatistics(factoryId, supplierId)));
+                CounterpartyAmountProjection.supplier(statistics, showAmounts)));
     }
 
     /**
@@ -342,14 +345,13 @@ public class SupplierController {
     @GetMapping("/export")
     @Operation(summary = "导出供应商列表",
             description = "将工厂所有供应商信息导出为Excel文件。"
-                    + "RBAC: 无 procurement:price:view 权限的角色, Excel 中 信用额度 列显示 '—'.")
+                    + "无往来金额权限时，Excel 中信用额度显示 '—'。")
     public ResponseEntity<byte[]> exportSupplierList(
             @Parameter(description = "工厂ID", example = "F001", required = true)
             @PathVariable @NotBlank String factoryId,
             @RequestHeader("Authorization") String authorization) {
 
-        // RBAC defense-in-depth (P0-C sweep, 2026-05-12): mirror PR #450 pattern.
-        boolean maskPrice = priceMaskResolver.shouldMaskPrice(authorization);
+        boolean maskPrice = !CounterpartyAmountProjection.visible(amountAccess, factoryId);
 
         log.info("导出供应商列表: factoryId={}, maskPrice={}", factoryId, maskPrice);
         byte[] excelBytes = supplierService.exportSupplierList(factoryId, maskPrice);

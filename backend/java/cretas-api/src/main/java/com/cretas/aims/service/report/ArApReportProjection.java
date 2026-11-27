@@ -39,10 +39,10 @@ public class ArApReportProjection {
         if (Boolean.FALSE.equals(overview.get("hasLedgerEntries"))) report.put("arApNote", NO_LEDGER_NOTE);
     }
 
-    /** The four finance tools wrap the same report under either data or financeData. */
+    /** Recognizes the ledger notice in the report and customer statistics tool envelopes. */
     public static String noticeInToolResult(Object result) {
         if (!(TimeRangeFilter.toolResultOf(result) instanceof Map<?, ?> data)) return null;
-        for (String key : List.of("data", "financeData")) {
+        for (String key : List.of("data", "financeData", "customerStatistics", "overallStatistics")) {
             if (data.get(key) instanceof Map<?, ?> report && report.get(NOTICE) instanceof String notice) {
                 return notice;
             }

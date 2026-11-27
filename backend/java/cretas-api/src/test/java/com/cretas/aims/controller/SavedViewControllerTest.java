@@ -34,11 +34,13 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.math.BigDecimal;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -108,6 +110,14 @@ class SavedViewControllerTest {
             return Arrays.stream(args, 1, args.length).anyMatch(p -> have.contains((String) p));
         });
         SavedViewService service = new SavedViewService(views, catalog, validator, engine, users, perms, json);
+        var amountAccess = mock(com.cretas.aims.security.ArApAmountAccess.class);
+        when(amountAccess.current(org.mockito.ArgumentMatchers.anyString())).thenAnswer(call -> {
+            var actor = com.cretas.aims.security.AuthenticatedActor.fromCurrentRequest().orElse(null);
+            var scope = actor != null && finance.equals(actor.id()) ? com.cretas.aims.security.ArApAmountAccess.Scope.FACTORY
+                    : com.cretas.aims.security.ArApAmountAccess.Scope.DENIED;
+            return new com.cretas.aims.security.ArApAmountAccess.Decision(call.getArgument(0), actor, scope, List.of());
+        });
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "amountAccess", amountAccess);
         mvc = MockMvcBuilders.standaloneSetup(new SavedViewController(service)).build();
     }
 

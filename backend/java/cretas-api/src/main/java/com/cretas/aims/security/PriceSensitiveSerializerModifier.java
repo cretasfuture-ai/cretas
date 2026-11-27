@@ -11,6 +11,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Jackson {@link BeanSerializerModifier} that wraps {@link BeanPropertyWriter}s
@@ -61,6 +64,15 @@ import java.util.List;
 public class PriceSensitiveSerializerModifier extends BeanSerializerModifier {
 
     private static final Logger log = LoggerFactory.getLogger(PriceSensitiveSerializerModifier.class);
+    private final Supplier<ArApAmountAccess> amountAccess;
+
+    public PriceSensitiveSerializerModifier() {
+        this(() -> null);
+    }
+
+    public PriceSensitiveSerializerModifier(Supplier<ArApAmountAccess> amountAccess) {
+        this.amountAccess = amountAccess;
+    }
 
     @Override
     public List<BeanPropertyWriter> changeProperties(SerializationConfig config,
@@ -70,6 +82,10 @@ public class PriceSensitiveSerializerModifier extends BeanSerializerModifier {
             BeanPropertyWriter writer = beanProperties.get(i);
             AnnotatedMember member = writer.getMember();
             if (member == null) continue;
+            if (member.hasAnnotation(CounterpartyAmount.class)) {
+                beanProperties.set(i, new CounterpartyAmountWriter(writer, amountAccess));
+                continue;
+            }
             // Check the property's annotated member (field OR getter) for @PriceSensitive.
             // Jackson's introspector resolves the underlying field/method automatically.
             PriceSensitive ann = member.getAnnotation(PriceSensitive.class);
@@ -83,6 +99,53 @@ public class PriceSensitiveSerializerModifier extends BeanSerializerModifier {
             }
         }
         return beanProperties;
+    }
+
+    private static final class CounterpartyAmountWriter extends BeanPropertyWriter {
+        private static final Object DECISIONS = new Object();
+        private final transient Supplier<ArApAmountAccess> amountAccess;
+
+        CounterpartyAmountWriter(BeanPropertyWriter base, Supplier<ArApAmountAccess> amountAccess) {
+            super(base);
+            this.amountAccess = amountAccess;
+        }
+
+        @Override
+        public void serializeAsField(Object bean, JsonGenerator gen, SerializerProvider provider) throws Exception {
+            if (visible(bean, provider)) {
+                PriceSensitiveContext.recordVisible(getName());
+                super.serializeAsField(bean, gen, provider);
+            }
+        }
+
+        @Override
+        public void serializeAsElement(Object bean, JsonGenerator gen, SerializerProvider provider) throws Exception {
+            if (visible(bean, provider)) {
+                super.serializeAsElement(bean, gen, provider);
+            } else {
+                gen.writeNull();
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private boolean visible(Object bean, SerializerProvider provider) {
+            String factoryId = switch (bean) {
+                case com.cretas.aims.dto.customer.CustomerDTO customer -> customer.getFactoryId();
+                case com.cretas.aims.dto.supplier.SupplierDTO supplier -> supplier.getFactoryId();
+                default -> null;
+            };
+            if (factoryId == null) return false;
+            var decisions = (Map<String, Boolean>) provider.getAttribute(DECISIONS);
+            if (decisions == null) {
+                decisions = new HashMap<>();
+                provider.setAttribute(DECISIONS, decisions);
+            }
+            return decisions.computeIfAbsent(factoryId, factory -> {
+                var access = amountAccess.get();
+                return access == null ? ArApAmountAccess.hasBoundWholeFactoryOrPlatform(factory)
+                        : ArApAmountAccess.currentOrDenied(access, factory).wholeFactory();
+            });
+        }
     }
 
     /**

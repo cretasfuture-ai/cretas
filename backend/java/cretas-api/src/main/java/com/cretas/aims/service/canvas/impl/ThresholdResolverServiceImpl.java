@@ -183,6 +183,10 @@ public class ThresholdResolverServiceImpl implements ThresholdResolverService {
     @Override
     public String getString(String factoryId, String thresholdKey, String defaultValue) {
         Optional<FactoryThreshold> opt = resolve(factoryId, thresholdKey);
+        if (ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW.equals(thresholdKey)
+                && opt.filter(row -> !Boolean.TRUE.equals(row.getEnabled())).isPresent()) {
+            return "";
+        }
         return opt.map(FactoryThreshold::getThresholdValue).orElse(defaultValue);
     }
 
@@ -194,14 +198,18 @@ public class ThresholdResolverServiceImpl implements ThresholdResolverService {
         // Step 1: per-factory lookup (skip if caller already asked for global)
         if (!FactoryThreshold.GLOBAL_FALLBACK_FACTORY_ID.equals(factoryId)) {
             FactoryThreshold perFactory = loadFromCacheOrDb(factoryId, thresholdKey);
-            if (perFactory != null && perFactory != ABSENT_SENTINEL && Boolean.TRUE.equals(perFactory.getEnabled())) {
+            if (perFactory != null && perFactory != ABSENT_SENTINEL
+                    && (Boolean.TRUE.equals(perFactory.getEnabled())
+                        || ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW.equals(thresholdKey))) {
                 return Optional.of(perFactory);
             }
         }
         // Step 2: global fallback
         FactoryThreshold global = loadFromCacheOrDb(
                 FactoryThreshold.GLOBAL_FALLBACK_FACTORY_ID, thresholdKey);
-        if (global != null && global != ABSENT_SENTINEL && Boolean.TRUE.equals(global.getEnabled())) {
+        if (global != null && global != ABSENT_SENTINEL
+                && (Boolean.TRUE.equals(global.getEnabled())
+                    || ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW.equals(thresholdKey))) {
             return Optional.of(global);
         }
         return Optional.empty();

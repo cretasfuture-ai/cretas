@@ -182,9 +182,9 @@ class ReviewedToolListShapeContractTest {
                 "materialName","合成原料","materialTypeId","T-1","status","AVAILABLE","unit","kg",
                 "receiptDate",DATE,"expireDate",DATE.plusDays(30),"receiptQuantity",17,"currentQuantity",11,
                 "quantityUnit","kg","totalValue",AMOUNT,"totalPrice",AMOUNT,"unitPrice",new BigDecimal("4224.91"));
-            case "CustomerDTO" -> values(o,"id","C-2180","customerCode","C2180","name","合成餐饮客户",
+            case "CustomerDTO" -> values(o,"id","C-2180","factoryId",FACTORY,"customerCode","C2180","name","合成餐饮客户",
                 "customerType","RESTAURANT","type","RESTAURANT","creditLimit",AMOUNT,"currentBalance",AMOUNT);
-            case "SupplierDTO" -> values(o,"id","S-2180","supplierCode","S2180","name","合成供货商","rating",4,
+            case "SupplierDTO" -> values(o,"id","S-2180","factoryId",FACTORY,"supplierCode","S2180","name","合成供货商","rating",4,
                 "materialTypes","PACKAGING","creditLimit",AMOUNT,"currentBalance",AMOUNT,"totalAmount",AMOUNT);
             case "ShipmentRecord" -> values(o,"id","SH-2180","factoryId",FACTORY,"shipmentNumber","SH-2180",
                 "customerId","C-2180","productName","合成商品","quantity",17,"unit","kg","unitPrice",AMOUNT,
@@ -294,6 +294,12 @@ class ReviewedToolListShapeContractTest {
             return Map.of("total",17L,"active",11L,"count",17L);
         }
         if (type == LocalDate.class) return DATE;
+        if (type == ArApAmountAccess.Decision.class) {
+            var actor = AuthenticatedActor.fromCurrentExecution().orElse(null);
+            var scope = ArApAmountAccess.hasBoundWholeFactoryOrPlatform(FACTORY)
+                    ? ArApAmountAccess.Scope.FACTORY : ArApAmountAccess.Scope.DENIED;
+            return new ArApAmountAccess.Decision(FACTORY, actor, scope, List.of());
+        }
         if (type == BigDecimal.class) return BigDecimal.valueOf(17);
         if (type == String.class) return "REVIEW";
         if (type.getName().startsWith(PREFIX) && !type.isInterface()) return bean(type);
@@ -328,7 +334,10 @@ class ReviewedToolListShapeContractTest {
         context.put("businessType","RESTAURANT");
         var identity = actor.type() == null ? null : new AuthenticatedActor(actor.type(),actor.id(),
             actor.type()==AuthenticatedActorType.PLATFORM_ADMIN ? null : FACTORY,actor.role());
-        try (var ignored=AuthenticatedActor.trustedAsyncScope(identity)) {
+        var amounts = new ArApAmountAccess.Decision(FACTORY, identity,
+                actor == ADMIN ? ArApAmountAccess.Scope.FACTORY : ArApAmountAccess.Scope.DENIED, List.of());
+        try (var ignored=AuthenticatedActor.trustedAsyncScope(identity);
+             var amountScope=ArApAmountAccess.bind(amounts)) {
             var call = ToolCall.of("review-"+tool.getToolName(),tool.getToolName(),scenario.args());
             String json = scenario.variant().equals("preview") ? tool.preview(call,context) : tool.execute(call,context);
             return mapper.readTree(json);
@@ -446,11 +455,21 @@ class ReviewedToolListShapeContractTest {
         normalizeGeneratedTime(allowed);
         normalizeGeneratedTime(restricted);
         String key = tool.getToolName() + (scenario.label().isEmpty() ? "" : "#" + scenario.label());
+        if ("customer_stats".equals(key)) {
+            var statistics = (ObjectNode) restricted.at("/data/overallStatistics");
+            assertThat(statistics.remove("arApAmountNotice").asText()).isEqualTo(ArApAmountAccess.deniedMessage());
+        }
         for (String path : REDACTED.getOrDefault(key, List.of())) {
             var value = allowed.at(path);
             assertThat(value.isMissingNode() || value.isNull()).as("%s authorized %s", label, path).isFalse();
             int separator = path.lastIndexOf('/');
-            ((ObjectNode) allowed.at(path.substring(0, separator))).putNull(path.substring(separator + 1));
+            var row = (ObjectNode) allowed.at(path.substring(0, separator));
+            if (path.endsWith("/currentBalance")) {
+                assertThat(row.get("creditLimit").isNumber()).isTrue();
+                row.remove(List.of("creditLimit", "currentBalance"));
+            } else {
+                row.putNull(path.substring(separator + 1));
+            }
         }
         if ("purchase_order_list".equals(tool.getToolName())) {
             for (JsonNode row : allowed.at("/data/content")) {
@@ -533,8 +552,9 @@ class ReviewedToolListShapeContractTest {
         for (String path : REDACTED.get(name)) {
             assertThat(typed.path(name).at(path).decimalValue()).as("%s %s", name, path)
                     .isEqualByComparingTo(AMOUNT);
-            assertThat(unbound.path(name).at(path).isNull()).as("%s %s without a typed principal", name, path)
-                    .isTrue();
+            var hidden = unbound.path(name).at(path);
+            assertThat(path.endsWith("/currentBalance") ? hidden.isMissingNode() : hidden.isNull())
+                    .as("%s %s without a typed principal", name, path).isTrue();
         }
         verify(users, never()).findById(distinctPlatformId);
     }

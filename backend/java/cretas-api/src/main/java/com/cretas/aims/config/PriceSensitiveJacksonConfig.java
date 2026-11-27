@@ -1,10 +1,12 @@
 package com.cretas.aims.config;
 
 import com.cretas.aims.security.PriceSensitiveSerializerModifier;
+import com.cretas.aims.security.ArApAmountAccess;
 import com.fasterxml.jackson.databind.Module;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.beans.factory.ObjectProvider;
 
 /**
  * Registers {@link PriceSensitiveSerializerModifier} as a Jackson
@@ -33,14 +35,22 @@ public class PriceSensitiveJacksonConfig {
      * Jackson module that installs the {@link PriceSensitiveSerializerModifier}.
      * Bean name explicitly distinct from other Module beans to avoid conflict.
      */
-    @Bean
+    @Bean("priceSensitiveJacksonModule")
+    public Module configuredPriceSensitiveJacksonModule(ObjectProvider<ArApAmountAccess> access) {
+        return newPriceSensitiveModule(new PriceSensitiveSerializerModifier(access::getIfAvailable));
+    }
+
     public Module priceSensitiveJacksonModule() {
         return newPriceSensitiveModule();
     }
 
     public static Module newPriceSensitiveModule() {
+        return newPriceSensitiveModule(new PriceSensitiveSerializerModifier());
+    }
+
+    private static Module newPriceSensitiveModule(PriceSensitiveSerializerModifier modifier) {
         SimpleModule module = new SimpleModule(MODULE_ID);
-        module.setSerializerModifier(new PriceSensitiveSerializerModifier());
+        module.setSerializerModifier(modifier);
         return module;
     }
 }

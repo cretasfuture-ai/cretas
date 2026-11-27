@@ -47,13 +47,22 @@ public class ArApAmountAccess {
     public static String deniedMessage() { return ErrorMessages.text("finance.arApAmount.denied"); }
 
     public static Decision currentOrDenied(ArApAmountAccess access, String factoryId) {
-        return access == null ? new Decision(factoryId, null, Scope.DENIED, List.of()) : access.current(factoryId);
+        Decision decision = access == null ? null : access.current(factoryId);
+        return decision == null ? denied(factoryId, null) : decision;
+    }
+
+    public static boolean hasBoundWholeFactoryOrPlatform(String factoryId) {
+        if (factoryId == null || factoryId.isBlank()) return false;
+        Decision decision = WORKER.get();
+        var actor = AuthenticatedActor.fromCurrentExecution().orElse(null);
+        if (decision == null) return actor != null && actor.hasFactoryBypass();
+        return factoryId.equals(decision.factoryId()) && decision.wholeFactory()
+                && (actor == null || actor.equals(decision.actor()));
     }
 
     public Decision current(String factoryId) {
         var carried = WORKER.get();
-        var actor = carried == null ? AuthenticatedActor.fromCurrentRequest().orElse(null)
-                : AuthenticatedActor.fromCurrentExecution().orElse(null);
+        var actor = AuthenticatedActor.fromCurrentExecution().orElse(null);
         return forActor(factoryId, actor == null && carried != null ? carried.actor() : actor);
     }
 

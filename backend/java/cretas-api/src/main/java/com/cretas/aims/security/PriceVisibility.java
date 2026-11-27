@@ -73,17 +73,16 @@ public class PriceVisibility {
     }
 
     /**
-     * The AR/AP page requires configurable finance access and applies the existing price mask
-     * to amounts. Keep both checks for reports whose entry permissions differ from the page.
+     * AR/AP amount access combines the configurable amount permission and the existing price grant.
      */
     public boolean canViewArApAmounts(User user) {
         if (!canView(user, PriceFieldResponseAdvice.PRICE_VIEW_PERMISSION)) {
             return false;
         }
         try {
-            return permissionService.hasFreshFinanceRead(user);
+            return permissionService.hasPermission(user, PermissionService.AR_AP_AMOUNT_VIEW_PERMISSION);
         } catch (RuntimeException error) {
-            log.warn("PriceVisibility: AR/AP finance access check failed for userId={}, masking", user.getId(), error);
+            log.warn("PriceVisibility: AR/AP amount access check failed for userId={}, masking", user.getId(), error);
             return false;
         }
     }

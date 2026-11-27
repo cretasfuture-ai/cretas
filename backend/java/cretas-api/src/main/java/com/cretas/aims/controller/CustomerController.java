@@ -12,7 +12,6 @@ import com.cretas.aims.dto.customer.CreateCustomerRequest;
 import com.cretas.aims.dto.customer.UpdateCustomerRequest;
 import com.cretas.aims.dto.customer.CustomerDTO;
 import com.cretas.aims.dto.customer.CustomerOptionDTO;
-import com.cretas.aims.security.PriceMaskResolver;
 import com.cretas.aims.service.CustomerService;
 import com.cretas.aims.service.MobileService;
 import com.cretas.aims.utils.TokenUtils;
@@ -21,6 +20,8 @@ import com.cretas.aims.exception.BusinessException;
 import com.cretas.aims.enums.ErrorCode;
 import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.security.AuthenticatedActor;
+import com.cretas.aims.security.ArApAmountAccess;
+import com.cretas.aims.service.report.CounterpartyAmountProjection;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -102,7 +103,7 @@ public class CustomerController {
 
     private final CustomerService customerService;
     private final MobileService mobileService;
-    private final PriceMaskResolver priceMaskResolver;
+    private final ArApAmountAccess amountAccess;
     // Sprint 4 W2 S-PRICE-1
     private final com.cretas.aims.service.CustomerPriceMemoryService customerPriceMemoryService;
 
@@ -615,7 +616,9 @@ public class CustomerController {
             @PathVariable @NotBlank String customerId) {
 
         Map<String, Object> statistics = customerService.getCustomerStatistics(factoryId, customerId);
-        return ApiResponse.success(CounterpartyStatisticsResponse.Customer.from(statistics));
+        boolean showAmounts = CounterpartyAmountProjection.visible(amountAccess, factoryId);
+        return ApiResponse.success(CounterpartyStatisticsResponse.Customer.from(
+                CounterpartyAmountProjection.customer(statistics, showAmounts)));
     }
 
     /**
@@ -679,7 +682,7 @@ public class CustomerController {
     @GetMapping("/export")
     @Operation(summary = "导出客户列表",
             description = "将工厂的所有客户数据导出为Excel文件，文件名包含时间戳。"
-                    + "RBAC: 无 procurement:price:view 权限的角色, Excel 中 信用额度 / 当前余额 列显示 '—'.")
+                    + "无往来金额权限时，Excel 中信用额度和当前余额显示 '—'。")
     public ResponseEntity<byte[]> exportCustomerList(
             @Parameter(description = "工厂ID", example = "F001", required = true)
             @PathVariable @NotBlank String factoryId,
@@ -689,7 +692,7 @@ public class CustomerController {
         // 只处理 JSON body, 不 walk byte[] Excel — chat2 PR #450 sweep matrix marked this
         // endpoint vulnerable (creditLimit + currentBalance cols 9/10). Mirror PR #450 pattern:
         // resolve user, gate via PermissionService, pass mask flag to service.
-        boolean maskPrice = priceMaskResolver.shouldMaskPrice(authorization);
+        boolean maskPrice = !CounterpartyAmountProjection.visible(amountAccess, factoryId);
 
         log.info("导出客户列表: factoryId={}, maskPrice={}", factoryId, maskPrice);
         byte[] excelBytes = customerService.exportCustomerList(factoryId, maskPrice);
@@ -937,6 +940,7 @@ public class CustomerController {
             @PathVariable @NotBlank String factoryId) {
 
         Map<String, Object> statistics = customerService.getOverallCustomerStatistics(factoryId);
-        return ApiResponse.success(statistics);
+        return ApiResponse.success(CounterpartyAmountProjection.overall(statistics,
+                CounterpartyAmountProjection.visible(amountAccess, factoryId)));
     }
 }

@@ -630,11 +630,6 @@ public class PermissionServiceImpl implements PermissionService {
         return checkAction(permType, action);
     }
 
-    @Override
-    public boolean hasFreshFinanceRead(User user) {
-        return hasPermission(user, "finance:read", false);
-    }
-
     /** 可配置岗位的权限码 → (阈值 key, 默认岗位名单, 逗号分隔)。厂长另有恒放行分支, 不必写进默认名单。 */
     private record ConfigurablePermission(String thresholdKey, String defaultRoles) {
     }
@@ -652,6 +647,9 @@ public class PermissionServiceImpl implements PermissionService {
             STATEMENT_AMOUNT_VIEW_PERMISSION, new ConfigurablePermission(
                     com.cretas.aims.service.canvas.ThresholdKeys.FINANCE_PERMISSION_STATEMENT_AMOUNT_VIEW,
                     "finance_manager,dispatcher,department_admin"),
+            AR_AP_AMOUNT_VIEW_PERMISSION, new ConfigurablePermission(
+                    com.cretas.aims.service.canvas.ThresholdKeys.FINANCE_PERMISSION_AR_AP_AMOUNT_VIEW,
+                    "finance_manager,dispatcher,department_admin,sales_manager,procurement_manager"),
             DISPOSAL_APPROVE_PERMISSION, new ConfigurablePermission(
                     com.cretas.aims.service.canvas.ThresholdKeys.INVENTORY_PERMISSION_DISPOSAL_APPROVE,
                     "finance_manager"),
