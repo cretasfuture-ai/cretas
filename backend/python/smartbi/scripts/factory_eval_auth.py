@@ -76,9 +76,10 @@ def factory_login(base: str, post_json: Callable[..., Dict[str, Any]], *,
         levels = data.get("modulePermissions")
         # V20261119_88 declares production:read_write OR system:read_write
         # on PRODUCT_CREATE_FLYWHEEL. Require a scoped grant for this fixture.
-        if (not isinstance(levels, dict) or "*" in levels
-                or not any(levels.get(module) == "rw" for module in ("production", "system"))):
-            print("NOT-MEASURED: F006 预览评测账号缺少所需的模块写权限")
+        scoped_rw = (isinstance(levels, dict) and "*" not in levels
+                     and any(levels.get(module) == "rw" for module in ("production", "system")))
+        if data.get("evaluationPreviewOnly") is not True and not scoped_rw:
+            print("NOT-MEASURED: F006 预览评测账号缺少只读预览能力或所需模块写权限")
             return None
     elif str(data.get("role")).casefold() != "viewer":
         print("NOT-MEASURED: F006 基础评测账号必须为 viewer")

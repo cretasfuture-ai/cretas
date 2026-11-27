@@ -8,6 +8,17 @@ import com.cretas.aims.ai.tool.WriteGuardService;
 import com.cretas.aims.ai.tool.gateway.ConfirmationProof;
 import com.cretas.aims.config.DashScopeConfig;
 import com.cretas.aims.config.IntentKnowledgeBase;
+import com.cretas.aims.config.JwtAuthInterceptor;
+import com.cretas.aims.controller.AIIntentConfigController;
+import com.cretas.aims.controller.ProductTypeController;
+import com.cretas.aims.dto.user.UserDTO;
+import com.cretas.aims.entity.User;
+import com.cretas.aims.exception.GlobalExceptionHandler;
+import com.cretas.aims.repository.FactoryRepository;
+import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.security.EvaluationPreviewPolicy;
+import com.cretas.aims.service.impl.IntentExecutorServiceImpl;
+import com.cretas.aims.utils.JwtUtil;
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.ai.IntentExecuteResponse;
 import com.cretas.aims.entity.config.AIIntentConfig;
@@ -34,6 +45,17 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.http.MediaType;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -55,11 +77,18 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.containsString;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 
 /**
  * 写入确认的三个洞 (Fable 审阅 §8.2 / §8.3 / 建议 5), 走真实入口:
@@ -115,6 +144,7 @@ class WriteConfirmationStateBindingPostgresContractTest {
     @Autowired IntentPreviewTokenRepository repository;
     @Autowired JdbcTemplate jdbc;
     @Autowired ObjectMapper mapper;
+    @Autowired PlatformTransactionManager transactions;
 
     private TaskTool tool;
     private ToolDispatchService dispatch;
@@ -296,6 +326,256 @@ class WriteConfirmationStateBindingPostgresContractTest {
 
     // ==================== helpers ====================
 
+    @Test
+    void evaluationPreviewWithoutModuleWriteReturnsImpactAndPersistsNothing() throws Exception {
+        HttpFixture fixture = httpFixture(true, false);
+        fixture.send(fixture.execute("/execute", true))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.data.status").value("PREVIEW"))
+                .andExpect(jsonPath("$.data.resultData.evaluationPreviewOnly").value(true))
+                .andExpect(jsonPath("$.data.resultData.impactSummary", containsString("开始任务")))
+                .andExpect(jsonPath("$.data.confirmableAction").doesNotExist());
+        assertThat(tool.previews.get()).isEqualTo(1);
+        assertThat(tool.previewReadOnly).isTrue();
+        if (System.getenv("CRETAS_WORKFLOW_PG_URL") != null) {
+            assertThat(tool.databasePreviewReadOnly).isEqualTo("on");
+        }
+        // Exercise every denied entry using the exact credential that just previewed without rw.
+        ConfirmationProof syntheticProof = new ConfirmationProof("synthetic-confirmation-proof", "a".repeat(64),
+                java.time.Instant.now().plusSeconds(300));
+        assertEvaluationForbidden(fixture.send(fixture.execute("/execute", false)));
+        assertEvaluationForbidden(fixture.send(fixture.execute("/execute/stream", false)
+                .accept(MediaType.TEXT_EVENT_STREAM)));
+        assertEvaluationForbidden(fixture.send(fixture.confirm(syntheticProof)));
+        assertEvaluationForbidden(fixture.send(fixture.directWrite()));
+        assertThat(repository.count()).isZero();
+        assertThat(fixture.businessRows()).isZero();
+    }
+
+    @Test
+    void evaluationStreamPreviewReturnsImpact() throws Exception {
+        HttpFixture fixture = httpFixture(true, false);
+        var result = fixture.send(fixture.execute("/execute/stream", true).accept(MediaType.TEXT_EVENT_STREAM))
+                .andExpect(request().asyncStarted()).andReturn();
+        fixture.mvc().perform(asyncDispatch(result))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(content().string(containsString("impactSummary")));
+        assertThat(tool.previews.get()).isEqualTo(1);
+        assertThat(repository.count()).isZero();
+        assertThat(fixture.businessRows()).isZero();
+    }
+
+    @Test
+    void evaluationExecuteConfirmationIsForbidden() throws Exception {
+        HttpFixture fixture = httpFixture(true, true);
+        assertEvaluationForbidden(fixture.send(fixture.execute("/execute", false)));
+        assertThat(repository.count()).isZero();
+        assertThat(fixture.businessRows()).isZero();
+    }
+
+    @Test
+    void evaluationStreamConfirmationIsForbiddenBeforeSseStarts() throws Exception {
+        HttpFixture fixture = httpFixture(true, true);
+        assertEvaluationForbidden(fixture.send(fixture.execute("/execute/stream", false)
+                .accept(MediaType.TEXT_EVENT_STREAM))).andExpect(request().asyncNotStarted());
+        assertThat(repository.count()).isZero();
+        assertThat(fixture.businessRows()).isZero();
+    }
+
+    @Test
+    void evaluationTccConfirmationCannotClaimEvenAnExistingValidProof() throws Exception {
+        ConfirmationProof proof = preview();
+        HttpFixture fixture = httpFixture(true, true);
+        assertEvaluationForbidden(fixture.send(fixture.confirm(proof)));
+        assertThat(status(proof)).isEqualTo(TokenStatus.PENDING);
+        assertThat(fixture.businessRows()).isZero();
+        assertThat(tool.executions.get()).isZero();
+    }
+
+    @Test
+    void evaluationServiceConfirmationRejectsBeforeClaimingProof() throws Exception {
+        ConfirmationProof proof = preview();
+        HttpFixture fixture = httpFixture(true, true);
+        assertThatThrownBy(() -> orchestrator.confirm(FACTORY, proof, USER, ROLE))
+                .isInstanceOf(EvaluationPreviewPolicy.Denied.class);
+        assertThat(status(proof)).isEqualTo(TokenStatus.PENDING);
+        assertThat(fixture.businessRows()).isZero();
+    }
+
+    @Test
+    void evaluationDirectProductWriteIsForbiddenWithZeroBusinessRows() throws Exception {
+        HttpFixture fixture = httpFixture(true, true);
+        assertEvaluationForbidden(fixture.send(fixture.directWrite()));
+        assertThat(fixture.businessRows()).isZero();
+        assertThat(repository.count()).isZero();
+    }
+
+    @Test
+    void ordinaryModuleWriterCanPreviewAndConfirmAndDirectWrite() throws Exception {
+        HttpFixture fixture = httpFixture(false, true);
+        var result = fixture.send(fixture.execute("/execute", true))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.data.status").value("PREVIEW"))
+                .andExpect(jsonPath("$.data.confirmableAction.impactSummary", containsString("开始任务")))
+                .andReturn();
+        var action = mapper.readTree(result.getResponse().getContentAsByteArray()).at("/data/confirmableAction");
+        ConfirmationProof proof = new ConfirmationProof(action.path("confirmToken").asText(),
+                action.path("commandDigest").asText(), mapper.treeToValue(action.path("expiresAt"), java.time.Instant.class));
+        assertThat(fixture.businessRows()).isZero();
+        fixture.send(fixture.confirm(proof)).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.data.status").value("SUCCESS"));
+        assertThat(status(proof)).isEqualTo(TokenStatus.CONFIRMED);
+        assertThat(fixture.businessRows()).isEqualTo(1);
+        fixture.send(fixture.directWrite()).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk());
+        assertThat(fixture.businessRows()).isEqualTo(2);
+    }
+
+    @Test
+    void ordinaryAccountWithoutModuleWriteCannotPreview() throws Exception {
+        HttpFixture fixture = httpFixture(false, false);
+        fixture.send(fixture.execute("/execute", true))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.data.status").value("NO_PERMISSION"));
+        assertThat(tool.previews.get()).isZero();
+        assertThat(repository.count()).isZero();
+        assertThat(fixture.businessRows()).isZero();
+    }
+
+    @Test
+    void evaluationPreviewFlagCannotOverrideConfirmationHeaderOrTenantBinding() throws Exception {
+        HttpFixture fixture = httpFixture(true, true);
+        assertEvaluationForbidden(fixture.send(fixture.execute("/execute", true)
+                .header("X-Cretas-Confirmation-Token", "synthetic-proof")));
+        assertEvaluationForbidden(fixture.send(post("/api/mobile/OTHER/ai-intents/execute")
+                .contentType(MediaType.APPLICATION_JSON).content("{}")));
+        assertThat(tool.previews.get()).isZero();
+        assertThat(fixture.businessRows()).isZero();
+    }
+
+    @Test
+    void evaluationJwtIsRejectedByVerifiersWithOnlyTheSharedSecret() throws Exception {
+        HttpFixture fixture = httpFixture(true, false);
+        assertThatThrownBy(() -> io.jsonwebtoken.Jwts.parserBuilder()
+                .setSigningKey(io.jsonwebtoken.security.Keys.hmacShaKeyFor(
+                        HttpFixture.TEST_JWT_KEY.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                .build().parseClaimsJws(fixture.accessToken()))
+                .isInstanceOf(io.jsonwebtoken.security.SignatureException.class);
+        assertThat(new EvaluationPreviewPolicy("").isRegistered(FACTORY, USER)).isFalse();
+        assertThat(new EvaluationPreviewPolicy("OTHER:" + USER).isRegistered(FACTORY, USER)).isFalse();
+    }
+
+    private ResultActions assertEvaluationForbidden(ResultActions response) throws Exception {
+        return response.andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden())
+                .andExpect(jsonPath("$.message", containsString("评测账号只读预览")));
+    }
+
+    private HttpFixture httpFixture(boolean evaluation, boolean moduleWrite) {
+        jdbc.execute("CREATE TABLE IF NOT EXISTS eval_preview_business_write (source VARCHAR(30))");
+        jdbc.update("DELETE FROM eval_preview_business_write");
+        tool.persistWrite = () -> jdbc.update("INSERT INTO eval_preview_business_write VALUES ('ai')");
+        if (System.getenv("CRETAS_WORKFLOW_PG_URL") != null) {
+            tool.readOnlySetting = () -> jdbc.queryForObject("SHOW transaction_read_only", String.class);
+        }
+
+        EvaluationPreviewPolicy policy = new EvaluationPreviewPolicy(evaluation ? FACTORY + ":" + USER : "");
+        ReflectionTestUtils.setField(orchestrator, "evaluationPreviewPolicy", policy);
+        AIIntentService intents = (AIIntentService) ReflectionTestUtils.getField(orchestrator, "aiIntentService");
+        AIIntentConfig config = intent();
+        config.setSensitivityLevel("HIGH");
+        config.setRequiredPermission("production:read_write,system:read_write");
+        when(intents.getIntentByCode(FACTORY, INTENT)).thenReturn(Optional.of(config));
+        IntentPermissionGate permissions = mock(IntentPermissionGate.class);
+        when(permissions.check(config, USER, ROLE)).thenReturn(moduleWrite
+                ? IntentPermissionGate.PermissionCheck.allowed()
+                : IntentPermissionGate.PermissionCheck.denied(config.getRequiredPermission()));
+        ReflectionTestUtils.setField(orchestrator, "intentPermissionGate", permissions);
+        ReflectionTestUtils.setField(orchestrator, "businessTypeGate",
+                new BusinessTypeGate(mock(com.cretas.aims.service.intent.IntentConfigManagementService.class)));
+        ProxyFactory proxy = new ProxyFactory(orchestrator);
+        proxy.setProxyTargetClass(true);
+        proxy.addAdvice(new TransactionInterceptor(transactions, new AnnotationTransactionAttributeSource()));
+
+        JwtUtil jwt = new JwtUtil();
+        ReflectionTestUtils.setField(jwt, "secret", HttpFixture.TEST_JWT_KEY);
+        ReflectionTestUtils.setField(jwt, "expiration", 600_000L);
+        ReflectionTestUtils.setField(jwt, "evaluationPreviewPolicy", policy);
+        User user = new User();
+        user.setId(USER);
+        user.setFactoryId(FACTORY);
+        user.setIsActive(true);
+        user.setPasswordHash("synthetic-hash-for-test");
+        UserRepository users = mock(UserRepository.class);
+        when(users.findById(USER)).thenReturn(Optional.of(user));
+        JwtAuthInterceptor jwtAuth = new JwtAuthInterceptor();
+        ReflectionTestUtils.setField(jwtAuth, "jwtUtil", jwt);
+        ReflectionTestUtils.setField(jwtAuth, "tokenBlacklistService", mock(TokenBlacklistService.class));
+        ReflectionTestUtils.setField(jwtAuth, "userRepository", users);
+        ReflectionTestUtils.setField(jwtAuth, "factoryRepository", mock(FactoryRepository.class));
+        ReflectionTestUtils.setField(jwtAuth, "evaluationPreviewPolicy", policy);
+        String jwtToken = jwt.generateToken(USER, FACTORY, "synthetic-eval-user", ROLE, user.getPasswordHash());
+
+        SseStreamingService streams = mock(SseStreamingService.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        // A real stream serializer plus its emitter bookkeeping, without starting free-text workers.
+        ReflectionTestUtils.setField(streams, "objectMapper", mapper);
+        ReflectionTestUtils.setField(streams, "streamLifecycles", new ConcurrentHashMap<>());
+        ReflectionTestUtils.setField(streams, "lastStreamedResult", new ConcurrentHashMap<>());
+        ReflectionTestUtils.setField(streams, "streamedCompleteStatus", new ConcurrentHashMap<>());
+        AIIntentConfigController ai = new AIIntentConfigController(intents,
+                new IntentExecutorServiceImpl((IntentExecutionOrchestrator) proxy.getProxy(), streams,
+                        mock(MultiIntentExecutionService.class), mock(ConversationMemoryService.class)),
+                null, null, null, jwt, null);
+        ProductTypeService products = mock(ProductTypeService.class);
+        when(products.createProductType(any(), any())).thenAnswer(call -> {
+            jdbc.update("INSERT INTO eval_preview_business_write VALUES ('direct')");
+            return call.getArgument(1);
+        });
+        MobileService mobile = mock(MobileService.class);
+        when(mobile.getUserFromToken(any())).thenReturn(UserDTO.builder().id(USER).build());
+        ProductTypeController product = new ProductTypeController(products, mobile, null, null, null, null, null);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(ai, product)
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper))
+                .addInterceptors(jwtAuth)
+                .build();
+        return new HttpFixture(mvc, jwtToken, jdbc);
+    }
+
+    private record HttpFixture(MockMvc mvc, String accessToken, JdbcTemplate jdbc) {
+        private static final String TEST_JWT_KEY = "synthetic-key-for-preview-contract-tests";
+        private static final String PREFIX = "/api/mobile/" + FACTORY;
+
+        MockHttpServletRequestBuilder execute(String suffix, boolean previewOnly) {
+            return post(PREFIX + "/ai-intents" + suffix).contentType(MediaType.APPLICATION_JSON)
+                    .content("""
+                            {"intentCode":"TASK_FLIP","userInput":"开始任务 12","context":{"taskId":12},"previewOnly":%s}
+                            """.formatted(previewOnly));
+        }
+
+        MockHttpServletRequestBuilder confirm(ConfirmationProof proof) {
+            return post(PREFIX + "/ai-intents/confirm").contentType(MediaType.APPLICATION_JSON)
+                    .header("X-Cretas-Confirmation-Token", proof.proofToken())
+                    .content("""
+                            {"commandDigest":"%s","expiresAt":"%s","requestId":"eval-request","idempotencyKey":"eval-request"}
+                            """.formatted(proof.commandDigest(), proof.expiresAt()));
+        }
+
+        MockHttpServletRequestBuilder directWrite() {
+            return post(PREFIX + "/product-types").contentType(MediaType.APPLICATION_JSON)
+                    .content("""
+                            {"name":"Fixture product","unit":"box"}
+                            """);
+        }
+
+        ResultActions send(MockHttpServletRequestBuilder request) throws Exception {
+            return mvc.perform(request.header("Authorization", "Bearer " + accessToken));
+        }
+
+        int businessRows() {
+            return jdbc.queryForObject("SELECT COUNT(*) FROM eval_preview_business_write", Integer.class);
+        }
+    }
+
     private IntentExecuteResponse click(ConfirmationProof proof, CountDownLatch ready, CountDownLatch go)
             throws InterruptedException {
         ready.countDown();
@@ -360,6 +640,10 @@ class WriteConfirmationStateBindingPostgresContractTest {
         final AtomicInteger previews = new AtomicInteger();
         volatile boolean throwAfterWrite;
         volatile CountDownLatch holdExecution;
+        boolean previewReadOnly;
+        String databasePreviewReadOnly;
+        java.util.function.Supplier<String> readOnlySetting = () -> null;
+        Runnable persistWrite = () -> {};
         private final ObjectMapper mapper;
 
         TaskTool(ObjectMapper mapper) {
@@ -379,6 +663,8 @@ class WriteConfirmationStateBindingPostgresContractTest {
         @Override
         public String preview(ToolCall toolCall, Map<String, Object> context) throws Exception {
             previews.incrementAndGet();
+            previewReadOnly = TransactionSynchronizationManager.isCurrentTransactionReadOnly();
+            databasePreviewReadOnly = readOnlySetting.get();
             Map<String, Object> current = new LinkedHashMap<>();
             current.put("状态", state.get("状态"));
             current.put("负责人", state.get("负责人"));
@@ -399,6 +685,7 @@ class WriteConfirmationStateBindingPostgresContractTest {
                 hold.await(10, TimeUnit.SECONDS);
             }
             state.put("状态", "进行中");
+            persistWrite.run();
             if (throwAfterWrite) {
                 throw new java.net.SocketTimeoutException("response timed out after commit");
             }

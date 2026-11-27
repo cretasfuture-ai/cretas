@@ -53,6 +53,16 @@ class WebLoginSessionFilterContractTest {
         verifyNoInteractions(sessions);
     }
 
+    @Test void evaluationBearerCannotBorrowBrowserSessionAuthority() throws Exception {
+        var request = request("/api/mobile/F006/ai-intents/confirm");
+        request.setMethod("POST");
+        request.addHeader("Authorization", "Bearer evaluation-fixture");
+        when(jwt.isEvaluationPreviewToken("evaluation-fixture")).thenReturn(true);
+        filter.doFilter(request, new MockHttpServletResponse(), (req, res) ->
+                assertThat(((HttpServletRequest) req).getHeader("Authorization")).isEqualTo("Bearer evaluation-fixture"));
+        verifyNoInteractions(sessions);
+    }
+
     @Test void invalidSessionDoesNotFallBackToOldBearer() throws Exception {
         var request = request("/api/mobile/F006/products"); request.addHeader("Authorization", "Bearer otherwise-valid");
         var response = new MockHttpServletResponse();

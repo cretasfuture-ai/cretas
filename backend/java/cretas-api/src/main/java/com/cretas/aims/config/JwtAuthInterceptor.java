@@ -7,6 +7,7 @@ import com.cretas.aims.i18n.FactoryLocaleResolver;
 import com.cretas.aims.i18n.SupportedLocale;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.security.EvaluationPreviewPolicy;
 import com.cretas.aims.service.TokenBlacklistService;
 import com.cretas.aims.utils.CookieAuthHelper;
 import com.cretas.aims.utils.JwtUtil;
@@ -16,6 +17,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
@@ -42,6 +44,7 @@ import java.util.regex.Pattern;
  * @since 2025-11-20
  */
 @Component
+@Import(EvaluationPreviewPolicy.class)
 public class JwtAuthInterceptor implements HandlerInterceptor {
 
     private static final Logger log = LoggerFactory.getLogger(JwtAuthInterceptor.class);
@@ -107,6 +110,9 @@ public class JwtAuthInterceptor implements HandlerInterceptor {
 
     @Autowired
     private UserRepository userRepository;
+
+    @Autowired
+    private EvaluationPreviewPolicy evaluationPreviewPolicy;
 
     @Autowired
     private FactoryLocaleResolver localeResolver;
@@ -219,6 +225,16 @@ public class JwtAuthInterceptor implements HandlerInterceptor {
 
         // 跨工厂权限验证
         String requestUri = request.getRequestURI();
+        boolean evaluationToken = userId != null && jwtUtil.isEvaluationPreviewToken(token);
+        boolean registered = userId != null && !platformPrincipal && evaluationPreviewPolicy != null
+                && evaluationPreviewPolicy.isRegistered(tokenFactoryId, userId);
+        if (evaluationToken || registered) {
+            // Match exact routes before public/internal exceptions and before handlers can claim a proof.
+            if (!registered || !EvaluationPreviewPolicy.admitPreviewRoute(request, tokenFactoryId)) {
+                sendForbiddenResponse(request, response, EvaluationPreviewPolicy.MESSAGE_KEY);
+                return false;
+            }
+        }
 
         if (userId != null
                 && !platformPrincipal
@@ -233,6 +249,12 @@ public class JwtAuthInterceptor implements HandlerInterceptor {
             // 改密 / 重置密码后, 之前签发的访问令牌 (手机端没有服务端会话行) 立即失效
             if (jwtUtil.isCredentialStale(token, user.getPasswordHash())) {
                 sendUnauthorizedResponse(request, response, "auth.passwordChanged");
+                return false;
+            }
+            if (!registered && evaluationPreviewPolicy != null
+                    && evaluationPreviewPolicy.isRegistered(user.getFactoryId(), userId)) {
+                // Legacy credentials without a tenant claim cannot be used by these accounts.
+                sendForbiddenResponse(request, response, EvaluationPreviewPolicy.MESSAGE_KEY);
                 return false;
             }
         }

@@ -229,6 +229,7 @@ public class MobileAuthServiceImpl implements MobileAuthService {
                 .permissions(parsePermissions(user.getPermissions()))
                 // L2 → L1 → 硬编码 逐格解析; RN hasModulePermission 读它, 不再自带矩阵
                 .modulePermissions(permissionService.resolveModuleLevels(user))
+                .evaluationPreviewOnly(jwtUtil.isEvaluationPreviewToken(token))
                 .token(token)
                 .refreshToken(refreshToken)
                 .expiresIn(3600L) // 1小时
@@ -370,6 +371,7 @@ public class MobileAuthServiceImpl implements MobileAuthService {
 
             return MobileDTO.LoginResponse.builder()
                     .token(newToken)
+                    .evaluationPreviewOnly(jwtUtil.isEvaluationPreviewToken(newToken))
                     .refreshToken(refreshToken)
                     .expiresIn(3600L)
                     .userId(user.getId())

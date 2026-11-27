@@ -66,3 +66,16 @@ def test_preview_requires_independent_scoped_account(monkeypatch):
 
     assert fea.factory_login("http://x", unexpected, preview=True) is None
     assert seen == []
+
+
+def test_preview_capability_admits_without_module_write(monkeypatch):
+    monkeypatch.setenv("FACTORY_EVAL_USERNAME", "viewer")
+    monkeypatch.setenv("FACTORY_EVAL_PREVIEW_USERNAME", "qa-preview")
+    monkeypatch.setenv("FACTORY_EVAL_PREVIEW_PASSWORD", "synthetic")
+    data = {"token": "t", "factoryId": "F006", "username": "qa-preview",
+            "modulePermissions": {"production": "r"}}
+    for flag, expected in ((True, {"Authorization": "Bearer t"}), (False, None), ("true", None)):
+        response = {"data": {**data, "evaluationPreviewOnly": flag}}
+        assert fea.factory_login("http://x", lambda *_: response, preview=True) == expected
+    wrong_tenant = {"data": {**data, "factoryId": "OTHER", "evaluationPreviewOnly": True}}
+    assert fea.factory_login("http://x", lambda *_: wrong_tenant, preview=True) is None

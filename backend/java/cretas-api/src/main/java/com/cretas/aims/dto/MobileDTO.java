@@ -100,6 +100,9 @@ public class MobileDTO {
          * RN {@code hasModulePermission} 读这里, 不再自带一份会与 L1 漂移的矩阵。
          */
         private Map<String, String> modulePermissions;
+
+        /** The issued access credential is restricted to evaluation previews. */
+        private boolean evaluationPreviewOnly;
         private String token;
         private String refreshToken;
         private Long expiresIn;
