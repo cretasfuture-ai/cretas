@@ -238,8 +238,9 @@ export function fixedBiSnapshot(moduleKey: FixedBiModule, current: Snapshot, pre
         const summary = cost?.summary;
         if (summary?.costMissingOrders) notices.push(bi('chart.missingCost', { count: summary.costMissingOrders }));
         if (summary?.overheadMissingCount) notices.push(bi('chart.missingOverhead', { count: summary.overheadMissingCount }));
-        for (const day of cost?.daily.filter(row => row.hasMaterialCredit) ?? []) {
+        for (const day of cost?.daily ?? []) {
           const count = cost?.workOrders.filter(row => row.costDate === day.costDate && row.materialCost !== null && row.materialCost < 0).length ?? 0;
+          if (!count && !day.hasMaterialCredit) continue;
           const warning = count ? bi('chart.creditCount', { date: day.costDate, count }) : bi('chart.materialCredit', { date: day.costDate });
           notices.push(warning);
           const dailyChart = charts.find(item => item.key === 'cost-daily');
