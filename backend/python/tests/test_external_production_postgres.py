@@ -790,6 +790,10 @@ async def test_configured_overview_returns_latest_day_and_week_without_native_pr
         assert overview["latestReportDate"] == "2026-11-24"
         assert overview["earliestActivityDate"] == "2026-11-22"
         assert overview["latestActivityDate"] == "2026-11-24"
+        assert overview["dailyReportCounts"] == [
+            {"date": "2026-11-22", "count": 1}, {"date": "2026-11-23", "count": 1},
+            {"date": "2026-11-24", "count": 3},
+        ]
         assert overview["latestOutput"] == [{"unit": "KG", "quantity": 1.5}, {"unit": "盒", "quantity": 2}]
         assert overview["weekOutput"] == [{"unit": "KG", "quantity": 11.0}, {"unit": "盒", "quantity": 2}]
         assert (overview["weekStart"], overview["weekEnd"]) == ("2026-11-23", "2026-11-24")

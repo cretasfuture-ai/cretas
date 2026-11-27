@@ -27,6 +27,27 @@ function outputIsOutdated(reportDate: string | null, today: string): boolean {
   const current = Date.parse(`${today}T00:00:00Z`);
   return Number.isFinite(report) && Number.isFinite(current) && current - report > 2 * 86400000;
 }
+
+// 与 blacklakeSynthesis.detectBlacklakeDataGaps 同口径，合并后改为 import。
+function gapMessage(data: ExternalProductionOverview): string {
+  if (!data.snapshotCollectedAt || !data.dailyReportCounts) return '';
+  const counts = [...data.dailyReportCounts].sort((a, b) => a.date.localeCompare(b.date));
+  const end = Date.parse(`${data.weekEnd}T00:00:00Z`);
+  if (!Number.isFinite(end)) return '';
+  const missing: string[] = [];
+  const low: string[] = [];
+  for (let offset = 6; offset >= 0; offset--) {
+    const date = new Date(end - offset * 86400000).toISOString().slice(0, 10);
+    if (data.earliestActivityDate && date < data.earliestActivityDate) continue;
+    const count = counts.find(row => row.date === date)?.count ?? 0;
+    const prior = counts.filter(row => row.date < date && row.count > 0).slice(-14);
+    if (!count) missing.push(date);
+    else if (prior.length && count < prior.reduce((sum, row) => sum + row.count, 0) / prior.length * 0.2) low.push(date);
+  }
+  const parts = [missing.length ? t('common.dashboard.blacklake.missingDays', { dates: missing.join(', ') }) : '',
+    low.length ? t('common.dashboard.blacklake.lowDays', { dates: low.join(', ') }) : ''].filter(Boolean);
+  return parts.length ? t('common.dashboard.blacklake.gapSummary', { details: parts.join('; ') }) : '';
+}
 </script>
 
 <template>
@@ -61,6 +82,7 @@ function outputIsOutdated(reportDate: string | null, today: string): boolean {
           <dt>{{ t('common.dashboard.blacklake.latestOutput') }}<span v-if="data.latestReportDate"> · {{ data.latestReportDate }}</span></dt>
           <span v-if="outputIsOutdated(data.latestActivityDate ?? data.latestReportDate, data.weekEnd)" class="snapshot stale" role="status">{{ t('common.dashboard.blacklake.stale') }}</span>
           <dd>{{ displayOutput(data.latestOutput) || t('common.dashboard.blacklake.emptyOutput') }}</dd>
+          <p v-if="gapMessage(data)" class="report-note" role="status">{{ gapMessage(data) }}</p>
         </div>
         <div>
           <dt>{{ t('common.dashboard.blacklake.weekOutput', { start: data.weekStart, end: data.weekEnd }) }}</dt>
