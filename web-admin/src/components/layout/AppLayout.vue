@@ -18,10 +18,11 @@ import WorkspaceRouteCache from './WorkspaceRouteCache.vue';
 import InlineCustomerService from '@/components/support/InlineCustomerService.vue';
 import ReturnBanner from './ReturnBanner.vue';
 import F006SandboxBanner from './F006SandboxBanner.vue';
+import { canStartDemo, demoActor, demoCapability, readDemoCapability } from '@/demo/demoCapability';
 import { recoverActiveSandbox, sandboxSession, selectSandboxActor } from '@/demo/f006Sandbox';
 import request from '@/api/request';
 import F006NativeToolbar from './F006NativeToolbar.vue';
-import { nativePlayback } from '@/demo/f006NativeRuntime';
+import { nativePlayback, restoreNativeDemo } from '@/demo/f006NativeRuntime';
 import { serializeSandboxLifecycle } from '@/demo/f006SandboxLifecycle';
 import GlobalAiControl from './GlobalAiControl.vue';
 import { pageAgentState } from '@/ai/pageAgentRuntime';
@@ -32,25 +33,41 @@ const workspace = useWorkspaceStore();
 const route = useRoute();
 const router = useRouter();
 const workspaceTabs = ref<InstanceType<typeof WorkspaceTabs>>();
-const workspaceScope = computed(() => sandboxSession.value ? `F006:sandbox:${sandboxSession.value.sessionId}` : `${authStore.factoryId || authStore.currentRole || 'authenticated'}:${authStore.user?.id || ''}`);
+const workspaceScope = computed(() => sandboxSession.value ? `${sandboxSession.value.factoryId}:sandbox:${sandboxSession.value.sessionId}` : `${authStore.factoryId || authStore.currentRole || 'authenticated'}:${authStore.user?.id || ''}`);
 const sandboxBootstrapDone = ref(false);
 const sandboxBootstrapError = ref('');
 let sandboxBootstrapGeneration = 0;
-const sandboxReady = computed(() => (authStore.factoryId !== 'F006' || sandboxBootstrapDone.value) && (!sandboxSession.value || sandboxSession.value.status === 'READY'));
+const sandboxReady = computed(() => sandboxBootstrapDone.value && (!sandboxSession.value || sandboxSession.value.status === 'READY'));
 async function bootstrapSandbox(): Promise<void> {
   const generation = ++sandboxBootstrapGeneration;
   sandboxBootstrapDone.value = false;
-  selectSandboxActor(authStore.user?.id, authStore.factoryId);
+  demoCapability.value = null;
+  restoreNativeDemo(null);
   sandboxBootstrapError.value = '';
-  if (authStore.factoryId === 'F006' && !authStore.user?.id) return;
-  if (authStore.factoryId !== 'F006' || Number(authStore.user?.id) !== 1309) { sandboxBootstrapDone.value = true; return; }
-  try {
-    await serializeSandboxLifecycle(() => recoverActiveSandbox(request, () => generation === sandboxBootstrapGeneration));
-    if (generation !== sandboxBootstrapGeneration) return;
+  if (authStore.isPlatform) {
+    selectSandboxActor(null, null);
     sandboxBootstrapDone.value = true;
-  } catch { if (generation === sandboxBootstrapGeneration) sandboxBootstrapError.value = '无法核对演示状态，请重试'; }
+    return;
+  }
+  selectSandboxActor(authStore.user?.id, authStore.factoryId);
+  const owner = demoActor(authStore.factoryId, authStore.user?.id);
+  if (!owner) { sandboxBootstrapDone.value = !authStore.factoryId || Boolean(authStore.user?.id); return; }
+  try {
+    const capability = await readDemoCapability(request, owner);
+    if (generation !== sandboxBootstrapGeneration) return;
+    if (capability.canRecover || sandboxSession.value) {
+      await serializeSandboxLifecycle(() => recoverActiveSandbox(request, owner, () => generation === sandboxBootstrapGeneration));
+    }
+    if (generation !== sandboxBootstrapGeneration) return;
+    demoCapability.value = capability;
+    restoreNativeDemo(capability.canStart ? owner : null);
+    sandboxBootstrapDone.value = true;
+  } catch {
+    if (generation !== sandboxBootstrapGeneration) return;
+    sandboxBootstrapError.value = '无法核对演示状态，请重试';
+  }
 }
-watch(() => [authStore.factoryId, authStore.user?.id, authStore.currentRole], () => void bootstrapSandbox(), { immediate: true });
+watch(() => [authStore.factoryId, authStore.user?.id, authStore.currentRole, authStore.isPlatform], () => void bootstrapSandbox(), { immediate: true });
 
 function closeReference(): void {
   workspace.closeReference();
@@ -139,7 +156,7 @@ function pinDraggedReference(event: DragEvent): void {
     <div class="app-main" :style="mainStyle">
       <!-- 顶部栏 -->
       <AppHeader v-if="sandboxReady && !isReferenceFrame" />
-      <F006NativeToolbar v-if="nativePlayback.enabled && authStore.factoryId === 'F006' && Number(authStore.user?.id) === 1309 && authStore.currentRole === 'factory_super_admin'" :bootstrap-ready="sandboxBootstrapDone" />
+      <F006NativeToolbar v-if="nativePlayback.enabled && canStartDemo(authStore.factoryId, authStore.user?.id, authStore.currentRole)" :bootstrap-ready="sandboxBootstrapDone" />
       <GlobalAiControl v-if="!isReferenceFrame && sandboxBootstrapDone && authStore.user?.id" :bootstrap-ready="sandboxBootstrapDone && sandboxReady" />
       <F006SandboxBanner v-if="sandboxSession && !nativePlayback.enabled && !pageAgentState.scope && pageAgentState.phase !== 'preparing'" />
 

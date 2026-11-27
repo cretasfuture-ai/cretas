@@ -109,7 +109,7 @@ describe('FactoryAnalysisChat mounted workflow', () => {
     const originalAdapter = request.defaults.adapter;
     const originalSession = sandboxSession.value;
     const session: SandboxSession = {
-      sessionId: '8ba01349-0595-4fa2-892a-18ce2f99986f', actor: 1309, status: 'READY',
+      sessionId: '8ba01349-0595-4fa2-892a-18ce2f99986f', actor: 1309, factoryId: 'F006', status: 'READY',
     };
     const message = '演示沙盒未接入数据分析，请结束演示后再提问。';
     const rejectAnalysis: AxiosAdapter = async config => {
