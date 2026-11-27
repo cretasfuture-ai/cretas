@@ -91,7 +91,7 @@ jobs:
 
   reassemble:
     needs: [assemble, attribute]
-    if: needs.attribute.outputs.drop != ''
+    if: ${{ !cancelled() && needs.attribute.result == 'success' && needs.attribute.outputs.drop != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -120,7 +120,7 @@ jobs:
 
   retry-ci:
     needs: reassemble
-    if: needs.reassemble.outputs.sha != ''
+    if: ${{ !cancelled() && needs.reassemble.result == 'success' && needs.reassemble.outputs.sha != '' }}
     permissions:
       contents: read
       actions: read

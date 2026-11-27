@@ -425,6 +425,7 @@ class Train:
         if not merged["merged"]:
             raise ValueError(f"#{number} did not merge")
         main_sha = merged["merge_commit_sha"]
+        manifest["main_sha"] = main_sha
         published = self.api(f"git/commits/{main_sha}")
         candidate = self.api(f"git/commits/{sha}")
         if [parent["sha"] for parent in published["parents"]] != [base] or published["tree"] != candidate["tree"]:
@@ -439,7 +440,6 @@ class Train:
                 self.api(f"pulls/{original_number}", fields={"state": "closed"}, method="PATCH")
             else:
                 print(f"#{original_number} 变化，保留当前状态供 organizer 核对")
-        manifest["main_sha"] = main_sha
         manifest["train_pr"] = number
         output(merged=main_sha)
         return self.receipt("整车通过并已 squash 合入 main", manifest, fail=False)
@@ -561,7 +561,10 @@ def main():
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         print(f"::error::{getattr(exc, 'stderr', None) or str(exc)}", file=sys.stderr)
         if args.phase == "complete":
-            return train.receipt("停车 · 无法核验或发布列车结果", retry or first, fail=True)
+            manifest = retry or first
+            result = ("停车 · main 已合入，后续核验或回填失败" if manifest and manifest.get("main_sha")
+                      else "停车 · 无法核验或发布列车结果")
+            return train.receipt(result, manifest, fail=True)
         return 1
     return 0
 
