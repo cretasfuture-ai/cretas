@@ -3,8 +3,26 @@ import type { Period, Snapshot } from './blacklakeFixedBi';
 
 type Translate = (key: string, values?: Record<string, string | number>) => string;
 
+export function detectBlacklakeDataGaps(rows: ExternalProductionRow[], period: Period, collectedAt: string | null,
+  latestReportDate: string | null, now = new Date()) {
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(row.reportDate, (counts.get(row.reportDate) ?? 0) + (row.reportCount ?? 1));
+  const missing: string[] = [], low: string[] = [];
+  const days = [...counts.keys()].sort();
+  for (let time = Date.parse(`${period[0]}T00:00:00Z`); time <= Date.parse(`${period[1]}T00:00:00Z`); time += 86400000) {
+    const day = new Date(time).toISOString().slice(0, 10);
+    const count = counts.get(day);
+    if (!count) { missing.push(day); continue; }
+    const history = days.filter(d => d < day).slice(-14).map(d => counts.get(d) ?? 0);
+    if (history.length === 14 && count < history.reduce((a, b) => a + b, 0) / history.length * 0.2) low.push(day);
+  }
+  const stale = !!collectedAt && (now.getTime() - Date.parse(collectedAt) > 36 * 3600000 ||
+    (!!latestReportDate && now.getTime() - Date.parse(`${latestReportDate}T23:59:59+08:00`) > 2 * 86400000));
+  return { missing, low, unavailable: !collectedAt, stale };
+}
+
 export function blacklakeSynthesis(snapshot: Snapshot, overview: ExternalProductionOverview | null,
-  previous: Period | null, t: Translate) {
+  previous: Period | null, t: Translate, history: ExternalProductionRow[] = snapshot.production?.rows ?? []) {
   const rows = snapshot.production?.rows ?? [];
   const number = (n: number, digits: number) => n.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
   const findings: string[] = [];
@@ -51,17 +69,13 @@ export function blacklakeSynthesis(snapshot: Snapshot, overview: ExternalProduct
   const warnings: string[] = [];
   if (overview?.stale || cost?.stale) warnings.push(t('common.blacklakeFixed.synthesis.stale'));
   if (cost?.summary?.overheadMissingCount) warnings.push(t('common.blacklakeFixed.synthesis.overhead'));
-  if (snapshot.period && rows.length) {
-    const reported = new Set(rows.map(row => row.reportDate));
-    const start = new Date(`${snapshot.period[0]}T00:00:00Z`);
-    const end = new Date(`${snapshot.period[1]}T00:00:00Z`);
-    const missing: string[] = [];
-    if ((end.getTime() - start.getTime()) / 86400000 <= 62) {
-      for (let day = start.getTime(); day <= end.getTime(); day += 86400000) {
-        const date = new Date(day).toISOString().slice(0, 10);
-        if (!reported.has(date)) missing.push(date);
-      }
-      if (missing.length) warnings.push(t('common.blacklakeFixed.synthesis.missingDays', { count: missing.length, dates: missing.slice(-3).join(', ') }));
+  if (snapshot.period && snapshot.production) {
+    const gap = detectBlacklakeDataGaps(history, snapshot.period, snapshot.production.snapshotCollectedAt || overview?.snapshotCollectedAt || null, overview?.latestReportDate ?? null);
+    if (gap.unavailable) warnings.push(t('common.blacklakeFixed.synthesis.gapUnavailable'));
+    else {
+      if (gap.missing.length) warnings.push(t('common.blacklakeFixed.synthesis.gapMissing', { dates: gap.missing.join(', ') }));
+      if (gap.low.length) warnings.push(t('common.blacklakeFixed.synthesis.gapLow', { dates: gap.low.join(', ') }));
+      if (gap.stale) warnings.push(t('common.blacklakeFixed.synthesis.stale'));
     }
   }
   const incomplete = !!previous && (!overview?.earliestActivityDate || previous[0] < overview.earliestActivityDate);

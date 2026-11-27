@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { blacklakeSynthesis } from '../blacklakeSynthesis';
+import { blacklakeSynthesis, detectBlacklakeDataGaps } from '../blacklakeSynthesis';
 import type { Snapshot } from '../blacklakeFixedBi';
 import zh from '@/locales/zh-CN/common.json';
 
@@ -14,6 +14,18 @@ const build = (november = false) => ({
 } as unknown as Snapshot);
 const overview = { earliestActivityDate: '2026-10-15', stale: false } as Parameters<typeof blacklakeSynthesis>[1];
 describe('六膳门真实快照综合分析', () => {
+  it('按真实报工数识别缺报和偏少，完整区间无提醒', () => {
+    // Read-only SQL SUM(report_count), LIUSHANMEN, 2026-11-27.
+    const counts = [30,35,44,42,36,37,41,30,45,41,45,52,28,40,25,61,36,31,24,23];
+    const rows = counts.map((reportCount, i) => ({ reportDate: `2026-11-${String(i + 1).padStart(2, '0')}`, reportCount }));
+    rows.push({ reportDate: '2026-11-24', reportCount: 4 }, { reportDate: '2026-11-26', reportCount: 2 });
+    const input = rows as Parameters<typeof detectBlacklakeDataGaps>[0];
+    const check = (period: [string, string]) => detectBlacklakeDataGaps(input, period, '2026-11-27T00:00:00Z', '2026-11-26', new Date('2026-11-27T01:00:00Z'));
+    expect(check(['2026-11-21','2026-11-26']).missing).toEqual(['2026-11-21','2026-11-22','2026-11-23','2026-11-25']);
+    expect(check(['2026-11-21','2026-11-26']).low).toEqual(['2026-11-24','2026-11-26']);
+    expect(check(['2026-11-10','2026-11-12']).missing).toEqual([]);
+    expect(check(['2026-11-10','2026-11-12']).low).toEqual([]);
+  });
   it('首屏最多五条', () => expect(blacklakeSynthesis(build(), overview, ['2026-09-01','2026-10-14'], t).findings.length).toBeLessThanOrEqual(5));
   it('十一月成品按单位与 SQL 对账', () => {
     const text = blacklakeSynthesis(build(true), overview, null, t).findings.join(' ');
