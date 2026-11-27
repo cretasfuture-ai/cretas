@@ -320,11 +320,11 @@ public class SmartBIAnalysisController {
     private String generateFinanceQueryResponse(String factoryId, LocalDate startDate, LocalDate endDate) {
         List<MetricResult> metrics = financeAnalysisService.getProfitMetrics(factoryId, startDate, endDate);
         if (metrics != null && !metrics.isEmpty()) {
-            MetricResult grossProfit = metrics.stream()
-                    .filter(m -> "GROSS_PROFIT".equals(m.getMetricCode())).findFirst().orElse(null);
-            if (grossProfit != null && grossProfit.getValue() != null) {
-                return String.format("During %s to %s, gross profit was %s yuan.",
-                        startDate, endDate, grossProfit.getValue().setScale(2, java.math.RoundingMode.HALF_UP).toPlainString());
+            MetricResult netProfit = metrics.stream()
+                    .filter(m -> MetricCalculatorService.NET_PROFIT.equals(m.getMetricCode())).findFirst().orElse(null);
+            if (netProfit != null && netProfit.getValue() != null) {
+                return String.format("During %s to %s, net profit was %s yuan.",
+                        startDate, endDate, netProfit.getValue().setScale(2, java.math.RoundingMode.HALF_UP).toPlainString());
             }
         }
         return "Finance data retrieved, please check details.";

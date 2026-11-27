@@ -1279,7 +1279,9 @@ public class SmartBIServiceImpl implements SmartBIService {
                 return financeService.getFinanceOverview(factoryId, startDate, endDate);
 
             case QUERY_PROFIT_ANALYSIS:
-                return financeService.getProfitMetrics(factoryId, startDate, endDate);
+                return financeService.getProfitMetrics(factoryId, startDate, endDate).stream()
+                        .filter(metric -> MetricCalculatorService.NET_PROFIT.equals(metric.getMetricCode()))
+                        .toList();
 
             case QUERY_COST_ANALYSIS:
                 return financeService.getCostStructureChart(factoryId, startDate, endDate);
@@ -1514,7 +1516,6 @@ public class SmartBIServiceImpl implements SmartBIService {
 
             case QUERY_PROFIT_ANALYSIS:
                 return String.format("以下是%s的利润分析：", periodDesc);
-
 
             case COMPARE_PERIOD:
                 return "以下是环比/同比对比分析结果：";

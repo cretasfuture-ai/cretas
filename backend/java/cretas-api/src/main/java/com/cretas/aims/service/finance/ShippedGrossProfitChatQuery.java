@@ -15,6 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.List;
 
 /** Applies the chat reader's access checks before calling the whole-factory shipment report. */
 @Service
@@ -27,8 +28,14 @@ public class ShippedGrossProfitChatQuery {
     private final ProcessSecretLlmCostScope costScope;
 
     public static boolean handles(IntentResult result) {
-        return result.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS && result.getParameters() != null
-                && "毛利".equals(result.getParameters().get("metric"));
+        if (result.getIntent() != SmartBIIntent.QUERY_PROFIT_ANALYSIS || result.getParameters() == null) {
+            return false;
+        }
+        Object metrics = result.getParameters().get("metrics");
+        if (metrics instanceof List<?> recognizedMetrics) {
+            return recognizedMetrics.contains("毛利") || recognizedMetrics.contains("毛利率");
+        }
+        return "毛利".equals(result.getParameters().get("metric"));
     }
 
     @Transactional(readOnly = true, timeout = 30)

@@ -739,6 +739,13 @@ public class SmartBIIntentServiceImpl implements SmartBIIntentService {
         Matcher metricMatcher = METRIC_PATTERN.matcher(normalizedQuery);
         if (metricMatcher.find()) {
             params.put("metric", metricMatcher.group(1));
+            if (intent == SmartBIIntent.QUERY_PROFIT_ANALYSIS) {
+                Set<String> metrics = new LinkedHashSet<>();
+                do {
+                    metrics.add(metricMatcher.group(1));
+                } while (metricMatcher.find());
+                params.put("metrics", List.copyOf(metrics));
+            }
         }
 
         // 提取 TOP N
