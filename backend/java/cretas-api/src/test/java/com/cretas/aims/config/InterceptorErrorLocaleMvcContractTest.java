@@ -318,9 +318,9 @@ class InterceptorErrorLocaleMvcContractTest {
                 "Your role [operator] lacks [read / write] permissions for modules production or warehouse (any one required).",
                 "Al tuo ruolo [operator] mancano le autorizzazioni [lettura / scrittura] per i moduli production o warehouse (richieste: una qualsiasi).")
                 .andExpect(jsonPath("$.actionHint").value(language.choose(
-                        "请联系工厂管理员开通权限。",
-                        "Ask your factory administrator for access.",
-                        "Chiedi l'accesso all'amministratore della fabbrica.")))
+                        "请联系工厂管理员为角色 [操作员] 开通 生产管理 或 仓储管理 的 [读取 / 写入] 权限 (任一即可), 或切换到有权限的账号重试",
+                        "Ask a factory administrator to grant [read / write] permissions for production or warehouse to role [operator] (any one is enough), or try an authorized account.",
+                        "Chiedi a un amministratore della fabbrica di concedere le autorizzazioni [lettura / scrittura] per production o warehouse al ruolo [operator] (ne basta una), oppure riprova con un account autorizzato.")))
                 .andExpect(jsonPath("$.meta.role").value("operator"))
                 .andExpect(jsonPath("$.meta.requireAll").value(false))
                 .andExpect(jsonPath("$.meta.requiredPermissions[1].module").value("warehouse"))
@@ -330,17 +330,25 @@ class InterceptorErrorLocaleMvcContractTest {
     @ParameterizedTest
     @EnumSource(Language.class)
     void financeReportDenialDisplaysLocalizedPricePermission(Language language) throws Exception {
+        String label = language.choose("查看价格", "view prices", "visualizzazione dei prezzi");
         var request = bearer(get("/api/mobile/F006/reports/finance"))
                 .header(HttpHeaders.ACCEPT_LANGUAGE, language.responseLanguage());
         mvc.perform(request)
                 .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.message").value(containsString(language.choose(
-                        "查看价格", "view prices", "consultazione dei prezzi"))))
-                .andExpect(jsonPath("$.actionHint").value(language.choose(
-                        "请联系工厂管理员开通权限。",
-                        "Ask your factory administrator for access.",
-                        "Chiedi l'accesso all'amministratore della fabbrica.")))
+                .andExpect(jsonPath("$.message").value(containsString(label)))
+                .andExpect(jsonPath("$.actionHint").value(containsString(label)))
                 .andExpect(jsonPath("$.meta.requiredPermissions[2].action").value("price:view"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Language.class)
+    void pricePermissionUsesAReadableLabelButKeepsThePermissionCode(Language language) throws Exception {
+        String label = language.choose("查看价格", "view prices", "visualizzazione dei prezzi");
+        mvc.perform(bearer(get(FACTORY + "/price-permission")).header(HttpHeaders.ACCEPT_LANGUAGE, language.responseLanguage()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message", org.hamcrest.Matchers.containsString(label)))
+                .andExpect(jsonPath("$.actionHint", org.hamcrest.Matchers.containsString(label)))
+                .andExpect(jsonPath("$.meta.action").value("price:view"));
     }
 
     @ParameterizedTest
@@ -507,6 +515,10 @@ class InterceptorErrorLocaleMvcContractTest {
         @RequirePermission(value = {"production:read", "warehouse:write"}, requireAll = false)
         @GetMapping(FACTORY + "/multi-permission")
         String multiPermission() { return "ok"; }
+
+        @RequirePermission("procurement:price:view")
+        @GetMapping(FACTORY + "/price-permission")
+        String pricePermission() { return "ok"; }
     }
 
     @Configuration(proxyBeanMethods = false)

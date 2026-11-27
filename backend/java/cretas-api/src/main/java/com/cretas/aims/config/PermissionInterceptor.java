@@ -5,6 +5,7 @@ import com.cretas.aims.entity.User;
 import com.cretas.aims.entity.enums.FactoryUserRole;
 import com.cretas.aims.permission.PermissionModuleCatalog;
 import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.security.PriceVisibility;
 import com.cretas.aims.service.PermissionService;
 import com.cretas.aims.i18n.ErrorMessages;
 import com.cretas.aims.i18n.RequestLocaleContext;
@@ -17,6 +18,7 @@ import org.springframework.web.servlet.HandlerInterceptor;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.util.LinkedHashMap;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 
@@ -85,7 +87,13 @@ public class PermissionInterceptor implements HandlerInterceptor {
         String[] requiredPermissions = annotation.value();
         boolean hasPermission;
 
-        if (annotation.requireAll()) {
+        if (annotation.configuredPriceRead()) {
+            var prices = new PriceVisibility(permissionService);
+            var checks = Arrays.stream(requiredPermissions);
+            hasPermission = annotation.requireAll()
+                    ? checks.allMatch(code -> prices.canView(user, code))
+                    : checks.anyMatch(code -> prices.canView(user, code));
+        } else if (annotation.requireAll()) {
             hasPermission = permissionService.hasAllPermissions(user, requiredPermissions);
         } else {
             hasPermission = permissionService.hasAnyPermission(user, requiredPermissions);
@@ -166,7 +174,11 @@ public class PermissionInterceptor implements HandlerInterceptor {
                     "actions", actionDesc);
         }
 
-        String actionHint = ErrorMessages.text("guard.contactFactoryAdmin");
+        String actionHint = multipleModules
+                ? ErrorMessages.text("guard.permissionMultiHint", "role", roleLabel, "modules", moduleDesc,
+                        "actions", actionDesc, "requirement",
+                        ErrorMessages.text(annotation.requireAll() ? "guard.permissionAllHint" : "guard.permissionAnyHint"))
+                : ErrorMessages.text("guard.permissionSingleHint", "role", roleLabel, "modules", moduleDesc, "actions", actionDesc);
 
         response.setStatus(HttpServletResponse.SC_FORBIDDEN);
         response.setContentType("application/json;charset=UTF-8");
@@ -216,9 +228,9 @@ public class PermissionInterceptor implements HandlerInterceptor {
 
     private String actionLabel(String action) {
         return switch (action) {
+            case "price:view" -> ErrorMessages.text("guard.permissionAction.priceView");
             case "read", "write", "read_write", "create", "approve" ->
                     ErrorMessages.text("guard.permissionAction." + action);
-            case "price:view" -> ErrorMessages.text("guard.permissionAction.viewPrice");
             default -> action;
         };
     }
