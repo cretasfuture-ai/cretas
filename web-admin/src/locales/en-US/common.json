@@ -1942,7 +1942,7 @@
   "common.dashboard.blacklake.lowDays": "Little production reporting on {dates}",
   "common.dashboard.blacklake.gapSummary": "Last seven days: {details}; missing or sparse source reports do not mean zero output.",
   "common.dashboard.blacklake.pendingDays": "{dates} not synced yet",
-  "common.dashboard.blacklake.pendingSummary": "Last seven days: {details} (reports after the snapshot arrive with the next sync).",
+  "common.dashboard.blacklake.pendingSummary": "Last seven days: {details} (production reporting after the snapshot arrives with the next sync).",
   "common.blacklakeFixed.chart.testOrderTag": " (Blacklake test order)",
   "common.blacklakeFixed.chart.semiFinished": "Semi-finished receipts",
   "common.blacklakeFixed.chart.otherReceipts": "Receipts with other codes",

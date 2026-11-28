@@ -1942,7 +1942,7 @@
   "common.dashboard.blacklake.lowDays": "Poche registrazioni della produzione il {dates}",
   "common.dashboard.blacklake.gapSummary": "Ultimi sette giorni: {details}; dati mancanti o scarsi non indicano produzione zero.",
   "common.dashboard.blacklake.pendingDays": "{dates} non ancora sincronizzati",
-  "common.dashboard.blacklake.pendingSummary": "Ultimi sette giorni: {details} (le registrazioni successive allo snapshot arrivano con la prossima sincronizzazione).",
+  "common.dashboard.blacklake.pendingSummary": "Ultimi sette giorni: {details} (la registrazione della produzione successiva allo snapshot arriva con la prossima sincronizzazione).",
   "common.blacklakeFixed.chart.testOrderTag": " (ordine di prova Blacklake)",
   "common.blacklakeFixed.chart.semiFinished": "Carico semilavorati",
   "common.blacklakeFixed.chart.otherReceipts": "Carichi con altri codici",
