@@ -102,12 +102,13 @@ public class ProductSalesRankingService {
     }
 
     private static SalesOrderItemRepository.SalesRankingRow normalizeQuantity(SalesOrderItemRepository.SalesQuantityBucket row) {
-        String unit = UnitContractServiceImpl.crossLanguageCode(row.getUnit());
-        String packageUnit = UnitContractServiceImpl.crossLanguageCode(row.getPackagingUnit());
-        boolean converted = unit != null && !unit.isBlank() && unit.equals(packageUnit)
+        String quantityUnitCode = UnitContractServiceImpl.crossLanguageCode(row.getUnit());
+        String packagingUnitCode = UnitContractServiceImpl.crossLanguageCode(row.getPackagingUnit());
+        boolean converted = quantityUnitCode != null && !quantityUnitCode.isBlank()
+                && quantityUnitCode.equals(packagingUnitCode)
                 && row.getPackagingFactor() != null && row.getPackagingFactor().signum() > 0
                 && row.getPackagingBaseUnit() != null && !row.getPackagingBaseUnit().isBlank();
-        String baseUnit = converted ? UnitContractServiceImpl.crossLanguageCode(row.getPackagingBaseUnit()) : unit;
+        String baseUnit = converted ? UnitContractServiceImpl.crossLanguageCode(row.getPackagingBaseUnit()) : quantityUnitCode;
         BigDecimal quantity = converted ? row.getQuantity().multiply(row.getPackagingFactor()) : row.getQuantity();
         return new SalesOrderItemRepository.SalesRankingRow() {
             public String getProductTypeId() { return row.getProductTypeId(); }
