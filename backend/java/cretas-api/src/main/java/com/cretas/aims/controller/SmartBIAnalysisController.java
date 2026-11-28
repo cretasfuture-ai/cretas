@@ -3,6 +3,7 @@ package com.cretas.aims.controller;
 import com.cretas.aims.dto.common.ApiResponse;
 import com.cretas.aims.annotation.RequirePermission;
 import com.cretas.aims.dto.smartbi.*;
+import com.cretas.aims.i18n.ChatReadMessages;
 import com.cretas.aims.security.InsightPriceAccess;
 import com.cretas.aims.service.finance.ShippedGrossProfitChatQuery;
 import com.cretas.aims.service.smartbi.*;
@@ -322,12 +323,14 @@ public class SmartBIAnalysisController {
         if (metrics != null && !metrics.isEmpty()) {
             MetricResult netProfit = metrics.stream()
                     .filter(m -> MetricCalculatorService.NET_PROFIT.equals(m.getMetricCode())).findFirst().orElse(null);
-            if (netProfit != null && netProfit.getValue() != null) {
-                return String.format("During %s to %s, net profit was %s yuan.",
+            if (netProfit != null) {
+                String coverageNotice = ChatReadMessages.profitCoverageNotice(netProfit);
+                if (coverageNotice != null) return coverageNotice;
+                return ChatReadMessages.text("finance.uploadedNetProfit",
                         startDate, endDate, netProfit.getValue().setScale(2, java.math.RoundingMode.HALF_UP).toPlainString());
             }
         }
-        return "Finance data retrieved, please check details.";
+        return ChatReadMessages.text("finance.netProfitUnavailable");
     }
 
     private String generateProductionQueryResponse(String factoryId, LocalDate startDate, LocalDate endDate) {
