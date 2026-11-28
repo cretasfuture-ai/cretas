@@ -37,6 +37,7 @@ import { useAuthStore } from '@/store/modules/auth';
 import { get } from '@/api/request';
 import { getAttachmentDownloadUrl } from '@/api/attachment';
 import { getErrorMessage, handleCatchError } from '@/utils/errorToast';
+import { useT } from '@/i18n-pilot/useT';
 
 interface Attachment {
   id: string;
@@ -101,6 +102,7 @@ async function fetchList() {
   }
 }
 
+const { t } = useT();
 const openingId = ref<string | null>(null);
 
 // 附件桶是私有的: 先带登录凭证取一条刚签好的短时链接, 再打开。
@@ -110,7 +112,7 @@ async function download(row: Attachment) {
   if (!factoryId.value || openingId.value) return;
   const target = window.open('about:blank', '_blank');
   if (!target) {
-    ElMessage({ message: '浏览器拦截了新窗口，请允许本站打开新窗口后重试下载', type: 'error', duration: 0, showClose: true });
+    ElMessage({ message: t('common.attachmentlist.downloadPopupBlocked'), type: 'error', duration: 0, showClose: true });
     return;
   }
   target.opener = null;
@@ -118,12 +120,15 @@ async function download(row: Attachment) {
   try {
     const res = await getAttachmentDownloadUrl(row.id, factoryId.value);
     const url = res.data?.url;
-    if (!res.success || !url) throw new Error('没有拿到文件地址');
+    if (!res.success || !url) throw new Error(t('common.attachmentlist.downloadNoUrl'));
     target.location.href = url;
   } catch (e: unknown) {
     target.close();
     // 后端拒绝 (跨厂 403 / 历史附件 410 / 签名失败 503) 时请求拦截器已原样显示服务端消息, 这里只补纯网络错。
-    handleCatchError(e, `打不开「${row.fileName || '附件'}」：${getErrorMessage(e, '网络异常')}，请稍后重试`);
+    handleCatchError(e, t('common.attachmentlist.downloadFailed', {
+      name: row.fileName || t('common.attachmentlist.unnamed'),
+      reason: getErrorMessage(e, t('common.attachmentlist.downloadNetworkError')),
+    }));
   } finally {
     openingId.value = null;
   }
