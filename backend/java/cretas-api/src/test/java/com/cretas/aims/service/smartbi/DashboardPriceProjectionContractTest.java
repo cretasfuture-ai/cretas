@@ -244,8 +244,11 @@ class DashboardPriceProjectionContractTest {
     void pricedResponsesAreTheUnprojectedObjectsFieldForField() throws Exception {
         grant("r", "-");
         JsonNode custom = mapper.readTree(body(mvc, get(BASE + CUSTOM))).path("data");
-        assertThat(custom).isEqualTo(mapper.readTree(mapper.writeValueAsString(dashboard())));
         JsonNode executive = mapper.readTree(body(mvc, get(BASE + "/dashboard/executive?period=month"))).path("data");
+        // Custom range is assembled like the period route (department/region rankings + department_trend chart).
+        for (String field : List.of("kpiCards", "charts", "rankings", "aiInsights", "suggestions")) {
+            assertThat(custom.path(field)).as(field).isEqualTo(executive.path(field));
+        }
         assertThat(executive.path("kpiCards")).isEqualTo(custom.path("kpiCards"));
         assertThat(executive.path("rankings").path("region").get(0).path("value").decimalValue()).isEqualByComparingTo("2727.45");
         assertThat(executive.path("charts").path("department_trend").toString()).contains("6205.94");
@@ -256,6 +259,17 @@ class DashboardPriceProjectionContractTest {
         for (JsonNode node : List.of(custom, executive, unified)) {
             assertThat(node.toString()).doesNotContain("amountsHidden");
         }
+    }
+
+    @Test
+    void customRangeCarriesRegionAndDepartmentRankingsLikeThePeriodRoute() throws Exception {
+        grant("r", "-");
+        JsonNode custom = mapper.readTree(body(mvc, get(BASE + CUSTOM))).path("data");
+        JsonNode executive = mapper.readTree(body(mvc, get(BASE + MONTH))).path("data");
+        assertThat(custom.path("rankings").path("region")).isNotEmpty();
+        assertThat(custom.path("rankings").path("region")).isEqualTo(executive.path("rankings").path("region"));
+        assertThat(custom.path("rankings").path("department")).isNotEmpty();
+        assertThat(custom.path("charts").has("department_trend")).isTrue();
     }
 
     @Test
