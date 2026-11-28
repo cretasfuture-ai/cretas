@@ -479,6 +479,7 @@ def test_combo_logprobs_only_send_to_free_ac_pairs(monkeypatch, _isolate, config
     unverified = ("aliyun_c_vl", "kimi-k3.1-pro")
     pool = llm_router._build_chain(slot)
     assert {paid, anthropic, allowed_a, allowed_c} <= set(pool)
+    assert all(llm_router._refuse_reason(*pair) is None for pair in (paid, anthropic, unverified))
     monkeypatch.setitem(llm_router.SLOT_MODELS, slot, pool)
     if configured:
         # DB configuration can even put paid choices first or include A/C models
@@ -513,7 +514,8 @@ def test_combo_logprobs_only_send_to_free_ac_pairs(monkeypatch, _isolate, config
         fc.FallbackThresholds(),
     ))
     assert "/".join(allowed_a) in quota_checks
-    assert "/".join(unverified) not in quota_checks
+    excluded = {"/".join(pair) for pair in (paid, anthropic, unverified)}
+    assert excluded.isdisjoint(quota_checks)
     if has_free_quota:
         assert sent == [(*allowed_c, "act"), (*allowed_c, "intent")]
         assert result.hop == "qwen_only" and result.intent == CODES[0]
