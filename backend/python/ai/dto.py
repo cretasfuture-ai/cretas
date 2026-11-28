@@ -287,6 +287,10 @@ class PreprocessedQueryDto(_CamelBase):
 # ======================================================================
 
 
+class ReadOnlyWriteRequestDto(_CamelBase):
+    intentCode: Optional[str] = None
+
+
 class IntentMatchResultDto(_CamelBase):
     """Mirror of dto/intent/IntentMatchResult.java.
 
@@ -337,6 +341,7 @@ class IntentMatchResultDto(_CamelBase):
     # 20 — 意图飞轮决策痕迹 (INTENT-DISTILL-20261111): 问没问 Luna / 退路哪一跳 / 旧四级出口 / optionSetHash。
     # 只用于 Java 落飞轮记录, 不参与任何判断; Java 侧 IntentMatchResult.decisionTrace。
     decisionTrace: Optional[Dict[str, Any]] = None
+    readOnlyWriteRequest: Optional[ReadOnlyWriteRequestDto] = None
 
     # ----- Static factory methods (mirror Java IntentMatchResult.empty(...)) -----
 
@@ -441,6 +446,8 @@ class IntentMatchRequest(_CamelBase):
     # OPERATE+userPermissions 剔除无权限写意图; None=老客户端不过滤。
     mode: Optional[str] = None
     userPermissions: Optional[List[str]] = None
+    # Server-authorized read options for a permission-filtered decision retry.
+    allowedReadIntentCodes: Optional[List[str]] = None
     # 本厂先问档位 (Steve 2026-11-14): Java 读 factory_thresholds ai.intent.ask_policy 后传来,
     # CONSERVATIVE 保守 / AGGRESSIVE 激进; 没带 / 认不出 ⇒ 默认档并计数 (ai/ask_policy.py)。
     askPolicy: Optional[str] = None

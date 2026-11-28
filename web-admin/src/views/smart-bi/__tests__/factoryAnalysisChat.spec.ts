@@ -1,9 +1,12 @@
 import { AxiosError, type AxiosAdapter } from 'axios';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { defineComponent, reactive } from 'vue';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import ElementPlus from 'element-plus';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from '@/api/request';
+import { explicitLocale, setExplicitLocale } from '@/i18n/preferences';
 import { sandboxSession, type SandboxSession } from '@/demo/f006Sandbox';
 
 const h = vi.hoisted(() => ({
@@ -105,14 +108,45 @@ async function mountChat() {
 }
 
 describe('FactoryAnalysisChat mounted workflow', () => {
-  it('shows the sandbox 409 message verbatim and sends the question once', async () => {
+  it('separates turns, keeps the composer last, and follows new messages only near the bottom', async () => {
+    const page = await mountChat();
+    const thread = page!.get('[data-testid="factory-analysis-turns"]');
+    const element = thread.element as HTMLElement;
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 1000 });
+    Object.defineProperty(element, 'clientHeight', { configurable: true, value: 400 });
+    element.scrollTop = 600;
+    await thread.trigger('scroll');
+    await page!.get('[data-testid="factory-analysis-input"]').setValue('生产表现怎样？');
+    await page!.get('form.composer').trigger('submit');
+    await flushPromises();
+    expect(element.scrollTop).toBe(1000);
+    expect(thread.get('.turn--user').classes()).toContain('turn--user');
+    expect(thread.get('[data-testid="factory-analysis-answer"]').element.closest('.turn')?.classList.contains('turn--user')).toBe(false);
+    const chat = page!.get('[data-testid="factory-analysis-chat"]');
+    expect(chat.element.lastElementChild?.classList.contains('composer')).toBe(true);
+    expect(readFileSync(resolve(process.cwd(), 'src/views/smart-bi/FactoryAnalysisChat.vue'), 'utf8')).toMatch(/\.composer\s*\{[^}]*position:sticky;\s*bottom:0/s);
+    element.scrollTop = 100;
+    await thread.trigger('scroll');
+    await page!.get('[data-testid="factory-analysis-input"]').setValue('再看质量');
+    await page!.get('form.composer').trigger('submit');
+    await flushPromises();
+    expect(element.scrollTop).toBe(100);
+    expect(thread.findAll('[data-testid="factory-analysis-turn-boundary"]')).toHaveLength(1);
+  });
+  it.each([
+    ['zh-CN', '演示沙盒未接入数据分析，请结束演示后再提问。'],
+    ['en-US', 'Data analysis is unavailable in the demo sandbox. End the demo and ask again.'],
+    ['it-IT', 'L’analisi dei dati non è disponibile nell’ambiente demo. Termina la demo e riprova.'],
+  ])('shows the %s sandbox 409 once in the conversation', async (locale, message) => {
+    const originalLocale = explicitLocale.value;
+    setExplicitLocale(locale);
     const originalAdapter = request.defaults.adapter;
     const originalSession = sandboxSession.value;
     const session: SandboxSession = {
-      sessionId: '8ba01349-0595-4fa2-892a-18ce2f99986f', actor: 1309, status: 'READY',
+      sessionId: '8ba01349-0595-4fa2-892a-18ce2f99986f', actor: 1309, factoryId: 'F006', status: 'READY',
     };
-    const message = '演示沙盒未接入数据分析，请结束演示后再提问。';
     const rejectAnalysis: AxiosAdapter = async config => {
+      expect(config.headers.get('Accept-Language')).toBe(locale);
       throw new AxiosError('Request failed with status code 409', 'ERR_BAD_REQUEST', config, {}, {
         config, headers: {}, status: 409, statusText: 'Conflict',
         data: {
@@ -133,11 +167,15 @@ describe('FactoryAnalysisChat mounted workflow', () => {
       await flushPromises();
       expect(page!.get('[data-testid="factory-analysis-answer"]').text()).toBe(message);
       expect(adapter).toHaveBeenCalledTimes(1);
+      expect(page!.findAll('.el-alert').map(alert => alert.text()).join(' ')).not.toContain(message);
+      expect(document.querySelector('.el-message')).toBeNull();
+      expect(page!.find('.el-skeleton').exists()).toBe(false);
       expect(adapter.mock.calls[0][0].url).toBe(
         `/api/mobile/F006/demo-sandbox/sessions/${session.sessionId}/proxy/api/mobile/F006/smart-bi/factory-analysis`,
       );
       expect(page!.findAll('button').some(button => button.text().includes('重新发送'))).toBe(false);
     } finally {
+      setExplicitLocale(originalLocale);
       request.defaults.adapter = originalAdapter;
       sandboxSession.value = originalSession;
     }
@@ -221,6 +259,24 @@ describe('FactoryAnalysisChat mounted workflow', () => {
     expect(page!.get('.answer-chart__heading').text()).toContain('折线 · kg');
     expect(page!.get('.answer-chart__heading').text()).not.toContain('line');
     expect(page!.find('[data-testid="factory-analysis-facts"]').text()).toContain('12 kg');
+  });
+
+  it('puts the assistant answer and its evidence on the full-width message surface', async () => {
+    const page = await mountChat();
+    await page.get('[data-testid="factory-analysis-input"]').setValue('生产表现怎样？');
+    await page.get('form.composer').trigger('submit');
+    await flushPromises();
+
+    const thread = page.get('[data-testid="factory-analysis-turns"]');
+    const assistant = thread.get('.turn--assistant');
+    expect(assistant.get('[data-testid="factory-analysis-answer"]').text()).toContain('已根据授权数据');
+    expect(assistant.get('[data-testid="factory-analysis-facts"]').text()).toContain('12 kg');
+    expect(assistant.find('.turn__label').exists()).toBe(false);
+    expect(thread.get('.turn--user').text()).toContain('生产表现怎样？');
+
+    const styles = readFileSync(resolve(__dirname, '../FactoryAnalysisChat.vue'), 'utf8');
+    expect(styles).toMatch(/\.turn--assistant\s*\{[^}]*width:\s*100%[^}]*background:\s*transparent/);
+    expect(styles).toMatch(/\.turn--user\s*\{[^}]*align-self:\s*flex-end[^}]*border-radius:\s*12px/);
   });
 
   it('renders safe family labels, localized chart kinds and units without technical ids', async () => {
@@ -337,6 +393,21 @@ describe('FactoryAnalysisChat mounted workflow', () => {
     expect(h.capture).not.toHaveBeenCalled();
     expect(h.build).not.toHaveBeenCalled();
     expect(h.download).not.toHaveBeenCalled();
+  });
+
+  it('打开页面时期间选择器发出的首次 change 不提示「期间已切换」；问过之后再切才提示', async () => {
+    h.post.mockResolvedValue(response());
+    const page = await mountChat();
+    const vm = page!.vm as unknown as { periodChanged: (value: { type: 'month'; year: number; value: string; compareEnabled: boolean }) => void };
+    vm.periodChanged({ type: 'month', year: 2026, value: '2026-11', compareEnabled: false });
+    await flushPromises();
+    expect(page!.text()).not.toContain('期间已切换');
+    await page!.get('[data-testid="factory-analysis-input"]').setValue('生产表现怎样？');
+    await page!.get('form.composer').trigger('submit');
+    await flushPromises();
+    vm.periodChanged({ type: 'month', year: 2026, value: '2026-10', compareEnabled: false });
+    await flushPromises();
+    expect(page!.text()).toContain('期间已切换');
   });
 
   it('renders truthful unavailable and source-error states without fallback charts', async () => {

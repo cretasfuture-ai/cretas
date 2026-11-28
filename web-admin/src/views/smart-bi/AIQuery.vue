@@ -35,6 +35,7 @@ export function getOrCreateScopedChatSessionId(
  * 连接 Python SmartBI 服务获取真实分析结果
  */
 import { ref, computed, onMounted, onUnmounted, onBeforeUnmount, nextTick, watch } from 'vue';
+import { displayWeimeiMaterialAnswer, displayWeimeiMaterialData } from '@/utils/weimeiMaterialDisplay';
 import { useChartResize } from '@/composables/useChartResize';
 import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/store/modules/auth';
@@ -43,6 +44,7 @@ import { chatAnalysis, chatAnalysisStream, getUploadHistory, deduplicateUploads,
 import { executeIntent, fetchCachedXlsx, submitIntentFeedback, type IntentExecuteResponse, type PageAction } from '@/api/smartbi/intent-chat';
 import { usePermissionStore } from '@/store/modules/permission';
 import AiOperationCard from './components/chat/AiOperationCard.vue';
+import AiReadOnlyWriteNotice from './components/chat/AiReadOnlyWriteNotice.vue';
 import { resolveColumnLabel, columnMinWidth } from './components/chat/aiTableColumns';
 import { listFactoryTemplates, type FactoryTemplate } from '@/api/smartbi/materialized';
 import { getTemplateTitle } from './composables/useTemplateMap';
@@ -1231,6 +1233,9 @@ watch(
 // 上下文污染操作 slot-filling。
 const activeAiTab = ref<'consult' | 'operate'>('consult');
 const hasAnyWrite = computed(() => permissionStore.hasAnyWriteAccess());
+watch([() => route.query?.operate, hasAnyWrite], ([openOperate, canWrite]) => {
+  if (openOperate === '1' && canWrite) activeAiTab.value = 'operate';
+}, { immediate: true });
 const operateSessionId = ref('');
 // 操作卡状态集合 (除 READ_MODE_WRITE_BLOCKED, 它渲染咨询 tab 拦截卡)
 const OPERATION_CARD_STATUSES = new Set([
@@ -1251,6 +1256,12 @@ function handleJumpToOperate(message: ChatMessage) {
     inputQuery.value = q;
     handleSendMessage();
   }
+}
+
+function openOperateDraft(message: ChatMessage) {
+  if (!hasAnyWrite.value) return;
+  activeAiTab.value = 'operate';
+  inputQuery.value = message.origQuery || '';
 }
 
 /**
@@ -1334,18 +1345,6 @@ async function tryJavaIntentChat(
   const idx = () => chatHistory.value.findIndex((m) => m.id === assistantId);
   const factoryId = authStore.factoryId;
   if (!factoryId) return 'fall-through';
-  // 问题 51: 咨询页选了数据源 ⇒ 整个跳过 Java 意图层, 直接走上传数据问答 (Python)。
-  // 否则 Java 会把「各产品的销售额占比」当成 indicator_code/操作类/生产看板吃掉。
-  // 操作页(有写权限)或没有数据源仍走 Java, 写操作预览/确认链不变。
-  const hasAnalysisData = hasUploadScope.value || currentData.value.length > 0;
-  if (!pageRequest && chooseAiQueryRoute({
-    tab: activeAiTab.value,
-    hasAnyWrite: hasAnyWrite.value,
-    hasAnalysisData,
-    question: query,
-  }) === 'upload-analysis') {
-    return 'fall-through';
-  }
   try {
     // AI 读写分离: 操作 tab 用独立 session (咨询会话不得污染操作 slot-filling)。
     const isOperateTab = activeAiTab.value === 'operate' && hasAnyWrite.value;
@@ -1730,7 +1729,7 @@ async function tryJavaIntentChat(
     const hasDataSource =
       currentData.value.length > 0 ||
       hasUploadScope.value;
-    if (!hasDataSource) {
+    if (isOperateTab || !hasDataSource) {
       msg.content = customerSafeAnswer(
         res.message || res.formattedText || t('common.ask.unrecognized'),
       );
@@ -1738,17 +1737,13 @@ async function tryJavaIntentChat(
       return 'handled';
     }
     return 'fall-through';
-  } catch (e) {
-    if (pageRequest) {
-      const msg = chatHistory.value[idx()];
-      if (msg) {
-        msg.content = t('common.ask.pageFailed');
-        msg.loading = false;
-      }
-      return 'handled';
+  } catch {
+    const msg = chatHistory.value[idx()];
+    if (msg) {
+      msg.content = pageRequest ? t('common.ask.pageFailed') : t('common.ask.serviceUnavailable');
+      msg.loading = false;
     }
-    console.warn('[ai-chat] Java intent failed, fall through to Python:', e);
-    return 'fall-through';
+    return 'handled';
   }
 }
 
@@ -1983,10 +1978,11 @@ async function sendMessage(
 
   isTyping.value = true;
 
-  // ── AI Chat Unification primary route: try Java AIIntentService first.
-  // Falls through to Python chatAnalysisStream only when Java didn't help
-  // AND user has a data source loaded.
-  const intentResult = templateCode || explicitlySelected
+  // An unbound factory turn goes through the same business decision as the panel.
+  const sourceBound = explicitlySelected || defaultUploadId.value !== null
+    || (selectedUploadId.value === null && currentData.value.length > 0);
+  const sourceRoute = chooseAiQueryRoute({ tab: activeAiTab.value, hasAnyWrite: hasAnyWrite.value, sourceBound });
+  const intentResult = !pageRequest && (templateCode || explicitlySelected || sourceRoute === 'upload-analysis')
     ? undefined : await tryJavaIntentChat(query, assistantId, pageRequest);
   if (intentResult === 'handled') {
     pendingOwnerActionScenario.value = '';
@@ -2012,14 +2008,16 @@ async function sendMessage(
   // 统一入口恒为只读模式, 操作页的写类问题会被拦成「请切换到操作页」而死循环。
   // entrySessionId 只来自 pendingTurn (点选 / 打字回复), 用完回到聊天会话。
 
+  const autoSelectUpload = intentResult === 'fall-through' && !explicitlySelected;
   const requestParams = {
     query,
     templateCode,
-    data: currentData.value.length > 0 ? currentData.value : undefined,
-    fields: currentFields.value.length > 0 ? currentFields.value : undefined,
-    table_type: currentTableType.value || undefined,
-    uploadId: uploadId !== null ? String(uploadId) : undefined,
-    uploadExplicitlySelected: uploadId !== null ? explicitlySelected : undefined,
+    data: !autoSelectUpload && currentData.value.length > 0 ? currentData.value : undefined,
+    fields: !autoSelectUpload && currentFields.value.length > 0 ? currentFields.value : undefined,
+    table_type: autoSelectUpload ? undefined : currentTableType.value || undefined,
+    uploadId: !autoSelectUpload && uploadId !== null ? String(uploadId) : undefined,
+    uploadExplicitlySelected: !autoSelectUpload && uploadId !== null ? explicitlySelected : undefined,
+    ...(autoSelectUpload ? { autoSelectUpload: true } : {}),
     history: historyForContext.length > 0 ? historyForContext : undefined,
     sessionId: entrySessionId ?? getOrCreateChatSessionId(),
     turnId: createChatSessionId(),
@@ -2339,7 +2337,11 @@ function startAnalysisStream(
         msg.loading = false;
         msg.streaming = false;
         msg.origQuery = query;
-        if (res.intentCode === 'UPLOAD_ENTRY_OFF') {
+        if (res.writeNotAllowed?.type === 'WRITE_NOT_ALLOWED_HERE') {
+          msg.operationResponse = res;
+          msg.content = '';
+          pendingTurn.value = null;
+        } else if (res.intentCode === 'UPLOAD_ENTRY_OFF') {
           // 入口设置在页面打开后变了: 三语固定文案, 重读开关 (之后的提问按新开关走)。
           msg.content = t('common.ask.uploadEntryChanged');
           msg.incompleteAnswer = true;
@@ -2378,6 +2380,7 @@ ${answer}`.trim() : answer;
     userInput: query,
     sessionId: requestParams.sessionId,
     uploadId: Number(requestParams.uploadId),
+    turnId: requestParams.turnId,
     intentCode: unifiedEntry.intentCode,
     context: unifiedEntry.context,
   }, unifiedCallbacks);
@@ -2632,7 +2635,7 @@ function renderChartFromConfig(messageId: string, chartConfig: ChartConfig, conc
         if (lastWidth === width && lastLocale === locale.value) return;
         lastWidth = width;
         lastLocale = locale.value;
-        const resolvedOption = processEChartsOptions(chartConfig.option as Record<string, unknown>);
+        const resolvedOption = processEChartsOptions(displayWeimeiMaterialData(chartConfig.option, factoryId.value) as Record<string, unknown>);
         normalizeChartLayout(resolvedOption, width, timeSeries, conclusion);
         chart.setOption(resolvedOption as echarts.EChartsOption);
       };
@@ -3081,8 +3084,16 @@ function handleKeydown(event: KeyboardEvent) {
               </div>
               <template v-else>
                 <!-- AI 读写分离: 咨询 tab 撞写意图 → 拦截卡 (前往操作页 / 只读提示) -->
+                <AiReadOnlyWriteNotice
+                  v-if="message.role === 'assistant' && message.operationResponse?.writeNotAllowed?.type === 'WRITE_NOT_ALLOWED_HERE'"
+                  :message="message.operationResponse.message"
+                  :result="message.operationResponse.writeNotAllowed"
+                  :can-navigate="hasAnyWrite"
+                  in-query
+                  @operate="openOperateDraft(message)"
+                />
                 <div
-                  v-if="message.role === 'assistant' && isReadBlockedMessage(message)"
+                  v-else-if="message.role === 'assistant' && isReadBlockedMessage(message)"
                   class="read-blocked-card"
                 >
                   <div class="read-blocked-message">
@@ -3106,10 +3117,10 @@ function handleKeydown(event: KeyboardEvent) {
                 />
                 <!-- 非餐饮租户加载中: 状态文字已在骨架屏下面那一行, 不再把同一句话当正文渲染第二遍 -->
                 <template v-else-if="message.role === 'assistant' && message.loading && !false"></template>
-                <div v-else-if="message.role === 'assistant' && message.streaming" class="message-text streaming-text">{{ customerSafeAnswer(message.content) }}</div>
+                <div v-else-if="message.role === 'assistant' && message.streaming" class="message-text streaming-text">{{ displayWeimeiMaterialAnswer(customerSafeAnswer(message.content), factoryId) }}</div>
                 <AnswerBlocksView
                   v-else-if="message.role === 'assistant' && message.blocks"
-                  :blocks="message.blocks"
+                  :blocks="displayWeimeiMaterialData(message.blocks, factoryId)"
                   :chart-views="message.blocks.items.map((block, index) => block.type === 'table'
                     && message.blockCharts?.[index] ? tableChartView(block, message.blockCharts[index]) : undefined)"
                   :busy="isTyping"
@@ -3135,7 +3146,7 @@ function handleKeydown(event: KeyboardEvent) {
                     </div>
                   </template>
                 </AnswerBlocksView>
-                <div v-else-if="message.role === 'assistant'" class="message-text markdown-body ai-answer-markdown" v-html="renderAiMarkdown(customerSafeAnswer(message.content))"></div>
+                <div v-else-if="message.role === 'assistant'" class="message-text markdown-body ai-answer-markdown" v-html="renderAiMarkdown(displayWeimeiMaterialAnswer(customerSafeAnswer(message.content), factoryId))"></div>
                 <div v-else class="message-text">{{ message.content }}</div>
                 <!-- 「全部数据」问答的来源元数据 -->
                 <div
@@ -3268,7 +3279,7 @@ function handleKeydown(event: KeyboardEvent) {
 
                 <!-- 表格展示: 一列都不隐藏 (V3 只换表头文字); ≤ 8 列自适应列宽不横滚 (G1) -->
                 <div v-if="message.table" class="message-table" data-testid="aiq-table">
-                  <el-table :data="message.table.data" stripe border size="small" max-height="400" :scrollbar-tabindex="0">
+                  <el-table :data="displayWeimeiMaterialData(message.table.data, factoryId)" stripe border size="small" max-height="400" :scrollbar-tabindex="0">
                     <el-table-column
                       v-for="col in message.table.columns"
                       :key="col"

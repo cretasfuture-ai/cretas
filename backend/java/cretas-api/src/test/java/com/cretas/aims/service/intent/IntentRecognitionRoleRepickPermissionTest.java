@@ -3,8 +3,12 @@ package com.cretas.aims.service.intent;
 import com.cretas.aims.ai.dto.ToolCall;
 import com.cretas.aims.ai.tool.ToolExecutor;
 import com.cretas.aims.ai.tool.ToolExecutor.AccessMode;
+import com.cretas.aims.ai.tool.ToolRbacEnforcer;
 import com.cretas.aims.ai.tool.ToolRegistry;
+import com.cretas.aims.ai.tool.ToolRbacGuard;
 import com.cretas.aims.ai.tool.WriteGuardService;
+import com.cretas.aims.ai.tool.impl.material.MaterialBatchQueryTool;
+import com.cretas.aims.ai.tool.impl.report.ReportInventoryTool;
 import com.cretas.aims.config.IntentKnowledgeBase;
 import com.cretas.aims.config.IntentMatchingConfig;
 import com.cretas.aims.dto.SemanticMatchResult;
@@ -15,6 +19,7 @@ import com.cretas.aims.entity.enums.FactoryType;
 import com.cretas.aims.repository.config.AIIntentConfigRepository;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.service.SemanticIntentMatcher;
+import com.cretas.aims.service.execution.IntentPermissionGate;
 import com.cretas.aims.service.impl.AIIntentServiceImpl;
 import com.cretas.aims.cache.IntentResultCache;
 import com.cretas.aims.client.PythonAiMatcherClient;
@@ -33,10 +38,13 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -151,7 +159,7 @@ class IntentRecognitionRoleRepickPermissionTest {
         ToolRegistry registry = mock(ToolRegistry.class);
         Map<String, ToolExecutor> tools = Map.ofEntries(
                 Map.entry("report_inventory", tool("report_inventory", AccessMode.READ)),
-                Map.entry("material_batch_query", tool("material_batch_query", AccessMode.READ)),
+                Map.entry("material_batch_query", new MaterialBatchQueryTool()),
                 Map.entry("material_adjust_quantity", tool("material_adjust_quantity", AccessMode.WRITE)),
                 Map.entry("smart_indicator_query", tool("smart_indicator_query", AccessMode.READ)),
                 Map.entry("material_low_stock_alert", tool("material_low_stock_alert", AccessMode.READ)),
@@ -184,6 +192,7 @@ class IntentRecognitionRoleRepickPermissionTest {
         when(semantic.isSemanticMatchingAvailable()).thenReturn(false);  // 默认: embedding 不可用
         repicker = new RoleAwareIntentRepicker(configService, accessModeFilter);
         ReflectionTestUtils.setField(repicker, "semanticMatcher", semantic);
+        ReflectionTestUtils.setField(repicker, "toolRegistry", registry);
 
         facade = new AIIntentServiceImpl(pipeline, configService, null);
         ReflectionTestUtils.setField(facade, "accessModeFilter", accessModeFilter);
@@ -195,6 +204,15 @@ class IntentRecognitionRoleRepickPermissionTest {
         when(python.match(org.mockito.ArgumentMatchers.any())).thenAnswer(inv -> {
             com.cretas.aims.dto.intent.PythonIntentMatchRequest request = inv.getArgument(0);
             String query = request.getQuery();
+            if (request.getAllowedReadIntentCodes() != null) {
+                // Stand in for the decision model after Python has restricted its option set.
+                if (!request.getAllowedReadIntentCodes().contains("MATERIAL_BATCH_QUERY")) {
+                    return IntentMatchResult.empty(query);
+                }
+                return IntentMatchResult.builder().bestMatch(catalog.get("MATERIAL_BATCH_QUERY")).confidence(0.96)
+                        .matchMethod(IntentMatchResult.MatchMethod.LLM)
+                        .timingMs(Map.of("decisionLayer", 1L, "authorizedReadOptions", 1L)).build();
+            }
             String code = switch (query) {
                 case "产量怎么样" -> "REPORT_PRODUCTION";
                 case "调整库存" -> "MATERIAL_ADJUST_QUANTITY";
@@ -264,6 +282,51 @@ class IntentRecognitionRoleRepickPermissionTest {
         return r.getBestMatch() == null ? null : r.getBestMatch().getIntentCode();
     }
 
+    @Test
+    void inventoryReportToolPermissionsApplyBeforeSelectingAnAuthorizedRead() {
+        var report = catalog.get("REPORT_INVENTORY");
+        report.setRequiredRoles(null);
+        // Mirrors the platform catalog permission installed by the B428 migration.
+        report.setRequiredPermission("finance:read,finance:read_write,procurement:price:view");
+        assertThat(IntentPermissionGate.splitCodes(report.getRequiredPermission()))
+                .containsExactlyInAnyOrderElementsOf(new ReportInventoryTool().getRequiredPermissions());
+
+        var rbac = mock(ToolRbacGuard.class);
+        when(rbac.hasAnyPermission(Map.of("userId", ADMIN_USER),
+                "finance:read", "finance:read_write", "procurement:price:view")).thenReturn(true);
+        when(rbac.hasAnyPermission(Map.of("factoryId", FACTORY, "userId", WAREHOUSE_USER,
+                "userRole", "warehouse_worker"),
+                new MaterialBatchQueryTool().getRequiredPermissions().toArray(String[]::new))).thenReturn(true);
+        var permission = new IntentPermissionGate();
+        ReflectionTestUtils.setField(permission, "rbacGuard", rbac);
+        ReflectionTestUtils.setField(repicker, "permissionGate", permission);
+        var toolPermissions = new ToolRbacEnforcer();
+        ReflectionTestUtils.setField(toolPermissions, "rbacGuard", rbac);
+        ReflectionTestUtils.setField(repicker, "toolRbacEnforcer", toolPermissions);
+
+        IntentMatchResult admin = recognize("查库存", ADMIN_USER, "factory_super_admin");
+        IntentMatchResult warehouse = recognize("查库存", WAREHOUSE_USER, "warehouse_worker");
+
+        assertThat(code(admin)).isEqualTo("REPORT_INVENTORY");
+        assertThat(code(warehouse)).isEqualTo("MATERIAL_BATCH_QUERY");
+        assertThat(warehouse.getTimingMs()).containsEntry(RoleAwareIntentRepicker.REPICK_MARKER, 1L);
+        verify(python).match(argThat(req -> req.getUserId().equals(String.valueOf(WAREHOUSE_USER))
+                && Boolean.TRUE.equals(req.getRequireDecision()) && req.getAllowedReadIntentCodes() != null
+                && req.getAllowedReadIntentCodes().contains("MATERIAL_BATCH_QUERY")
+                && !req.getAllowedReadIntentCodes().contains("REPORT_INVENTORY")
+                && !req.getAllowedReadIntentCodes().contains("MATERIAL_BATCH_USE")));
+        verify(python, never()).match(argThat(req -> req.getUserId().equals(String.valueOf(ADMIN_USER))
+                && req.getAllowedReadIntentCodes() != null));
+
+        long warehouseUserWithoutToolPermission = 1556L;
+        IntentMatchResult denied = recognize("查库存", warehouseUserWithoutToolPermission, "warehouse_worker");
+        assertThat(code(denied)).isEqualTo("REPORT_INVENTORY");
+        assertThat(repicked(denied)).isFalse();
+        verify(python).match(argThat(req -> req.getUserId().equals(String.valueOf(warehouseUserWithoutToolPermission))
+                && req.getAllowedReadIntentCodes() != null
+                && !req.getAllowedReadIntentCodes().contains("MATERIAL_BATCH_QUERY")));
+    }
+
     private static boolean repicked(IntentMatchResult r) {
         return r.getTimingMs() != null && Long.valueOf(1L).equals(r.getTimingMs().get(RoleAwareIntentRepicker.REPICK_MARKER));
     }
@@ -282,14 +345,14 @@ class IntentRecognitionRoleRepickPermissionTest {
     }
 
     @Test
-    @DisplayName("仓库员「查库存」: embedding 不可用时靠意图配置里登记的说法改选原料批次查询")
-    void warehouseWorkerCheckStockLandsOnMaterialBatchQueryViaConfiguredKeyword() {
+    @DisplayName("仓库员「查库存」: 配置关键词不能独立替换决策结果")
+    void configuredKeywordAloneDoesNotRepickTheDecision() {
         IntentMatchResult r = recognize("查库存", WAREHOUSE_USER, "warehouse_worker");
         System.out.println("[observable] 查库存 warehouse_worker -> " + code(r) + " repicked=" + repicked(r));
-        assertThat(code(r)).isEqualTo("MATERIAL_BATCH_QUERY");
-        assertThat(repicked(r)).isTrue();
-        assertThat(configService.hasPermission(code(r), "warehouse_worker"))
-                .as("换上来的意图执行门必须放行").isTrue();
+        assertThat(code(r)).isEqualTo("REPORT_INVENTORY");
+        assertThat(repicked(r)).isFalse();
+        assertThat(configService.hasPermission(code(r), "warehouse_worker")).isFalse();
+        assertThat(configService.hasPermission("MATERIAL_BATCH_QUERY", "warehouse_worker")).isTrue();
     }
 
     @Test
@@ -309,6 +372,12 @@ class IntentRecognitionRoleRepickPermissionTest {
     @DisplayName("仓库员 4 句短语表命中: 照本机近邻都改选原料批次查询, 跳过餐饮意图与只像句式的「查一下出货」")
     void warehouseWorkerAllPhraseHitsLandOnReadHeCanUse() {
         semanticNeighboursAvailable();
+        // Supply a permitted semantic neighbour explicitly. Live neighbours for this
+        // utterance contain only denied or write tools; the catalog keyword cannot
+        // supply the missing read candidate anymore.
+        var stockNeighbours = new ArrayList<>(LIVE_NEIGHBOURS.get("查库存"));
+        stockNeighbours.add(near("MATERIAL_BATCH_QUERY", "原料批次库存", 0.86));
+        when(semantic.findTopKMatches(eq("查库存"), anyInt(), anyDouble())).thenReturn(stockNeighbours);
         List<String> got = new ArrayList<>();
         for (String q : PHRASE_HITS) {
             got.add(q + "=" + code(recognize(q, WAREHOUSE_USER, "warehouse_worker")));

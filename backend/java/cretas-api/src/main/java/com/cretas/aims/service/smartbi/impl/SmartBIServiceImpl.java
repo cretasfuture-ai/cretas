@@ -41,6 +41,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
 import com.cretas.aims.i18n.AiOutputLanguage;
+import com.cretas.aims.i18n.ChatReadMessages;
 import com.cretas.aims.i18n.RequestLocaleContext;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -411,8 +412,7 @@ public class SmartBIServiceImpl implements SmartBIService {
         log.info("Agent insights custom: factoryId={} range={}..{}", factoryId, startDate, endDate);
 
         if (agentInsightsClient == null) {
-            log.warn("AgentInsightsClient not wired — returning empty");
-            return java.util.Collections.emptyList();
+            throw new IllegalStateException("AgentInsightsClient is unavailable");
         }
 
         try {
@@ -436,11 +436,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                     .build();
             return java.util.Collections.singletonList(insight);
         } catch (IOException e) {
-            log.error("Agent insights failed: {}", e.getMessage());
-            return java.util.Collections.emptyList();
-        } catch (Exception e) {
-            log.error("Agent insights unexpected failure", e);
-            return java.util.Collections.emptyList();
+            throw new java.io.UncheckedIOException(e);
         }
     }
 
@@ -1413,6 +1409,13 @@ public class SmartBIServiceImpl implements SmartBIService {
      * Quota guard: shares the same daily quota check as insights pipeline.
      */
     private String generateLLMResponseText(String factoryId, String userQuery, IntentResult intentResult, Object data) {
+        // Preserve the coverage of legacy profit metrics before asking the model to summarize them.
+        if (intentResult.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS && data instanceof List<?> metrics) {
+            String coverageNotice = metrics.stream().filter(MetricResult.class::isInstance).map(MetricResult.class::cast)
+                    .filter(metric -> MetricCalculatorService.GROSS_PROFIT.equals(metric.getMetricCode()))
+                    .findFirst().map(ChatReadMessages::profitCoverageNotice).orElse(null);
+            if (coverageNotice != null) return coverageNotice;
+        }
         if (!llmInsightEnabled || pythonLLMClient == null) return null;
         if (data == null) return null;
         if (!checkQuota(factoryId)) return null;
@@ -1460,7 +1463,10 @@ public class SmartBIServiceImpl implements SmartBIService {
                 if (content != null && !content.isBlank() && content.length() > 30) {
                     log.info("LLM responseText 生成成功: factoryId={}, intent={}, len={}",
                             factoryId, intentName, content.length());
-                    return redacted.restore(content.trim());
+                    String answer = redacted.restore(content.trim());
+                    return intentResult.getIntent() == SmartBIIntent.QUERY_PROFIT_ANALYSIS
+                            ? ChatReadMessages.text("finance.uploadedProfitAnswer", answer)
+                            : answer;
                 }
             }
         } catch (Exception e) {
@@ -1498,7 +1504,7 @@ public class SmartBIServiceImpl implements SmartBIService {
                 return String.format("以下是%s的财务概览：", periodDesc);
 
             case QUERY_PROFIT_ANALYSIS:
-                return String.format("以下是%s的利润分析：", periodDesc);
+                return ChatReadMessages.text("finance.uploadedProfitSummary", periodDesc);
 
             case COMPARE_PERIOD:
                 return "以下是环比/同比对比分析结果：";

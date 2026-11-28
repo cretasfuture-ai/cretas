@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ClayIllustration from '@/components/common/ClayIllustration.vue';
 /**
  * 溯源查询 —— 一条批次从源头个体到出货的完整链路, 投屏讲「一条链路」时不用举手机。
  *
@@ -38,6 +39,7 @@ import {
   type TraceabilityListItem,
 } from '@/api/traceability';
 import { getSalesOrderDocumentTrace } from '@/api/documentTrace';
+import { useT } from '@/i18n-pilot/useT';
 import type { BusinessDocumentTrace, TraceDocument } from '@/types/businessDocumentTrace';
 import { documentTraceTarget, traceDocumentLabel } from '@/utils/documentTraceNavigation';
 import { displayProcessUnit } from '@/utils/processSheetUnits';
@@ -383,6 +385,7 @@ async function loadRecallImpact() {
   }
 }
 watch(() => trace.value?.production.batchNumber, () => { void loadRecallImpact(); });
+const { t } = useT();
 function boxText(totals?: BoxTotals | null, kind: 'stock' | 'shipped' = 'stock'): string {
   if (!totals) return '无法折算：本次没有算出箱数';
   if (totals.complete && totals.totalBoxQuantity != null) return `${totals.totalBoxQuantity} 箱`;
@@ -395,7 +398,7 @@ function boxText(totals?: BoxTotals | null, kind: 'stock' | 'shipped' = 'stock')
   if (kind === 'shipped' && codes.has('SHIPMENT_SCOPE_EMPTY')) {
     return `无法折算（追溯范围内没有可核验的发货单）${known}`;
   }
-  return `无法折算（${totals.unknownSourceCount} 项缺少箱规或发货扣减数据）${known}`;
+  return t('common.recallBox.unknownSources', { count: totals.unknownSourceCount }) + known;
 }
 const boxGapMessages = computed(() => boxGapLines(recallImpact.value?.boxExposure?.gaps ?? []));
 
@@ -713,6 +716,7 @@ function openIndividual(id: string) {
       <!-- 来源链 -->
       <el-card v-if="viewMode === 'list'" shadow="never" class="content-card" data-testid="lineage-card">
         <template #header>
+          <ClayIllustration v-if="trace.materials.length" name="trace-material" :width="26" :height="26" class="align-middle mr-2" />
           <span class="card-title">来源链</span>
           <span v-if="ancestorCount > 0" class="card-title__trailing">
             {{ ancestorCount }} 个上游节点
@@ -804,6 +808,7 @@ function openIndividual(id: string) {
           </el-table-column>
           <el-table-column label="投入 / 产出" width="160">
             <template #default="{ row }">
+              <ClayIllustration v-if="row.inputWeight != null && row.outputWeight != null" name="trace-feed" :width="24" :height="24" class="align-middle mr-1" />
               {{ processQuantities(row) }}
             </template>
           </el-table-column>
@@ -849,7 +854,7 @@ function openIndividual(id: string) {
         <p v-if="recallImpactLoading">正在计算箱数…</p>
         <p v-else-if="recallImpactError" data-testid="recall-box-error">召回影响面暂时取不到：{{ recallImpactError }}</p>
         <template v-else-if="recallImpact">
-          <p data-testid="recall-box-stock">在库箱数：{{ boxText(recallImpact.boxExposure?.stock) }}</p>
+          <p data-testid="recall-box-stock"><ClayIllustration name="trace-pack" :width="24" :height="24" class="align-middle mr-1" />在库箱数：{{ boxText(recallImpact.boxExposure?.stock) }}</p>
           <p data-testid="recall-box-shipped">已发箱数：{{ boxText(recallImpact.boxExposure?.shipped, 'shipped') }}</p>
           <ul v-if="boxGapMessages.length > 0" data-testid="recall-box-gaps">
             <li v-for="(m, i) in boxGapMessages" :key="i">{{ m }}</li>
