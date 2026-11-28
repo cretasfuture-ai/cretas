@@ -253,7 +253,7 @@ class DashboardPriceProjectionContractTest {
         assertThat(executive.path("rankings").path("region").get(0).path("value").decimalValue()).isEqualByComparingTo("2727.45");
         assertThat(executive.path("charts").path("department_trend").toString()).contains("6205.94");
         JsonNode unified = mapper.readTree(body(mvc, get(BASE + "/dashboard?period=month"))).path("data");
-        assertThat(unified.path("finance")).isEqualTo(custom);
+        assertThat(unified.path("finance")).isEqualTo(mapper.readTree(mapper.writeValueAsString(dashboard())));
         assertThat(unified.path("regionRanking").get(0).path("value").decimalValue()).isEqualByComparingTo("2727.45");
         assertThat(unified.path("alerts")).hasSize(2);
         for (JsonNode node : List.of(custom, executive, unified)) {
