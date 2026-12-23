@@ -15,6 +15,9 @@ import com.cretas.aims.exception.EntityNotFoundException;
 import com.cretas.aims.mapper.UserMapper;
 import com.cretas.aims.repository.FactoryRepository;
 import com.cretas.aims.repository.UserRepository;
+import com.cretas.aims.security.AuthenticatedActor;
+import com.cretas.aims.security.FactoryRoleAssignment;
+import com.cretas.aims.security.PlatformRoleBoundary;
 import com.cretas.aims.service.UserService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -34,6 +37,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
@@ -69,7 +73,8 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional
     public UserDTO createUser(String factoryId, CreateUserRequest request) {
-        assertAssignableRole(request.getRoleCode());
+        String roleValue = request.getRoleCode() == null ? request.getPosition() : request.getRoleCode().name();
+        FactoryRoleAssignment.requireRoleValue(userRepository, factoryId, roleValue, null);
         // Apr 20 Bug BR-13 fix: DTO 去 @NotBlank 后, 此处补 create 场景校验
         if (request.getUsername() == null || request.getUsername().isBlank()) {
             throw new BusinessException(400, "用户名不能为空")
@@ -139,24 +144,29 @@ public class UserServiceImpl implements UserService {
         return userMapper.toSelfDTO(user, null);
     }
 
-@Override
+    @Override
     @Transactional
     public UserDTO updateUser(String factoryId, Long userId, CreateUserRequest request) {
-        if (organizationJdbc != null) organizationJdbc.query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('user-reporting:' || ?, 0))",
-                (org.springframework.jdbc.core.RowCallbackHandler) rs -> { }, factoryId);
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new EntityNotFoundException("User", String.valueOf(userId)));
+        lockUserAdministration(factoryId);
+        User user = loadUserForAdministration(factoryId, userId);
+        AuthenticatedActor actor = FactoryRoleAssignment.currentActor(userRepository);
+        FactoryRoleAssignment.requireManage(actor, user);
 
-        // 验证工厂ID
-        if (!user.getFactoryId().equals(factoryId)) {
-            throw new BusinessException(403, "无权操作该用户")
-                    .withHint("当前用户不属于该工厂, 无法操作");
+        if (request.isRoleCodeProvided() && request.getRoleCode() != null
+                && !request.getRoleCode().name().equals(user.getRoleCode())) {
+            FactoryRoleAssignment.requireOtherUserForRoleChange(actor, user);
+            FactoryRoleAssignment.requireRoleValue(actor, factoryId, request.getRoleCode().name(), user.getRoleCode());
         }
-
-        // Historical restaurant roles remain readable on existing users, but may not
-        // be assigned by a new create/update request.
-        assertAssignableRole(request.getRoleCode());
+        String position = request.getPosition();
+        if (position != null && !Objects.equals(position, user.getPosition())) {
+            if (FactoryRoleAssignment.roleValue(position) != null
+                    || FactoryRoleAssignment.roleValue(user.getPosition()) != null
+                    || PlatformRoleBoundary.isPlatformTier(position)
+                    || PlatformRoleBoundary.isPlatformTier(user.getPosition())) {
+                FactoryRoleAssignment.requireOtherUserForRoleChange(actor, user);
+            }
+            FactoryRoleAssignment.requireRoleValue(actor, factoryId, position, user.getPosition());
+        }
 
         if (request.isReportsToProvided()) validateReportingManager(factoryId, userId, request.getReportsTo());
         // ── R-1 (2026-08-20): 允许改用户名, 但它是**登录凭证**, 不是普通字段 ──
@@ -225,15 +235,6 @@ public class UserServiceImpl implements UserService {
         return userMapper.toDTO(user);
     }
 
-    private void assertAssignableRole(com.cretas.aims.entity.enums.FactoryUserRole role) {
-        if (role != null && role.name().startsWith("restaurant_")) {
-            throw new BusinessException(400, "餐饮专属角色已退役，不能新分配")
-                    .withCode("RETIRED_RESTAURANT_ROLE")
-                    .withHint("请选择食品工厂业务角色")
-                    .withHintTarget("roleCode");
-        }
-    }
-
     private void validateReportingManager(String factoryId, Long userId, Long managerId) {
         if (organizationJdbc == null) throw new BusinessException(503, "组织关系组件未就绪");
         // Same-factory reporting changes serialize until transaction commit.
@@ -289,14 +290,7 @@ public class UserServiceImpl implements UserService {
     @Loggable(module = "USER", action = "DELETE", entityType = "User", entityIdParam = "userId",
               summary = "'删除用户 id=' + #userId")
     public void deleteUser(String factoryId, Long userId) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new EntityNotFoundException("User", String.valueOf(userId)));
-
-        // 验证工厂ID
-        if (!user.getFactoryId().equals(factoryId)) {
-            throw new BusinessException(403, "无权操作该用户")
-                    .withHint("当前用户不属于该工厂, 无法操作");
-        }
+        User user = loadManagedUser(factoryId, userId);
 
         // 不允许删除超级管理员。
         //
@@ -440,14 +434,7 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional
     public void activateUser(String factoryId, Long userId) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new EntityNotFoundException("User", String.valueOf(userId)));
-
-        // 验证工厂ID
-        if (!user.getFactoryId().equals(factoryId)) {
-            throw new BusinessException(403, "无权操作该用户")
-                    .withHint("当前用户不属于该工厂, 无法操作");
-        }
+        User user = loadManagedUser(factoryId, userId);
 
         user.setIsActive(true);
         userRepository.save(user);
@@ -458,6 +445,8 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional
     public void deactivateUser(String factoryId, Long userId) {
+        User target = loadManagedUser(factoryId, userId);
+        assertDeactivationTarget(target, userId);
         LocalDateTime now = LocalDateTime.now();
         int changed = userRepository.deactivateIfEligible(factoryId, userId, now);
         if (changed == 1) {
@@ -467,19 +456,8 @@ public class UserServiceImpl implements UserService {
 
         // The conditional update is authoritative.  Re-read only to produce
         // a safe, distinguishable outcome; never save this stale entity.
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new EntityNotFoundException("User", String.valueOf(userId)));
-        if (!factoryId.equals(user.getFactoryId())) {
-            throw new BusinessException(403, "无权操作该用户")
-                    .withHint("当前用户不属于该工厂, 无法操作");
-        }
-        if (user.getDeletedAt() != null) {
-            throw new EntityNotFoundException("User", String.valueOf(userId));
-        }
-        if (isProtectedDeactivationTarget(user)) {
-            throw new BusinessException(403, "不能停用受保护的管理员账号")
-                    .withHint("工厂超级管理员和平台管理员账号受系统保护, 无法停用");
-        }
+        User user = loadUserForAdministration(factoryId, userId);
+        assertDeactivationTarget(user, userId);
         if (Boolean.FALSE.equals(user.getIsActive())) {
             // Same-factory, unprotected, already-disabled targets are the one
             // intentional idempotent success case.
@@ -495,25 +473,56 @@ public class UserServiceImpl implements UserService {
                 || com.cretas.aims.security.PlatformRoleBoundary.isProtectedFromFactoryDeactivation(user.getPosition());
     }
 
+    private void assertDeactivationTarget(User user, Long userId) {
+        if (user.getDeletedAt() != null) {
+            throw new EntityNotFoundException("User", String.valueOf(userId));
+        }
+        if (isProtectedDeactivationTarget(user)) {
+            throw new BusinessException(403, "不能停用受保护的管理员账号")
+                    .withHint("工厂超级管理员和平台管理员账号受系统保护, 无法停用");
+        }
+    }
+
     @Override
     @Transactional
     public void updateUserRole(String factoryId, Long userId, FactoryUserRole newRole) {
-        assertAssignableRole(newRole);
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new EntityNotFoundException("User", String.valueOf(userId)));
+        lockUserAdministration(factoryId);
+        User user = loadUserForAdministration(factoryId, userId);
+        AuthenticatedActor actor = FactoryRoleAssignment.currentActor(userRepository);
+        FactoryRoleAssignment.requireManage(actor, user);
+        FactoryRoleAssignment.requireOtherUserForRoleChange(actor, user);
 
-        // 验证工厂ID
-        if (!user.getFactoryId().equals(factoryId)) {
-            throw new BusinessException(403, "无权操作该用户")
-                    .withHint("当前用户不属于该工厂, 无法操作");
+        PlatformRoleBoundary.refuseOnFactoryUser(newRole.name(), user.getRoleCode());
+        PlatformRoleBoundary.refuseOnFactoryUser(newRole.name(), user.getPosition());
+        if (!PlatformRoleBoundary.isPlatformTier(newRole.name())) {
+            FactoryRoleAssignment.require(actor, factoryId, newRole);
         }
-
-        // 更新职位字段（roleCode已删除）
-        com.cretas.aims.security.PlatformRoleBoundary.refuseOnFactoryUser(newRole.name(), user.getPosition());
+        user.setRoleCode(newRole.name());
         user.setPosition(newRole.name());
         userRepository.save(user);
 
         log.info("更新用户角色成功: userId={}, newRole={}", userId, newRole);
+    }
+
+    private User loadManagedUser(String factoryId, Long userId) {
+        lockUserAdministration(factoryId);
+        User user = loadUserForAdministration(factoryId, userId);
+        FactoryRoleAssignment.requireManage(FactoryRoleAssignment.currentActor(userRepository), user);
+        return user;
+    }
+
+    private User loadUserForAdministration(String factoryId, Long userId) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new EntityNotFoundException("User", String.valueOf(userId)));
+        if (!factoryId.equals(user.getFactoryId())) {
+            throw new BusinessException(403, "无权操作该用户")
+                    .withHint("当前用户不属于该工厂, 无法操作");
+        }
+        return user;
+    }
+
+    private void lockUserAdministration(String factoryId) {
+        FactoryRoleAssignment.lockUserAdministration(organizationJdbc, factoryId);
     }
 
     @Override
@@ -553,6 +562,10 @@ public class UserServiceImpl implements UserService {
                 .map(request -> {
                     try {
                         return createUser(factoryId, request);
+                    } catch (BusinessException e) {
+                        if (e.getCode() == 403) throw e;
+                        log.error("导入用户失败: {}", e.getMessage());
+                        return null;
                     } catch (Exception e) {
                         log.error("导入用户失败: {}", e.getMessage());
                         return null;
@@ -624,6 +637,30 @@ public class UserServiceImpl implements UserService {
         com.cretas.aims.dto.common.ImportResult<UserDTO> result =
                 com.cretas.aims.dto.common.ImportResult.create(excelData.size());
 
+        // Check authorization for the entire file before the first independent row save.
+        var actor = FactoryRoleAssignment.currentActor(userRepository);
+        List<String> importedRoles = new ArrayList<>(excelData.size());
+        for (int i = 0; i < excelData.size(); i++) {
+            var row = excelData.get(i);
+            String importedRole = parseRoleCode(row.getRoleDisplayName());
+            try {
+                if (!PlatformRoleBoundary.isPlatformTier(importedRole)) {
+                    FactoryRoleAssignment.require(actor, factoryId, FactoryRoleAssignment.roleValue(importedRole));
+                }
+                if (!PlatformRoleBoundary.isPlatformTier(row.getPosition())) {
+                    FactoryRoleAssignment.require(actor, factoryId, FactoryRoleAssignment.roleValue(row.getPosition()));
+                }
+            } catch (BusinessException e) {
+                if (e.getCode() == 403) {
+                    throw new BusinessException(403, "第 " + (i + 2) + " 行：" + e.getMessage())
+                            .withCode("FACTORY_ROLE_ASSIGNMENT_FORBIDDEN")
+                            .withHint(e.getActionHint()).withHintTarget("roleCode");
+                }
+                throw e;
+            }
+            importedRoles.add(importedRole);
+        }
+
         // 2. 逐行验证并导入
         for (int i = 0; i < excelData.size(); i++) {
             com.cretas.aims.dto.user.UserExportDTO exportDTO = excelData.get(i);
@@ -635,6 +672,11 @@ public class UserServiceImpl implements UserService {
                     result.addFailure(rowNumber, "用户名不能为空", toJsonString(exportDTO));
                     continue;
                 }
+                String importedRole = importedRoles.get(i);
+                if (importedRole == null) {
+                    result.addFailure(rowNumber, "无法识别角色，请使用系统角色名称或代码", toJsonString(exportDTO));
+                    continue;
+                }
 
                 // 2.2 验证用户名唯一性（全局唯一）
                 if (userRepository.countByUsernameIncludingDeleted(exportDTO.getUsername()) > 0) {
@@ -644,7 +686,7 @@ public class UserServiceImpl implements UserService {
                 }
 
                 // 2.3 转换为Entity
-                User user = convertFromExportDTO(exportDTO, factoryId);
+                User user = convertFromExportDTO(exportDTO, factoryId, importedRole);
 
                 // 2.4 保存
                 User saved = userRepository.save(user);
@@ -669,7 +711,7 @@ public class UserServiceImpl implements UserService {
     /**
      * 从UserExportDTO转换为User实体
      */
-    private User convertFromExportDTO(com.cretas.aims.dto.user.UserExportDTO dto, String factoryId) {
+    private User convertFromExportDTO(com.cretas.aims.dto.user.UserExportDTO dto, String factoryId, String importedRole) {
         User user = new User();
         // User实体的ID是Integer自增类型，不需要手动设置
         user.setFactoryId(factoryId);
@@ -686,8 +728,6 @@ public class UserServiceImpl implements UserService {
         com.cretas.aims.security.PlatformRoleBoundary.refuseOnFactoryUser(dto.getPosition(), null);
         user.setPosition(dto.getPosition());
 
-        // 解析角色（roleDisplayName转roleCode）
-        String importedRole = parseRoleCode(dto.getRoleDisplayName());
         com.cretas.aims.security.PlatformRoleBoundary.refuseOnFactoryUser(importedRole, null);
         user.setRoleCode(importedRole);
 
@@ -705,26 +745,32 @@ public class UserServiceImpl implements UserService {
      */
     private String parseRoleCode(String roleDisplayName) {
         if (roleDisplayName == null || roleDisplayName.trim().isEmpty()) {
-            return "factory_operator"; // 默认角色
+            return FactoryUserRole.operator.name();
         }
 
         // 根据显示名称映射到角色代码
         switch (roleDisplayName.trim()) {
-            case "工厂超级管理员":
+            case "工厂超级管理员", "超级管理员":
                 return "factory_super_admin";
-            case "工厂管理员":
+            case "工厂管理员", "factory_admin":
                 return "factory_admin";
             case "部门管理员":
                 return "department_admin";
-            case "生产主管":
+            case "生产主管", "production_supervisor":
                 return "production_supervisor";
             case "质检员":
                 return "quality_inspector";
-            case "操作员":
-                return "factory_operator";
+            case "操作员", "factory_operator":
+                return FactoryUserRole.operator.name();
             default:
-                log.warn("未识别的角色显示名称: {}, 使用默认角色", roleDisplayName);
-                return "factory_operator";
+                String value = roleDisplayName.trim();
+                if (PlatformRoleBoundary.isPlatformTier(value)) return value;
+                FactoryUserRole knownRole = FactoryRoleAssignment.roleValue(value);
+                if (knownRole != null) return knownRole.name();
+                for (FactoryUserRole role : FactoryUserRole.values()) {
+                    if (role.getDisplayName().equals(value)) return role.name();
+                }
+                return null;
         }
     }
 
@@ -849,14 +895,7 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional
     public void updateUserSkills(String factoryId, Long userId, Map<String, Integer> skillLevels) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new EntityNotFoundException("User", String.valueOf(userId)));
-
-        // 验证工厂ID
-        if (!user.getFactoryId().equals(factoryId)) {
-            throw new BusinessException(403, "无权操作该用户")
-                    .withHint("当前用户不属于该工厂, 无法操作");
-        }
+        User user = loadManagedUser(factoryId, userId);
 
         // 验证技能等级范围 (1-5)
         for (Map.Entry<String, Integer> entry : skillLevels.entrySet()) {
