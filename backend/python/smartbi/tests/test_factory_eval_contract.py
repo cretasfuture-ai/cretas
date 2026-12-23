@@ -210,6 +210,16 @@ def test_preview_requires_exact_intent_and_all_original_impact_fields():
         assert write._preview_problems(changed)
 
 
+def test_restricted_write_preview_requires_impact_without_confirmation():
+    impact = {"evaluationPreviewOnly": True, "impactSummary": "create product", "actionType": "CREATE"}
+    response = {"intentCode": "PRODUCT_CREATE_FLYWHEEL", "status": "PREVIEW", "aiMode": "WRITE",
+                "resultData": impact}
+    assert write._preview_problems(response) == []
+    assert write._preview_problems({**response, "confirmableAction": {"confirmToken": "fixture"}})
+    for key in ("impactSummary", "actionType"):
+        assert write._preview_problems({**response, "resultData": {**impact, key: ""}})
+
+
 def test_full_write_battery_is_preview_or_read_and_preserves_both_delete_negatives(monkeypatch):
     calls = []
     monkeypatch.setattr(write, "factory_login", lambda *a, **kw: {})

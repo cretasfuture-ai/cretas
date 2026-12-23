@@ -1,5 +1,7 @@
 package com.cretas.aims.utils;
 
+import com.cretas.aims.security.EvaluationPreviewPolicy;
+
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.Jwts;
@@ -10,6 +12,8 @@ import io.jsonwebtoken.security.Keys;
 import io.jsonwebtoken.security.SignatureException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
 import org.springframework.stereotype.Component;
 
 import javax.crypto.SecretKey;
@@ -31,10 +35,15 @@ import java.util.UUID;
  */
 @Slf4j
 @Component
+@Import(EvaluationPreviewPolicy.class)
 public class JwtUtil {
 
     private static final String REFRESH_TYPE = "refresh";
     private static final String CREDENTIAL_CLAIM = "cred";
+    private static final String EVALUATION_PREVIEW_CLAIM = "evaluationPreviewOnly";
+
+    @Autowired
+    private EvaluationPreviewPolicy evaluationPreviewPolicy;
 
     @Value("${cretas.jwt.secret:your-jwt-secret-key-here-please-change-in-production}")
     private String secret;
@@ -61,25 +70,48 @@ public class JwtUtil {
 
     /** Old releases cannot validate these credentials as unrestricted platform JWTs. */
     private SecretKey getFactoryViewSigningKey() {
+        return deriveSigningKey("cretas-platform-factory-view-v1");
+    }
+
+    private SecretKey getEvaluationPreviewSigningKey() {
+        return deriveSigningKey("cretas-evaluation-preview-v1");
+    }
+
+    private SecretKey deriveSigningKey(String purpose) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(getSigningKey());
-            return Keys.hmacShaKeyFor(mac.doFinal("cretas-platform-factory-view-v1".getBytes(StandardCharsets.UTF_8)));
+            return Keys.hmacShaKeyFor(mac.doFinal(purpose.getBytes(StandardCharsets.UTF_8)));
         } catch (java.security.GeneralSecurityException error) {
-            throw new IllegalStateException("Unable to derive platform factory-view key", error);
+            throw new IllegalStateException("Unable to derive scoped JWT signing key", error);
         }
     }
 
     private Claims parseVerifiedClaims(String token) {
         try {
             Claims claims = Jwts.parserBuilder().setSigningKey(getSigningKey()).build().parseClaimsJws(token).getBody();
-            if (hasViewMarker(claims)) throw new SignatureException("Factory view requires its dedicated signing key");
+            if (hasViewMarker(claims) || claims.containsKey(EVALUATION_PREVIEW_CLAIM)) {
+                throw new SignatureException("Scoped JWT requires its dedicated signing key");
+            }
             return claims;
         } catch (SignatureException ordinarySignatureMismatch) {
-            Claims claims = Jwts.parserBuilder().setSigningKey(getFactoryViewSigningKey()).build().parseClaimsJws(token).getBody();
-            if (!Boolean.TRUE.equals(claims.get("platformFactoryView"))) throw new SignatureException("Missing factory-view marker");
-            return claims;
+            try {
+                Claims claims = Jwts.parserBuilder().setSigningKey(getFactoryViewSigningKey()).build().parseClaimsJws(token).getBody();
+                if (!Boolean.TRUE.equals(claims.get("platformFactoryView"))) throw new SignatureException("Missing factory-view marker");
+                return claims;
+            } catch (SignatureException viewSignatureMismatch) {
+                Claims claims = Jwts.parserBuilder().setSigningKey(getEvaluationPreviewSigningKey()).build().parseClaimsJws(token).getBody();
+                if (!Boolean.TRUE.equals(claims.get(EVALUATION_PREVIEW_CLAIM)) || hasViewMarker(claims)) {
+                    throw new SignatureException("Invalid evaluation preview scope");
+                }
+                return claims;
+            }
         }
+    }
+
+    public boolean isEvaluationPreviewToken(String token) {
+        Claims claims = getClaimsFromToken(token);
+        return claims != null && Boolean.TRUE.equals(claims.get(EVALUATION_PREVIEW_CLAIM));
     }
 
     private static boolean hasViewMarker(Map<String, ?> claims) {
@@ -190,6 +222,16 @@ public class JwtUtil {
     }
 
     private String createToken(Map<String, Object> claims, String subject, long ttlMillis) {
+        // Python and older Java releases only know the shared signing key. A registered
+        // evaluation identity must never receive a credential usable as an ordinary JWT there.
+        if (evaluationPreviewPolicy != null && claims.get("factoryId") instanceof String factoryId
+                && claims.get("userId") instanceof Number userId
+                && evaluationPreviewPolicy.isRegistered(factoryId, userId.longValue())) {
+            claims.put(EVALUATION_PREVIEW_CLAIM, true);
+        }
+        SecretKey signingKey = Boolean.TRUE.equals(claims.get(EVALUATION_PREVIEW_CLAIM))
+                ? getEvaluationPreviewSigningKey()
+                : hasViewMarker(claims) ? getFactoryViewSigningKey() : getSigningKey();
         Date now = new Date();
         Date expiryDate = new Date(now.getTime() + ttlMillis);
         return Jwts.builder()
@@ -198,7 +240,7 @@ public class JwtUtil {
                 .setSubject(subject)
                 .setIssuedAt(now)
                 .setExpiration(expiryDate)
-                .signWith(hasViewMarker(claims) ? getFactoryViewSigningKey() : getSigningKey(), SignatureAlgorithm.HS256)
+                .signWith(signingKey, SignatureAlgorithm.HS256)
                 .compact();
     }
 

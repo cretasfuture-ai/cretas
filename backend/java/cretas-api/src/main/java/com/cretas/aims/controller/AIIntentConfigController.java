@@ -1,5 +1,7 @@
 package com.cretas.aims.controller;
 
+import com.cretas.aims.security.EvaluationPreviewPolicy;
+
 import com.cretas.aims.dto.ai.IntentExecuteRequest;
 import com.cretas.aims.dto.ai.IntentConfirmationRequest;
 import com.cretas.aims.ai.tool.WriteGuardService;
@@ -333,6 +335,7 @@ public class AIIntentConfigController {
         Long userId = jwtUtil.getUserIdFromToken(token);
         String userRole = jwtUtil.getRoleFromToken(token);
 
+        requireEvaluationPreview(httpRequest, request);
         removeCallerConfirmationAuthority(request);
 
         log.info("执行AI意图: factoryId={}, userInput={}, userId={}, role={}",
@@ -503,6 +506,7 @@ public class AIIntentConfigController {
         Long userId = jwtUtil.getUserIdFromToken(token);
         String userRole = jwtUtil.getRoleFromToken(token);
 
+        requireEvaluationPreview(httpRequest, request);
         removeCallerConfirmationAuthority(request);
         log.info("流式执行AI意图: factoryId={}, inputLength={}, userId={}, role={}",
                 factoryId,
@@ -525,6 +529,7 @@ public class AIIntentConfigController {
         Long userId = jwtUtil.getUserIdFromToken(token);
         String userRole = jwtUtil.getRoleFromToken(token);
 
+        requireEvaluationPreview(httpRequest, request);
         removeCallerConfirmationAuthority(request);
         log.info("预览AI意图: factoryId={}, userInput={}", factoryId, request.getUserInput());
 
@@ -642,6 +647,25 @@ public class AIIntentConfigController {
         if (request == null) return;
         request.setForceExecute(false);
         request.setContext(WriteGuardService.withoutCallerConfirmation(request.getContext()));
+    }
+
+    private void requireEvaluationPreview(HttpServletRequest httpRequest, IntentExecuteRequest request) {
+        if (!EvaluationPreviewPolicy.isPreviewRequest(httpRequest)) {
+            return;
+        }
+        Map<String, Object> context = request.getContext();
+        if (!Boolean.TRUE.equals(request.getPreviewOnly())
+                || httpRequest.getHeader("X-Cretas-Confirmation-Token") != null
+                || (context != null && context.size() != WriteGuardService.withoutCallerConfirmation(context).size())) {
+            throw EvaluationPreviewPolicy.denied();
+        }
+    }
+
+    @ExceptionHandler(EvaluationPreviewPolicy.Denied.class)
+    public ResponseEntity<ApiResponse<Void>> rejectEvaluationExecution(EvaluationPreviewPolicy.Denied denied) {
+        // Also used before a text/event-stream response is opened.
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).contentType(MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(403, denied.getMessage()));
     }
 
     @GetMapping("/params/rules/{intentCode}")

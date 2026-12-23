@@ -3,7 +3,7 @@
 锁住当前工厂能力与读写分块契约，不为旧电池恢复不存在的能力:
 1. 旧删除/开关问法保持无能力、无执行；配置问法走现有向导澄清。
 2. viewer 采购写请求必须按精确权限拒绝；mode=READ 的有效写能力必须阻断。
-3. TCC 预览 (previewOnly → PREVIEW + confirmableAction: token/digest/300s)
+3. 写预览 (previewOnly → PREVIEW + 影响说明，受限账号不签发确认凭据)
 4. 读问法 aiMode=READ 标记
 
 全程 F006。默认使用 viewer，两个需要有效写能力的探针用独立预览评测账号。
@@ -21,7 +21,7 @@ import string
 import sys
 import time
 
-from smartbi.scripts.factory_eval_auth import factory_login
+from smartbi.scripts.factory_eval_auth import execute_preview_with_relogin, factory_login
 from smartbi.scripts.factory_ai_eval import _choice_code
 from smartbi.scripts.factory_eval_http import Unmeasured, business_problems, execute, post_json as _post_json
 
@@ -123,6 +123,14 @@ def _preview_problems(data):
     if data.get("status") != "PREVIEW" or data.get("aiMode") != "WRITE":
         problems.append("有效写能力必须返回 PREVIEW / WRITE")
     ca = data.get("confirmableAction") or {}
+    impact = data.get("resultData")
+    if isinstance(impact, dict) and impact.get("evaluationPreviewOnly") is True:
+        if ca:
+            problems.append("只读预览不得返回确认凭据")
+        for key in ("impactSummary", "actionType"):
+            if not impact.get(key):
+                problems.append(f"只读预览缺 {key}")
+        return problems
     for key in ("confirmToken", "commandDigest", "impactSummary", "actionType"):
         if not ca.get(key):
             problems.append(f"预览缺 {key}")
@@ -175,7 +183,8 @@ def run_eval(base: str) -> int:
             actor = preview_auth if needs_preview_role else auth
             if actor is None:
                 raise Unmeasured("需要独立 F006 预览评测账号")
-            envelope = execute(base, actor, payload, _post_json)
+            envelope = (execute_preview_with_relogin(base, actor, payload, _post_json, login=factory_login)
+                        if needs_preview_role else execute(base, actor, payload, _post_json))
             data = envelope["data"]
             problems = validate(data)
             if validate is _purchase_denial_problems:

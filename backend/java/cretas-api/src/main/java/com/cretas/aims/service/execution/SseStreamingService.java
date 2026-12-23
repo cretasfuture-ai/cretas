@@ -2399,6 +2399,20 @@ public class SseStreamingService {
         emitter.complete();
     }
 
+    public SseEmitter streamEvaluationPreview(IntentExecuteResponse response, long startTime) {
+        SseEmitter emitter = new SseEmitter();
+        try {
+            // No conversation, trace, or flywheel mutations on this path.
+            streamTerminalResponse(emitter, response, startTime);
+        } catch (IOException exception) {
+            emitter.completeWithError(exception);
+        } finally {
+            lastStreamedResult.remove(emitter);
+            streamedCompleteStatus.remove(emitter);
+        }
+        return emitter;
+    }
+
     void sendSseEvent(SseEmitter emitter, String eventName, Object data) throws IOException {
         StreamLifecycle lifecycle = streamLifecycles.get(emitter);
         if (lifecycle == null) {

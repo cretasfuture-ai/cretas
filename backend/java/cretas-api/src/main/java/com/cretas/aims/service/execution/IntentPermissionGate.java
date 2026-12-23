@@ -39,6 +39,10 @@ public class IntentPermissionGate {
      *         LEGACY=未配置权限码, 调用方走 requiredRoles 旧逻辑
      */
     public PermissionCheck check(AIIntentConfig intent, Long userId, String userRole) {
+        return check(intent, userId, userRole, false);
+    }
+
+    PermissionCheck check(AIIntentConfig intent, Long userId, String userRole, boolean evaluationPreview) {
         if (intent == null) {
             // 无意图无从设门, 由调用方处理
             return PermissionCheck.allowed();
@@ -55,9 +59,11 @@ public class IntentPermissionGate {
             // P1-M (2026-07-24): 逗号分隔 = 任一即可 (any-of), 与 ToolRbacEnforcer 的
             // Set 语义完全对齐 — 多码工具 (如 customer_delete: sales|finance) 的意图层
             // 回填不收紧权限。单码时行为不变。
-            String[] codes = splitCodes(code).toArray(String[]::new);
-            boolean ok = codes.length > 0
-                    && rbacGuard.hasAnyPermission(Map.of("userId", userId), codes);
+            var codes = splitCodes(code);
+            var context = Map.<String, Object>of("userId", userId);
+            boolean ok = evaluationPreview
+                    ? rbacGuard.hasEvaluationPreviewPermissions(context, codes)
+                    : !codes.isEmpty() && rbacGuard.hasAnyPermission(context, codes.toArray(String[]::new));
             if (!ok) {
                 log.warn("意图权限门拒绝: intentCode={}, requiredPermission={}, userId={}, role={}",
                         intent.getIntentCode(), code, userId, userRole);

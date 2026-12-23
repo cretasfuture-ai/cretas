@@ -15,6 +15,12 @@ class Unmeasured(ValueError):
     """The evaluator could not obtain a usable measurement."""
 
 
+class HttpFailure(Unmeasured):
+    def __init__(self, status: int):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
 _SECRET_FIELD = re.compile(
     r'("(?:[\w-]*token|password|authorization)"\s*:\s*)"(?:[^"\\]|\\.)*"', re.I
 )
@@ -33,7 +39,7 @@ def post_json(url, payload, headers=None, timeout=240, *, evidence=None):
             with exc:
                 if evidence is not None:
                     evidence(exc.code, exc.read())
-            raise Unmeasured(f"HTTP {exc.code}") from exc
+            raise HttpFailure(exc.code) from exc
         except (OSError, http.client.HTTPException) as exc:
             if attempt == 2:
                 raise Unmeasured(f"传输失败: {type(exc).__name__}") from exc

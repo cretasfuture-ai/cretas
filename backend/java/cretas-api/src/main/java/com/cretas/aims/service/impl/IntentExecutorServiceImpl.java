@@ -67,6 +67,9 @@ public class IntentExecutorServiceImpl implements IntentExecutorService {
     @Override
     public IntentExecuteResponse execute(String factoryId, IntentExecuteRequest request,
                                          Long userId, String userRole) {
+        if (orchestrator.isEvaluationAccount(factoryId, userId)) {
+            return orchestrator.previewForEvaluation(factoryId, request, userId, userRole);
+        }
         long startedNanos = System.nanoTime();
         IntentExecuteResponse response;
         try (IntentFlywheelTurnContext.Scope flywheel = IntentFlywheelTurnContext.open()) {
@@ -116,6 +119,9 @@ public class IntentExecutorServiceImpl implements IntentExecutorService {
     @Override
     public IntentExecuteResponse preview(String factoryId, IntentExecuteRequest request,
                                          Long userId, String userRole) {
+        if (orchestrator.isEvaluationAccount(factoryId, userId)) {
+            return orchestrator.previewForEvaluation(factoryId, request, userId, userRole);
+        }
         request.setPreviewOnly(true);
         // 带意图码 (按钮 / 数字班组): 编排器显式意图路径的预览; 不带: 流式管线识别后按 previewOnly 只预览 (PR-3)
         IntentExecuteResponse response = runTurn(factoryId, request, userId, userRole);
@@ -194,6 +200,11 @@ public class IntentExecutorServiceImpl implements IntentExecutorService {
     @Override
     public SseEmitter executeStream(String factoryId, IntentExecuteRequest request,
                                      Long userId, String userRole) {
+        if (orchestrator.isEvaluationAccount(factoryId, userId)) {
+            long startTime = System.currentTimeMillis();
+            IntentExecuteResponse response = orchestrator.previewForEvaluation(factoryId, request, userId, userRole);
+            return sseStreamingService.streamEvaluationPreview(response, startTime);
+        }
         return sseStreamingService.executeStream(factoryId, request, userId, userRole);
     }
 

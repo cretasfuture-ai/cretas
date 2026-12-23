@@ -1,5 +1,9 @@
 package com.cretas.aims.service.execution;
 
+import com.cretas.aims.security.EvaluationPreviewPolicy;
+import org.springframework.context.annotation.Import;
+import org.springframework.transaction.annotation.Transactional;
+
 import com.cretas.aims.ai.client.DashScopeClient;
 import com.cretas.aims.ai.capability.FactoryCapabilityPack;
 import com.cretas.aims.ai.capability.FactoryCapabilityPackRoutingPolicy;
@@ -76,7 +80,30 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
+@Import(EvaluationPreviewPolicy.class)
 public class IntentExecutionOrchestrator {
+
+    @Autowired
+    private EvaluationPreviewPolicy evaluationPreviewPolicy;
+
+    public boolean isEvaluationAccount(String factoryId, Long userId) {
+        return evaluationPreviewPolicy != null && evaluationPreviewPolicy.isRegistered(factoryId, userId);
+    }
+
+    /** Dedicated accounts enter the existing explicit route inside a read-only transaction. */
+    @Transactional(transactionManager = "primaryTransactionManager", readOnly = true)
+    public IntentExecuteResponse previewForEvaluation(String factoryId, IntentExecuteRequest request,
+                                                       Long userId, String userRole) {
+        if (!isEvaluationAccount(factoryId, userId) || !hasBoundSupplierFactoryActor(factoryId, userId)
+                || AuthenticatedActor.fromCurrentExecution().filter(actor -> Objects.equals(actor.role(), userRole)).isEmpty()
+                || request == null || !Boolean.TRUE.equals(request.getPreviewOnly())
+                || request.getIntentCode() == null || request.getIntentCode().isBlank()) {
+            throw EvaluationPreviewPolicy.denied();
+        }
+        try (var egressFactory = com.cretas.aims.service.consent.LlmEgressGuard.analysing(factoryId)) {
+            return executeWithExplicitIntentInScope(factoryId, request, userId, userRole, true);
+        }
+    }
 
     @Autowired
     private com.cretas.aims.service.intent.ControlledPurchaseTaskExecutionService controlledPurchase;
@@ -435,6 +462,14 @@ public class IntentExecutionOrchestrator {
 
     private IntentExecuteResponse executeWithExplicitIntentInScope(String factoryId, IntentExecuteRequest request,
                                                              Long userId, String userRole) {
+        if (isEvaluationAccount(factoryId, userId)) {
+            throw EvaluationPreviewPolicy.denied();
+        }
+        return executeWithExplicitIntentInScope(factoryId, request, userId, userRole, false);
+    }
+
+    private IntentExecuteResponse executeWithExplicitIntentInScope(String factoryId, IntentExecuteRequest request,
+            Long userId, String userRole, boolean evaluationPreview) {
         IntentExecuteResponse tenantGate = analysisAdmissionResponse(factoryId, userRole);
         if (tenantGate != null) return tenantGate;
         if (com.cretas.aims.ai.tool.PersonalPayRefusalGuard.refuses(request.getUserInput())) {
@@ -462,7 +497,7 @@ public class IntentExecutionOrchestrator {
             return buildFactoryPackNoMatch(factoryPackRoute, factoryPackRoute.reason());
         }
         return executeWithExplicitIntent(
-                factoryId, request, userId, userRole, factoryPackRoute);
+                factoryId, request, userId, userRole, factoryPackRoute, evaluationPreview);
     }
 
     private IntentExecuteResponse executeWithExplicitIntent(
@@ -470,7 +505,7 @@ public class IntentExecutionOrchestrator {
             IntentExecuteRequest request,
             Long userId,
             String userRole,
-            FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute) {
+            FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute, boolean evaluationPreview) {
         String intentCode = request.getIntentCode();
         if (com.cretas.aims.ai.catalog.FactoryIntentCatalog.isRetiredIntent(intentCode)) {
             return retiredCapabilityResponse();
@@ -493,7 +528,8 @@ public class IntentExecutionOrchestrator {
 
         AIIntentConfig intent = intentOpt.get();
 
-        IntentExecuteResponse permissionDenied = checkIntentPermission(intent, factoryId, userId, userRole);
+        IntentExecuteResponse permissionDenied =
+                checkIntentPermission(intent, factoryId, userId, userRole, evaluationPreview);
         if (permissionDenied != null) {
             return permissionDenied;
         }
@@ -505,10 +541,14 @@ public class IntentExecutionOrchestrator {
         }
 
         // 咨询页拦写 → 审批 → 业态门 → 先列可选对象 → 一线未开放 → W0 写确认卡 → 预览: 两入口一份 (PR-3b)
-        IntentExecuteResponse stopped = explicitIntentStopBeforeExecution(
-                factoryId, request, intent, userId, userRole, factoryPackRoute);
+        IntentExecuteResponse stopped = evaluationPreview
+                ? explicitIntentStopBeforeExecution(factoryId, request, intent, userId, userRole, factoryPackRoute, true)
+                : explicitIntentStopBeforeExecution(factoryId, request, intent, userId, userRole, factoryPackRoute);
         if (stopped != null) {
             return stopped;
+        }
+        if (evaluationPreview) {
+            throw EvaluationPreviewPolicy.denied();
         }
 
         // Tool 执行
@@ -571,6 +611,9 @@ public class IntentExecutionOrchestrator {
 
     private IntentExecuteResponse confirmInScope(String factoryId, ConfirmationProof confirmationProof,
                                           Long userId, String userRole) {
+        if (isEvaluationAccount(factoryId, userId)) {
+            throw EvaluationPreviewPolicy.denied();
+        }
         IntentExecuteResponse tenantGate = analysisAdmissionResponse(factoryId, userRole);
         if (tenantGate != null) return tenantGate;
         if (previewTokenService == null) {
@@ -997,6 +1040,16 @@ public class IntentExecutionOrchestrator {
     public IntentExecuteResponse explicitIntentStopBeforeExecution(
             String factoryId, IntentExecuteRequest request, AIIntentConfig intent,
             Long userId, String userRole, FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute) {
+        if (isEvaluationAccount(factoryId, userId)) {
+            throw EvaluationPreviewPolicy.denied();
+        }
+        return explicitIntentStopBeforeExecution(factoryId, request, intent, userId, userRole, factoryPackRoute, false);
+    }
+
+    private IntentExecuteResponse explicitIntentStopBeforeExecution(
+            String factoryId, IntentExecuteRequest request, AIIntentConfig intent,
+            Long userId, String userRole, FactoryCapabilityPackRoutingPolicy.Route factoryPackRoute,
+            boolean evaluationPreview) {
         IntentExecuteResponse readModeBlocked = IntentTurnSharedSteps.readModeWriteBlocked(
                 request, intent, intentAccessModeFilter, writeGuardService);
         if (readModeBlocked != null) {
@@ -1023,6 +1076,9 @@ public class IntentExecutionOrchestrator {
         java.util.Map<String, Object> ctx = request.getContext() != null ? request.getContext() : java.util.Map.of();
         boolean writeOperation = writeGuardService.isWriteIntent(intent)
                 || boundTool.map(writeGuardService::isWriteTool).orElse(false);
+        if (evaluationPreview && boundTool.filter(writeGuardService::isWriteTool).isEmpty()) {
+            throw EvaluationPreviewPolicy.denied();
+        }
         if (writeOperation && !previewOnly && !writeGuardService.isConfirmed(ctx)) {
             // 缺「要操作哪一个」(「我要报工，产量100」): 先列本人可选的让他选, 不出一张不知道报哪一道的空确认卡
             // (prod 2026-11-14 F006)。只有一个时带出来, 仍出下面的确认卡。
@@ -1061,8 +1117,9 @@ public class IntentExecutionOrchestrator {
 
         if (previewOnly && intent.getToolName() != null && !intent.getToolName().isEmpty()) {
             if (boundTool.isPresent() && boundTool.get().supportsPreview()) {
-                IntentExecuteResponse preview = toolDispatchService.executeToolPreview(
-                        boundTool.get(), factoryId, request, intent, userId, userRole);
+                IntentExecuteResponse preview = evaluationPreview
+                        ? toolDispatchService.executeEvaluationPreview(boundTool.get(), factoryId, request, intent, userId, userRole)
+                        : toolDispatchService.executeToolPreview(boundTool.get(), factoryId, request, intent, userId, userRole);
                 applyAiModeStamp(preview, intent, intent.getToolName());
                 return preview;
             }
@@ -1671,6 +1728,11 @@ public class IntentExecutionOrchestrator {
      */
     private IntentExecuteResponse checkIntentPermission(AIIntentConfig intent, String factoryId,
                                                         Long userId, String userRole) {
+        return checkIntentPermission(intent, factoryId, userId, userRole, false);
+    }
+
+    private IntentExecuteResponse checkIntentPermission(AIIntentConfig intent, String factoryId,
+                                                        Long userId, String userRole, boolean evaluationPreview) {
         if (SupplierComparisonReadIntent.CODE.equals(intent.getIntentCode())
                 && !hasBoundSupplierFactoryActor(factoryId, userId)) {
             return buildNoPermissionResponse(intent);
@@ -1679,10 +1741,14 @@ public class IntentExecutionOrchestrator {
             return buildNoPermissionResponse(intent);
         }
         String requiredPermission = intent.getRequiredPermission();
+        if (evaluationPreview && intentPermissionGate == null) {
+            return buildNoPermissionResponse(intent);
+        }
         // intentPermissionGate 为 Spring 常驻 @Component; null 仅出现在裸构造的单测, 回落旧逻辑
         if (requiredPermission != null && !requiredPermission.isBlank() && intentPermissionGate != null) {
             IntentPermissionGate.PermissionCheck check =
-                    intentPermissionGate.check(intent, userId, userRole);
+                    evaluationPreview ? intentPermissionGate.check(intent, userId, userRole, true)
+                            : intentPermissionGate.check(intent, userId, userRole);
             if (check.isDenied()) {
                 IntentExecuteResponse denied = buildNoPermissionResponse(intent);
                 denied.setRequiredPermission(check.requiredPermission());

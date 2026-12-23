@@ -263,8 +263,12 @@ public class ToolRbacEnforcer {
         if (tool == null) {
             return Decision.allow();
         }
-        Decision permission = checkPermissions(tool, context);
+        Decision permission = checkPermissions(tool, context, false);
         return permission.isAllowed() ? checkFactoryWideWrite(tool, context) : permission;
+    }
+
+    public Decision checkEvaluationPreviewPermissions(ToolExecutor tool, Map<String, Object> context) {
+        return checkPermissions(tool, context, true);
     }
 
     /**
@@ -296,7 +300,7 @@ public class ToolRbacEnforcer {
                 ToolRbacGuard.actionLabel(tool.getToolName())), Set.of());
     }
 
-    private Decision checkPermissions(ToolExecutor tool, Map<String, Object> context) {
+    private Decision checkPermissions(ToolExecutor tool, Map<String, Object> context, boolean evaluationPreview) {
         Set<String> roles = tool.getRequiredRoles();
         if (roles != null && !roles.isEmpty()) {
             String role = rbacGuard.roleOf(context);
@@ -307,12 +311,14 @@ public class ToolRbacEnforcer {
             }
         }
         Set<String> required = resolveRequiredPermissions(tool);
-        if (required.isEmpty()) {
+        if (required.isEmpty() && !evaluationPreview) {
             // 未声明也未映射 → 放行 (保持原 W0 写确认行为, 不引入新拒绝)。
             return Decision.allow();
         }
         String[] codes = required.toArray(new String[0]);
-        boolean ok = rbacGuard.hasAnyPermission(context, codes);
+        boolean ok = required.isEmpty() || (evaluationPreview
+                ? rbacGuard.hasEvaluationPreviewPermissions(context, required)
+                : rbacGuard.hasAnyPermission(context, codes));
         if (ok) {
             // 另一组「且」要求 (任一即可): 例如报表数据在 App 里只出现在某个模块的页面上, 对话也要那个模块
             Set<String> also = tool.getAlsoRequiredPermissions();

@@ -628,7 +628,7 @@ public class ToolDispatchService {
             if (Boolean.TRUE.equals(request.getPreviewOnly())) {
                 log.info("Tool preview 模式: tool={}, intentCode={}", tool.getToolName(), intent.getIntentCode());
                 // 工具开关 / 供应商身份 / 一线 / 旧逐工具角色检查上面都已判过, 直接进预览本体
-                return executeToolPreviewBody(tool, factoryId, request, intent, userId, userRole);
+                return executeToolPreviewBody(tool, factoryId, request, intent, userId, userRole, false);
             }
 
             // A claimed preview is already the approved command. Do not resolve references or
@@ -1456,8 +1456,27 @@ public class ToolDispatchService {
         // 深层外发 (抽参、纠错、选工具、消歧…) 不带工厂参数: 按本次路径上认定的工厂脱敏 —— 平台账号替某厂
         // 操作时也按那家工厂的保密产品名换代号 (Steve 2026-10-29, LlmEgressGuard.analysing)
         try (var egressFactory = com.cretas.aims.service.consent.LlmEgressGuard.analysing(factoryId)) {
-            return executeToolPreviewInScope(tool, factoryId, request, intent, userId, userRole);
+            return executeToolPreviewInScope(tool, factoryId, request, intent, userId, userRole, false);
         }
+    }
+
+    IntentExecuteResponse executeEvaluationPreview(ToolExecutor tool, String factoryId, IntentExecuteRequest request,
+                                                     AIIntentConfig intent, Long userId, String userRole) {
+        IntentExecuteResponse response = executeToolPreviewInScope(tool, factoryId, request, intent, userId, userRole, true);
+        if ("PREVIEW".equals(response.getStatus())) {
+            return response;
+        }
+        // Choice labels, validation errors and blocked results can contain raw business values.
+        String summary = switch (response.getStatus()) {
+            case "NEED_MORE_INFO" -> "请补全操作对象及所需参数后重新预览。";
+            case "NO_PERMISSION", "PERMISSION_DENIED" -> "当前账号的权限或数据范围不足，无法生成预览。";
+            case "PREVIEW_BLOCKED", "VALIDATION_FAILED" -> "这项操作当前不符合预览条件。";
+            default -> "这项操作当前无法生成预览。";
+        };
+        return IntentExecuteResponse.builder()
+                .intentRecognized(true).intentCode(intent.getIntentCode()).intentName(intent.getIntentName())
+                .intentCategory(intent.getIntentCategory()).status(response.getStatus()).aiMode("WRITE")
+                .message(summary).formattedText(summary).executedAt(LocalDateTime.now()).build();
     }
 
     /**
@@ -1468,7 +1487,7 @@ public class ToolDispatchService {
     private IntentExecuteResponse executeToolPreviewInScope(ToolExecutor tool, String factoryId,
                                                      IntentExecuteRequest request,
                                                      AIIntentConfig intent,
-                                                     Long userId, String userRole) {
+                                                     Long userId, String userRole, boolean evaluationPreview) {
         IntentExecuteResponse admissionRefused = admissionRefusalResponse(tool, intent, factoryId, userId);
         if (admissionRefused != null) {
             return admissionRefused;
@@ -1481,7 +1500,11 @@ public class ToolDispatchService {
         if (legacyRoleRefused != null) {
             return legacyRoleRefused;
         }
-        return executeToolPreviewBody(tool, factoryId, request, intent, userId, userRole);
+        if (evaluationPreview && (toolRbacEnforcer == null || !toolRbacEnforcer.checkEvaluationPreviewPermissions(
+                tool, TrustedExecutionContext.merge(null, factoryId, userId, userRole)).isAllowed())) {
+            return IntentExecuteResponse.builder().status("NO_PERMISSION").build();
+        }
+        return executeToolPreviewBody(tool, factoryId, request, intent, userId, userRole, evaluationPreview);
     }
 
     /** 「全厂写」工具须全工厂数据范围; 其它工具返回 null。判定只有一份, 在 ToolRbacEnforcer。 */
@@ -1511,7 +1534,7 @@ public class ToolDispatchService {
     private IntentExecuteResponse executeToolPreviewBody(ToolExecutor tool, String factoryId,
                                                      IntentExecuteRequest request,
                                                      AIIntentConfig intent,
-                                                     Long userId, String userRole) {
+                                                     Long userId, String userRole, boolean evaluationPreview) {
         IntentExecuteResponse scopeDenied = factoryWideWriteDeniedResponse(tool, factoryId, intent, userId, userRole);
         if (scopeDenied != null) {
             return scopeDenied;
@@ -1546,7 +1569,7 @@ public class ToolDispatchService {
             if (tool instanceof com.cretas.aims.ai.tool.ParameterChoiceResolver resolver
                     && isBlankParam(params.get(resolver.choiceParameter()))) {
                 IntentExecuteResponse asked = resolveChoiceOrAsk(resolver, tool, factoryId, userId, intent, params,
-                        request.getUserInput());
+                        request.getUserInput(), !evaluationPreview);
                 if (asked != null) {
                     return asked;
                 }
@@ -1573,6 +1596,9 @@ public class ToolDispatchService {
                 try {
                     previewData = objectMapper.readValue(resultJson, Map.class);
                 } catch (Exception ignore) {
+                    if (evaluationPreview) {
+                        return IntentExecuteResponse.builder().status("FAILED").build();
+                    }
                     // 预览体非 JSON 对象时 previewData 留空, 前端渲染 message 原文
                 }
                 // 🔴 预览自己说了「不行」(success=false / canDo=false) 就**不铸 token**。
@@ -1582,20 +1608,32 @@ public class ToolDispatchService {
                 //    「能不能确认」由产出端说了算: 没有票就没有确认按钮。
                 IntentExecuteResponse blocked = blockedPreviewResponse(previewData, intent);
                 if (blocked != null) {
-                    log.info("预览未通过, 不铸确认 token: tool={}, status={}, reason={}",
-                            tool.getToolName(), blocked.getStatus(), blocked.getMessage());
-                    if ("NEED_MORE_INFO".equals(blocked.getStatus())) {
+                    log.info("预览未通过, 不铸确认 token: tool={}, status={}",
+                            tool.getToolName(), blocked.getStatus());
+                    if (!evaluationPreview && "NEED_MORE_INFO".equals(blocked.getStatus())) {
                         openPreviewQuestionSession(tool, factoryId, userId, intent, params, previewData, blocked);
                     }
                     return blocked;
                 }
+                Map<String, Object> tokenCurrentValues = extractPreviewSection(
+                        previewData, "currentValues", "currentValue", "current");
+                Map<String, Object> tokenNewValues = extractPreviewSection(
+                        previewData, "newValues", "newValue", "proposed");
+                if (evaluationPreview) {
+                    String actionType = String.valueOf(tool.getActionType());
+                    String impactSummary = buildImpactSummary(actionType, intent.getIntentName(), null, null);
+                    previewResponse.setMessage(impactSummary);
+                    previewResponse.setFormattedText(impactSummary);
+                    previewResponse.setAiMode("WRITE");
+                    previewResponse.setResultData(Map.of(
+                            "evaluationPreviewOnly", true,
+                            "impactSummary", impactSummary,
+                            "actionType", actionType));
+                    return previewResponse;
+                }
                 try {
                     // 先提取改前/改后再铸 token — 让 token 侧也持久化对比数据
                     // (审计追溯: intent_preview_tokens.current_values/new_values)。
-                    Map<String, Object> tokenCurrentValues = extractPreviewSection(
-                            previewData, "currentValues", "currentValue", "current");
-                    Map<String, Object> tokenNewValues = extractPreviewSection(
-                            previewData, "newValues", "newValue", "proposed");
                     PreviewSubject subject = previewSubject(tool, params, previewData);
                     com.cretas.aims.entity.intent.IntentPreviewToken boundToken =
                             previewTokenService.createBoundToken(
@@ -1647,6 +1685,10 @@ public class ToolDispatchService {
             return previewResponse;
 
         } catch (Exception e) {
+            if (evaluationPreview) {
+                log.warn("评测工具预览失败: tool={}, errorType={}", tool.getToolName(), e.getClass().getSimpleName());
+                return IntentExecuteResponse.builder().status("FAILED").build();
+            }
             log.error("Tool preview 失败: tool={}, error={}", tool.getToolName(), e.getMessage(), e);
             String errorMsg = "预览失败: " + ErrorSanitizer.sanitize(e);
             return IntentExecuteResponse.builder()
@@ -1720,7 +1762,7 @@ public class ToolDispatchService {
             }
             TrustedExecutionContext.enforcePrincipal(params, factoryId, userId, userRole);
             IntentExecuteResponse asked = resolveChoiceOrAsk(resolver, tool, factoryId, userId, intent, params,
-                    request.getUserInput());
+                    request.getUserInput(), true);
             if (asked != null) {
                 return asked;
             }
@@ -1746,7 +1788,7 @@ public class ToolDispatchService {
     private IntentExecuteResponse resolveChoiceOrAsk(com.cretas.aims.ai.tool.ParameterChoiceResolver resolver,
                                                      ToolExecutor tool, String factoryId, Long userId,
                                                      AIIntentConfig intent, Map<String, Object> params,
-                                                     String userInput) {
+                                                     String userInput, boolean openSession) {
         com.cretas.aims.ai.tool.ParameterChoiceResolver.Resolution resolution;
         try {
             resolution = resolver.resolveChoices(factoryId, userId, params, userInput);
@@ -1764,8 +1806,7 @@ public class ToolDispatchService {
                     return null;
                 }
                 params.put(param, resolution.choices().get(0).value());
-                log.info("缺 {} 且本人只有一个可选, 直接带出: tool={}, value={}", param, tool.getToolName(),
-                        resolution.choices().get(0).value());
+                log.info("缺 {} 且本人只有一个可选, 直接带出: tool={}", param, tool.getToolName());
                 return null;
             }
             case NONE:
@@ -1794,9 +1835,10 @@ public class ToolDispatchService {
                         .aiMode("WRITE")
                         .executedAt(LocalDateTime.now())
                         .build();
-                Map<String, Object> missing = new HashMap<>();
-                missing.put("missingParameters", List.of(param));
-                openPreviewQuestionSession(tool, factoryId, userId, intent, params, missing, asked);
+                if (openSession) {
+                    openPreviewQuestionSession(tool, factoryId, userId, intent, params,
+                            Map.of("missingParameters", List.of(param)), asked);
+                }
                 boolean attached = false;
                 if (asked.getSessionId() != null && conversationService != null) {
                     List<ConversationService.CandidateInfo> options = new ArrayList<>();
