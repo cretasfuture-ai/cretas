@@ -120,7 +120,7 @@ on:
 
 concurrency:
   # An unrelated label must never cancel a queued or running gate for this PR.
-  group: web-admin-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && format('ignored-label-{0}', github.run_id)) || github.ref }}
+  group: web-admin-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -132,7 +132,7 @@ jobs:
   # 2026-11-19 (Steve「其他检查也上 mini」): 本作业兼做 mini 路由, ⛔ 必须留在托管机上 (放 mini 上 mini 一满它自己也排队)。
   # 可信 base 路由验证合并组来源、心跳、空闲槽与队列，再输出 runner。
   changes:
-    if: ${{ github.event.action != 'labeled' || github.event.label.name == 'ci-hosted' || github.event.label.name == 'java-full-ready' }}
+    if: ${{ (github.event_name != 'pull_request' || github.base_ref != 'main' || vars.RELEASE_TRAIN_FAST_ONLY != '1' || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-hosted' || github.event.label.name == 'java-full-ready' || github.event.label.name == 'full-ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -177,14 +177,14 @@ jobs:
           timeout 45s bash "$route_dir/scripts/ci/route-mini-or-hosted.sh"
       - id: filter
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ ((startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/web-admin-gate.txt
 
   vitest:
     # GitHub 不展开 skipped job 的 name 表达式。run=false 时仅跳过实际工作步骤。
-    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready') && 'vitest (ignored label)' || 'vitest' }}
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci') && 'vitest (ignored label)' || 'vitest' }}
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' }}
     # 2026-08-26: 组织 Actions 免费额度(2000 分钟/月)用尽后, 托管 runner 起不来

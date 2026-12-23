@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # GUARDS=.github/workflows/rn-gate.yml,.github/workflows/web-admin-gate.yml,.github/workflows/python-gate.yml,.github/workflows/crosslang-contract-gate.yml,.github/workflows/source-hygiene.yml,.github/workflows/web-dist.yml,.github/workflows/java-gate-pr.yml,.github/workflows/java-full-nightly.yml,.github/workflows/jpa-gate-main.yml,.github/workflows/java-artifact.yml,.github/workflows/tool-inventory-gate.yml,.github/workflows/ops-script-tests.yml,.github/workflows/soft-delete-scan-surface.yml,.github/workflows/secret-regression.yml,.github/workflows/scheduler-canary.yml,.github/workflows/artifact-reaper.yml,.github/workflows/reap-orphan-testenvs.yml
 # GUARDS=.github/workflows/fresh-db-progress.yml,scripts/ci/switch_ci_runner.py,scripts/ci/route-mini-or-hosted.sh
+# GUARDS=.github/workflows/release-train.yml,.github/workflows/release-train-comment.yml,scripts/ci/release-train.py
 # 2026-10-25: 仓库已转 public, CI 全部走 GitHub 托管 runner (owner 决定, 自建 runner 退役)。
 # 公开仓库里任何人都能提 PR; 只要还有一个 job 指向自建 runner, 陌生人的 PR 代码就可能在
 # 我们自己的机器上执行。所以这道闸钉三件事:
@@ -225,15 +226,19 @@ for wf in MINI_WORKFLOWS:
             or not 0 <= changes.find('- id: route') < changes.find('- id: filter')):
         print(f'FAIL: {wf}/changes trusted hosted route wiring is incomplete')
         ok = False
+    route_step = changes.split('- id: route', 1)[-1].split('- id: filter', 1)[0]
+    if 'EVENT_NAME: ${{ github.event_name }}' not in route_step:
+        print(f'FAIL: {wf} router does not receive the actual GitHub event')
+        ok = False
     trigger = re.search(r'(?m)^  pull_request:\n    types: \[([^\n]+)\]', text)
     if not trigger or 'labeled' not in trigger.group(1).split(', '):
         print(f'FAIL: {wf} misses pull_request labeled recovery trigger')
         ok = False
-    labels = ('ci-hosted', 'java-full-ready')
+    labels = ('ci-hosted', 'java-full-ready', 'full-ci')
     ignored = "github.event.action == 'labeled'" + ''.join(f" && github.event.label.name != '{label}'" for label in labels)
     accepted = "github.event.action != 'labeled'" + ''.join(f" || github.event.label.name == '{label}'" for label in labels)
     group_guard = f"({ignored} && format('ignored-label-{{0}}', github.run_id)) || "
-    job_condition = f"    if: ${{{{ {accepted} }}}}"
+    job_condition = f"&& ({accepted})"
     actual = label_wiring_errors(wf, text, group_guard, job_condition, ignored)
     bad_group = label_wiring_errors(wf, text.replace(group_guard, '', 1), group_guard, job_condition, ignored)
     bad_filter = label_wiring_errors(wf, text.replace(job_condition, '', 1), group_guard, job_condition, ignored)
@@ -289,6 +294,18 @@ print('READING: switch_ci_runner --check rc=%d: %s' % (check.returncode, last))
 if check.returncode != 0 or '= hosted' not in last:
     print('FAIL: switch_ci_runner.py 管理的工作流不是全部 hosted')
     ok = False
+
+train_check = subprocess.run(
+    [sys.executable, str(ROOT / 'scripts/tests/test-release-train.py'),
+     'ReleaseTrainTest.test_train_only_accepts_same_repository_heads'],
+    cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace',
+)
+if train_check.returncode != 0:
+    print('FAIL: train admission allows a fork or cannot prove same-repository provenance')
+    print(train_check.stdout + train_check.stderr)
+    ok = False
+else:
+    print('  ok - train admission blocks fork PRs before Git fetch and keeps same-repository PRs eligible')
 
 for p in problems:
     print('  ✗ ' + p)

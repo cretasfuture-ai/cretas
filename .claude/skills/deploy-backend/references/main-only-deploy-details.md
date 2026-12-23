@@ -15,6 +15,14 @@
 
 看 CI 结论：`gh` 时间戳是 UTC；PR 上的 `failure` 先查是不是 `cancelled`（`concurrency: cancel-in-progress` 让 push 与 pull_request 互相取消）；判「某个闸还在不在」看 yml 文件，不看 `gh workflow list`。
 
+## 发布列车
+
+- 每次快检查完成、PR 打 `train`、收到终审评论或上一车合入后重新组车，每 15 分钟兜底，也可在 main 上手动运行。单车最多 10 个 PR。普通 PR 跑 `pr-fast`、Source Hygiene 和 Secret regression。需在单 PR 上跑完整分片时加 `full-ci`。
+- 普通 PR 所需快检查全绿后自动打 `train`。命中 `scripts/ci/redline-paths.txt` 就标记 `needs-redline-review`。organizer 须批准当前 HEAD，或评论 `终审通过 <完整 HEAD SHA>`。用逗号或空格分隔的 GitHub 登录名配置 `RELEASE_TRAIN_ORGANIZERS`。
+- `train/YYYYMMDD-HHMM` 按 PR 号升序生成两父合入提交。车次 PR 的 Java、Web 和 RN 沿用同仓 PR 的 mini 路由，其余整车门禁读候选 SHA。冲突的 PR 会收到「本车冲突，下车」。只有失败文件都能从 first-parent 合入历史定位到同一个 PR 时，才撤掉它的 `train` 标签、留言失败测试并从原 Base SHA 重组一次。归属不明或重组失败时停车，结果在 Actions 摘要及 `train-outbox-*` 制品的 `outbox/TRAIN-<车次>.md`。
+- 所有门禁成功后，候选 SHA 收到 `release-train` 状态。自动合入使用 `gh pr merge --squash --match-head-commit`，核对必需检查、原 PR HEAD 和 main Base。合入信息列出全部 PR 号，原 PR 留言真实 main SHA 后关闭。organizer 每日北京时间 14:00、24:00 从当时 clean exact `origin/main` 发布。
+- 试运行先设 organizer 名单、仓库 secret `RELEASE_TRAIN_ADMIN_TOKEN` 及变量 `RELEASE_TRAIN_ENABLED=1`。旧 PR 门禁继续生效。验证车次 PR 的检查来源和 exact SHA 后，由 organizer 在本机跑 `bash scripts/ci/apply-train-ruleset.sh --dry-run`，核对 `D:/Temp/ruleset-before-train-1127.json` 与 diff，再执行 `--apply`。新规则生效后设 `RELEASE_TRAIN_FAST_ONLY=1` 和 `RELEASE_TRAIN_AUTO_MERGE=1`。回退先停自动合入、恢复旧 PR 门禁，再用快照恢复规则集。
+
 ## 发布命令
 
 ```bash

@@ -54,6 +54,11 @@ name: JPA repository query gate (post-merge)
 # 源文件, 而 javac 是单线程的(mvn -T 只并行模块, 这里是单模块), 换更大 runner 也没用;
 # 缓存 target/ 四轮实测净收益为负(见下方注释)。既然砍不动单次成本, 就砍触发频率。
 on:
+  workflow_call:
+    inputs:
+      train_sha:
+        type: string
+        required: true
   push:
     branches: [main]
     paths:
@@ -71,10 +76,9 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
-  group: jpa-gate-${{ github.ref }}
+  group: jpa-gate-${{ github.ref }}-${{ inputs.train_sha || 'standard' }}
   # 合并后触发不做 cancel-in-progress: 每个进 main 的 commit 都该被验一次, 后一次
   # 合并不应该把前一次的验证取消掉 —— 否则连续合并时中间那些 commit 等于没验。
   cancel-in-progress: false
@@ -83,6 +87,8 @@ jobs:
   jpa-gate:
     name: JPA repository query startup gate
     if: ${{ github.event.inputs.simulate_result == '' }}
+    permissions:
+      contents: read
     # ⛔ 不要手工改这一行 —— 它由 `python scripts/ci/switch_ci_runner.py hosted|self-hosted`
     #    统一切换(一次改全部已接入的工作流并断言各处一致)。
     #    见 `.claude/rules/ci-runner-routing.md`。
@@ -106,6 +112,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.train_sha || '' }}
 
       - uses: actions/setup-java@v5
         with:
@@ -174,9 +182,12 @@ jobs:
   # 做法与 sop-corpus-staleness.yml 一致(固定标题 issue, 不引入外部服务、不新增 secret)。
   notify:
     name: Open/close failure issue
+    permissions:
+      contents: read
+      issues: write
     needs: jpa-gate
     # Branch dispatches validate a candidate. Only main reflects the main alert state.
-    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && !inputs.train_sha && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:

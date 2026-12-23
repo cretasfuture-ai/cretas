@@ -25,7 +25,7 @@ concurrency:
   # merge_group 下没有 pull_request.number: 若只用它, 所有队列运行同组互相取消 ⇒ 回落到 github.ref
   # (队列分支 gh-readonly-queue/... 每个合并组唯一)。
   # An unrelated label must never cancel a queued or running gate for this PR.
-  group: java-pr-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && format('ignored-label-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
+  group: java-pr-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -35,7 +35,7 @@ permissions:
 # 上 mini 的作业一律 runs-on 公共标签 cretas-mini。时段 (北京时间, 唯一定义在 scripts/ci/canada-mini-gate/refill.sh
 # 的 mini_window) 与排队阈值都由 changes 作业里的 route-mini-or-hosted.sh 决定, 输出 runner / mini_window:
 #   day  (08-22): mini 启用槽 1-3 (Steve「白天最多总计 3 个」); PG 派第 3、4 片, fast 派第 3 片 (共 3 个 Java 作业)。
-#   full (22-08): 槽 1-4 全开; PG 5 片 + fast 第 2、3 片 (共 7 个)。
+#   full (22-08): 槽 1-4 全开; PG 6 片 + fast 第 2、3 片 (共 7 个)。
 # 时段读不到按 day: 只会少派, 不会多派。fast 第 0 片不上 mini (2026-11-19 它在 mini 上有 OOM)。
 
 jobs:
@@ -45,7 +45,7 @@ jobs:
   #   取不到 diff 也 run=true —— 宁可多跑, ⛔ 不因为没量到而跳过。
   # 必需检查在步骤中判断 run，并在本作业失败时显式报错。
   changes:
-    if: ${{ github.event.action != 'labeled' || github.event.label.name == 'ci-hosted' || github.event.label.name == 'java-full-ready' }}
+    if: ${{ (github.event_name != 'pull_request' || github.base_ref != 'main' || vars.RELEASE_TRAIN_FAST_ONLY != '1' || (startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-hosted' || github.event.label.name == 'java-full-ready' || github.event.label.name == 'full-ci') }}
     # 可信 base 路由验证合并组来源、心跳、空闲槽与队列，再输出 runner / mini_window。
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -93,14 +93,14 @@ jobs:
           timeout 45s bash "$route_dir/scripts/ci/route-mini-or-hosted.sh"
       - id: filter
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ ((startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/java-gate-pr.txt
       - id: restore-paths
         continue-on-error: true # missing output fails only factory-restore-cli
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ ((startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/java-factory-restore-cli.txt
@@ -109,10 +109,10 @@ jobs:
     needs: changes
     # 最终候选的全量已经包含这些测试；2 台 runner 上再跑一份只会与全量争槽。
     # merge_group 下没有标签 ⇒ !contains(...) 为真, 队列里照跑快速门禁。
-    if: ${{ !cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.run != 'false' && !contains(github.event.pull_request.labels.*.name, 'java-full-ready') }}
-    # 分片 (2026-11-10): 类清单 scripts/ci/java-gate-fast-patterns.txt 按类名哈希取模分 4 片并行;
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.run != 'false' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || !contains(github.event.pull_request.labels.*.name, 'java-full-ready')) }}
+    # 分片 (2026-11-10): 类清单 scripts/ci/java-gate-fast-patterns.txt 按历史权重分 6 片并行;
     # 原 job 名 fast-contracts 由下面的汇总 job 保留 (分支保护/各会话判据不变)。
-    name: fast-contracts-shard (${{ matrix.shard }}/4)
+    name: fast-contracts-shard (${{ matrix.shard }}/6)
     # 2026-11-18 (Steve「直接开始接托管那边的部分」) 上 canada-mini; 2026-11-19 21:5x 改为共用槽池 (标签 cretas-mini):
     # 白天只派第 3 片, 夜间 (mini_window=full) 派第 2、3 片; 其余并行在托管。近 60 次成功 run 实测 fast 一片
     # mini 7.2 分钟 vs 托管 12.6 分钟 + 排队 17-20 分钟, 夜里槽多就多派一片。
@@ -121,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     # 2026-11-14: 正常一片 ≤16 分钟; 卡死会拖到平台 55 分钟取消。30 分钟必然是异常。
     timeout-minutes: 30
     # GitHub-hosted (public repo: 4 vCPU / 16 GB): one shared surefire fork (Maven default) at 6g (2026-11-19: 10g→6g, 上下文缓存上限 8, 见 step 内根因)。
@@ -255,8 +255,8 @@ jobs:
           # 的 .env 设 6g —— 那边的执行顺序下 3g/4g 都在第 324 个类 OOM, 6g/8g 全过 (实测, 见 PR #874)。
           echo "READING: JAVA_FORK_XMX=${CRETAS_JAVA_FORK_XMX:-3g} runner=${RUNNER_NAME:-?}"
           MVN=$(bash "$GITHUB_WORKSPACE/scripts/ci/resolve-maven.sh")
-          TESTS=$(python3 "$GITHUB_WORKSPACE/scripts/ci/shard-tests.py" --list "$GITHUB_WORKSPACE/scripts/ci/java-gate-fast-patterns.txt" --shard "${{ matrix.shard }}" --shards 4 --test-root "$GITHUB_WORKSPACE/backend/java/cretas-api/src/test/java")
-          echo "READING: SHARD=${{ matrix.shard }}/4 CLASSES=$(echo "$TESTS" | tr ',' '\n' | wc -l)"
+          TESTS=$(python3 "$GITHUB_WORKSPACE/scripts/ci/shard-tests.py" --list "$GITHUB_WORKSPACE/scripts/ci/java-gate-fast-patterns.txt" --shard "${{ matrix.shard }}" --shards 6 --test-root "$GITHUB_WORKSPACE/backend/java/cretas-api/src/test/java")
+          echo "READING: SHARD=${{ matrix.shard }}/6 CLASSES=$(echo "$TESTS" | tr ',' '\n' | wc -l)"
           # ExitOnOutOfMemoryError: 堆溢出时 fork 立即退出 (而不是半死不活挂着); MaxMetaspaceSize/MaxDirectMemorySize
           # 给非堆封顶, 让 fork 总占用有上界。
           # 根因 (PR #1700 MEMGUARD 实测): 共用 fork 的存活堆随 Spring 上下文缓存 (默认 32 个, 每个带 H2 + 全部实体) 涨到
@@ -450,7 +450,7 @@ jobs:
   # run=false / fast-contracts 被全量套件覆盖时，仅跳过 checkout 和分片判定步骤。
   # changes 失败优先报错。其余场景沿用分片判定脚本（包括同一 PR 头上更新 run 的取消交接）。
   fast-contracts:
-    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready') && 'fast-contracts (ignored label)' || 'fast-contracts' }}
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci') && 'fast-contracts (ignored label)' || 'fast-contracts' }}
     needs: [changes, fast-contracts-shard]
     if: ${{ always() && needs.changes.result != 'skipped' }}
     runs-on: ${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'cretas-mini' && needs.changes.outputs.route_policy == 'v3' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'merge_group' && needs.changes.outputs.mini_group_verified == 'true')) && !contains(github.event.pull_request.labels.*.name, 'ci-hosted') && 'cretas-mini' || 'ubuntu-latest' }}
@@ -466,12 +466,12 @@ jobs:
           echo '::error::Java Gate change detection did not succeed'
           exit 1
       - uses: actions/checkout@v4
-        if: ${{ needs.changes.outputs.run != 'false' && !contains(github.event.pull_request.labels.*.name, 'java-full-ready') }}
+        if: ${{ needs.changes.outputs.run != 'false' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || !contains(github.event.pull_request.labels.*.name, 'java-full-ready')) }}
         with:
           sparse-checkout: scripts/ci/java-gate-shard-summary.sh
           sparse-checkout-cone-mode: false
       - name: Require every shard to succeed
-        if: ${{ needs.changes.outputs.run != 'false' && !contains(github.event.pull_request.labels.*.name, 'java-full-ready') }}
+        if: ${{ needs.changes.outputs.run != 'false' && (contains(github.event.pull_request.labels.*.name, 'full-ci') || !contains(github.event.pull_request.labels.*.name, 'java-full-ready')) }}
         env:
           RESULT: ${{ needs.fast-contracts-shard.result }}
           EVENT_NAME: ${{ github.event_name }}
@@ -480,7 +480,7 @@ jobs:
         run: bash scripts/ci/java-gate-shard-summary.sh fast-contracts "$RESULT"
 
   postgres-reversal-concurrency:
-    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready') && 'postgres-reversal-concurrency (ignored label)' || 'postgres-reversal-concurrency' }}
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-hosted' && github.event.label.name != 'java-full-ready' && github.event.label.name != 'full-ci') && 'postgres-reversal-concurrency (ignored label)' || 'postgres-reversal-concurrency' }}
     needs: [changes, postgres-reversal-concurrency-shard]
     if: ${{ always() && needs.changes.result != 'skipped' }}
     # 和 PG 分片同一条自建路由 (见 postgres-reversal-concurrency-shard 注释): PG 这条线首尾的小作业也在 mini 上,
@@ -551,6 +551,6 @@ jobs:
   final-full-suite:
     needs: changes
     # 仅 java-full-ready 标签时运行 (merge_group 下没有标签 ⇒ 不跑, 队列跑快速门禁)。
-    if: ${{ !cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.run != 'false' && contains(github.event.pull_request.labels.*.name, 'java-full-ready') }}
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.run != 'false' && (contains(github.event.pull_request.labels.*.name, 'java-full-ready') || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
     uses: ./.github/workflows/java-full-nightly.yml
     # 不传 write_baseline：PR 永远不许改已知红基线。

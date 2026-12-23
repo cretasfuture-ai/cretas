@@ -1,0 +1,111 @@
+name: Release Train full CI
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+      base:
+        type: string
+        required: true
+      manifest:
+        type: string
+        required: true
+
+jobs:
+  pr-lanes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          FIRST_MANIFEST: ${{ inputs.manifest }}
+        run: bash scripts/ci/release-train.sh wait-lanes
+
+  java-full:
+    uses: ./.github/workflows/java-full-nightly.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+
+  jpa:
+    uses: ./.github/workflows/jpa-gate-main.yml
+    permissions:
+      contents: read
+      issues: write # Existing main-only notifier is skipped on trains.
+    with:
+      train_sha: ${{ inputs.sha }}
+
+  python:
+    uses: ./.github/workflows/python-gate.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+
+  source:
+    uses: ./.github/workflows/source-hygiene.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+      train_base: ${{ inputs.base }}
+
+  secret:
+    uses: ./.github/workflows/secret-regression.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+      train_base: ${{ inputs.base }}
+
+  crosslang:
+    uses: ./.github/workflows/crosslang-contract-gate.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+
+  agentops:
+    uses: ./.github/workflows/factory-agentops-gate.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+
+  fresh-db:
+    uses: ./.github/workflows/fresh-db-progress.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+
+  ops:
+    uses: ./.github/workflows/ops-script-tests.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+
+  soft-delete:
+    uses: ./.github/workflows/soft-delete-scan-surface.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}
+
+  inventory:
+    uses: ./.github/workflows/tool-inventory-gate.yml
+    permissions:
+      contents: read
+    with:
+      train_sha: ${{ inputs.sha }}

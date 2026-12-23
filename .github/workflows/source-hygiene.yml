@@ -32,6 +32,14 @@ name: Source Hygiene
 # 一个 NUL 就能让它们对整份文件失明。
 
 on:
+  workflow_call:
+    inputs:
+      train_sha:
+        type: string
+        required: true
+      train_base:
+        type: string
+        required: false
   pull_request:
   merge_group:
     types: [checks_requested]
@@ -40,13 +48,13 @@ on:
       - main
 
 concurrency:
-  group: source-hygiene-${{ github.ref }}
+  group: source-hygiene-${{ github.ref }}-${{ inputs.train_sha || 'standard' }}
   cancel-in-progress: true
 
 jobs:
   pg13-migrations:
     name: PostgreSQL 13 migration compatibility
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    if: ${{ inputs.train_sha || github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -65,6 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.train_sha || '' }}
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -76,7 +85,7 @@ jobs:
         run: python3 scripts/ci/check-pg13-migrations.py --container "${PG13_CONTAINER}" --base "${BASE_SHA}"
         env:
           PG13_CONTAINER: ${{ job.services.postgres.id }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_SHA: ${{ inputs.train_base || github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
 
   no-literal-nul-bytes:
     needs: pg13-migrations
@@ -90,6 +99,8 @@ jobs:
         if: ${{ github.event_name != 'push' && needs.pg13-migrations.result != 'success' }}
         run: exit 1
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.train_sha || '' }}
 
       # ⛔ 这里**不用** `actions/setup-python` —— 它在这台自建 macOS runner 上**必失败**：
       #    它的 macOS 安装脚本把 `/Users/runner` 写死（托管 runner 的用户名就叫 runner），

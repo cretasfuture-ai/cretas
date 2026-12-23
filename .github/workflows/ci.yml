@@ -1,6 +1,8 @@
 name: CI/CD Pipeline (manual)
 
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       full_audit:
@@ -29,9 +31,143 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  fast-paths:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    outputs:
+      java_matrix: ${{ steps.select.outputs.java_matrix }}
+      web_mode: ${{ steps.select.outputs.web_mode }}
+      web_tests: ${{ steps.select.outputs.web_tests }}
+      python_mode: ${{ steps.select.outputs.python_mode }}
+      python_tests: ${{ steps.select.outputs.python_tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          filter: blob:none
+          persist-credentials: false
+      - id: select
+        run: python3 scripts/ci/pr-fast-select.py --base "$(git rev-parse HEAD^1)" --output "$GITHUB_OUTPUT"
+
+  fast-java:
+    needs: fast-paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.fast-paths.outputs.java_matrix) }}
+    name: PR Java (${{ matrix.shard }})
+    env:
+      CRETAS_JAVA_FORK_XMX: 6g
+    defaults:
+      run:
+        working-directory: backend/java/cretas-api
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-gate-${{ hashFiles('backend/java/cretas-api/pom.xml') }}
+          restore-keys: maven-gate-
+      - name: Compile or run selected tests
+        env:
+          TESTS: ${{ matrix.tests }}
+        run: |
+          MVN=$(bash "$GITHUB_WORKSPACE/scripts/ci/resolve-maven.sh")
+          if [[ -z "$TESTS" ]]; then
+            "$MVN" -B compile
+          else
+            "$MVN" -B test -Dtest="$TESTS" -Dspring.profiles.active=test \
+              -DargLine="-XX:+EnableDynamicAgentLoading -Xshare:off -Xmx${CRETAS_JAVA_FORK_XMX} -XX:+ExitOnOutOfMemoryError -XX:MaxMetaspaceSize=1g -XX:MaxDirectMemorySize=512m -Dspring.test.context.cache.maxSize=8"
+          fi
+
+  fast-web:
+    needs: fast-paths
+    if: needs.fast-paths.outputs.web_mode != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: web-admin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: web-admin/package-lock.json
+      - run: npm ci --legacy-peer-deps
+      - name: Lint new hardcoded UI copy
+        run: node web-admin/scripts/check-hardcoded-chinese.mjs HEAD^1 HEAD
+        working-directory: .
+      - name: Type check
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: npx vue-tsc -b --force
+      - name: Vitest
+        env:
+          MODE: ${{ needs.fast-paths.outputs.web_mode }}
+          TESTS: ${{ needs.fast-paths.outputs.web_tests }}
+        run: |
+          if [[ "$MODE" == targeted ]]; then
+            mapfile -t files < <(jq -er '.[]' <<<"$TESTS")
+            (( ${#files[@]} > 0 ))
+            npm test -- --maxWorkers=2 "${files[@]}"
+          else
+            [[ "$MODE" == full ]]
+            npm test -- --maxWorkers=2
+          fi
+
+  fast-python:
+    needs: fast-paths
+    if: needs.fast-paths.outputs.python_mode != 'none'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/python-gate.yml
+    with:
+      pr_fast_tests: ${{ needs.fast-paths.outputs.python_tests }}
+
+  pr-fast:
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    needs: [fast-paths, fast-java, fast-web, fast-python]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require each selected lane
+        env:
+          PATHS: ${{ needs.fast-paths.result }}
+          JAVA: ${{ needs.fast-java.result }}
+          WEB: ${{ needs.fast-web.result }}
+          WEB_MODE: ${{ needs.fast-paths.outputs.web_mode }}
+          PYTHON: ${{ needs.fast-python.result }}
+          PYTHON_MODE: ${{ needs.fast-paths.outputs.python_mode }}
+        run: |
+          set -x
+          [[ "$PATHS" == success && "$JAVA" == success ]]
+          [[ "$WEB" == success || ( "$WEB" == skipped && "$WEB_MODE" == none ) ]]
+          [[ "$PYTHON" == success || ( "$PYTHON" == skipped && "$PYTHON_MODE" == none ) ]]
+
   # ---- Java Backend: Build + Test ----
   java-build-test:
     # 2026-08-27: push 路径已搬到 java-artifact.yml, 这里只剩手动全量审计。

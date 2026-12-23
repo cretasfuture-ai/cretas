@@ -7,9 +7,15 @@ name: Factory AgentOps Gate
 #    在同一个 job 里自证, 这样闸坏了(永远返回 0)也会被抓到。
 
 on:
+  workflow_call:
+    inputs:
+      train_sha:
+        type: string
+        required: true
   # pull_request 不带 paths (合并队列/必需检查要求每个 PR 都报告结果); 触发路径清单在
   # scripts/ci/trigger-paths/factory-agentops-gate.txt, 由下面的 changes 作业判定原作业跑不跑。
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   merge_group:
     types: [checks_requested]
   push:
@@ -25,7 +31,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: factory-agentops-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.ref }}-${{ inputs.train_sha || 'standard' }}
   cancel-in-progress: true
 
 permissions:
@@ -36,9 +42,9 @@ jobs:
   #   清单: scripts/ci/trigger-paths/factory-agentops-gate.txt (原 on.pull_request.paths 原样搬过去)。
   #   pull_request / merge_group 按 diff 判, 其余事件 (push / schedule / workflow_dispatch) 一律 run=true;
   #   取不到 diff 也 run=true —— 宁可多跑, ⛔ 不因为没量到而跳过。
-  # 下游作业的 if 写成 `!cancelled() && needs.changes.outputs.run != 'false'`: 本作业自己失败
-  # (输出为空) 时下游照跑, ⛔ 不让判定仪器坏掉变成「被跳过 = 必需检查通过」。
+  # 仅在 changes 成功且命中路径时运行下游作业。changes 失败仍使工作流失败。
   changes:
+    if: ${{ (github.event_name != 'pull_request' || github.base_ref != 'main' || vars.RELEASE_TRAIN_FAST_ONLY != '1' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -46,24 +52,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.train_sha || '' }}
           # 三点 diff 要 merge-base; 只要提交与树, blob 按需取。
           fetch-depth: 0
           filter: blob:none
       - id: filter
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ (inputs.train_sha || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/factory-agentops-gate.txt
 
   factory-agentops-gate:
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'factory-agentops-gate (ignored label)' || 'factory-agentops-gate' }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run != 'false' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.train_sha || '' }}
           # The frozen factory evaluator is verified against pinned source blobs.
           fetch-depth: 0
 

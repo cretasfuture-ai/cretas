@@ -29,6 +29,11 @@
 name: Cross-language Contract Gate
 
 on:
+  workflow_call:
+    inputs:
+      train_sha:
+        type: string
+        required: true
   push:
     branches:
       - main
@@ -40,11 +45,12 @@ on:
   # pull_request 不带 paths (合并队列/必需检查要求每个 PR 都报告结果); 触发路径清单在
   # scripts/ci/trigger-paths/crosslang-contract-gate.txt, 由下面的 changes 作业判定原作业跑不跑。
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   merge_group:
     types: [checks_requested]
 
 concurrency:
-  group: crosslang-contract-gate-${{ github.ref }}
+  group: crosslang-contract-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('ignored-label-{0}', github.run_id)) || github.ref }}-${{ inputs.train_sha || 'standard' }}
   cancel-in-progress: true
 
 permissions:
@@ -55,9 +61,9 @@ jobs:
   #   清单: scripts/ci/trigger-paths/crosslang-contract-gate.txt (原 on.pull_request.paths 原样搬过去)。
   #   pull_request / merge_group 按 diff 判, 其余事件 (push / schedule / workflow_dispatch) 一律 run=true;
   #   取不到 diff 也 run=true —— 宁可多跑, ⛔ 不因为没量到而跳过。
-  # 下游作业的 if 写成 `!cancelled() && needs.changes.outputs.run != 'false'`: 本作业自己失败
-  # (输出为空) 时下游照跑, ⛔ 不让判定仪器坏掉变成「被跳过 = 必需检查通过」。
+  # 仅在 changes 成功且命中路径时运行下游作业。changes 失败仍使工作流失败。
   changes:
+    if: ${{ (github.event_name != 'pull_request' || github.base_ref != 'main' || vars.RELEASE_TRAIN_FAST_ONLY != '1' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -65,19 +71,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.train_sha || '' }}
           # 三点 diff 要 merge-base; 只要提交与树, blob 按需取。
           fetch-depth: 0
           filter: blob:none
       - id: filter
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ (inputs.train_sha || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'full' || github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: python3 scripts/ci/changed-paths.py --patterns scripts/ci/trigger-paths/crosslang-contract-gate.txt
 
   field-names:
+    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci') && 'field-names (ignored label)' || 'field-names' }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run != 'false' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run != 'false' }}
     # 与 web-admin-gate 同一台 runner。runner 路由见 .claude/rules/ci-runner-routing.md,
     # ⛔ 别用 `${{ vars.X }}` —— 实测在 runs-on 里求值为空。
     runs-on: ubuntu-latest
@@ -85,6 +93,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.train_sha || '' }}
       - uses: actions/setup-node@v7
         with:
           node-version: '20'

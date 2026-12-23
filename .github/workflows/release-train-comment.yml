@@ -1,0 +1,31 @@
+name: Release Train Review Comment
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    if: ${{ github.ref == 'refs/heads/main' && vars.RELEASE_TRAIN_ENABLED == '1' &&
+      github.event.issue.pull_request && startsWith(github.event.comment.body, '终审通过') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: organizer
+        env:
+          RELEASE_TRAIN_ORGANIZERS: ${{ vars.RELEASE_TRAIN_ORGANIZERS }}
+        run: bash scripts/ci/release-train.sh authorize-comment
+      - name: Start the train for an authorized organizer
+        if: steps.organizer.outputs.allowed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release-train.yml --repo "$GITHUB_REPOSITORY" --ref main
