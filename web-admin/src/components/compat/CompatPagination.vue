@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useT } from '@/i18n-pilot/useT';
-import { computed } from 'vue';
+import { computed, watch } from 'vue';
 
 const { t: localize } = useT();
 
@@ -25,6 +25,9 @@ function changePage(input: number) {
   emit('current-change', next);
   emit('change', next, pageSize.value);
 }
+watch(last, maxPage => {
+  if (page.value > maxPage) changePage(maxPage);
+});
 function changeSize(next: number) {
   if (next === pageSize.value) return;
   pageSize.value = next;

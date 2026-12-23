@@ -167,6 +167,17 @@ describe('Element 到 Nuxt UI 的适配组件', () => {
     expect(wrapper.emitted('size-change')).toEqual([[20]]);
   });
 
+  it('总数减少时回到仍存在的页并通知列表重新读取', async () => {
+    const wrapper = mount(CompatPagination, {
+      props: { total: 65, currentPage: 3, pageSize: 20, layout: 'total, pager' },
+      global: { stubs: { UPagination: true } },
+    });
+    expect(wrapper.emitted('current-change')).toBeUndefined();
+    await wrapper.setProps({ total: 0 });
+    expect(wrapper.emitted('update:currentPage')).toEqual([[1]]);
+    expect(wrapper.emitted('current-change')).toEqual([[1]]);
+  });
+
   it('选择器收集 option 的值、标签和禁用状态，传递选中值', async () => {
     const menu = defineComponent({
       props: { items: Array, searchInput: Boolean }, emits: ['update:modelValue'],
