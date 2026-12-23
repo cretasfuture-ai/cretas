@@ -49,9 +49,11 @@ MINI_ROUTE = "${{ " + MINI_ROUTE_CORE
 # 白天 PG 只派第 3、4 片, 夜间 (mini_window=full) 5 片都可; fast 白天只派第 3 片, 夜间第 2、3 片 (第 0 片在 mini 上 OOM)。
 PG_SHARD_GATE = "(matrix.shard >= 3 || needs.changes.outputs.mini_window == 'full') && "
 FAST_SHARD_GATE = "(matrix.shard == 3 || (matrix.shard == 2 && needs.changes.outputs.mini_window == 'full')) && "
+WEB_SHARD_GATE = "matrix.shard == '1/3' && "
 MINI_PG_SHARD_ROUTE = "${{ " + PG_SHARD_GATE + MINI_ROUTE_CORE
 MINI_FAST_SHARD_ROUTE = "${{ " + FAST_SHARD_GATE + MINI_ROUTE_CORE
-# Java Gate: PG 5 片分片 + 汇总, fast-contracts 4 片分片 + 汇总; RN Gate jest、Web Admin Gate vitest (2026-11-19)。
+MINI_WEB_SHARD_ROUTE = "${{ " + WEB_SHARD_GATE + MINI_ROUTE_CORE
+# Java Gate: PG / fast-contracts 分片及汇总；RN jest；Web Admin 仅第一个 Vitest 分片。
 # 判定/路由作业 changes 必须是托管字面量 (放 mini 上的话 mini 一满它自己也排队, 溢出失效), 所以不在白名单里。
 SELF_HOSTED_ALLOWED = {
     ('java-gate-pr.yml', 'postgres-reversal-concurrency-shard'): MINI_PG_SHARD_ROUTE,
@@ -59,7 +61,7 @@ SELF_HOSTED_ALLOWED = {
     ('java-gate-pr.yml', 'fast-contracts-shard'): MINI_FAST_SHARD_ROUTE,
     ('java-gate-pr.yml', 'fast-contracts'): MINI_ROUTE,
     ('rn-gate.yml', 'jest'): MINI_ROUTE,
-    ('web-admin-gate.yml', 'vitest'): MINI_ROUTE,
+    ('web-admin-gate.yml', 'vitest-shard'): MINI_WEB_SHARD_ROUTE,
 }
 # 上 mini 的 workflow: changes 作业必须是托管字面量并调 route-mini-or-hosted.sh (输出 runner)。
 MINI_WORKFLOWS = sorted({wf for wf, _ in SELF_HOSTED_ALLOWED})
@@ -164,7 +166,8 @@ for (wf, job), allowed in SELF_HOSTED_ALLOWED.items():
         ('rollout policy removed', POLICY_VERSION, ''),
     ):
         ok &= rejects_runs_on(wf, job, baseline, allowed, allowed.replace(old, new), label)
-    shard_gate = {'fast-contracts-shard': FAST_SHARD_GATE, 'postgres-reversal-concurrency-shard': PG_SHARD_GATE}.get(job)
+    shard_gate = {'fast-contracts-shard': FAST_SHARD_GATE, 'postgres-reversal-concurrency-shard': PG_SHARD_GATE,
+                  'vitest-shard': WEB_SHARD_GATE}.get(job)
     if shard_gate:
         ok &= rejects_runs_on(wf, job, baseline, allowed, allowed.replace(shard_gate, ''), 'shard gate removed')
 
@@ -172,7 +175,7 @@ for (wf, job), allowed in SELF_HOSTED_ALLOWED.items():
 # timeout or heap error satisfies an "any violation" assertion.
 for wf, job, remove, unrelated in (
     ('rn-gate.yml', 'jest', r'^    timeout-minutes:.*\n', 'has no timeout-minutes'),
-    ('web-admin-gate.yml', 'vitest', r'^    timeout-minutes:.*\n', 'has no timeout-minutes'),
+    ('web-admin-gate.yml', 'vitest-shard', r'^    timeout-minutes:.*\n', 'has no timeout-minutes'),
     ('java-gate-pr.yml', 'fast-contracts-shard', r'^      CRETAS_JAVA_FORK_XMX:.*\n', 'does not set CRETAS_JAVA_FORK_XMX in its job env'),
 ):
     block = dict(jobs((WF / wf).read_text(encoding='utf-8')))[job]
@@ -200,7 +203,10 @@ def label_wiring_errors(wf, text, group_guard, job_condition, ignored):
     if job_condition not in blocks['changes']:
         bad.append('unrelated label can run changes')
     for job, block in blocks.items():
-        if job != 'changes' and "needs.changes.result != 'skipped'" not in block:
+        job_if = re.search(r'^    if: (.*)$', block, re.M)
+        if job != 'changes' and not any(job_if and condition in job_if[1] for condition in (
+            "needs.changes.result != 'skipped'", "needs.changes.result == 'success'",
+        )):
             bad.append(f'unrelated label can run {job}')
     for job in REQUIRED_LABEL_CHECKS[wf]:
         name = f"    name: ${{{{ ({ignored}) && '{job} (ignored label)' || '{job}' }}}}"

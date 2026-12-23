@@ -6,6 +6,7 @@
 backend/python/**
 .github/workflows/python-gate.yml
 scripts/ci/run-with-test-postgres.sh
+scripts/ci/pytest_file_shard.py
 scripts/ci/check_factory_evaluator_provenance.py
 scripts/cron/time-phrase-backlog-daily.sh # 闸读它/执行它 —— 触发面必须覆盖它
 
