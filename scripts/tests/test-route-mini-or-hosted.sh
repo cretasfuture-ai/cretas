@@ -38,6 +38,10 @@ case "$path" in
   graphql) cat "$FAKE_FIX/group.json"; exit $? ;;
   */actions/runs\?status=queued*) file=runs-queued ;;
   */actions/runs\?status=in_progress*) file=runs-in_progress ;;
+  */actions/workflows/*/runs\?per_page=1)
+    workflow=${path#*/actions/workflows/}
+    jq -r "$filter" "$FAKE_FIX/floor-${workflow%%/*}.json"
+    exit $? ;;
   */actions/runs/*/jobs*) id=${path#*/actions/runs/}; file=jobs-${id%%/*} ;;
   *) echo "unexpected path $path" >&2; exit 3 ;;
 esac
@@ -115,7 +119,9 @@ run_case() {
   env GH="$WORK/gh" FAKE_FIX="$FIX" FAKE_GH_LOG="$log" GITHUB_OUTPUT="$ghout" \
       GITHUB_REPOSITORY=cretasfuture-ai/cretas EVENT_NAME=pull_request \
       HEAD_REPO=cretasfuture-ai/cretas PR_LABELS='["java"]' GITHUB_RUN_ID=999 \
-      MINI_WINDOW=day MINI_QUEUE_THRESHOLD=4 ROUTE_NOW=1000000 MINI_POOL_V2_ENABLED=1 MINI_POOL_CAPACITY=999990:3:2 "$@" bash "$SCRIPT" > "$out" 2>&1
+      GITHUB_RUN_NUMBER=501 GITHUB_WORKFLOW_REF=cretasfuture-ai/cretas/.github/workflows/java-gate-pr.yml@refs/pull/1/merge \
+      MINI_WINDOW=day MINI_QUEUE_THRESHOLD=4 ROUTE_NOW=1000000 MINI_POOL_V2_ENABLED=1 MINI_POOL_CAPACITY=999990:3:2 \
+      MINI_BUSY_ROUTE= MINI_BUSY_MAX_QUEUED= "$@" bash "$SCRIPT" > "$out" 2>&1
   local rc=$? ok=1 why=""
   [ "$rc" = 0 ] || { ok=0; why="rc=$rc"; }
   grep -qxF "$want_line" "$out" || { ok=0; why="$why 缺行「$want_line」"; }
@@ -307,6 +313,49 @@ run_all() {
   write_budget_fixtures 12 3
   run_case "第 17 页超出 REST 预算且不发送" \
     "ROUTE=hosted queued=na threshold=4 reason=api-error label=cretas-mini window=day" runner=ubuntu-latest 16
+  local heartbeat=999990:4:4:0:500,600,700
+  run_case "第 17 页超预算且心跳有余量 -> mini" \
+    "ROUTE=mini queued=0 threshold=4 reason=heartbeat-headroom label=cretas-mini window=day" runner=cretas-mini 16 MINI_POOL_CAPACITY="$heartbeat"
+  write_budget_fixtures 80 0
+  run_case "80 个 active run，idle=4 queued_mini=0 -> mini" \
+    "ROUTE=mini queued=0 threshold=4 reason=heartbeat-headroom label=cretas-mini window=day" runner=cretas-mini 2 MINI_POOL_CAPACITY="$heartbeat"
+  run_case "80 个 active run，旧三段心跳继续托管" \
+    "ROUTE=hosted queued=na threshold=4 reason=api-error label=cretas-mini window=day" runner=ubuntu-latest 2 MINI_POOL_CAPACITY=999990:4:4
+  run_case "80 个 active run，扩展路由开关 0 恢复原路由" \
+    "ROUTE=hosted queued=na threshold=4 reason=api-error label=cretas-mini window=day" runner=ubuntu-latest 2 MINI_POOL_CAPACITY="$heartbeat" MINI_BUSY_ROUTE=0
+  run_case "80 个 active run，收紧允许的积压会拒绝派单" \
+    "ROUTE=hosted queued=1 threshold=4 reason=heartbeat-no-admission label=cretas-mini window=day" runner=ubuntu-latest 2 MINI_POOL_CAPACITY=999990:4:4:1:500,600,700 MINI_BUSY_MAX_QUEUED=0
+  run_case "80 个 active run，非法积压上限不启用扩展路由" \
+    "ROUTE=hosted queued=na threshold=4 reason=api-error label=cretas-mini window=day" runner=ubuntu-latest 2 MINI_POOL_CAPACITY="$heartbeat" MINI_BUSY_MAX_QUEUED=4
+  run_case "80 个 active run，心跳待领数等于空闲数 -> hosted" \
+    "ROUTE=hosted queued=4 threshold=4 reason=heartbeat-no-admission label=cretas-mini window=day" runner=ubuntu-latest 2 MINI_POOL_CAPACITY=999990:4:4:4:500,600,700
+  run_case "80 个 active run，过期扩展心跳 -> hosted" \
+    "ROUTE=hosted queued=na threshold=4 reason=mini-offline label=cretas-mini window=day" runner=ubuntu-latest none MINI_POOL_CAPACITY="$heartbeat" ROUTE_NOW=1000171
+  run_case "80 个 active run，fork 不能用扩展心跳" \
+    "ROUTE=hosted queued=na threshold=4 reason=fork label=cretas-mini window=day" runner=ubuntu-latest none MINI_POOL_CAPACITY="$heartbeat" HEAD_REPO=fork/cretas
+  run_case "80 个 active run，ci-hosted 不能被旋钮绕过" \
+    "ROUTE=hosted queued=na threshold=4 reason=ci-hosted-label label=cretas-mini window=day" runner=ubuntu-latest none MINI_POOL_CAPACITY="$heartbeat" MINI_BUSY_ROUTE=1 PR_LABELS='["ci-hosted"]'
+  run_case "80 个 active run，重跑不能被旋钮绕过" \
+    "ROUTE=hosted queued=na threshold=4 reason=retry-hosted label=cretas-mini window=day" runner=ubuntu-latest none MINI_POOL_CAPACITY="$heartbeat" MINI_BUSY_ROUTE=1 GITHUB_RUN_ATTEMPT=2
+  run_case "80 个 active run，API 失败仍走托管" \
+    "ROUTE=hosted queued=na threshold=4 reason=api-error label=cretas-mini window=day" runner=ubuntu-latest 1 MINI_POOL_CAPACITY="$heartbeat" FAKE_GH_FAIL=1
+  run_case "同一心跳，普通 PR 不能用第二个 run number" \
+    "ROUTE=hosted queued=0 threshold=4 reason=heartbeat-no-admission label=cretas-mini window=day" runner=ubuntu-latest 2 MINI_POOL_CAPACITY="$heartbeat" GITHUB_RUN_NUMBER=502
+  run_case "同一心跳，普通 PR 给合并组保留最后一个空槽" \
+    "ROUTE=hosted queued=0 threshold=4 reason=heartbeat-no-admission label=cretas-mini window=day" runner=ubuntu-latest 2 MINI_POOL_CAPACITY=999990:4:1:0:500,600,700
+  cp "$FIX/group-original.json" "$FIX/group.json"
+  WANT_GROUP=true run_case "80 个 active run，合并组可用保留编号和最后一个空槽" \
+    "ROUTE=mini queued=0 threshold=4 reason=heartbeat-headroom label=cretas-mini window=day" runner=cretas-mini 3 "${group_env[@]}" MINI_POOL_CAPACITY=999990:4:1:0:500,600,700 GITHUB_RUN_NUMBER=502
+  WANT_GROUP=true run_case "同一心跳，第三个合并组编号继续托管" \
+    "ROUTE=hosted queued=0 threshold=4 reason=heartbeat-no-admission label=cretas-mini window=day" runner=ubuntu-latest 3 "${group_env[@]}" MINI_POOL_CAPACITY="$heartbeat" GITHUB_RUN_NUMBER=503
+  jq '.data.repository.mergeQueue.entries.nodes[0].pullRequest.headRepository.nameWithOwner = "fork/cretas"' \
+    "$FIX/group-original.json" > "$FIX/group.json" || exit 2
+  WANT_GROUP=false run_case "80 个 active run，含 fork 的合并组不能用保留编号" \
+    "ROUTE=hosted queued=na threshold=4 reason=group-unverified label=cretas-mini window=day" runner=ubuntu-latest 1 "${group_env[@]}" MINI_POOL_CAPACITY="$heartbeat" GITHUB_RUN_NUMBER=502
+  write_fixtures
+  cp "$FIX/group-original.json" "$FIX/group.json"
+  WANT_GROUP=true run_case "精确队列超过普通阈值时优先放行已核验合并组" \
+    "ROUTE=mini queued=3 threshold=2 reason=merge-group-headroom label=cretas-mini window=day" runner=cretas-mini 5 "${group_env[@]}" MINI_POOL_CAPACITY="$heartbeat" MINI_QUEUE_THRESHOLD=2
 }
 
 echo "== 被测: $SCRIPT"
@@ -356,6 +405,15 @@ if [ -z "${ROUTE_SCRIPT:-}" ]; then
     env GH="$WORK/gh" FAKE_FIX="$FIX" FAKE_GH_LOG="$WORK/refill-gh.log" \
       GITHUB_REPOSITORY=cretasfuture-ai/cretas "$@"
   }
+  wfs=(java-gate-pr rn-gate web-admin-gate)
+  for i in 0 1 2; do
+    printf '{"workflow_runs":[{"run_number":%s}]}\n' "$((500 + i * 100))" > "$FIX/floor-${wfs[$i]}.yml.json"
+  done
+  if [ "$(refill_count bash "$REFILL" --heartbeat-floors)" = '500,600,700' ]; then
+    echo "  ok - refill reads workflow-number floors in Java, RN, Web order"
+  else
+    echo "FAIL: refill floors could not be read"; REAL_FAILS=$((REAL_FAILS + 1))
+  fi
   write_fixtures
   got=$(refill_count bash "$REFILL" --queue-snapshot)
   next=$(refill_count bash "$REFILL" --queue-snapshot 101)
@@ -527,7 +585,9 @@ if [ -z "${ROUTE_SCRIPT:-}" ]; then
     REAL_FAILS=$((REAL_FAILS + 1))
   fi
   mutant_dir
-  sed 's/if \[ -z "\$cursor" \] \&\& \[ "\$active_count"/if [ "$active_count"/' "$GATE/queue-snapshot.sh" > "$WORK/mut/canada-mini-gate/queue-snapshot.sh"
+  sed -e 's/if \[ -z "\$cursor" \] \&\& \[ "\$active_count"/if [ "$active_count"/' \
+    -e '/snapshot has \$active_count active runs/{n;s/return 2/return 1/;}' \
+    "$GATE/queue-snapshot.sh" > "$WORK/mut/canada-mini-gate/queue-snapshot.sh"
   write_budget_fixtures 13 0
   printf '%s\n' '{"total_count":1,"jobs":[{"id":1,"status":"queued","labels":["cretas-mini"]}]}' > "$FIX/jobs-212.json"
   : > "$WORK/refill-gh.log"
@@ -639,6 +699,8 @@ SH
     f="$WFDIR/$wf"
     grep -q 'timeout 45s bash .*scripts/ci/route-mini-or-hosted.sh' "$f" && grep -q 'GH_GATE_DAY_FULL: \${{ vars.MINI_DAY_FULL }}' "$f" \
       && [ "$(grep -c 'MINI_POOL_CAPACITY: \${{ vars.MINI_POOL_CAPACITY }}' "$f")" = 1 ] \
+      && grep -qF 'MINI_BUSY_ROUTE: ${{ vars.MINI_BUSY_ROUTE }}' "$f" \
+      && grep -qF 'MINI_BUSY_MAX_QUEUED: ${{ vars.MINI_BUSY_MAX_QUEUED }}' "$f" \
       && grep -q 'runner: \${{ steps.route.outputs.runner }}' "$f" && ! grep -qE 'TZ=|date \+%H|date -u \+%H' "$f" || { wf_ok=0; echo "  ✗ $wf 的 changes 路由没接全"; }
   done
   grep -q "mini_window: \${{ steps.route.outputs.mini_window }}" "$WFY" && grep -q "needs.changes.outputs.mini_window == 'full'" "$WFY" || wf_ok=0
@@ -762,7 +824,7 @@ fi
 
 # Each variant must fail the named decision, with a readable red assertion.
 if [ -z "${ROUTE_SCRIPT:-}" ]; then
-  for mutation in busy retry merge_group event-base pagination active-cap rest-cap; do
+  for mutation in busy retry merge_group event-base pagination active-cap rest-cap old-overload; do
     mutant_dir
     target="$WORK/mut/route-$mutation.sh"
     case "$mutation" in
@@ -786,6 +848,10 @@ if [ -z "${ROUTE_SCRIPT:-}" ]; then
         cp "$SCRIPT" "$target"
         sed 's/requests_left=16/requests_left=17/' "$GATE/queue-snapshot.sh" > "$WORK/mut/canada-mini-gate/queue-snapshot.sh"
         expected_red="第 17 页超出 REST 预算" ;;
+      old-overload)
+        cp "$SCRIPT" "$target"
+        sed '/snapshot has \$active_count active runs/{n;s/return 2/return 1/;}' "$GATE/queue-snapshot.sh" > "$WORK/mut/canada-mini-gate/queue-snapshot.sh"
+        expected_red="80 个 active run，idle=4 queued_mini=0 -> mini" ;;
     esac
     ROUTE_SCRIPT="$target" bash "${BASH_SOURCE[0]}" > "$WORK/$mutation.log" 2>&1
     rc=$?

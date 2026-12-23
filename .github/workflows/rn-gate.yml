@@ -107,6 +107,8 @@ jobs:
           GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
           GH_GATE_DAY_FULL: ${{ vars.MINI_DAY_FULL }}
           MINI_POOL_CAPACITY: ${{ vars.MINI_POOL_CAPACITY }}
+          MINI_BUSY_ROUTE: ${{ vars.MINI_BUSY_ROUTE }}
+          MINI_BUSY_MAX_QUEUED: ${{ vars.MINI_BUSY_MAX_QUEUED }}
           MINI_POOL_V2_ENABLED: ${{ vars.MINI_POOL_V2_ENABLED }}
         run: |
           timeout 45s git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main

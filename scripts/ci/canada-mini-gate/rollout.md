@@ -14,7 +14,7 @@
 
 ## 排队快照的 API 预算
 
-托管路由每次最多读 12 个去重后的活跃 run 和 16 个 REST 页，超限或读数不完整时走托管。三个工作流各自使用该预算，合并组另各查一次 GraphQL。`GITHUB_TOKEN` 的常规 REST 配额为每仓每小时 1,000 次。
+托管路由每次最多读 12 个去重后的活跃 run 和 16 个 REST 页。超限时按下文的扩展心跳规则处理，已读取的响应不完整时走托管。三个工作流各自使用该预算，合并组另各查一次 GraphQL。`GITHUB_TOKEN` 的常规 REST 配额为每仓每小时 1,000 次。
 
 槽端独立使用每轮 16 页预算。GitHub 的作业列表只支持按 run 查询。槽端读完活跃 run 列表后逐个查作业，找到首个经完整分页确认的 mini 待领作业列表就返回该批数量。超出当轮预算或分页校验失败时，本轮拒领，缓存游标让下轮可以继续检查其他 run。四槽共用 20 秒缓存，常态最多 180 次刷新和 2,880 个 REST 页每小时。心跳、JIT 注册和清理共用 rex PAT 每小时 5,000 次的余额。[GitHub 作业列表](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run) · [GitHub Actions API 配额](https://docs.github.com/en/actions/reference/limits#commonly-hit-dependent-service-limits)
 
@@ -25,6 +25,16 @@
 3. 在 mini 的 `~/gh-gate` 下建带提交 SHA 的独立 staging 目录，以该路径替换下面的 `<sha>-stage` 后执行 `scp queue-snapshot.sh refill.sh SHA256SUMS canada-mini:gh-gate/<sha>-stage/`。在远端 staging 目录执行 `shasum -a 256 -c SHA256SUMS`。用 `cp -p` 备份运行中的两个脚本，记录哈希、属主和模式。以运行脚本的属主准备 staging 文件，设 refill 的模式为 `0755`，helper 沿用现有模式。回读属主与模式后在同一文件系统内依次原子替换 helper、refill。保持现有槽配置，待各槽的作业完成后逐槽重启空闲的 LaunchAgent `com.cretas.gh-gate-<N>`，确认均重新运行。忙槽可等作业完成后自行 `exec` 新版。
 4. 比对远端已安装脚本的 SHA-256，核对 launchd、两次递增的容量心跳和槽日志。开关继续保持 `0`，恢复开放须按上方第 5 步另行验收。
 5. 回滚先确认开关为 `0`，排空已派发作业或按下节转托管。按备份哈希检查并原子恢复 `refill.sh`、`queue-snapshot.sh`，回读属主、模式和哈希。逐槽重启空闲槽，确认 launchd 和容量心跳。仓库侧通过 PR 回退本修复，保持开关为 `0`。
+
+## 托管高峰时的容量心跳
+
+- 新格式为 `Unix秒:可接单槽:空闲槽:queued_mini:java,rn,web`。第四段来自 refill 的 20 秒共用队列采样，是本轮已核验的 mini 标签待领作业数。游标续扫时它是下界，零表示本轮未发现待领作业。第五段是发布前从三个工作流 API 读到的最新 `run_number`，顺序为 Java、RN、Web，每分钟最多额外读 3 个 REST 页。零空闲、采样或编号读取失败时发布旧三段。
+- 托管路由优先使用精确计数。只有 12 个活跃 run 或 16 个 REST 页预算超限时，才使用第四段。API 失败、响应不完整、心跳超过 180 秒依旧走托管。三段心跳沿用旧路由决策。
+- 扩展心跳对每个工作流只准入基准编号后的两个运行。经核验的合并组可用两个编号，在 `queued_mini < idle` 时优先准入，即使达到普通排队阈值。普通 PR 仅能用第一个编号，并须留至少一个报告空槽给合并组。每个编号在一个工作流内只对应一个 run，重跑仍走托管。
+- **单次扩展心跳上界**为 6 个 workflow run，最多新增 22 个可派给 mini 的作业（每批 Java 夜间最多 2 fast + 5 PG 分片 + 2 汇总，另有 RN 和 Web 各 1 个）。这是同一心跳可派发总量，含稍后就绪的汇总。三段心跳和前几次心跳已发出的作业可同时存在。mini 实际并行仍最多 4 槽，排队满 5 分钟按下节恢复。
+- 合并后按上节的 staging、哈希及逐槽替换步骤 SCP 同一提交的 `queue-snapshot.sh` 和 `refill.sh`。空闲时验证 `gh variable get MINI_POOL_CAPACITY --repo cretasfuture-ai/cretas` 连续两个心跳有第四段和第五段。用新的受控同仓 PR 或合并组验证编号和心跳仍有效，并从作业 API 读到 `runner_name=canada-mini-gate-…`。忙时同时取 `reason=heartbeat-headroom`，以证明命中预算回退。
+- 仓库变量 `MINI_BUSY_ROUTE` 缺省 `1`，设 `0` 恢复旧路由。`MINI_BUSY_MAX_QUEUED` 可设为 `0` 至 `3`，缺省 `3`，表示扩展模式允许的最大已观测积压。非法配置禁用扩展路由。两个变量只在来源、标签、attempt 和合并组校验后影响调度。无需 PR，变量更改后用新 run 验证，已创建的 run 按下节处理。
+- 需回滚心跳格式时，在 mini 执行 `touch ~/gh-gate/legacy-heartbeat`，等下一次发布并回读三段格式。恢复扩展心跳时移除该文件。
 
 ## 已派给 mini 的作业恢复
 

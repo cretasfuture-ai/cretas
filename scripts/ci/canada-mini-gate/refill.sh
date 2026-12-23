@@ -133,6 +133,24 @@ if [ "${1:-}" = "--queue-snapshot" ]; then
   mini_queue_snapshot "${GITHUB_REPOSITORY:?repository}" "" "$MINI_WORKFLOWS" "$MINI_LABELS" "${2-0}"
   exit $?
 fi
+
+# One floor per workflow, in the same order the router reads the heartbeat.
+# Use the workflow-wide number so new runs can be admitted from a queued vars snapshot.
+heartbeat_floors() {
+  local workflow floor floors=
+  for workflow in $MINI_WORKFLOWS; do
+    floor=$("${GH:-gh}" api "repos/$1/actions/workflows/$workflow/runs?per_page=1" \
+      -q '.workflow_runs[0].run_number') || return 1
+    floor=${floor//$'\r'/}
+    [[ "$floor" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+    floors="${floors:+$floors,}$floor"
+  done
+  printf '%s\n' "$floors"
+}
+if [ "${1:-}" = "--heartbeat-floors" ]; then
+  heartbeat_floors "${GITHUB_REPOSITORY:?repository}"
+  exit $?
+fi
 SLOT="${1:?slot}"
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 REPO=cretasfuture-ai/cretas
@@ -183,12 +201,19 @@ mini_queued() {
 # Publish dispatchable capacity, including zero while paused or full.
 HB_STAMP=/Users/rex/gh-gate/heartbeat.stamp
 HB_EVERY=60
-beat() {
+LEGACY_HEARTBEAT=/Users/rex/gh-gate/legacy-heartbeat
+beat() (
   local age=999
+  # A single publisher per stamp keeps the run-number window fixed across slots.
+  mkdir "$HB_STAMP.lock" 2>/dev/null || {
+    [ -n "$(find "$HB_STAMP.lock" -maxdepth 0 -mmin +3 2>/dev/null)" ] && rmdir "$HB_STAMP.lock" 2>/dev/null
+    return 0
+  }
+  trap 'rmdir "$HB_STAMP.lock"' EXIT
   [ -f "$HB_STAMP" ] && age=$(( $(date +%s) - $(stat -f %m "$HB_STAMP") ))
   [ "$age" -ge "$HB_EVERY" ] || return 0
-  touch "$HB_STAMP"  # 先占位: 同一分钟别的槽不再写
-  local pm p= line capacity
+  touch "$HB_STAMP" || return 1
+  local pm p= line capacity stamp queued floors
   # 先落变量再解析, 不走管道 (闸 test-pipeline-tail-swallows-rc.sh): powermetrics 失败 (sudo 不放行) 要记一行, 不是静默空值。
   if pm=$(sudo -n powermetrics --samplers thermal -i 1000 -n 1 2>/dev/null); then
     while IFS= read -r line; do
@@ -202,12 +227,20 @@ beat() {
     echo "$p" > "$PRESSURE_FILE"
   fi
   if capacity=$(pool_capacity 2>>"$LOG"); then
-    gh variable set MINI_POOL_CAPACITY --repo "$REPO" --body "$(date +%s):$capacity" >/dev/null 2>>"$LOG" || log "heartbeat write failed"
+    stamp=$(date +%s)
+    if [ "${capacity#*:}" -gt 0 ] && [ ! -e "$LEGACY_HEARTBEAT" ]; then
+      if queued=$(mini_queued) && floors=$(heartbeat_floors "$REPO" 2>>"$LOG"); then
+        capacity="$capacity:$queued:$floors"
+      else
+        log "heartbeat queue sample or run-number floors unavailable"
+      fi
+    fi
+    gh variable set MINI_POOL_CAPACITY --repo "$REPO" --body "$stamp:$capacity" >/dev/null 2>>"$LOG" || log "heartbeat write failed"
   else
     log "capacity snapshot unavailable"
   fi
   reap_stale_merge_groups
-}
+)
 
 # 失效合并组清理 (2026-11-19 Steve「加」): 合并队列每次重排都给后面的组重起整套检查, 旧组的 run 不会被取消,
 # 当天 139 个失效组 run 堵住托管机、队首等了 3 个多小时。任一槽每 $REAP_EVERY 秒在后台跑一次

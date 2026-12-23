@@ -7,7 +7,7 @@ mini_queue_pages() {
   local endpoint="$1" filter="$2" page=1 page_count=1 records header total extra
   pages=
   while [ "$page" -le "$page_count" ]; do
-    [ "$requests_left" -gt 0 ] || return 1
+    [ "$requests_left" -gt 0 ] || return 2
     requests_left=$((requests_left - 1))
     records=$("${GH:-gh}" api "$endpoint&per_page=100&page=$page" -q "$filter") || return 1
     records=${records//$'\r'/}
@@ -32,6 +32,8 @@ mini_queue_cursor_valid() {
   [[ "$1" =~ ^(0|[1-9][0-9]{0,17})$ ]]
 }
 
+# Hosted callers get status 2 for exhausted budgets and 1 for failed reads.
+# Refill callers keep status 1 for unusable samples and may retry with a cursor.
 mini_queue_snapshot() {
   local repo="$1" exclude="$2" workflows="$3" labels="$4"
   # Hosted needs an exact total. Refill can act on a lower bound of proven
@@ -59,7 +61,12 @@ mini_queue_snapshot() {
     | [.id, .status, ('"$label_match"')] | map(tostring) | join(" "))'
 
   for status in queued in_progress; do
-    mini_queue_pages "repos/$repo/actions/runs?status=$status" "$run_filter" || return 1
+    if mini_queue_pages "repos/$repo/actions/runs?status=$status" "$run_filter"; then
+      :
+    else
+      rc=$?
+      if [ -z "$cursor" ]; then return "$rc"; else return 1; fi
+    fi
     ids=$(awk -v workflows="$workflows" -v prefix="$workflow_prefix" '
       BEGIN { n = split(workflows, names, " "); for (i = 1; i <= n; i++) allowed[prefix names[i]] = 1 }
       $1 == "total" && NF == 2 && $2 ~ /^[0-9]+$/ {
@@ -86,11 +93,11 @@ mini_queue_snapshot() {
   done
   if [ -z "$cursor" ] && [ "$active_count" -gt "$active_limit" ]; then
     echo "mini queue snapshot has $active_count active runs (limit $active_limit)" >&2
-    return 1
+    return 2
   fi
   if [ "$active_count" -gt 0 ] && [ "$requests_left" -eq 0 ]; then
     echo "mini queue snapshot has no REST pages left for jobs" >&2
-    return 1
+    if [ -z "$cursor" ]; then return 2; else return 1; fi
   fi
   if [ -n "$cursor" ]; then
     ids=$(printf '%s\n' $active_ids | sort -n) || return 1
@@ -116,8 +123,9 @@ mini_queue_snapshot() {
         # actual failed read or an endpoint that could not fit an empty scan.
         if [ "$rc" -ne 2 ] || [ "$next_cursor" -eq 0 ]; then next_cursor="$id"; fi
         printf 'unavailable 0 %s\n' "$next_cursor"
+        return 1
       fi
-      return 1
+      return "$rc"
     fi
     counts=$(awk '
       $1 == "total" && NF == 2 && $2 ~ /^[0-9]+$/ {
